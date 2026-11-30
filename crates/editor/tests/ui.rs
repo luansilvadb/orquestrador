@@ -142,6 +142,188 @@ fn salvar_grava_no_disco(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
 }
 
+/// Outro programa regrava `a.ts` só com outro fim de linha, com o rascunho sujo.
+fn com_quebra_trocada(cx: &mut TestAppContext, nome: &str, de: &str, para: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
+    let tmp = Tmp::new(nome);
+    let arquivo = tmp.0.join("src/a.ts");
+    std::fs::write(&arquivo, format!("um{de}dois{de}")).unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "três\n");
+    std::fs::write(&arquivo, format!("um{para}dois{para}")).unwrap();
+    (tmp, j, a)
+}
+
+#[gpui_kit::test]
+fn salvar_aceita_o_fim_de_linha_do_disco(cx: &mut TestAppContext) {
+    for (de, para) in [("\n", "\r\n"), ("\r\n", "\n")] {
+        // Com e sem a releitura periódica entre a troca e o salvar.
+        for reler in [false, true] {
+            let (tmp, j, a) = com_quebra_trocada(cx, "quebra", de, para);
+            if reler {
+                com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+            }
+            com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+            assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), format!("um{para}dois{para}três{para}"));
+            assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn salvar_tudo_nao_para_no_fim_de_linha_trocado(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_quebra_trocada(cx, "quebra-tudo", "\n", "\r\n");
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// x\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(ok)));
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap().ends_with("três\r\n"));
+    assert!(std::fs::read_to_string(tmp.0.join("src/b.ts")).unwrap().ends_with("// x\n"));
+}
+
+#[gpui_kit::test]
+fn salvar_nao_passa_por_cima_de_conteudo_com_outro_fim_de_linha(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_quebra_trocada(cx, "quebra-conteudo", "\n", "\r\n");
+    std::fs::write(tmp.0.join("src/a.ts"), "outro\r\ndois\r\n").unwrap();
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), "outro\r\ndois\r\n");
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    cx.update_window(j.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("manter-edicao").is_some(), "faixa de comparação");
+    })
+    .unwrap();
+}
+
+/// `a.ts` em conflito com o disco (aberto antes) e `b.ts` sujo e salvável.
+fn com_um_bloqueado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
+    let tmp = Tmp::new(nome);
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    for f in ["src/a.ts", "src/b.ts"] {
+        com(cx, j, &a, |a, w, cx| a.abrir_arquivo(f, Abertura { permanente: true, ..Default::default() }, w, cx));
+        let e = editor_ativo(cx, &a);
+        digitar(cx, j, &e, "// x");
+    }
+    std::fs::write(tmp.0.join("src/a.ts"), "outro").unwrap();
+    (tmp, j, a)
+}
+
+#[gpui_kit::test]
+fn salvar_tudo_salva_os_que_der_e_lista_os_outros(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_um_bloqueado(cx, "tudo-parcial");
+    com(cx, j, &a, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(!ok)));
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), "outro");
+    assert!(std::fs::read_to_string(tmp.0.join("src/b.ts")).unwrap().ends_with("// x"));
+    let aviso = cx.read(|cx| a.read(cx).aviso().map(str::to_string));
+    assert_eq!(aviso.as_deref(), Some("Não foi possível salvar: a.ts (mudou no disco; compare na aba)."));
+    // Salvo depois, o aviso sai.
+    std::fs::write(tmp.0.join("src/a.ts"), "const a = 1;\nconst b = 2;\n").unwrap();
+    com(cx, j, &a, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(ok)));
+    assert_eq!(cx.read(|cx| a.read(cx).aviso().map(str::to_string)), None);
+}
+
+#[gpui_kit::test]
+fn fechar_salvando_com_um_bloqueado_nao_fecha_nada(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_um_bloqueado(cx, "fechar-parcial");
+    com(cx, j, &a, |a, w, cx| a.fechar(Escopo::Todas(Grupo::A), w, cx));
+    cx.update_window(j.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(nomes(cx, &a, Grupo::A).len(), 2);
+    assert!(std::fs::read_to_string(tmp.0.join("src/b.ts")).unwrap().ends_with("// x"));
+    let aviso = cx.read(|cx| a.read(cx).aviso().map(str::to_string)).unwrap();
+    assert!(aviso.contains("a.ts") && !aviso.contains("b.ts") && aviso.ends_with("Nada foi fechado."), "{aviso}");
+}
+
+#[gpui_kit::test]
+fn segundo_salvar_espera_e_grava_o_que_mudou(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("salvar-dois");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// um");
+    let fins: Rc<RefCell<Vec<bool>>> = Rc::default();
+    cx.update_window(j.into(), |_, window, cx| {
+        let salvar = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            let fins = fins.clone();
+            a.update(cx, |a, cx| a.salvar_tudo(window, cx, move |_, ok, _, _| fins.borrow_mut().push(ok)));
+        };
+        salvar(window, cx);
+        e.update(cx, |s, cx| {
+            let fim = s.text().len();
+            s.set_selected_range(fim..fim, cx);
+            s.insert(" dois", window, cx);
+        });
+        salvar(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap().ends_with("// um dois"));
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    // O primeiro terminou com o " dois" ainda por salvar.
+    assert_eq!(*fins.borrow(), [false, true]);
+}
+
+/// Abre sem deixar ninguém mais gravar, como um programa que está gravando.
+#[cfg(windows)]
+fn segurar(arquivo: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(arquivo).unwrap()
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn salvar_arquivo_em_uso_tenta_de_novo(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("em-uso");
+    let arquivo = tmp.0.join("src/a.ts");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// x");
+    let preso = segurar(&arquivo);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/a.ts").map(str::to_string)), None, "ainda tentando");
+    drop(preso);
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!(std::fs::read_to_string(&arquivo).unwrap().ends_with("// x"));
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn erro_de_gravacao_fica_ate_salvar(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("erro-fixo");
+    let arquivo = tmp.0.join("src/a.ts");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// x");
+    let preso = segurar(&arquivo);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    for _ in 0..15 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let erro = |cx: &mut TestAppContext| cx.read(|cx| a.read(cx).erro_gravacao("src/a.ts").map(str::to_string));
+    assert!(erro(cx).is_some_and(|e| e.starts_with("Outro programa")));
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    assert!(erro(cx).is_some(), "a releitura não apaga o erro");
+    drop(preso);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(erro(cx), None);
+    assert!(std::fs::read_to_string(&arquivo).unwrap().ends_with("// x"));
+}
+
 #[gpui_kit::test]
 fn fechar_sujo_pergunta_e_descartar_fecha(cx: &mut TestAppContext) {
     let tmp = Tmp::new("fechar");

@@ -28,7 +28,7 @@ use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{self, icone, item_menu, TooltipTexto};
 use orquestrador_ui::{icone_arquivo, Aba, EstadoFaixa, EstadoLista, FaixaAbas, ItemLista, ListaAbas, MoverAba};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -39,6 +39,11 @@ mod pre;
 /// Intervalo da consulta ao disco das abas ativas.
 pub const CONSULTA: Duration = Duration::from_millis(2500);
 const PROPORCAO_PADRAO: f32 = 0.5;
+/// Começo do aviso com os arquivos que o Salvar Tudo (ou o fechar) não salvou.
+const FALHA_AO_SALVAR: &str = "Não foi possível salvar:";
+/// Novas tentativas de gravar um arquivo em uso por outro programa (cerca de 1 s).
+const TENTATIVAS_EM_USO: usize = 10;
+const ESPERA_EM_USO: Duration = Duration::from_millis(100);
 const ESPERA_RECUPERACAO: Duration = Duration::from_millis(400);
 
 /// Avisos para a bancada.
@@ -92,6 +97,8 @@ pub struct InfoDocumento {
     /// As caixas do par de colchetes sob o cursor.
     pub pares: gpui_kit::component::input::RangeDecorationCollection,
 }
+
+type AoSalvar = Box<dyn FnOnce(&mut AreaEditor, bool, &mut Window, &mut Context<AreaEditor>)>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Situacao {
@@ -151,6 +158,10 @@ pub struct AreaEditor {
     docs: HashMap<String, Documento>,
     conflitos: std::collections::BTreeMap<String, RascunhoConflito>,
     situacao: HashMap<String, Situacao>,
+    /// Última gravação recusada. Fica até salvar ou até não haver o que salvar; a releitura do disco não apaga.
+    erro_gravacao: HashMap<String, String>,
+    /// Quem pediu para salvar durante uma gravação do mesmo documento.
+    espera_gravacao: HashMap<String, Vec<AoSalvar>>,
     disco: HashMap<String, VersaoDisco>,
     cursores: HashMap<String, Cursor>,
     rolagens: HashMap<String, Rolagem>,
@@ -346,6 +357,8 @@ impl AreaEditor {
             docs: HashMap::new(),
             conflitos: Default::default(),
             situacao: HashMap::new(),
+            erro_gravacao: HashMap::new(),
+            espera_gravacao: HashMap::new(),
             disco: HashMap::new(),
             cursores: HashMap::new(),
             rolagens: HashMap::new(),
@@ -644,7 +657,9 @@ impl AreaEditor {
     fn ao_editar(&mut self, doc_id: &str, cx: &mut Context<Self>) {
         self.git_ao_editar(doc_id, cx);
         let Some(d) = self.docs.get_mut(doc_id) else { return };
-        d.sincronizar(cx);
+        if !d.sincronizar(cx) {
+            self.erro_gravacao.remove(doc_id);
+        }
         let (l, c) = d.cursor(cx);
         self.cursores.insert(doc_id.to_string(), Cursor { line: l, col: c });
         // Editar torna a aba permanente.
@@ -739,7 +754,7 @@ impl AreaEditor {
                 }
                 Some("save") => {
                     let alvos: Vec<Alvo> = nao_salvas.iter().map(|(_, a)| a.clone()).collect();
-                    a.salvar_varios(alvos, window, cx, move |a, ok, _window, cx| {
+                    a.salvar_varios(alvos, " Nada foi fechado.", window, cx, move |a, ok, _window, cx| {
                         if ok {
                             a.concluir_fechamento(escopo.clone(), HashSet::new(), cx);
                         }
@@ -802,6 +817,7 @@ impl AreaEditor {
         self.docs.retain(|k, _| vivos.contains(k));
         self._subs.retain(|k, _| vivos.contains(k));
         self.situacao.retain(|k, _| vivos.contains(k));
+        self.erro_gravacao.retain(|k, _| vivos.contains(k));
         self.disco.retain(|k, _| vivos.contains(k));
         self.cursores.retain(|k, _| vivos.contains(k));
         self.rolagens.retain(|k, _| vivos.contains(k));
@@ -812,6 +828,17 @@ impl AreaEditor {
     }
 
     // ---- Salvar ----
+
+    /// Por que a última gravação do arquivo aberto em `caminho` foi recusada.
+    pub fn erro_gravacao(&self, caminho: &str) -> Option<&str> {
+        let d = self.docs.values().find(|d| d.buffer.path == caminho)?;
+        self.erro_gravacao.get(&d.buffer.doc_id).map(String::as_str)
+    }
+
+    /// O aviso no alto da área.
+    pub fn aviso(&self) -> Option<&str> {
+        self.aviso.as_deref()
+    }
 
     fn aba_focada(&self) -> Option<m::Aba> {
         self.ws.aba_focada().cloned()
@@ -845,29 +872,59 @@ impl AreaEditor {
                 alvos.push(t.alvo.clone());
             }
         }
-        self.salvar_varios(alvos, window, cx, move |a, ok, window, cx| {
+        self.salvar_varios(alvos, "", window, cx, move |a, ok, window, cx| {
             let limpo = ok && a.sujos().is_empty();
             ao_fim(a, limpo, window, cx)
         });
     }
 
+    /// Salva todos os que der; um que falha não prende os outros. O aviso lista os que ficaram, com o motivo, e `nota`
+    /// completa o texto. `ao_fim` recebe se todos foram salvos.
     fn salvar_varios(
-        &mut self, mut alvos: Vec<Alvo>, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, mut alvos: Vec<Alvo>, nota: &'static str, window: &mut Window, cx: &mut Context<Self>,
         ao_fim: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if alvos.is_empty() {
-            ao_fim(self, true, window, cx);
-            return;
-        }
-        let primeiro = alvos.remove(0);
-        self.salvar_alvo(primeiro.clone(), window, cx, move |a, ok, window, cx| {
-            if !ok {
-                a.aviso = Some(format!("Não foi possível salvar {}. Nada foi fechado.", nome_de(&primeiro)));
-                ao_fim(a, false, window, cx);
-                return;
+        // Os rascunhos, que abrem diálogo, ficam para o fim.
+        alvos.sort_by_key(|a| matches!(a, Alvo::Draft { .. }));
+        self.salvar_fila(alvos.into(), Vec::new(), window, cx, move |a, falhas, window, cx| {
+            if !falhas.is_empty() {
+                a.aviso = Some(format!("{FALHA_AO_SALVAR} {}.{nota}", falhas.join(", ")));
+            } else if a.aviso.as_ref().is_some_and(|t| t.starts_with(FALHA_AO_SALVAR)) {
+                a.aviso = None;
             }
-            a.salvar_varios(alvos, window, cx, ao_fim);
+            cx.notify();
+            ao_fim(a, falhas.is_empty(), window, cx);
         });
+    }
+
+    fn salvar_fila(
+        &mut self, mut fila: VecDeque<Alvo>, mut falhas: Vec<String>, window: &mut Window, cx: &mut Context<Self>,
+        ao_fim: impl FnOnce(&mut Self, Vec<String>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(alvo) = fila.pop_front() else { return ao_fim(self, falhas, window, cx) };
+        self.salvar_alvo(alvo.clone(), window, cx, move |a, ok, window, cx| {
+            if !ok {
+                falhas.push(a.falha_de(&alvo));
+                // Cancelou um "Salvar como": os outros rascunhos, os únicos depois dele, não perguntam.
+                if matches!(alvo, Alvo::Draft { .. }) {
+                    falhas.extend(fila.drain(..).map(|r| a.falha_de(&r)));
+                }
+            }
+            a.salvar_fila(fila, falhas, window, cx, ao_fim);
+        });
+    }
+
+    /// Nome e motivo de um alvo que acabou de não ser salvo.
+    fn falha_de(&self, alvo: &Alvo) -> String {
+        let motivo = match alvo {
+            Alvo::Draft { .. } => "ainda sem arquivo",
+            Alvo::Conflict { .. } => "salve na aba do conflito",
+            Alvo::File { doc_id, .. } if self.docs.get(doc_id).is_some_and(|d| d.buffer.read_only) => "somente leitura",
+            Alvo::File { doc_id, .. } if self.disco.contains_key(doc_id) => "mudou no disco; compare na aba",
+            Alvo::File { doc_id, .. } => self.erro_gravacao.get(doc_id).map_or("não gravado", |e| e.trim_end_matches('.')),
+            _ => "não gravado",
+        };
+        format!("{} ({motivo})", nome_de(alvo))
     }
 
     fn salvar_alvo(
@@ -899,16 +956,42 @@ impl AreaEditor {
             return self.salvar_rascunho(doc_id, window, cx, ao_fim);
         }
         let d = &self.docs[&doc_id];
-        if d.buffer.read_only || self.salvando.contains(&doc_id) {
+        if d.buffer.read_only {
+            self.erro_gravacao.insert(doc_id, "A edição não pode ser gravada aqui.".into());
+            cx.notify();
             return ao_fim(self, false, window, cx);
         }
+        if self.salvando.contains(&doc_id) {
+            self.espera_gravacao.entry(doc_id).or_default().push(Box::new(ao_fim));
+            return;
+        }
         self.salvando.insert(doc_id.clone());
-        let enviado = para_disco(&d.buffer.draft, d.buffer.newline);
-        let (raiz, rel, base, bom) = (PathBuf::from(&self.projeto), d.buffer.path.clone(), d.buffer.raw.clone(), d.buffer.bom);
-        let env = enviado.clone();
+        let raiz = PathBuf::from(&self.projeto);
+        let mut b = d.buffer.clone();
+        let quebra_antes = b.newline;
+        let relogio = cx.background_executor().clone();
         let tarefa = cx.background_spawn(async move {
-            let r = gravar_verificado(&raiz, &rel, &env, &base, bom);
-            let releitura = r.as_ref().err().map(|_| ler_conteudo(&raiz, &rel));
+            let gravar = |b: &Buffer| {
+                let enviado = para_disco(&b.draft, b.newline);
+                gravar_verificado(&raiz, &b.path, &enviado, &b.raw, b.bom).map(|()| (enviado, b.newline))
+            };
+            let mut r = gravar(&b);
+            for _ in 0..TENTATIVAS_EM_USO {
+                if !matches!(&r, Err(e) if e == files::EM_USO) {
+                    break;
+                }
+                relogio.timer(ESPERA_EM_USO).await;
+                r = gravar(&b);
+            }
+            let mut releitura = r.as_ref().err().map(|_| ler_conteudo(&raiz, &b.path));
+            // Só o fim de linha mudou no disco: a gravação segue com ele, uma vez.
+            if let Some(Ok(f)) = &releitura {
+                if !f.binary && !f.too_large && !f.read_only && b.so_mudou_quebra(&f.text, f.bom) {
+                    b.adotar_quebra(f.text.clone());
+                    r = gravar(&b);
+                    releitura = r.as_ref().err().map(|_| ler_conteudo(&raiz, &b.path));
+                }
+            }
             (r, releitura)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -916,14 +999,19 @@ impl AreaEditor {
             let _ = this.update_in(cx, |a, window, cx| {
                 a.salvando.remove(&doc_id);
                 let ok = match r {
-                    Ok(()) => {
+                    Ok((enviado, quebra)) => {
                         if let Some(d) = a.docs.get_mut(&doc_id) {
                             d.buffer.raw = enviado;
+                            // Formatar durante a gravação pode ter escolhido outro.
+                            if d.buffer.newline == quebra_antes {
+                                d.buffer.newline = quebra;
+                            }
                             d.sincronizar(cx);
                         }
                         a.git_carregar(&doc_id, cx);
                         a.disco.remove(&doc_id);
                         a.situacao.remove(&doc_id);
+                        a.erro_gravacao.remove(&doc_id);
                         cx.emit(EventoEditor::AtualizarGit);
                         cx.emit(EventoEditor::Salvo);
                         true
@@ -933,12 +1021,12 @@ impl AreaEditor {
                             (Some(Ok(f)), Some(d)) if normalizar_quebras(&f.text) != normalizar_quebras(&d.buffer.raw) || f.bom != d.buffer.bom => {
                                 a.disco.insert(doc_id.clone(), VersaoDisco { texto: f.text, bom: f.bom, somente_leitura: f.read_only });
                                 a.situacao.remove(&doc_id);
+                                a.erro_gravacao.remove(&doc_id);
                             }
-                            (Some(Err(e)), _) => {
-                                a.situacao.insert(doc_id.clone(), Situacao { erro: Some(format!("{motivo} {e}")), ..Default::default() });
-                            }
+                            // Fechado durante a gravação: sem aba, sem erro a mostrar.
+                            (_, None) => {}
                             _ => {
-                                a.situacao.insert(doc_id.clone(), Situacao { erro: Some(motivo), ..Default::default() });
+                                a.erro_gravacao.insert(doc_id.clone(), motivo);
                             }
                         }
                         false
@@ -946,7 +1034,16 @@ impl AreaEditor {
                 };
                 a.agendar_recuperacao(cx);
                 cx.notify();
+                // Quem esperava salva o que foi digitado durante a gravação; se ela falhou, falha junto.
+                let espera = a.espera_gravacao.remove(&doc_id).unwrap_or_default();
                 ao_fim(a, ok, window, cx);
+                for f in espera {
+                    if ok {
+                        a.salvar_buffer(doc_id.clone(), window, cx, f);
+                    } else {
+                        f(a, false, window, cx);
+                    }
+                }
             });
         })
         .detach();
@@ -1061,6 +1158,7 @@ impl AreaEditor {
             };
             self.disco.remove(doc_id);
             self.situacao.remove(doc_id);
+            self.erro_gravacao.remove(doc_id);
             self.definir_ws(ws, cx);
             self.git_carregar(doc_id, cx);
         }
@@ -1137,12 +1235,21 @@ impl AreaEditor {
             return;
         };
         if normalizar_quebras(&d.buffer.raw) == normalizar_quebras(&f.text) && d.buffer.bom == f.bom {
-            if self.disco.remove(doc_id).is_some() {
+            // A gravação compara byte a byte: a base precisa acompanhar o fim de linha do disco.
+            let adotou = d.buffer.so_mudou_quebra(&f.text, f.bom);
+            if adotou {
+                d.buffer.adotar_quebra(f.text);
+            }
+            if self.disco.remove(doc_id).is_some() || adotou {
                 cx.notify();
+            }
+            if adotou {
+                self.agendar_recuperacao(cx);
             }
             return;
         }
         if !d.sujo() {
+            self.erro_gravacao.remove(doc_id);
             d.buffer.raw = f.text.clone();
             d.buffer.bom = f.bom;
             d.buffer.newline = quebra_de(&f.text);
@@ -1154,6 +1261,8 @@ impl AreaEditor {
             return;
         }
         let v = VersaoDisco { texto: f.text, bom: f.bom, somente_leitura: f.read_only };
+        // A faixa de comparação explica a recusa.
+        self.erro_gravacao.remove(doc_id);
         if self.disco.get(doc_id) != Some(&v) {
             self.disco.insert(doc_id.to_string(), v);
             cx.notify();
@@ -1216,10 +1325,12 @@ impl AreaEditor {
             d.definir_somente_leitura(c.disco.somente_leitura, cx);
             d.trocar_texto(&normalizar_quebras(&c.disco.texto), window, cx);
             self.disco.remove(&c.doc_id);
+            self.erro_gravacao.remove(&c.doc_id);
             self.git_carregar(&c.doc_id, cx);
             return;
         }
         if self.salvando.contains(&c.doc_id) {
+            avisos::mostrar(Aviso::info("O arquivo ainda está sendo gravado. Tente de novo.", 5000), cx);
             return;
         }
         let enviado = para_disco(&c.rascunho, d.buffer.newline);
@@ -1231,6 +1342,7 @@ impl AreaEditor {
                 d.sincronizar(cx);
                 self.disco.remove(&c.doc_id);
                 self.situacao.remove(&c.doc_id);
+                self.erro_gravacao.remove(&c.doc_id);
                 self.git_carregar(&c.doc_id, cx);
                 cx.emit(EventoEditor::AtualizarGit);
                 cx.emit(EventoEditor::Salvo);
@@ -1532,6 +1644,7 @@ impl AreaEditor {
         self._subs.clear();
         self.situacao.clear();
         self.disco.clear();
+        self.erro_gravacao.clear();
         self.conteudos.clear();
         self.conflitos.clear();
         self.cursores.clear();
@@ -2238,6 +2351,8 @@ impl AreaEditor {
         if let Some(e) = &s.erro {
             notas.push(e.clone());
         }
+        let nao_gravado = self.erro_gravacao.get(&doc_id);
+        notas.extend(nao_gravado.cloned());
         let editor = d.editor.clone();
         let mut col = div().flex().flex_col().flex_1().min_h_0();
         if !notas.is_empty() {
@@ -2246,13 +2361,14 @@ impl AreaEditor {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(32.))
+                    .min_h(px(32.))
                     .px(px(12.))
+                    .py(px(4.))
                     .border_b_1()
                     .border_color(cor::hairline())
                     .text_size(tema::TEXTO_LABEL)
-                    .text_color(if s.erro.is_some() { cor::signal_error() } else { cor::text_secondary() })
-                    .child(div().truncate().child(notas.join(" "))),
+                    .text_color(if s.erro.is_some() || nao_gravado.is_some() { cor::signal_error() } else { cor::text_secondary() })
+                    .child(div().min_w_0().child(notas.join(" "))),
             );
         }
         if self.disco.contains_key(&doc_id) {
@@ -2722,11 +2838,12 @@ impl Render for AreaEditor {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .h(px(28.))
+                .min_h(px(28.))
                 .px(px(12.))
+                .py(px(4.))
                 .border_b_1()
                 .border_color(cor::hairline())
-                .child(div().min_w_0().truncate().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(t))
+                .child(div().min_w_0().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(t))
                 .child(div().ml_auto().child(orquestrador_ui::widgets::acao("fechar-aviso", orquestrador_ui::recursos::icone::FECHAR, true).on_click(cx.listener(|a, _, _, cx| {
                     a.aviso = None;
                     cx.notify();

@@ -107,6 +107,19 @@ impl Buffer {
     pub fn sujo(&self) -> bool {
         difere_do_disco(&self.raw, &self.draft)
     }
+
+    /// `texto` do disco é a base deste buffer com outro fim de linha, e nada mais mudou.
+    pub fn so_mudou_quebra(&self, texto: &str, bom: bool) -> bool {
+        self.bom == bom && self.raw != texto && normalizar_quebras(&self.raw) == normalizar_quebras(texto)
+    }
+
+    /// Aceita o fim de linha do disco. O que o formatador escolheu e ainda não foi salvo continua valendo.
+    pub fn adotar_quebra(&mut self, texto: String) {
+        if self.newline == quebra_de(&self.raw) {
+            self.newline = quebra_de(&texto);
+        }
+        self.raw = texto;
+    }
 }
 
 /// `draft` difere de `raw` com as quebras normalizadas.

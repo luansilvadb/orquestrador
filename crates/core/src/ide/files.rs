@@ -402,9 +402,12 @@ fn hold_absolute(path: &Path) -> Result<File, String> {
 }
 
 /// Mensagem para quem não conseguiu abrir o arquivo para gravar. Outro programa com o arquivo aberto para gravar cai aqui.
+/// A recusa de gravação que pode passar sozinha: outro programa está com o arquivo aberto.
+pub const EM_USO: &str = "Outro programa está gravando este arquivo agora. Nada foi gravado; tente de novo.";
+
 fn open_err(e: std::io::Error) -> String {
     if platform::em_uso(&e) {
-        "Outro programa está gravando este arquivo agora. Nada foi gravado; tente de novo.".into()
+        EM_USO.into()
     } else if e.kind() == std::io::ErrorKind::NotFound {
         "O arquivo não existe mais. Nada foi gravado.".into()
     } else {
