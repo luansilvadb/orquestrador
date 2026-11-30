@@ -116,6 +116,10 @@ pub fn open_url(_url: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, AINDA_NAO))
 }
 
+pub fn cabe_na_lixeira(_file: &Path, _bytes: u64) -> bool {
+    true
+}
+
 pub fn mandar_para_lixeira(_file: &Path) -> Result<(), ErroShell> {
     Err(ErroShell::NaoSuportado)
 }

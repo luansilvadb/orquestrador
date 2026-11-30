@@ -677,15 +677,130 @@ pub fn copy_items(project: &Path, rels: &[String], cut: bool) -> Result<(), Stri
     platform::set_files(&paths, cut)
 }
 
-/// Manda os itens `rels` para a Lixeira do Windows (pasta inteira ou arquivo), com a checagem de `selection` antes. Se um
-/// falha depois de outros, os que já foram ficam na Lixeira e vêm em `done`.
-pub fn recycle_many(project: &Path, rels: &[String]) -> Batch<String> {
-    each(selection(project, rels), |it| recycle_path(&it.path).map(|()| it.rel))
+/// Um item que não foi excluído e por quê.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Falha {
+    pub rel: String,
+    pub motivo: String,
+    /// Não cabe na Lixeira: só dá para apagar de vez (`delete_many`).
+    pub sem_lixeira: bool,
 }
 
-/// Manda o arquivo ou a pasta `rel` para a Lixeira do Windows, pelo `IFileOperation` com `FOFX_RECYCLEONDELETE`: a operação pede
-/// reciclagem e não tem o caminho de apagar de vez. Não dá para mudar isso com `SHFileOperationW`, que aceita a exclusão
-/// definitiva por diálogo. Só conta como feito se a operação não foi abortada e o arquivo saiu do lugar; senão é erro.
+/// Resultado de uma exclusão: o que saiu e o que ficou. Um item que falha não para os outros.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Exclusao {
+    pub done: Vec<String>,
+    pub falhas: Vec<Falha>,
+}
+
+/// Os itens de `rels` sem repetido e sem o que já está dentro de outro da lista: excluir a pasta leva o resto.
+pub fn mais_externos(rels: &[String]) -> Vec<String> {
+    let limpos: Vec<String> = rels.iter().map(|r| limpo(r)).collect();
+    let todos: HashSet<&str> = limpos.iter().map(String::as_str).collect();
+    let mut vistos = HashSet::new();
+    limpos
+        .iter()
+        .filter(|r| !r.match_indices('/').any(|(i, _)| todos.contains(&r[..i])) && vistos.insert(r.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Manda os itens `rels` para a Lixeira do Windows (arquivo, pasta inteira ou link). Pasta com `.git` ou link dentro também vai;
+/// do link sai só ele, nunca o destino. O que não cabe na Lixeira fica e vem com `sem_lixeira`.
+pub fn recycle_many(project: &Path, rels: &[String]) -> Exclusao {
+    excluir_cada(project, rels, |path| {
+        if !platform::cabe_na_lixeira(path, tamanho(path)) {
+            return Err((erro_lixeira(ErroShell::SemLixeira), true));
+        }
+        match platform::mandar_para_lixeira(path) {
+            // O Shell pode acusar erro depois de o item já ter saído.
+            _ if std::fs::symlink_metadata(path).is_err() => Ok(()),
+            Ok(()) => Err((erro_lixeira(ErroShell::Recusada), false)),
+            Err(e) => Err((erro_lixeira(e), false)),
+        }
+    })
+}
+
+/// Apaga os itens `rels` de vez, sem Lixeira: só depois de o usuário confirmar isso. Do link sai só ele, nunca o destino.
+pub fn delete_many(project: &Path, rels: &[String]) -> Exclusao {
+    excluir_cada(project, rels, |path| {
+        let apagado = match std::fs::symlink_metadata(path) {
+            // `remove_dir` não é recursivo: numa junction, tira só ela.
+            Ok(m) if m.file_type().is_symlink() => std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path)),
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+            Ok(_) => std::fs::remove_file(path),
+            Err(e) => Err(e),
+        };
+        apagado.map_err(|e| {
+            let parte = if path.is_dir() { " Parte do conteúdo pode já ter sido apagada." } else { "" };
+            (format!("Não foi possível apagar: {e}.{parte}"), false)
+        })
+    })
+}
+
+/// Roda `apagar` em cada item de `rels` (só os `mais_externos`), na ordem, sem parar nas falhas (motivo, sem Lixeira).
+fn excluir_cada(project: &Path, rels: &[String], apagar: impl Fn(&Path) -> Result<(), (String, bool)>) -> Exclusao {
+    let mut out = Exclusao::default();
+    for rel in mais_externos(rels) {
+        match alvo_excluir(project, &rel).map_err(|e| (e, false)).and_then(|path| apagar(&path)) {
+            Ok(()) => out.done.push(rel),
+            Err((motivo, sem_lixeira)) => out.falhas.push(Falha { rel, motivo, sem_lixeira }),
+        }
+    }
+    out
+}
+
+/// O caminho de `rel` para excluir. Ao contrário de `item`, aceita link e `.git` de subpasta. Recusa a raiz, o `.git` do
+/// projeto e o que está nele, o que passa por dentro de um link e o que sai do projeto.
+fn alvo_excluir(project: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("A raiz do projeto não pode ser excluída aqui.".into());
+    }
+    if rel.contains(['\\', ':']) {
+        return Err(format!("Caminho inválido: {rel}. Use / como separador."));
+    }
+    valid_rel(rel)?;
+    let (pai, nome) = rel.rsplit_once('/').unwrap_or(("", rel));
+    no_links(project, pai)?;
+    let path = rel.split('/').fold(project.to_path_buf(), |path, part| path.join(part));
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "Não existe mais.".to_string())?;
+    let base = canon_project(project)?;
+    let abrir = |e: std::io::Error| format!("Não foi possível abrir: {e}");
+    // O caminho real pega o `.git` que o nome escrito esconde (`GIT~1`, `.git.`). O do link não é seguido: vale o da pasta dele.
+    let real = if meta.file_type().is_symlink() {
+        base.join(pai).canonicalize().map_err(abrir)?.join(nome)
+    } else {
+        path.canonicalize().map_err(abrir)?
+    };
+    let dentro = real.strip_prefix(&base).ok().and_then(|r| r.components().next());
+    let git = |c: &std::ffi::OsStr| c.to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git");
+    match dentro {
+        None => Err(format!("Caminho fora do projeto: {rel}")),
+        Some(c) if git(c.as_os_str()) => Err("A pasta .git do projeto não pode ser excluída aqui.".into()),
+        Some(_) => Ok(path),
+    }
+}
+
+/// Os bytes de `path`, com tudo o que há dentro, sem seguir link. O que não dá para ler conta como zero.
+fn tamanho(path: &Path) -> u64 {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| tamanho_da_entrada(&e)).sum(),
+        Ok(m) if m.is_file() => m.len(),
+        _ => 0,
+    }
+}
+
+/// O `metadata` da entrada vem da própria listagem no Windows e não segue link.
+fn tamanho_da_entrada(entrada: &std::fs::DirEntry) -> u64 {
+    match entrada.metadata() {
+        Ok(m) if m.is_dir() => std::fs::read_dir(entrada.path()).into_iter().flatten().flatten().map(|e| tamanho_da_entrada(&e)).sum(),
+        Ok(m) if m.is_file() => m.len(),
+        _ => 0,
+    }
+}
+
+/// Manda o arquivo ou a pasta `rel` para a Lixeira do Windows, com a checagem estrita de `item`. Só conta como feito se a
+/// operação não foi abortada e o arquivo saiu do lugar; senão é erro.
 pub fn recycle(project: &Path, rel: &str) -> Result<(), String> {
     recycle_path(&item(project, rel)?.path)
 }
@@ -704,7 +819,8 @@ fn erro_lixeira(erro: ErroShell) -> String {
     match erro {
         ErroShell::SemCom | ErroShell::SemOperacao => "Não foi possível abrir a Lixeira do Windows. Nada foi excluído.".into(),
         ErroShell::ItemAusente => "Não foi possível localizar o arquivo para a Lixeira. Nada foi excluído.".into(),
-        ErroShell::Recusada => "A Lixeira não recebeu o arquivo. Nada foi excluído.".into(),
+        ErroShell::Recusada => "O Windows não deixou excluir. Pode estar aberto em outro programa ou sem permissão.".into(),
+        ErroShell::SemLixeira => "Não cabe na Lixeira ou a Lixeira desta unidade está desligada.".into(),
         ErroShell::NaoSuportado => "Ainda não suportado neste sistema. Nada foi excluído.".into(),
     }
 }
@@ -926,7 +1042,7 @@ fn erro_colagem(erro: ErroShell) -> String {
         ErroShell::SemCom => "Não foi possível iniciar o COM do Windows. Nada foi colado.".into(),
         ErroShell::SemOperacao => "Não foi possível iniciar a cópia do Windows. Nada foi colado.".into(),
         ErroShell::ItemAusente => "Não foi possível localizar o item para colar. Nada foi colado.".into(),
-        ErroShell::Recusada => "O Windows não concluiu a operação.".into(),
+        ErroShell::Recusada | ErroShell::SemLixeira => "O Windows não concluiu a operação.".into(),
         ErroShell::NaoSuportado => "Ainda não suportado neste sistema. Nada foi colado.".into(),
     }
 }
@@ -1806,17 +1922,99 @@ src/gerado/
     }
 
     #[test]
-    fn lixeira_em_lote_recusa_tudo_antes_de_mexer() {
-        let root = &fixture("lote-lixeira").0;
-        pasta(root);
-        std::fs::write(root.join(".git/config"), "").unwrap();
-        let err = recycle_many(root, &rels(&["b.txt", ".git/config"]));
-        assert!(err.done.is_empty() && err.error.as_deref().is_some_and(|e| e.contains(".git")), "{:?}", err.error);
-        assert!(erro_lote(recycle_many(root, &rels(&["origem", "origem/interna"]))).contains("dentro de"));
-        assert!(erro_lote(recycle_many(root, &rels(&["sub"]))).contains(".git"));
-        assert!(recycle_many(root, &rels(&[""])).error.is_some());
-        assert!(recycle_many(root, &[]).error.is_some());
-        assert!(root.join("b.txt").exists() && root.join(".git/config").exists() && root.join("origem/interna/f.txt").exists());
+    fn mais_externos_tira_repetido_e_o_que_esta_dentro_de_outro() {
+        let got = mais_externos(&rels(&["a/b", "a", "ab", "a/b/c", "a/", "x/y"]));
+        assert_eq!(got, rels(&["a", "ab", "x/y"]));
+    }
+
+    /// As duas formas de excluir protegem o mesmo: a raiz, o `.git` do projeto e o que só se alcança por um link. O que é
+    /// recusado não segura os outros.
+    #[test]
+    fn excluir_protege_o_git_do_projeto_e_segue_com_o_resto() {
+        for (tag, excluir) in [("protege-lixeira", recycle_many as fn(&Path, &[String]) -> Exclusao), ("protege-vez", delete_many)] {
+            let root = &fixture(tag).0;
+            std::fs::write(root.join(".git/config"), "").unwrap();
+            let com_junction = junction(&root.join("alias"), &root.join("alfa"));
+            std::fs::write(root.join("alfa/f.txt"), "").unwrap();
+            let pedidos = [".git", ".git/config", ".GIT", ".git.", "", "../x", ".git\\config", "nao-existe", "alias/f.txt", "b.txt"];
+            let got = excluir(root, &rels(&pedidos));
+            assert_eq!(got.done, rels(&["b.txt"]), "{got:?}");
+            assert!(got.falhas.iter().all(|f| !f.sem_lixeira && !f.motivo.contains("colad")), "{got:?}");
+            assert!(root.join(".git/config").exists() && root.join("alfa/f.txt").exists() && !root.join("b.txt").exists());
+            assert!(excluir(root, &[]).done.is_empty());
+            if com_junction {
+                let _ = std::fs::remove_dir(root.join("alias"));
+            }
+        }
+    }
+
+    /// Pasta com `.git` (com arquivo só leitura) e com junction dentro, a própria junction, junction quebrada, `.git` de
+    /// subpasta e seleção aninhada saem; o destino das junctions fica.
+    #[test]
+    fn excluir_leva_links_e_git_de_subpasta_sem_tocar_no_destino() {
+        for (tag, excluir) in [("links-lixeira", recycle_many as fn(&Path, &[String]) -> Exclusao), ("links-vez", delete_many)] {
+            let root = &fixture(tag).0;
+            let fora = &Tmp::new("orq-files-fora", tag).0;
+            std::fs::write(fora.join("fica.txt"), "fica").unwrap();
+            std::fs::create_dir_all(root.join("com-link/skills")).unwrap();
+            std::fs::create_dir_all(root.join("outra/.git")).unwrap();
+            let leitura = root.join("sub/.git/objeto");
+            std::fs::write(&leitura, "").unwrap();
+            let mut p = std::fs::metadata(&leitura).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&leitura, p).unwrap();
+            let some = root.join("some");
+            std::fs::create_dir(&some).unwrap();
+            if !junction(&root.join("com-link/skills/j"), fora) || !junction(&root.join("link"), fora) || !junction(&root.join("quebrado"), &some) {
+                eprintln!("sem junction: teste pulado");
+                return;
+            }
+            std::fs::remove_dir(&some).unwrap();
+            let got = excluir(root, &rels(&["com-link", "com-link/skills", "link", "quebrado", "sub", "outra/.git"]));
+            assert_eq!(got, Exclusao { done: rels(&["com-link", "link", "quebrado", "sub", "outra/.git"]), falhas: vec![] });
+            for rel in ["com-link", "link", "quebrado", "sub", "outra/.git"] {
+                assert!(std::fs::symlink_metadata(root.join(rel)).is_err(), "{rel}");
+            }
+            assert_eq!(std::fs::read_to_string(fora.join("fica.txt")).unwrap(), "fica");
+            assert!(root.join("outra").exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn item_aberto_em_outro_programa_fica_e_os_outros_saem() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for (tag, excluir) in [("preso-lixeira", recycle_many as fn(&Path, &[String]) -> Exclusao), ("preso-vez", delete_many)] {
+            let root = &fixture(tag).0;
+            let preso = std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("A.txt")).unwrap();
+            let got = excluir(root, &rels(&["b.txt", "A.txt", "alfa"]));
+            assert_eq!(got.done, rels(&["b.txt", "alfa"]), "{got:?}");
+            assert!(got.falhas.len() == 1 && got.falhas[0].rel == "A.txt" && !got.falhas[0].sem_lixeira, "{got:?}");
+            assert!(root.join("A.txt").exists());
+            drop(preso);
+        }
+    }
+
+    /// Um arquivo esparso (não ocupa disco) maior que a cota da Lixeira fica no lugar, com `sem_lixeira`; apagar de vez o leva.
+    /// Precisa da cota no registro: `ORQ_LIXEIRA_PASTA` é a pasta onde criar e `ORQ_LIXEIRA_GB`, um tamanho acima dela.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "depende da cota da Lixeira da unidade; rode à mão com --ignored"]
+    fn item_maior_que_a_lixeira_fica_ate_apagar_de_vez() {
+        let root = PathBuf::from(std::env::var("ORQ_LIXEIRA_PASTA").unwrap()).join(format!("orq-grande-{}", std::process::id()));
+        let gb: u64 = std::env::var("ORQ_LIXEIRA_GB").unwrap().parse().unwrap();
+        std::fs::create_dir_all(root.join("pasta")).unwrap();
+        let file = root.join("pasta/grande.bin");
+        std::fs::File::create(&file).unwrap();
+        assert!(std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&file).output().unwrap().status.success());
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(gb << 30).unwrap();
+        let lixeira = recycle_many(&root, &rels(&["pasta"]));
+        let ficou = file.exists();
+        let vez = delete_many(&root, &rels(&["pasta"]));
+        let saiu = !root.join("pasta").exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(lixeira.done.is_empty() && lixeira.falhas[0].sem_lixeira && ficou, "{lixeira:?}");
+        assert!(vez.falhas.is_empty() && saiu, "{vez:?}");
     }
 
     /// Vai para a Lixeira só o que foi criado dentro do temporário; a pasta e o arquivo somem da origem.
@@ -1826,7 +2024,7 @@ src/gerado/
         std::fs::create_dir_all(root.join("lixo/dentro")).unwrap();
         std::fs::write(root.join("lixo/dentro/f.txt"), "f").unwrap();
         std::fs::write(root.join("descartavel.txt"), "d").unwrap();
-        assert_eq!(ok_lote(recycle_many(root, &rels(&["lixo", "descartavel.txt"]))), rels(&["lixo", "descartavel.txt"]));
+        assert_eq!(recycle_many(root, &rels(&["lixo", "descartavel.txt"])), Exclusao { done: rels(&["lixo", "descartavel.txt"]), falhas: vec![] });
         assert!(std::fs::symlink_metadata(root.join("lixo")).is_err());
         assert!(std::fs::symlink_metadata(root.join("descartavel.txt")).is_err());
     }

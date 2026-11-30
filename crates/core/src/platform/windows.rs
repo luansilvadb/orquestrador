@@ -409,9 +409,44 @@ fn abrir_cru(programa: &str, arg: &str) -> io::Result<()> {
     cmd.raw_arg(arg).spawn().map(drop)
 }
 
-/// Manda `file` (arquivo ou pasta já validada) para a Lixeira pelo `IFileOperation` com `FOFX_RECYCLEONDELETE`: a operação
-/// pede reciclagem e não tem o caminho de apagar de vez. Não dá para mudar isso com `SHFileOperationW`, que aceita a
-/// exclusão definitiva por diálogo.
+/// O item de `bytes` em `file` cabe na Lixeira da unidade, pela configuração dela no Windows (a cota em MB e o "não mover
+/// para a Lixeira")? Sem configuração legível, sim: quem decide é o Windows, que pergunta antes de apagar de vez.
+pub fn cabe_na_lixeira(file: &Path, bytes: u64) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let caminho = wide(file.as_os_str());
+    let mut raiz = vec![0u16; caminho.len().max(260)];
+    let mut volume = [0u16; 64];
+    // SAFETY: as strings terminam em zero, e cada buffer vai com o próprio tamanho.
+    unsafe {
+        if GetVolumePathNameW(caminho.as_ptr(), raiz.as_mut_ptr(), raiz.len() as u32) == 0
+            || GetVolumeNameForVolumeMountPointW(raiz.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) == 0
+        {
+            return true;
+        }
+    }
+    // `\\?\Volume{guid}\`: a chave é só o `{guid}`.
+    let volume = String::from_utf16_lossy(&volume);
+    let Some(guid) = volume.find('{').and_then(|i| volume[i..].find('}').map(|f| &volume[i..=i + f])) else { return true };
+    let chave = wide(OsStr::new(&format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}")));
+    let ler = |nome: &str| {
+        let nome = wide(OsStr::new(nome));
+        let (mut valor, mut tamanho) = (0u32, std::mem::size_of::<u32>() as u32);
+        // SAFETY: `valor` tem os 4 bytes de `tamanho`, e o filtro só aceita DWORD.
+        let erro = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER, chave.as_ptr(), nome.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut valor as *mut u32).cast(), &mut tamanho,
+            )
+        };
+        (erro == 0).then_some(valor)
+    };
+    ler("NukeOnDelete") != Some(1) && ler("MaxCapacity").is_none_or(|mb| bytes <= u64::from(mb) << 20)
+}
+
+/// Manda `file` (arquivo ou pasta já validada) para a Lixeira pelo `IFileOperation` com `FOFX_RECYCLEONDELETE`. Link e
+/// junction vão como são, sem mexer no destino. Sem `FOF_NOCONFIRMATION` nem `FOFX_EARLYFAILURE` de propósito: com qualquer
+/// um dos dois o Windows apaga de vez, calado, o que não cabe na Lixeira; sem eles, pergunta antes. `cabe_na_lixeira` evita
+/// que se chegue a essa pergunta, e ela fica de proteção.
 pub fn mandar_para_lixeira(file: &Path) -> Result<(), ErroShell> {
     let _apartment = Apartment::enter()?;
     let flags = FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_SILENT | FOF_NOERRORUI;

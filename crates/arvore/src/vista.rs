@@ -4,7 +4,7 @@
 //! colar pelo clipboard de arquivos do Windows. A lista se atualiza sozinha (1,5 s com a
 //! janela em foco, 10 s sem foco).
 use crate::modelo::{self, Arvore, Criando, Linha, Mods, TipoCaminho, TipoLinha};
-use orquestrador_core::ide::files::{self, DirListing, Entry, Moved};
+use orquestrador_core::ide::files::{self, DirListing, Entry, Exclusao, Falha, Moved};
 use orquestrador_core::ide::git::GitFile;
 use orquestrador_core::platform;
 use orquestrador_ui::avisos::{self, Aviso};
@@ -49,6 +49,8 @@ fn percorrer_foco(adiante: bool, cx: &mut App) {
 
 /// Quantos itens o diálogo de excluir lista antes de resumir.
 const LISTA_MAX: usize = 10;
+/// Quantas falhas o diálogo de excluir lista antes de resumir.
+const FALHAS_MAX: usize = 5;
 
 /// O que a tela pede à bancada.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,8 +84,12 @@ struct Renomeando {
 
 #[derive(Clone)]
 struct Excluindo {
+    /// O que o botão principal exclui.
     caminhos: Vec<String>,
-    erro: String,
+    /// Segunda etapa: `caminhos` não cabem na Lixeira, e o botão apaga de vez.
+    de_vez: bool,
+    /// O que ficou da tentativa anterior e não é da segunda etapa.
+    falhas: Vec<Falha>,
     ocupado: bool,
 }
 
@@ -741,6 +747,7 @@ impl Explorador {
         let colar = Self::tem_arquivos_no_clipboard();
         let varios = caminhos.len() > 1;
         let um = caminhos[0].clone();
+        let excluir = files::mais_externos(caminhos);
         let pasta = !varios && !self.arvore.eh_arquivo(&um);
         let dir_colar = if pasta { um.clone() } else { modelo::dividir(&um).0.to_string() };
         let unico = |rotulo: &str, atalho: &'static str, acao: Acao| {
@@ -796,9 +803,9 @@ impl Explorador {
         secoes.push(vec![
             if varios { bloqueado("Renomear...", "F2", "Escolha só um item para renomear.") } else { item("Renomear...", "F2", Acao::Renomear(um)) },
             item(
-                if varios { format!("Excluir {} itens...", caminhos.len()) } else { "Excluir...".into() },
+                if excluir.len() > 1 { format!("Excluir {} itens...", excluir.len()) } else { "Excluir...".into() },
                 "Del",
-                Acao::Excluir(caminhos.to_vec()),
+                Acao::Excluir(excluir),
             ),
         ]);
         juntar_secoes(secoes)
@@ -1277,7 +1284,8 @@ impl Explorador {
     // ---------- excluir ----------
 
     fn iniciar_excluir(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.excluindo = Some(Excluindo { caminhos, erro: String::new(), ocupado: false });
+        let caminhos = files::mais_externos(&caminhos);
+        self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas: Vec::new(), ocupado: false });
         window.focus(&self.foco_dialogo, cx);
         cx.notify();
     }
@@ -1290,40 +1298,48 @@ impl Explorador {
         }
     }
 
-    /// Vai para a Lixeira. Parada no meio mantém o diálogo com o que sobrou e o erro; o feito sai da árvore.
+    /// Vai para a Lixeira ou, na segunda etapa, é apagado de vez.
     fn confirmar_excluir(&mut self, cx: &mut Context<Self>) {
         let Some(e) = self.excluindo.as_mut() else { return };
         if e.ocupado {
             return;
         }
         e.ocupado = true;
-        e.erro.clear();
-        let caminhos = e.caminhos.clone();
+        if !e.de_vez {
+            e.falhas.clear();
+        }
+        let (caminhos, de_vez) = (e.caminhos.clone(), e.de_vez);
         cx.notify();
-        let pedido = caminhos.clone();
         self.em_segundo_plano(
             cx,
-            move |raiz| files::recycle_many(&raiz, &pedido),
-            move |this, lote, cx| {
-                if !lote.done.is_empty() {
-                    cx.emit(EventoArvore::Excluidos(lote.done.clone()));
-                }
-                let dirs = caminhos.iter().map(|p| modelo::dividir(p).0.to_string()).collect();
-                this.assentar(dirs, &lote.done, &[], cx);
-                match lote.error {
-                    None => {
-                        this.excluindo = None;
-                        this.focar_painel = true;
-                        this.aviso(Aviso::sucesso(modelo::texto_excluidos(lote.done.len()), 3000), cx);
-                    }
-                    Some(erro) => {
-                        let resto = caminhos.iter().filter(|p| !lote.done.iter().any(|g| modelo::sob(g, p))).cloned().collect();
-                        this.excluindo = Some(Excluindo { caminhos: resto, erro, ocupado: false });
-                    }
-                }
-                cx.notify();
-            },
+            move |raiz| if de_vez { files::delete_many(&raiz, &caminhos) } else { files::recycle_many(&raiz, &caminhos) },
+            move |this, lote, cx| this.concluir_excluir(lote, de_vez, cx),
         );
+    }
+
+    /// O feito sai da árvore. Se algo ficou, o diálogo continua: com o que não cabe na Lixeira, para confirmar que é de vez;
+    /// senão, com o que falhou, para tentar de novo.
+    pub(crate) fn concluir_excluir(&mut self, lote: Exclusao, de_vez: bool, cx: &mut Context<Self>) {
+        let Some(antes) = self.excluindo.take() else { return };
+        if !lote.done.is_empty() {
+            cx.emit(EventoArvore::Excluidos(lote.done.clone()));
+        }
+        let dirs = antes.caminhos.iter().map(|p| modelo::dividir(p).0.to_string()).collect();
+        self.assentar(dirs, &lote.done, &[], cx);
+        let mut falhas = antes.falhas;
+        let (grandes, outras): (Vec<Falha>, Vec<Falha>) = lote.falhas.into_iter().partition(|f| f.sem_lixeira);
+        falhas.extend(outras);
+        if !grandes.is_empty() {
+            let caminhos = grandes.into_iter().map(|f| f.rel).collect();
+            self.excluindo = Some(Excluindo { caminhos, de_vez: true, falhas, ocupado: false });
+        } else if !falhas.is_empty() {
+            let caminhos = falhas.iter().map(|f| f.rel.clone()).collect();
+            self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas, ocupado: false });
+        } else {
+            self.focar_painel = true;
+            self.aviso(Aviso::sucesso(modelo::texto_excluidos(lote.done.len(), de_vez), 3000), cx);
+        }
+        cx.notify();
     }
 
     // ---------- teclado ----------
@@ -1502,8 +1518,12 @@ impl Explorador {
             self.copiar_itens(alvos.clone(), false, cx);
         } else if real && simples && tecla == "f2" {
             self.iniciar_renomear(caminho.clone(), window, cx);
-        } else if real && simples && tecla == "delete" {
-            self.iniciar_excluir(alvos.clone(), window, cx);
+        } else if simples && tecla == "delete" && (real || !self.selecao.is_empty()) {
+            // Ctrl+A sem cursor também exclui a seleção: só o que está à vista.
+            let alvos = if real { alvos.clone() } else { linhas.iter().map(|l| &l.chave).filter(|c| self.selecao.contains(c)).cloned().collect() };
+            if !alvos.is_empty() {
+                self.iniciar_excluir(alvos, window, cx);
+            }
         } else if real && simples && tecla == "enter" && !pasta {
             cx.emit(EventoArvore::Abrir { caminho: caminho.clone(), fixo: true, ao_lado: false });
         } else if alt_shift && tecla == "r" {
@@ -1586,6 +1606,8 @@ impl Explorador {
 
     fn tecla_dialogo(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
+            // Apagar de vez pede o clique: um Enter repetido não passa da primeira etapa para a segunda.
+            "enter" if self.excluindo.as_ref().is_some_and(|e| e.de_vez) => {}
             "enter" => self.confirmar_excluir(cx),
             "escape" => self.fechar_excluir(window, cx),
             _ => return,
@@ -2123,7 +2145,8 @@ impl Explorador {
     fn dialogo_el(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let e = self.excluindo.as_ref()?;
         let tem_pasta = e.caminhos.iter().any(|p| !self.arvore.eh_arquivo(p));
-        let (pergunta, detalhe) = modelo::textos_excluir(&e.caminhos, tem_pasta);
+        let (pergunta, detalhe) =
+            if e.de_vez { modelo::textos_excluir_de_vez(&e.caminhos) } else { modelo::textos_excluir(&e.caminhos, tem_pasta) };
         let sujos = modelo::sujos_de(&e.caminhos, &self.sujos);
         let ocupado = e.ocupado;
         let botao = |id: &'static str, primario: bool| {
@@ -2192,9 +2215,9 @@ impl Explorador {
             tem_extra = true;
             extras = extras.child(alerta("arvore-excluir-rascunhos", a, cor::signal_warning(), "icons/triangle-alert.svg", window, cx));
         }
-        if !e.erro.is_empty() {
+        if !e.falhas.is_empty() {
             tem_extra = true;
-            extras = extras.child(alerta("arvore-excluir-erro", e.erro.clone(), cor::signal_error(), "icons/circle-x.svg", window, cx));
+            extras = extras.child(alerta("arvore-excluir-erro", modelo::texto_falhas(&e.falhas, FALHAS_MAX), cor::signal_error(), "icons/circle-x.svg", window, cx));
         }
         if tem_extra {
             corpo = corpo.child(extras);
@@ -2235,7 +2258,11 @@ impl Explorador {
                     .px(px(10.))
                     .text_size(tema::TEXTO_MENU)
                     .line_height(px(22.))
-                    .child(icone("icons/info.svg", 48., cor::signal_info()))
+                    .child(if e.de_vez {
+                        icone("icons/triangle-alert.svg", 48., cor::signal_warning())
+                    } else {
+                        icone("icons/info.svg", 48., cor::signal_info())
+                    })
                     .child(corpo),
             )
             .child(
@@ -2247,10 +2274,15 @@ impl Explorador {
                     .pt(px(24.))
                     .pb(px(14.))
                     .child(
-                        botao("arvore-excluir-confirmar", true)
+                        botao(if e.de_vez { "arvore-excluir-de-vez" } else { "arvore-excluir-confirmar" }, true)
                             .when(ocupado, |d| d.child(icone("icons/loader-circle.svg", 14., cor::pitch_black())))
-                            .child("Mover para a Lixeira")
-                            .on_click(cx.listener(|this, _, _, cx| this.confirmar_excluir(cx))),
+                            .child(if e.de_vez { "Excluir permanentemente" } else { "Mover para a Lixeira" })
+                            // O segundo clique de um clique duplo não confirma: a etapa pode ter trocado sob o ponteiro.
+                            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                if ev.click_count() <= 1 {
+                                    this.confirmar_excluir(cx);
+                                }
+                            })),
                     )
                     .child(
                         botao("arvore-excluir-cancelar", false)
@@ -2450,7 +2482,8 @@ impl Explorador {
     pub(crate) fn textos_dialogo(&self) -> Option<(String, Option<String>)> {
         let e = self.excluindo.as_ref()?;
         let tem_pasta = e.caminhos.iter().any(|p| !self.arvore.eh_arquivo(p));
-        let (pergunta, _) = modelo::textos_excluir(&e.caminhos, tem_pasta);
+        let (pergunta, _) =
+            if e.de_vez { modelo::textos_excluir_de_vez(&e.caminhos) } else { modelo::textos_excluir(&e.caminhos, tem_pasta) };
         Some((pergunta, modelo::aviso_rascunhos(&modelo::sujos_de(&e.caminhos, &self.sujos))))
     }
 

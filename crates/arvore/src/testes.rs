@@ -2,6 +2,7 @@
 //! copiar e colar usam o clipboard de arquivos do Windows de verdade: o teste guarda o conteúdo do usuário e devolve no fim.
 use crate::{EventoArvore, Explorador};
 use gpui_kit::base::Root;
+use orquestrador_core::ide::files::{Exclusao, Falha};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     px, size, AppContext, Bounds, Entity, Point, SharedString, TestAppContext, VisualTestContext, WindowBounds,
@@ -386,6 +387,61 @@ fn excluir_delete_e_menu_abrem_o_dialogo_com_foco_e_enter_confirma(cx: &mut Test
         assert!(!tmp.0.join(nome).exists(), "foi para a Lixeira");
         assert!(!m.tem(nome));
         assert!(m.eventos().contains(&EventoArvore::Excluidos(vec![nome.into()])));
+    }
+}
+
+/// Ctrl+A sem cursor, com pasta aberta e uma pasta com `.git` dentro: tudo sai, e a pergunta conta só os itens de fora.
+#[gpui_kit::test]
+fn ctrl_a_e_delete_excluem_tudo(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("excluir-tudo");
+    arquivo(&tmp.0, "pasta/a.md", "a");
+    arquivo(&tmp.0, "repo/.git/config", "c");
+    arquivo(&tmp.0, "solto.md", "s");
+    let mut m = montar(cx, &tmp.0);
+    m.expandir(&["pasta"]);
+    m.janela(|w, cx| w.click_at("arvore-painel", gpui_kit::point(px(10.), px(520.)), cx));
+    m.esperar();
+    m.tecla("ctrl-a");
+    assert!(m.selecao().contains(&"pasta/a.md".to_string()));
+    m.tecla("delete");
+    let (pergunta, _) = m.ler(|a, _| a.textos_dialogo()).unwrap();
+    assert!(pergunta.contains("os 3 arquivos/pastas"), "{pergunta}");
+    m.tecla("enter");
+    assert!(m.ler(|a, _| a.textos_dialogo()).is_none());
+    for nome in ["pasta", "repo", "solto.md"] {
+        assert!(!tmp.0.join(nome).exists(), "{nome}");
+    }
+}
+
+/// O que não coube na Lixeira só é apagado de vez no clique do botão próprio: Enter não basta, e Cancelar deixa como está.
+#[gpui_kit::test]
+fn excluir_de_vez_so_no_segundo_clique(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("excluir-de-vez");
+    arquivo(&tmp.0, "grande.bin", "g");
+    arquivo(&tmp.0, "preso.md", "p");
+    let mut m = montar(cx, &tmp.0);
+    let falha = |rel: &str, sem_lixeira| Falha { rel: rel.into(), motivo: "motivo".into(), sem_lixeira };
+    for confirma in [false, true] {
+        m.clicar("grande.bin");
+        m.tecla("delete");
+        let lote = Exclusao { done: vec![], falhas: vec![falha("preso.md", false), falha("grande.bin", true)] };
+        m.ler(|a, cx| a.concluir_excluir(lote, false, cx));
+        m.esperar();
+        assert!(m.ler(|a, _| a.textos_dialogo()).unwrap().0.contains("'grande.bin' não cabe na Lixeira"));
+        m.tecla("enter");
+        assert!(tmp.0.join("grande.bin").exists());
+        if !confirma {
+            m.clicar_id("arvore-excluir-cancelar");
+            assert!(tmp.0.join("grande.bin").exists() && m.ler(|a, _| a.textos_dialogo()).is_none());
+            continue;
+        }
+        m.clicar_id("arvore-excluir-de-vez");
+        assert!(!tmp.0.join("grande.bin").exists());
+        assert!(tmp.0.join("preso.md").exists());
+        // Sobra o outro que falhou, de volta à etapa da Lixeira.
+        assert!(m.ler(|a, _| a.textos_dialogo()).unwrap().0.contains("excluir 'preso.md'"));
+        m.clicar_id("arvore-excluir-confirmar");
+        assert!(!tmp.0.join("preso.md").exists());
     }
 }
 

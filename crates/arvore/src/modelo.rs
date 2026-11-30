@@ -1,6 +1,6 @@
 //! A lógica da árvore sem tela: linhas à vista, seleção, decorações do Git, nomes, destino do arraste e os textos dos
 //! avisos. Caminhos relativos ao projeto com "/"; a raiz é "".
-use orquestrador_core::ide::files::{Entry, Moved};
+use orquestrador_core::ide::files::{Entry, Falha, Moved};
 use orquestrador_core::ide::git::{GitFile, Kind};
 use std::collections::{HashMap, HashSet};
 
@@ -409,6 +409,29 @@ pub fn textos_excluir(caminhos: &[String], tem_pasta: bool) -> (String, String) 
     (pergunta, "Você pode restaurar esses itens da Lixeira.".into())
 }
 
+/// Pergunta e detalhe da segunda etapa do Excluir: o que não coube na Lixeira.
+pub fn textos_excluir_de_vez(caminhos: &[String]) -> (String, String) {
+    if let [um] = caminhos {
+        return (
+            format!("'{}' não cabe na Lixeira. Deseja excluir permanentemente?", nome_de(um)),
+            "Esta ação é irreversível: não dá para restaurar esse item.".into(),
+        );
+    }
+    (
+        format!("Os {} itens a seguir não cabem na Lixeira. Deseja excluir permanentemente?", caminhos.len()),
+        "Esta ação é irreversível: não dá para restaurar esses itens.".into(),
+    )
+}
+
+/// O alerta do que ficou no diálogo de Excluir: uma linha por item, com o motivo.
+pub fn texto_falhas(falhas: &[Falha], max: usize) -> String {
+    let mut linhas: Vec<String> = falhas.iter().take(max).map(|f| format!("“{}”: {}", f.rel, f.motivo)).collect();
+    if falhas.len() > max {
+        linhas.push(format!("e mais {}", falhas.len() - max));
+    }
+    linhas.join("\n")
+}
+
 /// Aviso das alterações não salvas no diálogo de Excluir.
 pub fn aviso_rascunhos(sujos: &[String]) -> Option<String> {
     if sujos.is_empty() {
@@ -457,11 +480,12 @@ pub fn texto_copiados(n: usize, recorte: bool) -> String {
     }
 }
 
-pub fn texto_excluidos(n: usize) -> String {
-    if n == 1 {
-        "Enviado para a Lixeira".into()
-    } else {
-        format!("{n} itens enviados para a Lixeira")
+pub fn texto_excluidos(n: usize, de_vez: bool) -> String {
+    match (n, de_vez) {
+        (1, false) => "Enviado para a Lixeira".into(),
+        (_, false) => format!("{n} itens enviados para a Lixeira"),
+        (1, true) => "Excluído permanentemente".into(),
+        (_, true) => format!("{n} itens excluídos permanentemente"),
     }
 }
 
