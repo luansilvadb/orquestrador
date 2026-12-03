@@ -62,7 +62,10 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
             // A marca só entra depois que a resposta saiu inteira: se a saída falhar, o lote segue pendente.
             if write(&out, &reply) {
                 if let Some(marker) = marker {
-                    let _ = std::fs::write(marker, "");
+                    // Sem a marca, o próximo `aguardar` entrega o mesmo lote de novo; o stderr vai para o log do CLI.
+                    if let Err(e) = std::fs::write(&marker, "") {
+                        eprintln!("Aviso: a marca de entregue {} não foi gravada: {e}", marker.display());
+                    }
                 }
             }
         }));

@@ -7,6 +7,7 @@ pub mod pty;
 
 use crate::agents::cli::{self, Exes};
 use crate::agents::delegate;
+use crate::agents::hook;
 use crate::agents::session::{self, Places, Session};
 use crate::config::{self, Choice, Options};
 use crate::core::capacity::{Global, Grant, Resources};
@@ -906,7 +907,7 @@ fn fail_batch(session: Option<&Session>, batch: &str, why: &str) {
 /// Publica um resultado de lote em `results\<lote>.txt`, por renomeação: quem espera nunca lê o arquivo pela metade.
 fn write_result(results: &Path, batch: &str, text: &str) {
     let tmp = results.join(format!("{batch}.tmp"));
-    if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, results.join(format!("{batch}.txt")))) {
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|_| hook::rename_retrying(&tmp, &results.join(format!("{batch}.txt")))) {
         eprintln!("Aviso: o resultado do lote {batch} não pôde ser gravado: {e}");
     }
 }

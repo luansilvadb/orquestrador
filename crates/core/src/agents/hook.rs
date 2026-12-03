@@ -18,7 +18,14 @@ pub fn run(args: &[String]) -> i32 {
             buf
         }
     };
-    if put(Path::new(dir), &format!("{}.json", unique()), &payload).is_err() { 1 } else { 0 }
+    match put(Path::new(dir), &format!("{}.json", unique()), &payload) {
+        Ok(()) => 0,
+        // Vai para o log do CLI: sem o sinal, o app não vê o fim da rodada e o executor fica rodando.
+        Err(e) => {
+            eprintln!("orquestrador --hook: o sinal de fim de rodada não foi gravado em {dir}: {e}");
+            1
+        }
+    }
 }
 
 /// Nome de um arquivo novo da pasta: os nanossegundos com zeros à esquerda (a ordem alfabética é a
@@ -32,7 +39,23 @@ pub fn unique() -> String {
 fn put(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dir.join(name))
+    rename_retrying(&tmp, &dir.join(name))
+}
+
+/// Renomeia `from` para `to`, tentando de novo por até 1 s. No Windows, um antivírus ou o indexador que abre o
+/// arquivo (ou a pasta) recém-gravado faz a renomeação falhar com acesso negado por um instante, e uma falha aqui
+/// custa caro: sem o sinal de fim, o lote não fecha.
+pub fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 1;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -51,5 +74,26 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), r#"{"a":"ação"}"#);
         assert_eq!(run(&[]), 2);
+    }
+
+    /// Um antivírus ou o indexador com o arquivo recém-gravado aberto (sem compartilhar exclusão) faz a renomeação
+    /// falhar por um instante; a nova tentativa passa quando ele solta.
+    #[cfg(windows)]
+    #[test]
+    fn renomeacao_espera_o_arquivo_preso_por_um_instante() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = &Tmp::new("orq-hook", "preso").0;
+        let (from, to) = (dir.join("a.json.tmp"), dir.join("a.json"));
+        std::fs::write(&from, "{}").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&from).unwrap(); // só FILE_SHARE_READ
+        assert!(std::fs::rename(&from, &to).is_err(), "preso, a renomeação simples falha");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        rename_retrying(&from, &to).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "{}");
+        assert!(!from.exists());
     }
 }

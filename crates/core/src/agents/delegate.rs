@@ -60,8 +60,12 @@ pub fn publish(session: &Path, tasks: &[String]) -> Result<String, String> {
     let io = |e: std::io::Error| format!("Não foi possível publicar o lote em {}: {e}", requests.display());
     let manifest = serde_json::to_vec(tasks).map_err(|e| format!("Não foi possível publicar o lote: {e}"))?;
     std::fs::create_dir(&tmp).map_err(io)?;
-    std::fs::write(tmp.join(MANIFEST), manifest).map_err(io)?;
-    std::fs::rename(&tmp, requests.join(&id)).map_err(io)?;
+    let published = std::fs::write(tmp.join(MANIFEST), manifest).and_then(|()| hook::rename_retrying(&tmp, &requests.join(&id)));
+    if let Err(e) = published {
+        // O lote não saiu: a pasta temporária não fica para trás.
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(io(e));
+    }
     Ok(id)
 }
 
