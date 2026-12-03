@@ -874,7 +874,6 @@ impl Core {
     }
 }
 
-/// O fim de turno do executor na pasta `hook` (`dir` é a pasta dele), conferido contra o `prompt`; o que não é o fim sai do disco.
 /// Apaga a pasta de uma sessão encerrada por `teardown`; chamada sem o lock do `Core`.
 fn remove_session(ended: Option<Session>) {
     if let Some(warning) = ended.and_then(|s| session::remove_dir(&s.dir)) {
@@ -882,6 +881,9 @@ fn remove_session(ended: Option<Session>) {
     }
 }
 
+/// O fim de turno do executor na pasta `hook` (`dir` é a pasta dele), conferido contra o `prompt`. O que não é o fim
+/// (a rodada de título do Codex, ou um formato que o app não reconhece) vira `.ignorado`: sai da leitura, mas fica
+/// como prova de por que o executor não terminou.
 fn signal(dir: &Path, prompt: &str) -> Option<String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("hook")).ok()?.flatten().map(|e| e.path()).collect();
     files.retain(|f| f.extension().is_some_and(|e| e == "json"));
@@ -890,7 +892,7 @@ fn signal(dir: &Path, prompt: &str) -> Option<String> {
         let Ok(bytes) = std::fs::read(file) else { return None };
         let found = turn_end(&String::from_utf8_lossy(&bytes), prompt);
         if found.is_none() {
-            let _ = std::fs::remove_file(file);
+            let _ = std::fs::rename(file, file.with_extension("ignorado"));
         }
         found
     })
@@ -1044,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_preserva_arquivo_ilegivel_e_apaga_conteudo_invalido() {
+    fn signal_preserva_arquivo_ilegivel_e_guarda_conteudo_invalido_como_ignorado() {
         let root = Tmp::new("orq-core", "signal-leitura");
         let hook = root.0.join("hook");
         std::fs::create_dir_all(hook.join("x.json")).unwrap();
@@ -1055,8 +1057,13 @@ mod tests {
 
         assert_eq!(signal(&node.dir, &node.prompt), None);
         assert!(hook.join("x.json").is_dir());
-        assert!(!hook.join("y.json").exists());
-        assert!(!hook.join("z.json").exists());
+        // O que não é fim de rodada sai da leitura, mas fica como prova: um formato novo do CLI que o app não
+        // reconhece deixa o executor rodando, e o arquivo diz o porquê.
+        assert!(!hook.join("y.json").exists() && !hook.join("z.json").exists());
+        assert_eq!(std::fs::read_to_string(hook.join("y.ignorado")).unwrap(), "inválido");
+        assert_eq!(std::fs::read(hook.join("z.ignorado")).unwrap(), [0xff, 0xfe, 0x00]);
+        assert_eq!(signal(&node.dir, &node.prompt), None, "o ignorado não é lido de novo");
+        assert!(hook.join("y.ignorado").is_file());
     }
 
     #[test]
