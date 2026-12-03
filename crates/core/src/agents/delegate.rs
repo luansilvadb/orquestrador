@@ -81,7 +81,8 @@ pub fn read_manifest(batch: &Path) -> Result<Vec<String>, String> {
     Ok(tasks)
 }
 
-/// O lote mais recente que ainda não foi entregue.
+/// O lote que `aguardar` espera, entre os que ainda não foram entregues: o mais recente já pronto, ou, sem nenhum
+/// pronto, o mais recente. Um lote que não termina (não há prazo total) não esconde o resultado de outro.
 pub fn resume(session: &Path) -> Result<String, String> {
     let results = session.join("results");
     let mut pending: Vec<String> = std::fs::read_dir(session.join("requests"))
@@ -93,7 +94,9 @@ pub fn resume(session: &Path) -> Result<String, String> {
         .filter(|id| !id.ends_with(".tmp") && !results.join(format!("{id}.delivered")).exists())
         .collect();
     pending.sort();
-    pending.pop().ok_or_else(|| "Nenhum lote aguardando entrega.".to_string())
+    let ready = pending.iter().rposition(|id| results.join(format!("{id}.txt")).is_file());
+    let pick = ready.or(pending.len().checked_sub(1));
+    pick.map(|i| pending.swap_remove(i)).ok_or_else(|| "Nenhum lote aguardando entrega.".to_string())
 }
 
 /// Espera o resultado do lote por até `window`. A espera acaba com o resultado, que segue inteiro ao orquestrador,
@@ -170,6 +173,25 @@ mod tests {
             std::fs::write(dir.join("results").join(format!("{id}.delivered")), "").unwrap();
         }
         assert_eq!(resume(dir).unwrap_err(), "Nenhum lote aguardando entrega.");
+    }
+
+    #[test]
+    fn aguardar_prefere_um_lote_ja_pronto_a_um_mais_recente_ainda_rodando() {
+        let dir = &session("orq-delegar", "pronto", true).0;
+        let (a, b, c) = ("00000000000000000001-aaaaaaaa", "00000000000000000002-bbbbbbbb", "00000000000000000003-cccccccc");
+        for id in [a, b, c] {
+            std::fs::create_dir_all(dir.join("requests").join(id)).unwrap();
+        }
+        // A e B prontos, C ainda rodando: sai o mais recente dos prontos, e C não esconde nenhum deles.
+        for id in [a, b] {
+            std::fs::write(dir.join("results").join(format!("{id}.txt")), "--- FIM ---\n").unwrap();
+        }
+        assert_eq!(resume(dir).unwrap(), b);
+        std::fs::write(dir.join("results").join(format!("{b}.delivered")), "").unwrap();
+        assert_eq!(resume(dir).unwrap(), a);
+        std::fs::write(dir.join("results").join(format!("{a}.delivered")), "").unwrap();
+        // Sem nenhum pronto, volta a esperar o mais recente.
+        assert_eq!(resume(dir).unwrap(), c);
     }
 
     #[test]

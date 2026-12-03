@@ -111,7 +111,7 @@ fn tools() -> Value {
         },
         {
             "name": "aguardar",
-            "description": "Espera de novo o lote mais recente que ainda não foi entregue, sem publicar nada.",
+            "description": "Espera de novo um lote ainda não entregue, sem publicar nada: o mais recente já pronto ou, sem nenhum pronto, o mais recente.",
             "inputSchema": { "type": "object", "properties": {} },
         },
     ])
