@@ -15,7 +15,8 @@ const RUNNING: &str = "O lote segue em andamento; chame aguardar para continuar 
 
 /// Ponto de entrada: `args` são os argumentos depois de `--mcp`, e o primeiro é a pasta da sessão. Responde até a
 /// entrada padrão fechar, e sai com 0. Uma chamada que ainda espera o lote morre junto com o processo, sem marca de
-/// entregue: `aguardar` a pega na próxima sessão do CLI.
+/// entregue: `aguardar` a pega quando o CLI reabre o servidor (reconexão do MCP). Se o próprio CLI sai, o app apaga
+/// a sessão (`teardown`) e o lote vai junto.
 pub fn serve(args: &[String]) -> i32 {
     let session = PathBuf::from(args.first().map(String::as_str).unwrap_or_default());
     serve_io(std::io::stdin().lock(), std::io::stdout(), session, delegate::WINDOW);

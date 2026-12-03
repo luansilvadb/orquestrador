@@ -411,6 +411,7 @@ impl Core {
             self.spawn(&mut inner, ORCHESTRATOR, &spawn, Some((cols, rows)), None)
         });
         if let Err(e) = started {
+            drop(inner);
             session::remove_dir(&session.dir);
             return Err(e);
         }
@@ -547,8 +548,10 @@ impl Core {
     /// Mata tudo, os shells inclusive, e limpa a sessão e a regra.
     pub fn shutdown(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.teardown(&mut inner);
+        let session = self.teardown(&mut inner);
         inner.slots.clear();
+        drop(inner);
+        remove_session(session);
     }
 
     /// A pasta da sessão viva, para os testes e para diagnóstico.
@@ -589,7 +592,10 @@ impl Core {
         .join();
     }
 
-    fn teardown(&self, inner: &mut Inner) {
+    /// Encerra a sessão e devolve a pasta dela, que quem chamou apaga com `remove_session` depois de soltar o lock:
+    /// a remoção pode esperar uns 2 s por arquivo preso de executor recém-morto, e o lock parado nesse tempo seguraria
+    /// os terminais deste projeto e o agendador da admissão, que é um só para todos os projetos.
+    fn teardown(&self, inner: &mut Inner) -> Option<Session> {
         inner.epoch += 1;
         // Os shells não pertencem à sessão: saem daqui e só `shutdown` os mata.
         inner.slots.retain(|id, _| is_shell(id));
@@ -598,9 +604,7 @@ impl Core {
         inner.batches.clear();
         inner.seen.clear();
         inner.choice = None;
-        if let Some(warning) = inner.session.take().and_then(|s| session::remove_dir(&s.dir)) {
-            eprintln!("{warning}");
-        }
+        inner.session.take()
     }
 
     fn spawn(
@@ -649,7 +653,10 @@ impl Core {
             _ => return,
         }
         if id == ORCHESTRATOR {
-            self.teardown(&mut inner);
+            let session = self.teardown(&mut inner);
+            drop(inner);
+            // A pasta some antes do aviso: quem recebe `orchestrator-exit` já não a encontra.
+            remove_session(session);
             (self.emit)("orchestrator-exit", json!({ "code": code }));
         } else if is_shell(id) {
             inner.slots.remove(id);
@@ -669,8 +676,7 @@ impl Core {
 
     /// Laço da sessão: recebe os lotes pedidos pelo comando de delegação e os sinais de fim de rodada dos executores.
     fn pump(&self, epoch: u64) {
-        // A memória livre muda sozinha, então a fila é reavaliada a cada 1 s (cinco voltas), e só quando há nó na fila.
-        let mut turns = 0u32;
+        // A fila não é reavaliada aqui: o agendador da admissão (`capacity.rs`) relê a memória a cada volta dele.
         loop {
             std::thread::sleep(Duration::from_millis(200));
             // O sinal de fim de cada executor é lido no disco sem o lock do `Core`: com muitos executores, os comandos dos terminais
@@ -701,11 +707,6 @@ impl Core {
             }
             // Só aqui, fora do laço por índice: o resultado do nó final já está no lote, então ele pode sair da lista.
             inner.nodes.retain(|n| !n.info.state.is_final());
-            turns = turns.wrapping_add(1);
-            let queued = inner.nodes.iter().any(|n| n.info.state == NodeState::Queued);
-            if turns.is_multiple_of(5) && queued && inner.choice.is_some() && !inner.git_exclusive {
-                self.schedule(&mut inner);
-            }
         }
     }
 
@@ -801,9 +802,7 @@ impl Core {
         inner.nodes[i].info.choice = Some(choice.clone());
         self.announce(&inner.nodes[i].info, false);
         if let Err(why) = self.start(&mut inner, i, &choice, grant) {
-            self.finish_quiet(
-                &mut inner, i, NodeState::Failed, Outcome { text: why, exit: "não iniciou".into(), ok: false },
-            );
+            self.finish(&mut inner, i, NodeState::Failed, Outcome { text: why, exit: "não iniciou".into(), ok: false });
         }
     }
 
@@ -833,15 +832,11 @@ impl Core {
         self.spawn(inner, &id, &spawn, None, Some(grant))
     }
 
-    fn finish(&self, inner: &mut Inner, i: usize, state: NodeState, outcome: Outcome) {
-        self.finish_quiet(inner, i, state, outcome);
-        self.schedule(inner);
-    }
-
     /// Estado final de um nó: avisa o frontend, tira o slot (o processo morre com ele e a tela some), guarda
     /// o resultado no lote e, se era o último, entrega o lote. Cancela a solicitação de vaga pendente.
-    /// O laço do `pump` remove o nó de `inner.nodes` depois.
-    fn finish_quiet(&self, inner: &mut Inner, i: usize, state: NodeState, outcome: Outcome) {
+    /// O laço do `pump` remove o nó de `inner.nodes` depois. Não reagenda a fila: todo nó `Queued` já tem o pedido
+    /// dele na admissão (feito ao entrar na fila), e a vaga que este nó solta é vista pelo agendador da admissão.
+    fn finish(&self, inner: &mut Inner, i: usize, state: NodeState, outcome: Outcome) {
         let node = &mut inner.nodes[i].info;
         node.state = state;
         let (id, batch, index) = (node.id.clone(), node.batch.clone(), node.index);
@@ -879,6 +874,13 @@ impl Core {
 }
 
 /// O fim de turno do executor na pasta `hook` (`dir` é a pasta dele), conferido contra o `prompt`; o que não é o fim sai do disco.
+/// Apaga a pasta de uma sessão encerrada por `teardown`; chamada sem o lock do `Core`.
+fn remove_session(ended: Option<Session>) {
+    if let Some(warning) = ended.and_then(|s| session::remove_dir(&s.dir)) {
+        eprintln!("{warning}");
+    }
+}
+
 fn signal(dir: &Path, prompt: &str) -> Option<String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("hook")).ok()?.flatten().map(|e| e.path()).collect();
     files.retain(|f| f.extension().is_some_and(|e| e == "json"));
