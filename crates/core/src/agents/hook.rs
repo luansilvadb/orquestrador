@@ -1,6 +1,7 @@
 //! O modo `--hook` do executável, sem janela, chamado pelos CLIs dos executores no fim de cada rodada.
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `orquestrador.exe --hook <pasta> [json]`: o sinal de fim de rodada. O Claude Code entrega o
@@ -29,10 +30,19 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// Nome de um arquivo novo da pasta: os nanossegundos com zeros à esquerda (a ordem alfabética é a
-/// cronológica) e o pid, para duas chamadas no mesmo instante não se confundirem.
+/// cronológica) e o pid, para duas chamadas no mesmo instante não se confundirem. No mesmo processo
+/// (o servidor MCP publica todos os lotes da sessão, e a ordem deles decide o `aguardar`) o número só
+/// cresce, mesmo que o relógio volte.
 pub fn unique() -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("{nanos:032}-{}", std::process::id())
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    format!("{:032}-{}", next(&LAST, now), std::process::id())
+}
+
+/// `now`, ou um a mais que o último número dado por `last`, se o relógio não andou ou voltou.
+fn next(last: &AtomicU64, now: u64) -> u64 {
+    let prev = last.update(Ordering::Relaxed, Ordering::Relaxed, |prev| now.max(prev + 1));
+    now.max(prev + 1)
 }
 
 /// Publica `bytes` como `dir\name`, por renomeação: quem lê a pasta nunca pega o arquivo pela metade.
@@ -74,6 +84,24 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), r#"{"a":"ação"}"#);
         assert_eq!(run(&[]), 2);
+    }
+
+    /// No mesmo processo (o servidor MCP publica todos os lotes da sessão), os nomes só crescem: duas chamadas no mesmo
+    /// tique do relógio (100 ns no Windows) não colidem, e a ordem não depende de o relógio nunca voltar.
+    #[test]
+    fn nomes_do_mesmo_processo_sempre_crescem() {
+        let names: Vec<String> = (0..20_000).map(|_| unique()).collect();
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "nome repetido ou fora de ordem");
+    }
+
+    /// O relógio que volta (ajuste de NTP ou manual) ou não anda não inverte nem repete a ordem.
+    #[test]
+    fn relogio_que_volta_nao_inverte_a_ordem() {
+        let last = AtomicU64::new(0);
+        assert_eq!(next(&last, 1_000), 1_000);
+        assert_eq!(next(&last, 400), 1_001, "voltou: segue do último");
+        assert_eq!(next(&last, 1_001), 1_002, "não andou: um a mais");
+        assert_eq!(next(&last, 5_000), 5_000, "andou: o relógio de novo");
     }
 
     /// Um antivírus ou o indexador com o arquivo recém-gravado aberto (sem compartilhar exclusão) faz a renomeação
