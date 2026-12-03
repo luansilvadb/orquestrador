@@ -5,3 +5,6 @@
 .playwright-mcp/
 # Targets próprios dos workspaces do assinador e do compat-tauri.
 /crates/app/empacotamento/*/target/
+
+# Artefatos de planejamento locais
+.omx/
