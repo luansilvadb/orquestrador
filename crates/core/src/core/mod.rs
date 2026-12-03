@@ -89,11 +89,18 @@ pub struct CoreSnapshot {
 }
 
 /// Como uma tarefa terminou, do jeito que volta ao orquestrador.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub text: String,
     pub exit: String,
     pub ok: bool,
+}
+
+impl Outcome {
+    /// O estado final do nó que terminou a rodada com este resultado.
+    fn state(&self) -> NodeState {
+        if self.ok { NodeState::Done } else { NodeState::Failed }
+    }
 }
 
 /// `title` = primeira linha da tarefa, cortada em 80 caracteres.
@@ -147,23 +154,53 @@ fn lista(status: &str) -> String {
     out
 }
 
-/// A última resposta do executor, se `payload` é o sinal de fim da rodada dele.
+/// Como a tarefa terminou, se `payload` é o sinal de fim da rodada do executor: a última resposta dele.
 /// Claude Code: o JSON do hook `Stop`. Codex: o JSON do `notify`, que (medido no 0.162) também
 /// chega para a rodada interna que gera o título da conversa, cuja entrada é outra: só vale a
 /// rodada cuja entrada começa pelo prompt que o app mandou.
-pub fn turn_end(payload: &str, prompt: &str) -> Option<String> {
+///
+/// O executor é de turno único: o fim da rodada o encerra, com o que ele deixou rodando. O `Stop` do Claude lista
+/// isso em `background_tasks` e `session_crons` (documentado; a sessão estaria "pausada, esperando o trabalho em
+/// segundo plano"), e então a tarefa volta como falha, com a lista, para o orquestrador decidir. O `notify` do Codex
+/// não diz nada disso (`codex-rs/hooks/src/legacy_notify.rs`): ali vale só a regra do prompt do executor.
+pub fn turn_end(payload: &str, prompt: &str) -> Option<Outcome> {
     let v: Value = serde_json::from_str(payload).ok()?;
     let text = |key: &str| v[key].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("(o executor terminou sem texto de resposta)").to_string();
+    let done = |text: String| Outcome { text, exit: "0".into(), ok: true };
     if v["hook_event_name"] == "Stop" {
-        return Some(text("last_assistant_message"));
+        let left = left_running(&v);
+        if left.is_empty() {
+            return Some(done(text("last_assistant_message")));
+        }
+        let text = format!(
+            "{}\n\nO executor terminou a rodada com trabalho em segundo plano, encerrado junto com ele:\n{}",
+            text("last_assistant_message"),
+            left.join("\n")
+        );
+        return Some(Outcome { text, exit: "segundo plano".into(), ok: false });
     }
     if v["type"] == "agent-turn-complete" {
         let head = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
         let ours = head(prompt);
         let inputs = v["input-messages"].as_array()?;
-        return inputs.iter().any(|m| head(m.as_str().unwrap_or("")) == ours).then(|| text("last-assistant-message"));
+        return inputs.iter().any(|m| head(m.as_str().unwrap_or("")) == ours).then(|| done(text("last-assistant-message")));
     }
     None
+}
+
+/// Uma linha por tarefa em segundo plano (`background_tasks`) e por agendamento (`session_crons`) do `Stop` do Claude.
+fn left_running(stop: &Value) -> Vec<String> {
+    let items = |key: &str| stop[key].as_array().cloned().unwrap_or_default();
+    let field = |item: &Value, key: &str| item[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(200).collect::<String>());
+    let tasks = items("background_tasks").into_iter().map(|t| {
+        let what = field(&t, "command").or_else(|| field(&t, "description")).unwrap_or_else(|| "(sem descrição)".into());
+        format!("- {}: {what}", field(&t, "type").unwrap_or_else(|| "tarefa".into()))
+    });
+    let crons = items("session_crons").into_iter().map(|c| {
+        let when = field(&c, "schedule").unwrap_or_default();
+        format!("- agendamento {when}: {}", field(&c, "prompt").unwrap_or_else(|| "(sem descrição)".into()))
+    });
+    tasks.chain(crons).collect()
 }
 
 struct Slot {
@@ -665,7 +702,7 @@ impl Core {
         } else if let Some(i) = inner.nodes.iter().position(|n| n.info.id == id && n.info.state == NodeState::Running) {
             // O sinal de fim pode ter chegado junto com a saída do processo.
             match signal(&inner.nodes[i].dir, &inner.nodes[i].prompt) {
-                Some(text) => self.finish(&mut inner, i, NodeState::Done, Outcome { text, exit: "0".into(), ok: true }),
+                Some(outcome) => self.finish(&mut inner, i, outcome.state(), outcome),
                 None => {
                     let code = code.map_or("desconhecido".to_string(), |c| c.to_string());
                     let text = format!("O executor terminou sem sinal de fim de rodada (código de saída {code}).");
@@ -692,7 +729,7 @@ impl Core {
                     .map(|n| (n.info.id.clone(), n.dir.clone(), n.prompt.clone()))
                     .collect()
             };
-            let ended: Vec<(String, String)> = running.into_iter()
+            let ended: Vec<(String, Outcome)> = running.into_iter()
                 .filter_map(|(id, dir, prompt)| Some((id, signal(&dir, &prompt)?)))
                 .collect();
             let Ok(mut inner) = self.lock() else { return };
@@ -700,10 +737,10 @@ impl Core {
                 return;
             }
             self.accept_batches(&mut inner);
-            for (id, text) in ended {
+            for (id, outcome) in ended {
                 // Entre as duas voltas do lock o executor pode ter sido parado: só termina quem ainda roda.
                 if let Some(i) = inner.nodes.iter().position(|n| n.info.id == id && n.info.state == NodeState::Running) {
-                    self.finish(&mut inner, i, NodeState::Done, Outcome { text, exit: "0".into(), ok: true });
+                    self.finish(&mut inner, i, outcome.state(), outcome);
                 }
             }
             // Só aqui, fora do laço por índice: o resultado do nó final já está no lote, então ele pode sair da lista.
@@ -884,7 +921,7 @@ fn remove_session(ended: Option<Session>) {
 /// O fim de turno do executor na pasta `hook` (`dir` é a pasta dele), conferido contra o `prompt`. O que não é o fim
 /// (a rodada de título do Codex, ou um formato que o app não reconhece) vira `.ignorado`: sai da leitura, mas fica
 /// como prova de por que o executor não terminou.
-fn signal(dir: &Path, prompt: &str) -> Option<String> {
+fn signal(dir: &Path, prompt: &str) -> Option<Outcome> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("hook")).ok()?.flatten().map(|e| e.path()).collect();
     files.retain(|f| f.extension().is_some_and(|e| e == "json"));
     files.sort();
@@ -992,9 +1029,30 @@ mod tests {
     #[test]
     fn fim_de_rodada_do_claude() {
         let payload = r#"{"session_id":"db7a","permission_mode":"bypassPermissions","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"OK","background_tasks":[]}"#;
-        assert_eq!(turn_end(payload, "qualquer").as_deref(), Some("OK"));
+        assert_eq!(turn_end(payload, "qualquer"), Some(ok("OK")));
         assert_eq!(turn_end(r#"{"hook_event_name":"PreToolUse"}"#, "x"), None);
         assert_eq!(turn_end("", "x"), None);
+    }
+
+    #[test]
+    fn claude_com_trabalho_em_segundo_plano_volta_como_falha_com_a_lista() {
+        // Campos como na documentação do `Stop`: tarefa com `command` (shell), só com `description` (subagente), e
+        // um agendamento da sessão.
+        let payload = r#"{"hook_event_name":"Stop","last_assistant_message":"Rodando os testes.",
+            "background_tasks":[{"id":"t1","type":"shell","status":"running","description":"testes","command":"npm test"},
+                                {"id":"t2","type":"subagent","status":"running","description":"revisar o diff"}],
+            "session_crons":[{"id":"c1","schedule":"*/5 * * * *","recurring":true,"prompt":"ver o CI"}]}"#;
+        let got = turn_end(payload, "x").unwrap();
+        assert!(!got.ok && got.exit == "segundo plano" && got.state() == NodeState::Failed, "{got:?}");
+        assert_eq!(
+            got.text,
+            "Rodando os testes.\n\nO executor terminou a rodada com trabalho em segundo plano, encerrado junto com ele:\n\
+             - shell: npm test\n- subagent: revisar o diff\n- agendamento */5 * * * *: ver o CI"
+        );
+        // Listas vazias (o payload medido) ou ausentes: fim normal.
+        let vazio = r#"{"hook_event_name":"Stop","last_assistant_message":"OK","background_tasks":[],"session_crons":[]}"#;
+        assert_eq!(turn_end(vazio, "x"), Some(ok("OK")));
+        assert_eq!(turn_end(r#"{"hook_event_name":"Stop","last_assistant_message":"OK"}"#, "x"), Some(ok("OK")));
     }
 
     #[test]
@@ -1004,7 +1062,7 @@ mod tests {
         let title = json!({ "type": "agent-turn-complete", "client": "codex-tui",
             "input-messages": [format!("Generate a concise, single-line task title of at most 36 characters.\n\nUser prompt:\n{prompt}")],
             "last-assistant-message": "{\"title\":\"Responda OK\"}" });
-        assert_eq!(turn_end(&real.to_string(), prompt).as_deref(), Some("OK"));
+        assert_eq!(turn_end(&real.to_string(), prompt), Some(ok("OK")));
         assert_eq!(turn_end(&title.to_string(), prompt), None);
     }
 

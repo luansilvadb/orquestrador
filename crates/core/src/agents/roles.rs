@@ -43,6 +43,8 @@ Stage, commit, push, deploy e publicação cabem a quem delegou.
 
 Valide com os testes, lint e build aplicáveis.
 
+O fim da sua rodada encerra a sessão: não deixe processo nem tarefa em segundo plano rodando; espere terminar ou encerre.
+
 Relate em uma linha o que foi feito e, depois, só o que falhou, ficou pendente, não foi validado ou saiu do pedido, sem narração nem saídas de comando. Se a tarefa pede uma resposta, o relato é a resposta.
 
 TAREFA:
