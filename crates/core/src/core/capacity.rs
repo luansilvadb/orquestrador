@@ -55,46 +55,24 @@ struct Request {
 }
 
 pub struct Grant {
-    start: StartMarker,
-}
-
-#[derive(Clone)]
-pub(super) struct StartMarker {
     global: Weak<Global>,
     executor: Arc<Executor>,
 }
 
-impl Grant {
-    pub(super) fn start_marker(&self) -> StartMarker {
-        self.start.clone()
-    }
-}
-
-impl StartMarker {
-    pub(super) fn started(self) {
-        if let Some(global) = self.global.upgrade() {
-            let mut queue = global.queue.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, started)) = queue.active.iter_mut().find(|(executor, _)| Arc::ptr_eq(executor, &self.executor)) {
-                *started = Some(Instant::now());
-            }
-        }
-    }
-}
-
 impl Drop for Grant {
     fn drop(&mut self) {
-        if let Some(global) = self.start.global.upgrade() {
+        if let Some(global) = self.global.upgrade() {
             let (queue, wake) = &global.queue;
             queue.lock().unwrap_or_else(|e| e.into_inner()).active
-                .retain(|(executor, _)| !Arc::ptr_eq(executor, &self.start.executor));
+                .retain(|(executor, _)| !Arc::ptr_eq(executor, &self.executor));
             wake.notify_one();
         }
     }
 }
 
 struct Queue {
-    // Sem horário até o processo abrir: a concessão já reserva memória enquanto espera o start.
-    active: Vec<(Arc<Executor>, Option<Instant>)>,
+    /// Cada concessão e o início da partida dela: o agendador o grava quando o `start` volta, já com o processo aberto.
+    active: Vec<(Arc<Executor>, Instant)>,
     waiting: VecDeque<Request>,
 }
 
@@ -159,7 +137,7 @@ fn schedule(weak: Weak<Global>) {
         let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
         let live = queue.active.len();
         let starting = || {
-            queue.active.iter().filter(|(_, time)| time.is_none_or(|t| t.elapsed() < PARTIDA)).count()
+            queue.active.iter().filter(|(_, since)| since.elapsed() < PARTIDA).count()
         };
         let index = if !queue.waiting.is_empty() && live < admission(cpus, memory, live, starting) {
             let mut counts = HashMap::new();
@@ -176,10 +154,16 @@ fn schedule(weak: Weak<Global>) {
         if let Some(index) = index {
             let job = queue.waiting.remove(index).unwrap();
             let executor = Arc::new(job.executor);
-            queue.active.push((executor.clone(), None));
+            queue.active.push((executor.clone(), Instant::now()));
             drop(queue);
-            let grant = Grant { start: StartMarker { global: weak.clone(), executor } };
+            let grant = Grant { global: weak.clone(), executor: executor.clone() };
             let _ = catch_unwind(AssertUnwindSafe(|| (job.start)(grant)));
+            // O `start` é síncrono: ao voltar, o processo já abriu (ou a concessão caiu e o executor saiu de `active`).
+            // A partida conta daqui; até aqui o agendador não avaliou a fila, então ninguém leu o horário provisório.
+            let mut queue = global.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, since)) = queue.active.iter_mut().find(|(active, _)| Arc::ptr_eq(active, &executor)) {
+                *since = Instant::now();
+            }
             continue;
         }
         let _ = wake.wait_timeout(queue, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
@@ -334,6 +318,26 @@ mod tests {
         let (owner, id, _a2) = next();
         assert_eq!((owner, id), ("A", "2"));
         drop(a3);
+    }
+
+    /// A partida conta de quando o `start` volta (o processo já abriu), não de quando a vaga foi concedida: um
+    /// `start` demorado não come a janela de 15 s em que o executor ainda reserva a memória inteira.
+    #[test]
+    fn partida_conta_da_volta_do_start() {
+        use std::sync::mpsc;
+
+        let global = Global::new(Resources { cpus: Some(32), memory: Arc::new(|| mem(64, 64)) });
+        let (tx, rx) = mpsc::channel();
+        global.request("A", "lote", "1", move |grant| {
+            thread::sleep(Duration::from_millis(300));
+            tx.send((Instant::now(), grant)).unwrap();
+        });
+        let (returned, _grant) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // O agendador grava o horário logo depois da volta; espera um passe dele.
+        thread::sleep(Duration::from_millis(50));
+        let queue = global.queue.0.lock().unwrap();
+        let since = queue.active.iter().map(|(_, since)| *since).next().unwrap();
+        assert!(since >= returned, "a partida começa depois da volta do start");
     }
 
     #[test]

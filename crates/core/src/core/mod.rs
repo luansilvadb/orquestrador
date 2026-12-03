@@ -658,7 +658,6 @@ impl Core {
         let (out, data_id) = (self.term_out.clone(), id.to_string());
         let (core, exit_id) = (self.clone(), id.to_string());
         let gap = if is_interactive(id) { pty::INTERACTIVE_GAP } else { pty::READ_ONLY_GAP };
-        let start_marker = grant.as_ref().map(Grant::start_marker);
         let term = Term::spawn(
             spawn,
             slot.size,
@@ -670,9 +669,6 @@ impl Core {
                 drop(grant);
             },
         )?;
-        if let Some(start_marker) = start_marker {
-            start_marker.started();
-        }
         {
             // Quem saiu já não tem `Weak` vivo: sai da tabela aqui, no próximo início.
             let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
