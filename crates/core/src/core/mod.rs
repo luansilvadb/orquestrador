@@ -430,6 +430,10 @@ impl Core {
 
     pub fn start_orchestrator(&self, choice: Choice, cols: u16, rows: u16) -> Result<(), String> {
         config::check_choice("orchestrator", &choice)?;
+        // Sessões antigas de dono morto saem antes do lock: cada pasta pode esperar uns 2 s por arquivo preso, e o lock
+        // parado seguraria os terminais deste projeto e o agendador da admissão, que é um só para todos os projetos.
+        let places = self.lock()?.places.clone();
+        session::recover_orphans(&places);
         let mut inner = self.lock()?;
         let project = inner.project.clone().ok_or(SEM_PROJETO)?;
         if inner.session.is_some() {
@@ -441,7 +445,6 @@ impl Core {
         config::save(&inner.cfg_path, &cfg)?;
         drop(_config);
 
-        session::recover_orphans(&inner.places);
         let (session, created) = Session::create(&inner.places, &inner.exes.app, &project, &cfg);
         let started = created.and_then(|_| {
             let spawn = cli::orchestrator(&inner.exes, &choice, &project, &session);
@@ -1079,6 +1082,36 @@ mod tests {
         let core = core_vazio(&root.0, emit);
         core.set_project(&repo).unwrap();
         (core, root)
+    }
+
+    /// A limpeza das sessões órfãs, que pode esperar segundos por arquivo preso, roda sem o lock do projeto: os
+    /// terminais e o agendador da admissão não esperam por ela.
+    #[cfg(windows)]
+    #[test]
+    fn orfa_presa_nao_segura_o_lock_ao_abrir_o_orquestrador() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (core, root) = git_core("orfa-presa");
+        // Sessão de um dono comprovadamente morto (este processo, com outra hora de início), com um arquivo aberto sem
+        // compartilhar exclusão: `remove_dir` tenta por uns 2 s e desiste.
+        let name = format!("strategist-{:032x}", 7);
+        let orphan = root.0.join("temp").join(&name);
+        std::fs::create_dir_all(&orphan).unwrap();
+        let me = std::process::id();
+        std::fs::write(orphan.join("owner"), format!("{me} {} {name}", crate::platform::start_time(me).unwrap() + 1)).unwrap();
+        std::fs::write(orphan.join("preso"), "x").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(orphan.join("preso")).unwrap();
+
+        let opener = {
+            let core = core.clone();
+            std::thread::spawn(move || core.start_orchestrator(Choice::new("claude", "", ""), 80, 24))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let asked = std::time::Instant::now();
+        core.has_running().unwrap();
+        let waited = asked.elapsed();
+        let _ = opener.join().unwrap();
+        drop(held);
+        assert!(waited < Duration::from_millis(500), "o lock ficou preso {waited:?} durante a limpeza");
     }
 
     /// Um Core sem projeto, com CLIs falsas e a configuração e as sessões na pasta `root`.
