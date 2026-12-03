@@ -35,7 +35,7 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
             continue;
         }
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            write(&out, &error(Value::Null, -32700, "JSON ilegível."));
+            write(&out, &error(loose_id(&line), -32700, "JSON ilegível."));
             continue;
         };
         if !msg.is_object() {
@@ -136,6 +136,61 @@ fn tasks(args: &Value) -> Result<Vec<String>, String> {
         .iter()
         .map(|item| item.as_str().map(String::from).ok_or_else(|| "`tarefas` tem de ser uma lista de textos.".to_string()))
         .collect()
+}
+
+/// O `id` de uma mensagem que o serde recusou pelo conteúdo (escape `\ud800` sem par, aninhamento além de 128): sem
+/// ele, o erro sai com `id` nulo e o CLI espera a resposta da chamada até o prazo da ferramenta. A varredura só respeita
+/// strings e profundidade, pega a chave `id` do objeto de fora (número ou texto) e só vale se a linha fecha o objeto:
+/// numa mensagem cortada, o `id` não é confiável e fica nulo.
+fn loose_id(line: &str) -> Value {
+    let (bytes, mut depth, mut found) = (line.as_bytes(), 0usize, Value::Null);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return if line[i + 1..].trim().is_empty() { found } else { Value::Null };
+                }
+            }
+            b'"' => {
+                let end = string_end(bytes, i);
+                if depth == 1 && &line[i..=end] == "\"id\"" {
+                    if let Some(value) = line[end + 1..].trim_start().strip_prefix(':') {
+                        found = scalar(value.trim_start());
+                    }
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Value::Null
+}
+
+/// O índice da aspa que fecha a string aberta em `start`, pulando os escapes; o último byte se ela não fecha.
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i,
+            _ => i += 1,
+        }
+    }
+    bytes.len() - 1
+}
+
+/// O número ou texto no começo de `rest`; outra coisa (ou texto com escape inválido) é nulo.
+fn scalar(rest: &str) -> Value {
+    let end = if rest.starts_with('"') {
+        string_end(rest.as_bytes(), 0) + 1
+    } else {
+        rest.find(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c))).unwrap_or(rest.len())
+    };
+    serde_json::from_str::<Value>(&rest[..end]).ok().filter(|v| v.is_number() || v.is_string()).unwrap_or(Value::Null)
 }
 
 /// Escreve uma mensagem numa linha e a descarrega. Devolve se saiu inteira.
@@ -250,6 +305,30 @@ mod tests {
         let got = talk("{\"jsonrpc\":\"2.0\",\"id\":6,\n", s);
         assert_eq!(got[0]["id"], Value::Null);
         assert_eq!(got[0]["error"]["code"], -32700);
+    }
+
+    /// Mensagem inteira que o serde recusa pelo conteúdo: o erro volta ao `id` dela, senão o CLI espera a resposta
+    /// da chamada até o prazo da ferramenta (900 s). Nada é executado.
+    #[test]
+    fn json_inteiro_que_o_serde_recusa_devolve_o_erro_ao_id_da_mensagem() {
+        let s = &session("orq-mcp", "recusado", true).0;
+        // Ordem do SDK do Node (`id` no fim), escape `\ud800` sem par (o `JSON.stringify` gera isso de uma string JS
+        // quebrada) e um `"id":` dentro do texto da tarefa, que não é a chave da mensagem.
+        let node = r#"{"method":"tools/call","params":{"name":"delegar","arguments":{"tarefas":["a\ud800 \"id\": 9"]}},"jsonrpc":"2.0","id":42}"#;
+        let texto = r#"{"jsonrpc":"2.0","id":"abc","method":"tools/call","params":{"name":"delegar","arguments":{"tarefas":["\udc00"]}}}"#;
+        // `id` só aninhado (em `params`) não é o da mensagem.
+        let aninhado = r#"{"jsonrpc":"2.0","method":"x","params":{"id":5,"t":"\ud800"}}"#;
+        let got = talk(&[node, texto, aninhado].join("\n"), s);
+        let ids: Vec<&Value> = got.iter().map(|r| &r["id"]).collect();
+        assert_eq!(ids, [&json!(42), &json!("abc"), &Value::Null]);
+        assert!(got.iter().all(|r| r["error"]["code"] == -32700));
+        assert_eq!(std::fs::read_dir(s.join("requests")).unwrap().count(), 0, "nada foi publicado");
+        // Cortada (inclusive no meio de um caractere de vários bytes), com sobra depois do objeto, ou `id` que não é
+        // número nem texto: nulo, sem pânico.
+        for line in [r#"{"id":1,"t":"é"#, r#"{"id":1,"t":"\"#, r#"{"id":1}{"#, r#"{"id":{"a":1},"t":"\ud800"}"#, "", "}"] {
+            assert_eq!(loose_id(line), Value::Null, "{line}");
+        }
+        assert_eq!(loose_id(r#"  {"t":"\ud800","id" : 7 }  "#), json!(7));
     }
 
     #[test]
