@@ -5,7 +5,7 @@
 //! `results\<lote>.delivered` é gravada por quem chama, só depois que a resposta saiu: sem ela, `aguardar`
 //! pega o lote de novo.
 use crate::agents::hook;
-use crate::agents::session::owner_alive;
+use crate::agents::session::owner_gone;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,7 @@ pub fn wait(session: &Path, id: &str, window: Duration) -> Result<Waited, String
             let marker = session.join("results").join(format!("{id}.delivered"));
             return Ok(Waited::Result { text, marker });
         }
-        if !owner_alive(session) {
+        if owner_gone(session) {
             return Err(DEAD.into());
         }
         if started.elapsed() >= window {
@@ -206,6 +206,13 @@ mod tests {
     #[test]
     fn sessao_morta_com_lote_pendente_falha_em_vez_de_esperar() {
         let dir = &session("orq-delegar", "morta", false).0;
+        assert_eq!(wait(dir, "nunca", WINDOW).unwrap_err(), DEAD);
+    }
+
+    #[test]
+    fn sessao_apagada_no_meio_da_espera_falha_em_vez_de_esperar() {
+        let dir = &session("orq-delegar", "apagada", true).0;
+        std::fs::remove_file(dir.join("owner")).unwrap();
         assert_eq!(wait(dir, "nunca", WINDOW).unwrap_err(), DEAD);
     }
 

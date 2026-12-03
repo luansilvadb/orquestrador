@@ -116,9 +116,16 @@ fn owner_of(dir: &Path) -> Option<(u32, u64, String)> {
     Some((pid.parse().ok()?, started.parse().ok()?, session.to_string()))
 }
 
-/// A sessão desta pasta está viva: o dono que ela declara ainda está rodando.
-pub fn owner_alive(dir: &Path) -> bool {
-    owner_of(dir).is_some_and(|(pid, started, _)| owner_state(pid, started) == Owner::Alive)
+/// A sessão desta pasta acabou: a pasta (ou o `owner` dela) sumiu, ou o dono está comprovadamente morto.
+pub fn owner_gone(dir: &Path) -> bool {
+    gone(owner_of(dir).map(|(pid, started, _)| owner_state(pid, started)))
+}
+
+/// Dono que não pôde ser lido agora (`Unknown`: uma consulta ao processo que falhou) não encerra a sessão, como em
+/// `recover_orphans`: a espera de 840 s consulta o dono umas 3.000 vezes, e uma falha passageira não pode virar
+/// "a sessão terminou" com o app vivo.
+fn gone(owner: Option<Owner>) -> bool {
+    matches!(owner, None | Some(Owner::Dead))
 }
 
 /// A pasta se declara aquela sessão e o dono está comprovadamente morto.
@@ -188,6 +195,14 @@ pub mod tests {
     use crate::agents::delegate;
     use crate::config::Choice;
     use crate::testutil::Tmp;
+
+    #[test]
+    fn so_dono_morto_ou_sumido_encerra_a_sessao() {
+        assert!(gone(None), "sem owner legível, a pasta foi apagada");
+        assert!(gone(Some(Owner::Dead)));
+        assert!(!gone(Some(Owner::Alive)));
+        assert!(!gone(Some(Owner::Unknown)), "consulta que falhou não prova a morte do dono");
+    }
 
     /// O caminho do app que as sessões de teste põem no servidor MCP.
     pub const APP: &str = r"C:\Program Files\Orq\orquestrador.exe";
