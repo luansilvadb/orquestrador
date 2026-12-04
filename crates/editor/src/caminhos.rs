@@ -116,35 +116,6 @@ fn barras_unicas(s: &str) -> String {
     out
 }
 
-const RESERVADOS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3",
-    "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
-/// Motivo para um nome de arquivo não servir no Windows; `None` se serve. Mesmas mensagens de `check_name` do core.
-pub fn erro_nome(nome: &str) -> Option<String> {
-    if nome.trim().is_empty() {
-        return Some("Digite um nome para o arquivo.".into());
-    }
-    if nome == "." || nome == ".." || nome.len() > 255 {
-        return Some("Esse nome não é permitido.".into());
-    }
-    if nome.chars().any(|c| (c as u32) < 0x20 || "<>:\"/\\|?*".contains(c)) {
-        return Some("O nome tem caractere que o Windows não aceita: < > : \" / \\ | ? *".into());
-    }
-    if nome.starts_with(' ') || nome.ends_with(' ') || nome.ends_with('.') {
-        return Some("O nome não pode começar nem terminar com espaço, nem terminar com ponto.".into());
-    }
-    if nome.eq_ignore_ascii_case(".git") {
-        return Some("A pasta .git não pode ser alterada aqui.".into());
-    }
-    let base = nome.split('.').next().unwrap_or("").to_uppercase();
-    if RESERVADOS.contains(&base.as_str()) {
-        return Some(format!("“{nome}” é um nome reservado pelo Windows."));
-    }
-    None
-}
-
 /// Segmentos sem vazios e `.`, com `..` aplicado; `None` se `..` sair acima do primeiro.
 pub fn normalizar_segmentos<'a>(segmentos: impl IntoIterator<Item = &'a str>) -> Option<Vec<&'a str>> {
     let mut out = Vec::new();
@@ -279,24 +250,6 @@ mod testes {
         assert!(!dentro_de("Pasta2/a.ts", "pasta"));
         assert!(!dentro_de("SRC2/a.ts", "src"));
         assert!(dentro_de("Src/App.tsx", "SRC"));
-    }
-
-    #[test]
-    fn nomes() {
-        assert_eq!(erro_nome(".git").as_deref(), Some("A pasta .git não pode ser alterada aqui."));
-        assert_eq!(erro_nome(".GIT").as_deref(), Some("A pasta .git não pode ser alterada aqui."));
-        assert_eq!(erro_nome(".gitignore"), None);
-        for n in ["novo.txt", "Arquivo com espaço.md", "ação.ts", "conta.con", ".env"] {
-            assert_eq!(erro_nome(n), None, "{n}");
-        }
-        for n in [
-            "", "   ", ".", "..", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a|b", "a\u{1}b", " x", "x ", "x.", "CON",
-            "nul.txt", "com1.md", "LPT9.log",
-        ] {
-            assert!(erro_nome(n).is_some(), "{n:?} deveria ser recusado");
-        }
-        assert_eq!(erro_nome("a\\b").as_deref(), Some("O nome tem caractere que o Windows não aceita: < > : \" / \\ | ? *"));
-        assert_eq!(erro_nome("CON.txt").as_deref(), Some("“CON.txt” é um nome reservado pelo Windows."));
     }
 
     #[test]

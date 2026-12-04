@@ -18,5 +18,5 @@ pub mod modelo;
 pub mod par;
 pub mod realce;
 
-pub use area::{Abertura, AoAbrirDocumento, AoDescartarConflito, AreaEditor, EventoEditor, FabricaConteudo, InfoDocumento};
+pub use area::{Abertura, AoDescartarConflito, AreaEditor, EventoEditor, FabricaConteudo, InfoDocumento};
 pub use modelo::{Alvo, Grupo, Lado};

@@ -179,6 +179,12 @@ impl Documento {
         self.sujo_cache = self.buffer.sujo();
     }
 
+    /// Descarta o rascunho: volta ao texto do disco.
+    pub fn descartar(&mut self, window: &mut Window, cx: &mut App) {
+        let limpo = crate::armazem::normalizar_quebras(&self.buffer.raw);
+        self.trocar_texto(&limpo, window, cx);
+    }
+
     pub fn definir_somente_leitura(&mut self, r: bool, cx: &mut App) {
         self.buffer.read_only = r;
         self.editor.update(cx, |s, cx| s.set_readonly(r, cx));
@@ -337,7 +343,7 @@ pub fn ler_ir_para(valor: &str, linhas: usize, tamanho_linha: impl Fn(usize) -> 
 }
 
 /// Comentário de linha da linguagem, ou bloco quando não há de linha.
-pub fn comentario(caminho: &str) -> (&'static str, Option<&'static str>) {
+fn comentario(caminho: &str) -> (&'static str, Option<&'static str>) {
     let l = crate::linguagem::linguagem(caminho).unwrap_or_default();
     match l.as_str() {
         "python" | "shellscript" | "yaml" | "toml" | "dotenv" | "docker" | "ruby" | "perl" | "r" | "powershell" | "make"

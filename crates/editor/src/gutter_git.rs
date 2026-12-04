@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Cores do VS Code Dark Modern (`editorGutter.*Background`).
-pub fn cor(tipo: Tipo) -> Hsla {
+fn cor(tipo: Tipo) -> Hsla {
     match tipo {
         Tipo::Adicionado => rgb(0x2ea043).into(),
         Tipo::Modificado => rgb(0x0078d4).into(),
@@ -26,24 +26,24 @@ pub fn cor(tipo: Tipo) -> Hsla {
     }
 }
 /// `editorOverviewRuler.*Foreground`: a cor do gutter a 60%.
-pub fn cor_regua(tipo: Tipo) -> Hsla {
+fn cor_regua(tipo: Tipo) -> Hsla {
     cor(tipo).opacity(0.6)
 }
 /// `diffEditor.removedLineBackground` e `insertedLineBackground`.
-pub fn cor_removida() -> Hsla {
+fn cor_removida() -> Hsla {
     rgba(0xff000033).into()
 }
-pub fn cor_inserida() -> Hsla {
+fn cor_inserida() -> Hsla {
     rgba(0x9bb95533).into()
 }
 
 /// Linhas antigas mostradas no bloco; o resto vira "… mais N linhas". Acima de tantos caracteres, sem cor de sintaxe.
-pub const LIMITE_ANTIGAS: usize = 200;
+const LIMITE_ANTIGAS: usize = 200;
 const LIMITE_COR_ANTIGAS: usize = 20_000;
 /// Barra do bloco aberto.
-pub const BARRA: f32 = 22.;
+const BARRA: f32 = 22.;
 /// Largura da faixa do gutter e da barra dentro dela, a 1 px da borda.
-pub const LARGURA_CALHA: f32 = 6.;
+const LARGURA_CALHA: f32 = 6.;
 const LARGURA_BARRA: f32 = 3.;
 
 /// Texto-base do Git de um arquivo, com `\n`: `head` ausente em arquivo novo; `index` ausente em conflito.
@@ -62,7 +62,7 @@ pub trait FonteGutter: Send + Sync {
 }
 
 /// A fonte padrão: os comandos do core no repositório do projeto.
-pub struct FonteCore {
+pub(crate) struct FonteCore {
     pub raiz: PathBuf,
 }
 
@@ -110,7 +110,7 @@ fn linha_de(inicios: &[usize], pos: usize) -> usize {
 }
 
 /// Os blocos do buffer contra o HEAD, cada um preparado se nenhum trecho buffer × índice o toca (`hunksOf`).
-pub fn blocos(head: &str, indice: &str, doc: &str) -> Vec<Bloco> {
+fn blocos(head: &str, indice: &str, doc: &str) -> Vec<Bloco> {
     let contra_head = hunks::trechos(head, doc);
     let contra_indice = if indice == head { contra_head.clone() } else { hunks::trechos(indice, doc) };
     let ini = inicios(doc);
@@ -140,19 +140,13 @@ pub fn blocos(head: &str, indice: &str, doc: &str) -> Vec<Bloco> {
 }
 
 /// Índice do bloco que contém a posição do buffer, inclusive nas pontas (`hunkAtPos`).
-pub fn bloco_em(blocos: &[Bloco], pos: usize) -> Option<usize> {
+fn bloco_em(blocos: &[Bloco], pos: usize) -> Option<usize> {
     blocos.iter().position(|b| b.trecho.de_b <= pos && pos <= b.trecho.ate_b)
-}
-
-/// Índice do bloco que contém a linha (base 1).
-pub fn bloco_na_linha(blocos: &[Bloco], linha: usize) -> Option<usize> {
-    let i = blocos.partition_point(|b| b.ate < linha);
-    blocos.get(i).filter(|b| b.de <= linha).map(|_| i)
 }
 
 /// Estado do Git de um documento aberto.
 #[derive(Clone, Debug, Default)]
-pub struct EstadoGit {
+pub(crate) struct EstadoGit {
     /// `None`: sem marcadores (sem base, rascunho, acima do limite).
     pub base: Option<BaseGit>,
     head: String,
@@ -263,18 +257,18 @@ impl EstadoGit {
 }
 
 /// A barra, as linhas antigas (até o limite e a do "mais") e as duas bordas de 1 px.
-pub fn altura_widget(antigas: usize, altura_linha: f32) -> f32 {
+fn altura_widget(antigas: usize, altura_linha: f32) -> f32 {
     BARRA + antigas.min(LIMITE_ANTIGAS + 1) as f32 * altura_linha + 2.
 }
 
 /// Ação de um botão do bloco.
-pub type Acao = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type Acao = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Ação com um argumento (passo ou índice).
-pub type AcaoCom<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
+type AcaoCom<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
 /// Ações do bloco aberto, ligadas pela área do editor.
 #[derive(Clone)]
-pub struct Acoes {
+pub(crate) struct Acoes {
     pub preparar: Acao,
     pub restaurar: Acao,
     pub ir: AcaoCom<i32>,
@@ -284,7 +278,7 @@ pub struct Acoes {
 }
 
 /// O que o widget mostra.
-pub struct InfoBloco {
+pub(crate) struct InfoBloco {
     pub antigas: Vec<String>,
     pub preparado: bool,
     pub em: usize,
@@ -368,7 +362,7 @@ fn linhas_antigas(caminho: &str, antigas: &[String]) -> Vec<AnyElement> {
 }
 
 /// O widget do bloco aberto, na largura da área de texto.
-pub fn widget(info: InfoBloco, acoes: &Acoes, largura: Pixels) -> AnyElement {
+pub(crate) fn widget(info: InfoBloco, acoes: &Acoes, largura: Pixels) -> AnyElement {
     let titulo = format!("Alteração {} de {}{}", info.em, info.total, if info.preparado { " · preparada" } else { "" });
     let ocupado = info.ocupado;
     let leitura = "O arquivo é somente leitura.";
@@ -460,7 +454,7 @@ struct Marca {
 
 /// O editor passa por baixo do minimapa (`area.rs`): o Kit reserva 10 px à direita da quebra e o texto
 /// vai até a borda do minimapa (40 colunas cabem, 41 não, nas capturas). O widget do bloco termina nessa borda.
-pub const SOB_MINIMAPA: f32 = 13.;
+pub(crate) const SOB_MINIMAPA: f32 = 13.;
 
 /// Barra de rolagem vertical do tema (file-view.tsx) e altura mínima de uma marca nela.
 const LARGURA_BARRA_ROLAGEM: f32 = 14.;
@@ -494,7 +488,7 @@ fn regua(s: &EditorState, blocos: &[Bloco]) -> Option<Regua> {
 }
 
 /// Linha (base 0) → cor da faixa de git do minimapa (`minimapOf`).
-pub fn faixa_minimapa(blocos: &[Bloco]) -> Vec<(usize, Hsla)> {
+pub(crate) fn faixa_minimapa(blocos: &[Bloco]) -> Vec<(usize, Hsla)> {
     blocos.iter().flat_map(|b| (b.de..=b.ate).map(move |n| (n - 1, cor(b.tipo)))).collect()
 }
 
@@ -546,7 +540,7 @@ fn triangulo(x: Pixels, y: Pixels, cheio: bool, cor: Hsla, window: &mut Window) 
 
 /// Camada por cima do editor: marcadores da calha (com o clique que abre o bloco) e o widget do bloco aberto na altura
 /// reservada. Lê a geometria do editor no mesmo quadro (vem depois dele na árvore).
-pub fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Option<(usize, AnyElement)>, acoes: Acoes) -> impl IntoElement {
+pub(crate) fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Option<(usize, AnyElement)>, acoes: Acoes) -> impl IntoElement {
     canvas(
         {
             let editor = editor.clone();
@@ -647,7 +641,7 @@ pub fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Option<(u
 }
 
 /// Fundo das linhas novas do bloco aberto.
-pub fn linhas_novas(estado: &EstadoGit, texto: &str) -> Vec<gpui_kit::component::input::RangeDecoration> {
+pub(crate) fn linhas_novas(estado: &EstadoGit, texto: &str) -> Vec<gpui_kit::component::input::RangeDecoration> {
     use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle};
     let ini = inicios(texto);
     estado
@@ -697,8 +691,6 @@ mod testes {
                 (22, 22, Tipo::Modificado, false),
             ]
         );
-        assert_eq!(bloco_na_linha(&bs, 9), Some(1));
-        assert_eq!(bloco_na_linha(&bs, 10), None);
     }
 
     #[test]

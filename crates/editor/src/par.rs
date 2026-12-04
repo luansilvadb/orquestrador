@@ -19,7 +19,7 @@ pub struct Casamento {
 pub fn cor_fundo() -> Hsla {
     gpui::rgba(0x0064001a).into()
 }
-pub fn cor_caixa() -> Hsla {
+fn cor_caixa() -> Hsla {
     gpui::rgb(0x888888).into()
 }
 

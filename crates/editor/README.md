@@ -18,19 +18,18 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 | `abrir_arquivo(caminho, Abertura { permanente, linha, coluna, lado }, w, cx)` | Abre (prévia sem `permanente`), revela linha:coluna (1-based). Caminho relativo ou absoluto. |
 | `abrir_ao_lado(caminho, Abertura, w, cx)` | Abre no grupo da direita. |
 | `abrir_alvo(Alvo, Abertura, w, cx)` | Abre diff, commit, conflito ou arquivo com `doc_id`. |
-| `abrir_pelo_dialogo(w, cx)` | Arquivo > Abrir arquivo. |
 | `novo_arquivo(w, cx)` | Arquivo > Novo (rascunho "Sem título-N"). |
 | `salvar_ativa`, `salvar_ativa_como`, `salvar_tudo(w, cx, ao_fim)` | Arquivo > Salvar, Salvar como, Salvar tudo (`ao_fim` recebe se ficou tudo limpo). |
 | `abrir_rapido(w, cx)` | Ctrl+P. |
 | `fechar(Escopo, w, cx)`, `reabrir_fechada`, `dividir(id)`, `unir_grupos`, `ativar(id)` | Operações de aba. |
 | `remapear(de, para, cx)`, `remover(&[caminhos], cx)` | Depois de renomear/mover e de excluir. |
-| `ha_rascunho(caminho, cx)`, `nao_salvos()`, `descartar_tudo(w, cx)` | Guardas do Git e do fechamento da janela. |
+| `nao_salvos()`, `descartar_tudo(w, cx)` | Guarda do fechamento da janela. |
 | `caminhos_abertos()`, `texto_selecionado(cx)`, `atualizar(w, cx)`, `gravar_recuperacao(cx)` | `openPaths`, `selectedText`, `refresh`, `flushRecovery`. |
 | `definir_projeto`, `definir_ativo`, `definir_layout` | Projeto ativo, tela visível (liga a consulta ao disco de 2,5 s), layout opaco da bancada. |
 | `definir_fabrica_conteudo(FabricaConteudo)` | Vista das abas de diff, commit, conflito e mídia (`Fn(&Alvo, &mut Window, &mut App) -> Option<AnyView>`). |
-| `ao_abrir_documento(AoAbrirDocumento, w, cx)`, `decoracoes(caminho)`, `editor_de(caminho)` | Decorações extras: `InfoDocumento` traz `doc_id`, caminho e as coleções `gutter`, `regua`, `trechos` e `pares` do Kit (o git gutter usa `trechos`; `pares` são as caixas do par de colchetes sob o cursor, `par.rs`). |
+| `decoracoes(caminho)`, `editor_de(caminho)` | Decorações extras: `InfoDocumento` traz `doc_id`, caminho e as coleções `gutter`, `regua`, `trechos` e `pares` do Kit (o git gutter usa `trechos`; `pares` são as caixas do par de colchetes sob o cursor, `par.rs`). |
 | `colchetes_sem_par(caminho)` | Colchetes sob o cursor sem par, pintados de vermelho. |
-| `definir_fonte_git(Arc<dyn FonteGutter>, cx)` | De onde vêm a base do Git e a gravação do índice do git gutter (padrão: `gutter_git::FonteCore`, os comandos do core no projeto). A bancada passa a sua para serializar com a `GuardaGit`. |
+| `definir_fonte_git(Arc<dyn FonteGutter>, cx)` | De onde vêm a base do Git e a gravação do índice do git gutter (padrão: a fonte interna do crate, `pub(crate)`, que roda os comandos do core no projeto). A bancada passa a sua para serializar com a `GuardaGit`. |
 | `alteracoes_git(doc_id)`, `alteracao_aberta(doc_id)` | Blocos do Git do documento e o aberto. |
 | `pre_carregar(caminho, w, cx)`, `pre_carregado(caminho)` | Pré-leitura: árvore e pesquisa chamam ao passar o mouse ou apertar o botão num arquivo. Lê o texto e carrega a gramática; abrir usa o resultado. Vence 5 s depois de pedida ou 3 s depois de pronta, com teto de 16 entradas; mídia e arquivo aberto ficam de fora. |
 | `definir_rascunho_conflito(caminho, origem, texto, revisao, cx)`, `rascunho_conflito(caminho)` | Rascunho da aba de conflito: a bancada repassa cada `EventoConflito::Rascunho` (campo a campo) e a fábrica de conteúdo devolve o guardado (`armazem::RascunhoConflito`, convertido) ao criar a `VisaoConflito`. Sujo marca a aba, entra na recuperação e no "fechar com não salvos". |
@@ -55,7 +54,7 @@ abrir, depois de gravar, a cada 2,5 s com a aba visível e logo depois de prepar
 
 ## Módulos puros
 
-`modelo` (workspace-model), `armazem` (workspace-store, conflitos, patch), `caminhos` (file-tab-actions), `linguagem`
+`modelo` (workspace-model), `armazem` (workspace-store), `caminhos` (file-tab-actions), `linguagem`
 (detecção igual à do Shiki), `realce` (tema dark-plus, colchetes; bloco cercado do Markdown só colore com a linguagem já carregada na sessão, como o Shiki), `formatar` (Prettier via dprint/malva/markup_fmt/pretty_yaml;
 outros motores pelo core).
 
@@ -90,7 +89,7 @@ com um véu de fundo. O `TextView` do Kit (`gpui_kit::base`) desenha o fluxo com
   "Voltar" (Alt+←). A lupa e o sumário também ficam na linha do breadcrumb, ao lado de "Preview | Markdown".
 
 Links http(s) abrem no navegador; relativos, no editor; âncoras rolam até o título. Imagens relativas ao `.md` vêm do
-disco; http(s) pela URL. `markdown::instalar_realce_de_codigo` continua colorindo com dark-plus os `TextView` de fora
+disco; http(s) pela URL. O realce de código interno do crate (`pub(crate)`) continua colorindo com dark-plus os `TextView` de fora
 do Preview. `tests/dados/vitrine.md` reúne todas as construções e é a amostra para conferir o Preview no app.
 
 ## Dados gerados

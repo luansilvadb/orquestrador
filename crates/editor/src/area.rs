@@ -3,9 +3,8 @@
 //! commit, conflito, mídia) que a bancada fornece por [`FabricaConteudo`]. Buffers e rascunhos são do documento
 //! (`doc_id`), não da aba. API pública e eventos em `README.md`.
 use crate::armazem::{
-    self, chave_conflito, codificar_recuperacao, decodificar_recuperacao, ha_rascunho_em, ler_recuperacao,
-    normalizar_quebras, para_disco, quebra_de, remapear_dados, ArquivoChaves, Buffer, BufferRecuperado, Chaves, Dados,
-    RascunhoConflito, Recuperacao, Rolagem, Sujeira,
+    self, chave_conflito, codificar_recuperacao, decodificar_recuperacao, ler_recuperacao, normalizar_quebras, para_disco,
+    quebra_de, ArquivoChaves, Buffer, BufferRecuperado, Chaves, RascunhoConflito, Recuperacao, Rolagem, Sujeira,
 };
 use crate::caminhos::{self, absoluto_no_projeto, dentro_de, eh_absoluto, nome_arquivo, relativo_a, Cursor, TipoCopia};
 use crate::documento::{self, Comando, ComTemaDoEditor, Documento};
@@ -81,9 +80,6 @@ pub type FabricaConteudo = Rc<dyn Fn(&Alvo, &mut Window, &mut App) -> Option<Any
 /// Chamado quando o editor descarta o rascunho de um conflito (descartar no "fechar com não salvos" ou tudo): a vista
 /// do conflito relê o arquivo (`VisaoConflito::carregar(true, ..)`).
 pub type AoDescartarConflito = Rc<dyn Fn(&str, &mut Window, &mut App)>;
-
-/// Chamado quando um documento ganha editor: o lugar para o Git ligar decorações de gutter, régua e widgets.
-pub type AoAbrirDocumento = Rc<dyn Fn(&InfoDocumento, &Entity<EditorState>, &mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub struct InfoDocumento {
@@ -169,7 +165,6 @@ pub struct AreaEditor {
     /// O Preview de cada aba de Markdown (por id da aba): busca, sumário e rolagem sobrevivem à troca de vista.
     previas: HashMap<String, Entity<crate::markdown::Previa>>,
     fabrica: Option<FabricaConteudo>,
-    ao_abrir: Vec<AoAbrirDocumento>,
     git: HashMap<String, crate::gutter_git::EstadoGit>,
     fonte_git: Option<std::sync::Arc<dyn crate::gutter_git::FonteGutter>>,
     pre_leituras: HashMap<String, pre::PreLeitura>,
@@ -368,7 +363,6 @@ impl AreaEditor {
             conteudos: HashMap::new(),
             previas: HashMap::new(),
             fabrica: None,
-            ao_abrir: Vec::new(),
             git: HashMap::new(),
             fonte_git: None,
             pre_leituras: HashMap::new(),
@@ -443,14 +437,6 @@ impl AreaEditor {
         self.fabrica = Some(f);
     }
 
-    /// Registra quem liga decorações nos editores (gutter do Git etc.). Vale para os documentos já abertos também.
-    pub fn ao_abrir_documento(&mut self, f: AoAbrirDocumento, window: &mut Window, cx: &mut Context<Self>) {
-        for d in self.docs.values() {
-            f(&info_de(d), &d.editor, window, cx);
-        }
-        self.ao_abrir.push(f);
-    }
-
     /// Estado do editor do documento aberto em `caminho` (relativo ou absoluto), para decorações.
     pub fn editor_de(&self, caminho: &str) -> Option<Entity<EditorState>> {
         self.doc_em(caminho).map(|d| d.editor.clone())
@@ -497,7 +483,7 @@ impl AreaEditor {
         }
         self.ws = ws;
         self.intocado = false;
-        self.podar(cx);
+        self.podar();
         self.avisar_mudancas(cx);
         self.agendar_recuperacao(cx);
         cx.notify();
@@ -516,10 +502,10 @@ impl AreaEditor {
     }
 
     fn doc_id_para(&self, caminho: &str) -> String {
-        let c = caminho.to_lowercase();
-        if let Some(d) = self.docs.values().find(|d| d.buffer.path.to_lowercase() == c) {
+        if let Some(d) = self.doc_em(caminho) {
             return d.buffer.doc_id.clone();
         }
+        let c = caminho.to_lowercase();
         self.ws
             .abas()
             .find_map(|t| match &t.alvo {
@@ -635,15 +621,12 @@ impl AreaEditor {
         let d = Documento::novo(b, window, cx);
         let editor = d.editor.clone();
         let id = doc_id.clone();
-        let sub = cx.subscribe_in(&editor, window, move |a, _, ev: &InputEvent, window, cx| match ev {
+        let sub = cx.subscribe_in(&editor, window, move |a, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::Change => a.ao_editar(&id, cx),
             InputEvent::Focus => a.ao_focar_documento(&id, cx),
-            _ => {
-                let _ = window;
-            }
+            _ => {}
         });
         self._subs.insert(doc_id.clone(), sub);
-        let info = info_de(&d);
         // Restaura cursor e rolagem guardados.
         if let Some(c) = self.cursores.get(&doc_id).copied() {
             d.revelar(c.line, c.col, window, cx);
@@ -652,9 +635,6 @@ impl AreaEditor {
             editor.update(cx, |s, cx| s.set_scroll_offset(gpui::point(px(-r.left as f32), px(-r.top as f32)), cx));
         }
         self.docs.insert(doc_id.clone(), d);
-        for f in self.ao_abrir.clone() {
-            f(&info, &editor, window, cx);
-        }
         self.git_carregar(&doc_id, cx);
     }
 
@@ -707,20 +687,6 @@ impl AreaEditor {
         if let Some(d) = self.docs.get(&doc_id) {
             d.editor.update(cx, |s, cx| s.focus(window, cx));
         }
-    }
-
-    /// Abre arquivos escolhidos no diálogo do sistema (menu Arquivo > Abrir arquivo).
-    pub fn abrir_pelo_dialogo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let escolha = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(caminhos))) = escolha.await else { return };
-            let _ = this.update_in(cx, |a, window, cx| {
-                for c in caminhos {
-                    a.abrir_arquivo(&c.to_string_lossy(), Abertura { permanente: true, ..Default::default() }, window, cx);
-                }
-            });
-        })
-        .detach();
     }
 
     // ---- Fechar ----
@@ -794,8 +760,7 @@ impl AreaEditor {
         match alvo {
             Alvo::File { doc_id, .. } | Alvo::Draft { doc_id, .. } => {
                 if let Some(d) = self.docs.get_mut(doc_id) {
-                    let limpo = normalizar_quebras(&d.buffer.raw);
-                    d.trocar_texto(&limpo, window, cx);
+                    d.descartar(window, cx);
                 }
             }
             Alvo::Conflict { path } => {
@@ -811,7 +776,7 @@ impl AreaEditor {
     }
 
     /// Buffers e conteúdos sem aba saem; o rascunho aberto mantém o buffer.
-    fn podar(&mut self, cx: &mut Context<Self>) {
+    fn podar(&mut self) {
         let vivos = m::docs_vivos(&self.ws);
         let ids: HashSet<String> = self.ws.abas().map(|t| t.id.clone()).collect();
         let conflitos: HashSet<String> = self.ws.abas().filter_map(|t| match &t.alvo {
@@ -828,7 +793,6 @@ impl AreaEditor {
         self.git.retain(|k, _| vivos.contains(k));
         self.conteudos.retain(|k, _| ids.contains(k));
         self.conflitos.retain(|k, _| conflitos.contains(k));
-        let _ = cx;
     }
 
     // ---- Salvar ----
@@ -869,9 +833,10 @@ impl AreaEditor {
     /// Salva arquivos e rascunhos de conflito; rascunho sem caminho abre o "Salvar como" um por um. `ao_fim` recebe se
     /// tudo ficou limpo.
     pub fn salvar_tudo(&mut self, window: &mut Window, cx: &mut Context<Self>, ao_fim: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static) {
+        let sujos = self.sujos();
         let mut alvos: Vec<Alvo> = Vec::new();
         for t in self.ws.abas() {
-            let suja = m::esta_sujo(&t.alvo, &self.sujos());
+            let suja = m::esta_sujo(&t.alvo, &sujos);
             if suja && !alvos.iter().any(|a| a.chave() == t.alvo.chave()) {
                 alvos.push(t.alvo.clone());
             }
@@ -1427,10 +1392,9 @@ impl AreaEditor {
     }
 
     pub fn reabrir_fechada(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let docs: Vec<(String, String)> = self.docs.values().map(|d| (d.buffer.path.to_lowercase(), d.buffer.doc_id.clone())).collect();
         let ws = m::reabrir_fechada(&self.ws, |t| match t {
             Alvo::File { path, .. } => {
-                let doc = docs.iter().find(|(p, _)| *p == path.to_lowercase()).map(|(_, d)| d.clone()).unwrap_or_else(novo_doc_id);
+                let doc = self.doc_em(path).map(|d| d.buffer.doc_id.clone()).unwrap_or_else(novo_doc_id);
                 Alvo::arquivo(doc, path.clone())
             }
             t => t.clone(),
@@ -1488,8 +1452,17 @@ impl AreaEditor {
                 d.definir_caminho(&novo, cx);
             }
         }
-        let dados = remapear_dados(&Dados { buffers: Default::default(), conflicts: self.conflitos.clone() }, de, para);
-        self.conflitos = dados.conflicts;
+        if m::caminho_arquivo_seguro(de) && m::caminho_arquivo_seguro(para) {
+            self.conflitos = std::mem::take(&mut self.conflitos)
+                .into_values()
+                .map(|mut c| {
+                    if dentro_de(&c.path, de) {
+                        c.path = format!("{para}{}", &c.path[de.len()..]);
+                    }
+                    (chave_conflito(&c.path), c)
+                })
+                .collect();
+        }
         self.situacao.clear();
         self.definir_ws(ws, cx);
         let ids: Vec<String> = self.docs.keys().cloned().collect();
@@ -1511,11 +1484,6 @@ impl AreaEditor {
         self.definir_ws(ws, cx);
     }
 
-    /// Há rascunho neste caminho (ou dentro dele)? Bloqueia descarte no Git.
-    pub fn ha_rascunho(&self, caminho: &str, cx: &App) -> bool {
-        ha_rascunho_em(&self.dados(cx), caminho)
-    }
-
     /// Caminhos (e nomes de rascunho) com alteração não salva, para perguntar antes de fechar a janela.
     pub fn nao_salvos(&self) -> Vec<String> {
         let mut out: Vec<String> = self.docs.values().filter(|d| d.sujo() && !d.buffer.path.is_empty()).map(|d| d.buffer.path.clone()).collect();
@@ -1534,8 +1502,7 @@ impl AreaEditor {
     pub fn descartar_tudo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for d in self.docs.values_mut() {
             if d.sujo() {
-                let t = normalizar_quebras(&d.buffer.raw);
-                d.trocar_texto(&t, window, cx);
+                d.descartar(window, cx);
             }
         }
         let mut descartados = Vec::new();
@@ -1634,13 +1601,6 @@ impl AreaEditor {
     }
 
     // ---- Recuperação ----
-
-    fn dados(&self, _cx: &App) -> Dados {
-        Dados {
-            buffers: self.docs.iter().map(|(k, d)| (k.clone(), d.buffer.clone())).collect(),
-            conflicts: self.conflitos.clone(),
-        }
-    }
 
     fn carregar_projeto(&mut self, projeto: String, window: &mut Window, cx: &mut Context<Self>) {
         self.projeto = projeto;
@@ -1938,19 +1898,15 @@ fn gravar_novo(raiz: &Path, caminho: &str, texto: &str) -> Result<(), String> {
         };
         return files::write_checked_at(Path::new(caminho), texto, &base, bom);
     }
-    let (nome, pasta) = caminhos::separar(caminho);
-    let (base, bom) = match files::create_file(raiz, pasta, nome) {
-        Ok(_) => (String::new(), false),
-        Err(e) if e.starts_with("Já existe um item") => {
-            let c = files::read(raiz, caminho)?;
-            if let Some(e) = nao_texto(&c) {
-                return Err(e);
-            }
-            (c.text, c.bom)
-        }
-        Err(e) => return Err(e),
+    let c = match files::create_written(raiz, caminho, texto) {
+        Ok(()) => return Ok(()),
+        Err(files::FalhaNovo::Criar(e)) if e.starts_with("Já existe um item") => files::read(raiz, caminho)?,
+        Err(files::FalhaNovo::Criar(e) | files::FalhaNovo::Gravar(e)) => return Err(e),
     };
-    files::write_checked(raiz, caminho, texto, &base, bom)
+    if let Some(e) = nao_texto(&c) {
+        return Err(e);
+    }
+    files::write_checked(raiz, caminho, texto, &c.text, c.bom)
 }
 
 // ---- Desenho ----

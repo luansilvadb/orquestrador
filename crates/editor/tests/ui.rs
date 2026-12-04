@@ -646,6 +646,33 @@ fn rascunho_de_conflito_marca_sujo_recupera_e_descarta(cx: &mut TestAppContext) 
     assert_eq!(*relidos.borrow(), ["src/c.ts"], "a vista do conflito é avisada para reler");
 }
 
+#[gpui_kit::test]
+fn remapear_leva_rascunho_de_conflito(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("remapear-conflito");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    for (p, texto) in [("src/c.ts", "p1"), ("src2/x.ts", "p2"), ("SRC/y.ts", "p3")] {
+        com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: p.into() }, Abertura { permanente: true, ..Default::default() }, w, cx));
+        com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito(p, "<<<<<<< a\n", texto, "r1", cx));
+    }
+    let pendentes = |cx: &mut TestAppContext| {
+        let mut v = cx.read(|cx| a.read(cx).nao_salvos());
+        v.sort();
+        v
+    };
+    let rascunho = |cx: &mut TestAppContext, p: &str| cx.read(|cx| a.read(cx).rascunho_conflito(p)).map(|r| r.draft);
+
+    com(cx, j, &a, |a, _, cx| a.remapear("src", "../fora", cx));
+    assert_eq!(pendentes(cx), ["SRC/y.ts", "src/c.ts", "src2/x.ts"], "destino inseguro não muda nada");
+    assert_eq!(rascunho(cx, "src/c.ts").as_deref(), Some("p1"));
+
+    com(cx, j, &a, |a, _, cx| a.remapear("src", "lib", cx));
+    assert_eq!(pendentes(cx), ["lib/c.ts", "lib/y.ts", "src2/x.ts"], "src2/ fica, SRC/ (outra caixa) vai junto");
+    assert_eq!(rascunho(cx, "lib/c.ts").as_deref(), Some("p1"), "a chave conflict: é refeita e o rascunho fica");
+    assert_eq!(rascunho(cx, "lib/y.ts").as_deref(), Some("p3"));
+    assert_eq!(rascunho(cx, "src2/x.ts").as_deref(), Some("p2"));
+    assert_eq!(rascunho(cx, "src/c.ts"), None, "a chave antiga sai");
+}
+
 // Lacunas do porte de tests/check-editor-style.mjs.
 
 fn par_no_cursor(cx: &mut TestAppContext, j: WindowHandle<Root>, a: &Entity<AreaEditor>, caminho: &str, sel: std::ops::Range<usize>) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {

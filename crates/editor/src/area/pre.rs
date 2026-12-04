@@ -1,6 +1,6 @@
 //! Pré-leitura e o rascunho das abas de conflito.
 //!
-//! Árvore, pesquisa e Git chamam [`AreaEditor::pre_carregar`] ao passar o mouse ou apertar o botão sobre um arquivo:
+//! A árvore e a pesquisa chamam [`AreaEditor::pre_carregar`] ao passar o mouse ou apertar o botão sobre um arquivo:
 //! a leitura e a gramática começam antes do clique, e abrir usa o resultado. A entrada vence
 //! 5 s depois de pedida, ou 3 s depois de pronta; além disso há um teto de entradas.
 use super::*;
@@ -47,10 +47,10 @@ impl AreaEditor {
         if caminho.is_empty() || eh_midia(caminho) {
             return;
         }
-        let k = chave(caminho);
-        if self.docs.values().any(|d| d.buffer.path.to_lowercase() == k) {
+        if self.doc_em(caminho).is_some() {
             return;
         }
+        let k = chave(caminho);
         let agora = Instant::now();
         self.pre_leituras.retain(|_, e| e.viva(agora) || !e.esperando.is_empty());
         if self.pre_leituras.contains_key(&k) {

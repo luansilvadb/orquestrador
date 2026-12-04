@@ -11,8 +11,9 @@ mod navegacao;
 mod texto;
 mod vista;
 
-pub use navegacao::{slug, titulo, titulos, Titulo};
-pub use vista::{botoes, registrar_atalhos, Previa};
+pub use navegacao::Titulo;
+pub(crate) use vista::{botoes, registrar_atalhos};
+pub use vista::Previa;
 
 use crate::caminhos::{normalizar_segmentos, separar};
 use blocos::paleta;
@@ -22,7 +23,7 @@ use gpui_kit::TestSupportExt as _;
 use orquestrador_ui::tema::{self, cor};
 
 /// O seletor: dois botões de 18 px; o ligado com fundo.
-pub fn seletor(previa: bool, ao_mudar: impl Fn(bool, &mut Window, &mut App) + 'static) -> impl IntoElement {
+pub(crate) fn seletor(previa: bool, ao_mudar: impl Fn(bool, &mut Window, &mut App) + 'static) -> impl IntoElement {
     let ao_mudar = std::rc::Rc::new(ao_mudar);
     let botao = |id: &'static str, rotulo: &'static str, ligado: bool, valor: bool| {
         let f = ao_mudar.clone();
@@ -52,7 +53,7 @@ pub fn seletor(previa: bool, ao_mudar: impl Fn(bool, &mut Window, &mut App) + 's
 }
 
 /// Caminho relativo ao projeto a partir da pasta do `.md`; `None` se sair da raiz.
-pub fn resolver(base: &str, alvo: &str) -> Option<String> {
+fn resolver(base: &str, alvo: &str) -> Option<String> {
     let pasta: Vec<&str> = if alvo.starts_with('/') { Vec::new() } else { separar(base).1.split('/').collect() };
     let sem_query = alvo.split(['?', '#']).next().unwrap_or("");
     let decodificado = decodificar(sem_query);
@@ -187,7 +188,7 @@ pub(crate) fn estilo(cx: &App) -> TextViewStyle {
 
 /// Realce dos blocos de código do `TextView` padrão do app com o `syntect`/dark-plus do editor. O Preview desenha os
 /// próprios blocos com o lobe-theme ([`blocos`]).
-pub fn instalar_realce_de_codigo(cx: &mut App) {
+pub(crate) fn instalar_realce_de_codigo(cx: &mut App) {
     use gpui_kit::base::text::TextViewDefaults;
     let base = cx.try_global::<TextViewDefaults>().cloned().unwrap_or_default();
     base.with_code_block_highlighter(|bloco| {
@@ -205,7 +206,7 @@ pub fn instalar_realce_de_codigo(cx: &mut App) {
 
 /// Imagem relativa ao `.md` (sem sair do projeto) lida do disco; http(s), `data:` e
 /// `blob:` pela URL.
-pub fn fonte_imagem(projeto: &str, base: &str, url: &str) -> Option<ImageSource> {
+fn fonte_imagem(projeto: &str, base: &str, url: &str) -> Option<ImageSource> {
     let l = url.to_lowercase();
     if eh_web(url) || l.starts_with("data:") || l.starts_with("blob:") {
         return Some(ImageSource::from(url.to_string()));
@@ -284,6 +285,7 @@ impl MarkdownPlugin for Links {
 
 #[cfg(test)]
 mod testes {
+    use super::navegacao::{slug, titulo};
     use super::*;
 
     #[test]

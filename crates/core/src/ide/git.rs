@@ -1191,18 +1191,14 @@ pub fn write_resolution(dir: &Path, rel: &str, content: &str, revision: &str, ma
         }
         None => {
             // A pasta não tem o arquivo: cria sem sobrescrever. Se outro programa o criou depois da leitura, a revisão já não vale.
-            let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-            if let Err(why) = files::create_file(dir, parent, name) {
-                return Err(if fs::symlink_metadata(dir.join(rel)).is_ok() { stale(rel) } else { why });
-            }
+            // Se a gravação falha, o arquivo que acabou de nascer vazio some de novo (`create_written`).
             let text = if bom { format!("\u{feff}{body}") } else { body };
-            if let Err(why) = files::write_checked(dir, rel, &text, "", false) {
-                // O arquivo acabou de nascer vazio: se a gravação falhou, ele some de novo, sem tocar em conteúdo alheio.
-                let file = dir.join(rel);
-                if fs::metadata(&file).is_ok_and(|m| m.len() == 0) {
-                    let _ = fs::remove_file(&file);
+            match files::create_written(dir, rel, &text) {
+                Ok(()) => {}
+                Err(files::FalhaNovo::Criar(why)) => {
+                    return Err(if fs::symlink_metadata(dir.join(rel)).is_ok() { stale(rel) } else { why });
                 }
-                return Err(why);
+                Err(files::FalhaNovo::Gravar(why)) => return Err(why),
             }
         }
     }

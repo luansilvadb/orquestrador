@@ -382,7 +382,8 @@ impl Motor {
     }
 
     /// Estados guardados (medida de memória dos testes).
-    pub fn estados_guardados(&self) -> usize {
+    #[cfg(test)]
+    fn estados_guardados(&self) -> usize {
         self.estados.iter().filter(|e| e.is_some()).count()
     }
 

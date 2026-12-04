@@ -1,6 +1,6 @@
 //! A lógica da árvore sem tela: linhas à vista, seleção, decorações do Git, nomes, destino do arraste e os textos dos
 //! avisos. Caminhos relativos ao projeto com "/"; a raiz é "".
-use orquestrador_core::ide::files::{Entry, Falha, Moved};
+use orquestrador_core::ide::files::{self, Entry, Falha, Moved};
 use orquestrador_core::ide::git::{GitFile, Kind};
 use std::collections::{HashMap, HashSet};
 
@@ -269,41 +269,13 @@ pub fn problema_soltar(caminhos: &[String], dest: &str) -> Option<String> {
     None
 }
 
-const RESERVADOS: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
-/// Motivo para um nome não servir no Windows (`fileNameError`). O core confere de novo.
-pub fn erro_nome(nome: &str) -> Option<String> {
-    if nome.trim().is_empty() {
-        return Some("Digite um nome para o arquivo.".into());
-    }
-    if nome == "." || nome == ".." || nome.len() > 255 {
-        return Some("Esse nome não é permitido.".into());
-    }
-    if nome.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c)) {
-        return Some("O nome tem caractere que o Windows não aceita: < > : \" / \\ | ? *".into());
-    }
-    if nome.starts_with(' ') || nome.ends_with(' ') || nome.ends_with('.') {
-        return Some("O nome não pode começar nem terminar com espaço, nem terminar com ponto.".into());
-    }
-    if nome.to_lowercase() == ".git" {
-        return Some("A pasta .git não pode ser alterada aqui.".into());
-    }
-    if RESERVADOS.contains(&nome.split('.').next().unwrap_or("").to_uppercase().as_str()) {
-        return Some(format!("“{nome}” é um nome reservado pelo Windows."));
-    }
-    None
-}
-
 /// Motivo de recusa do nome de Renomear, com as mensagens do Antigravity: vazio, inválido (sem trim) ou já existente na
 /// pasta (sem contar o próprio item, sem diferença de caixa).
 pub fn problema_renomear(arvore: &Arvore, caminho: &str, nome: &str) -> Option<String> {
     if nome.trim().is_empty() {
         return Some("É necessário fornecer um nome de arquivo ou pasta.".into());
     }
-    if let Some(e) = erro_nome(nome) {
+    if let Err(e) = files::check_new_name(nome) {
         return Some(e);
     }
     let (dir, atual) = dividir(caminho);
@@ -709,6 +681,7 @@ mod testes {
         let m = [Moved { from: "docs".into(), to: "dados/docs".into() }];
         assert_eq!(remapear("docs/a.md", &m), "dados/docs/a.md");
         assert_eq!(remapear("docs2/a.md", &m), "docs2/a.md");
+        let erro_nome = |n: &str| files::check_new_name(n).err();
         assert!(erro_nome("a:b").unwrap().contains("caractere que o Windows não aceita"));
         assert!(erro_nome(" x ").unwrap().contains("espaço, nem terminar com ponto"));
         assert!(erro_nome("con.txt").unwrap().contains("reservado"));

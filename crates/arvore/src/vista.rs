@@ -465,21 +465,6 @@ impl Explorador {
         }
     }
 
-    /// Começa a renomear o item na própria linha (o F2).
-    pub fn renomear(&mut self, caminho: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.iniciar_renomear(caminho, window, cx);
-    }
-
-    /// Começa a criar um arquivo (ou pasta) em `dir`, na própria árvore.
-    pub fn criar(&mut self, pasta: bool, dir: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.iniciar_criar(pasta, dir, window, cx);
-    }
-
-    /// Abre o diálogo de excluir os itens.
-    pub fn excluir(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.iniciar_excluir(caminhos, window, cx);
-    }
-
     /// O que está selecionado (vazio: a aba aberta aparece marcada).
     pub fn selecao(&self) -> &[String] {
         &self.selecao
@@ -862,8 +847,8 @@ impl Explorador {
 
     fn executar(&mut self, acao: Acao, window: &mut Window, cx: &mut Context<Self>) {
         match acao {
-            Acao::NovoArquivo(dir) => self.iniciar_criar(false, dir, window, cx),
-            Acao::NovaPasta(dir) => self.iniciar_criar(true, dir, window, cx),
+            Acao::NovoArquivo(dir) => self.criar(false, dir, window, cx),
+            Acao::NovaPasta(dir) => self.criar(true, dir, window, cx),
             Acao::AbrirAoLado(p) => cx.emit(EventoArvore::Abrir { caminho: p, fixo: false, ao_lado: true }),
             Acao::Revelar(p, pasta) => self.revelar_no_windows(p, pasta, cx),
             Acao::Terminal(d) => cx.emit(EventoArvore::AbrirNoTerminal(d)),
@@ -878,8 +863,8 @@ impl Explorador {
             Acao::Copiar(ps) => self.copiar_itens(ps, false, cx),
             Acao::Colar(d) => self.colar(d, cx),
             Acao::CopiarCaminhos(t, ps) => self.copiar_caminhos(t, &ps, cx),
-            Acao::Renomear(p) => self.iniciar_renomear(p, window, cx),
-            Acao::Excluir(ps) => self.iniciar_excluir(ps, window, cx),
+            Acao::Renomear(p) => self.renomear(p, window, cx),
+            Acao::Excluir(ps) => self.excluir(ps, window, cx),
         }
     }
 
@@ -1050,7 +1035,8 @@ impl Explorador {
         }
     }
 
-    fn iniciar_criar(&mut self, pasta: bool, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Começa a criar um arquivo (ou pasta) em `dir`, na própria árvore.
+    pub fn criar(&mut self, pasta: bool, dir: String, window: &mut Window, cx: &mut Context<Self>) {
         self.recolhida = false;
         self.renomeando = None;
         if !dir.is_empty() && !self.arvore.aberta(&dir) {
@@ -1063,7 +1049,8 @@ impl Explorador {
         cx.notify();
     }
 
-    fn iniciar_renomear(&mut self, caminho: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Começa a renomear o item na própria linha (o F2).
+    pub fn renomear(&mut self, caminho: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.selecao.len() > 1 {
             self.aviso(Aviso::alerta("Renomeie um item de cada vez.", 3000), cx);
             return;
@@ -1136,7 +1123,7 @@ impl Explorador {
         if t.is_empty() {
             None
         } else {
-            modelo::erro_nome(t)
+            files::check_new_name(t).err()
         }
     }
 
@@ -1188,7 +1175,7 @@ impl Explorador {
             self.cancelar_campo(false, window, cx);
             return;
         }
-        if let Some(e) = modelo::erro_nome(&nome) {
+        if let Err(e) = files::check_new_name(&nome) {
             self.criando.as_mut().unwrap().erro = e;
             cx.notify();
             return;
@@ -1283,7 +1270,8 @@ impl Explorador {
 
     // ---------- excluir ----------
 
-    fn iniciar_excluir(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Abre o diálogo de excluir os itens.
+    pub fn excluir(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let caminhos = files::mais_externos(&caminhos);
         self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas: Vec::new(), ocupado: false });
         window.focus(&self.foco_dialogo, cx);
@@ -1517,12 +1505,12 @@ impl Explorador {
         } else if real && ctrl && !m.shift && tecla == "c" {
             self.copiar_itens(alvos.clone(), false, cx);
         } else if real && simples && tecla == "f2" {
-            self.iniciar_renomear(caminho.clone(), window, cx);
+            self.renomear(caminho.clone(), window, cx);
         } else if simples && tecla == "delete" && (real || !self.selecao.is_empty()) {
             // Ctrl+A sem cursor também exclui a seleção: só o que está à vista.
             let alvos = if real { alvos.clone() } else { linhas.iter().map(|l| &l.chave).filter(|c| self.selecao.contains(c)).cloned().collect() };
             if !alvos.is_empty() {
-                self.iniciar_excluir(alvos, window, cx);
+                self.excluir(alvos, window, cx);
             }
         } else if real && simples && tecla == "enter" && !pasta {
             cx.emit(EventoArvore::Abrir { caminho: caminho.clone(), fixo: true, ao_lado: false });
@@ -1723,13 +1711,13 @@ impl Explorador {
                     .child(acao("arvore-novo-arquivo", "icons/file-plus.svg", "Novo Arquivo...").on_click(cx.listener(
                         |this, _, window, cx| {
                             let d = this.dir_da_barra();
-                            this.iniciar_criar(false, d, window, cx);
+                            this.criar(false, d, window, cx);
                         },
                     )))
                     .child(acao("arvore-nova-pasta", "icons/folder-plus.svg", "Nova Pasta...").on_click(cx.listener(
                         |this, _, window, cx| {
                             let d = this.dir_da_barra();
-                            this.iniciar_criar(true, d, window, cx);
+                            this.criar(true, d, window, cx);
                         },
                     )))
                     .child(

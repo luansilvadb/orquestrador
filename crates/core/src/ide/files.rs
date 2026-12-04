@@ -360,8 +360,11 @@ fn write_held(mut file: File, text: &str, base: &str, base_bom: bool) -> Result<
         bytes.extend_from_slice(&BOM);
     }
     bytes.extend_from_slice(text.as_bytes());
-    put(&mut file, &bytes).map_err(|e| format!("Não foi possível gravar o arquivo: {e}. Ele pode ter ficado parcialmente gravado; confira antes de tentar de novo."))
+    put(&mut file, &bytes).map_err(|e| format!("Não foi possível gravar o arquivo: {e}.{TALVEZ_PARCIAL}"))
 }
+
+/// Fim da mensagem de gravação que falhou no meio: só vale enquanto o arquivo continua no disco.
+const TALVEZ_PARCIAL: &str = " Ele pode ter ficado parcialmente gravado; confira antes de tentar de novo.";
 
 /// Escreve `bytes` no começo do arquivo já aberto e corta o que sobrar, para o tamanho novo.
 fn put(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
@@ -829,16 +832,47 @@ pub fn reveal(project: &Path, rel: &str) -> Result<(), String> {
 /// Cria um arquivo vazio `name` dentro da pasta `dir` do projeto (vazio é a raiz). Devolve o caminho relativo criado.
 /// Não sobrescreve: `create_new` recusa nome já existente, inclusive link quebrado.
 pub fn create_file(project: &Path, dir: &str, name: &str) -> Result<String, String> {
-    create(project, dir, name, false)
+    create(project, dir, name, false, "")
+}
+
+/// Por que `create_written` não gravou.
+#[derive(Debug)]
+pub enum FalhaNovo {
+    /// Nada foi criado: o nome já existe, foi recusado ou o texto é grande demais.
+    Criar(String),
+    /// O arquivo foi criado, mas a gravação falhou; o vazio que nasceu foi apagado de novo.
+    Gravar(String),
+}
+
+/// Cria o arquivo `rel` do projeto sem sobrescrever e grava `text` nele. Texto grande demais é recusado antes de criar; se
+/// a gravação falha, o arquivo que acabou de nascer vazio some, sem tocar em conteúdo alheio.
+pub fn create_written(project: &Path, rel: &str, text: &str) -> Result<(), FalhaNovo> {
+    create_written_with(project, rel, text, |project, rel, text| write_checked(project, rel, text, "", false))
+}
+
+/// `create_written` com a gravação trocável, para o teste simular a falha depois de criar.
+fn create_written_with(project: &Path, rel: &str, text: &str, write: impl FnOnce(&Path, &str, &str) -> Result<(), String>) -> Result<(), FalhaNovo> {
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    create(project, dir, name, false, text).map_err(FalhaNovo::Criar)?;
+    write(project, rel, text).map_err(|why| {
+        let file = project.join(rel);
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&file);
+        }
+        // Sem arquivo no disco, não há o que conferir.
+        let why = if std::fs::symlink_metadata(&file).is_err() { why.replace(TALVEZ_PARCIAL, "") } else { why };
+        FalhaNovo::Gravar(why)
+    })
 }
 
 /// Cria a pasta `name` dentro da pasta `dir` do projeto (vazio é a raiz). Devolve o caminho relativo criado.
 /// Não sobrescreve: `create_dir` falha se o nome já existe, seja arquivo, pasta ou link.
 pub fn create_dir(project: &Path, dir: &str, name: &str) -> Result<String, String> {
-    create(project, dir, name, true)
+    create(project, dir, name, true, "")
 }
 
-fn create(project: &Path, dir: &str, name: &str, folder: bool) -> Result<String, String> {
+/// `text` é o que vai ser gravado no arquivo logo depois: grande demais, nada é criado.
+fn create(project: &Path, dir: &str, name: &str, folder: bool, text: &str) -> Result<String, String> {
     let parent = plain(project, dir, true)?;
     check_new_name(name)?;
     let path = parent.join(name);
@@ -846,6 +880,7 @@ fn create(project: &Path, dir: &str, name: &str, folder: bool) -> Result<String,
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(exists(name));
     }
+    check_size(text)?;
     let made = if folder {
         std::fs::create_dir(&path)
     } else {
@@ -862,8 +897,9 @@ fn exists(name: &str) -> String {
     format!("Já existe um item chamado “{name}” nesta pasta. Nada foi criado.")
 }
 
-/// Nome de item novo ou colado: passa em `check_name` e não é `.git`, em qualquer caixa.
-fn check_new_name(name: &str) -> Result<(), String> {
+/// Nome de item novo, renomeado ou colado: passa em `check_name` e não é `.git`, em qualquer caixa. A árvore mostra o
+/// motivo antes do envio.
+pub fn check_new_name(name: &str) -> Result<(), String> {
     check_name(name)?;
     if name.eq_ignore_ascii_case(".git") {
         return Err("A pasta .git não pode ser alterada aqui.".into());
@@ -1419,6 +1455,69 @@ src/gerado/
         let sumiu = stream_path_at(&root.join("nao-existe.mp4")).unwrap();
         assert_eq!(serve_stream(&sumiu, None).status().as_u16(), 404);
         assert_eq!(serve_stream(&sumiu, None).headers()["Content-Type"], "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn nome_novo_da_a_mensagem_certa() {
+        let git = Err("A pasta .git não pode ser alterada aqui.".to_string());
+        assert_eq!(check_new_name(".git"), git);
+        assert_eq!(check_new_name(".GIT"), git);
+        assert_eq!(check_new_name(".gitignore"), Ok(()));
+        assert_eq!(check_new_name("CON.txt"), Err("“CON.txt” é um nome reservado pelo Windows.".into()));
+        assert_eq!(check_new_name("a\\b"), Err("O nome tem caractere que o Windows não aceita: < > : \" / \\ | ? *".into()));
+    }
+
+    #[test]
+    fn criar_gravado_recusa_texto_grande_sem_criar() {
+        let root = &fixture("criar-grande").0;
+        let texto = "x".repeat(MAX_FILE as usize + 1);
+        match create_written(root, "sub/grande.txt", &texto) {
+            Err(FalhaNovo::Criar(why)) => assert_eq!(why, "O arquivo ficaria grande demais para abrir aqui."),
+            r => panic!("esperava Criar, veio {r:?}"),
+        }
+        assert!(!root.join("sub/grande.txt").exists());
+        // Caminho absoluto não passa por aqui: é recusado antes de criar (o absoluto grava por `write_checked_at`).
+        let abs = root.join("abs.txt").to_string_lossy().replace('\\', "/");
+        assert!(matches!(create_written(root, &abs, &texto), Err(FalhaNovo::Criar(_))));
+        assert!(matches!(create_written(root, &abs, "x"), Err(FalhaNovo::Criar(_))));
+        assert!(!root.join("abs.txt").exists());
+        create_written(root, "sub/limite.txt", &texto[1..]).unwrap();
+        assert_eq!(std::fs::metadata(root.join("sub/limite.txt")).unwrap().len(), MAX_FILE);
+    }
+
+    #[test]
+    fn criar_gravado_nao_sobrescreve() {
+        let root = &fixture("criar-existe").0;
+        std::fs::write(root.join("b.txt"), "original").unwrap();
+        match create_written(root, "b.txt", "novo") {
+            Err(FalhaNovo::Criar(why)) => assert!(why.contains("Já existe"), "{why}"),
+            r => panic!("esperava Criar, veio {r:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "original");
+        create_written(root, "sub/novo.txt", "novo").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("sub/novo.txt")).unwrap(), "novo");
+    }
+
+    #[test]
+    fn criar_gravado_que_falha_apaga_o_vazio_e_so_avisa_parcial_se_ficou() {
+        let root = &fixture("criar-falha").0;
+        let falha = format!("Não foi possível gravar o arquivo: disco cheio.{TALVEZ_PARCIAL}");
+        match create_written_with(root, "sub/vazio.txt", "texto", |_, _, _| Err(falha.clone())) {
+            Err(FalhaNovo::Gravar(why)) => assert_eq!(why, "Não foi possível gravar o arquivo: disco cheio."),
+            r => panic!("esperava Gravar, veio {r:?}"),
+        }
+        assert!(!root.join("sub/vazio.txt").exists(), "o vazio que nasceu some");
+
+        // Gravou um pedaço antes de falhar: o arquivo fica e o aviso de gravação parcial também.
+        let pedaco = |p: &Path, r: &str, _: &str| {
+            std::fs::write(p.join(r), "tex").unwrap();
+            Err(falha.clone())
+        };
+        match create_written_with(root, "sub/parcial.txt", "texto", pedaco) {
+            Err(FalhaNovo::Gravar(why)) => assert_eq!(why, falha),
+            r => panic!("esperava Gravar, veio {r:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(root.join("sub/parcial.txt")).unwrap(), "tex");
     }
 
     #[test]

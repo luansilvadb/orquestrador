@@ -1,7 +1,6 @@
 //! Buffers, rascunhos, conflitos e recuperação do editor (porte de `src/editor/workspace-store.ts`). Sem tela e sem
 //! disco: quem chama lê e grava. Um buffer é do arquivo (`doc_id`), não do caminho. `raw` é o texto como veio do disco
 //! (sem BOM); `draft` é o que o editor mostra, com `\n`. Sujo é `draft` diferente do `raw` normalizado.
-use crate::caminhos::dentro_de;
 use crate::modelo::{caminho_arquivo_seguro, caminho_seguro};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -161,44 +160,6 @@ impl RascunhoConflito {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Dados {
-    pub buffers: BTreeMap<String, Buffer>,
-    pub conflicts: BTreeMap<String, RascunhoConflito>,
-}
-
-/// Chaves sujas no formato do modelo: `doc_id` para arquivo e `conflict:<caminho>` para conflito.
-pub fn chaves_sujas(d: &Dados) -> HashSet<String> {
-    let mut k: HashSet<String> = d.buffers.values().filter(|b| b.sujo()).map(|b| b.doc_id.clone()).collect();
-    k.extend(d.conflicts.values().filter(|c| c.sujo()).map(|c| chave_conflito(&c.path)));
-    k
-}
-
-/// Há rascunho neste caminho (ou dentro dele)? Bloqueia descarte no Git. Rascunho sem caminho nunca bloqueia.
-pub fn ha_rascunho_em(d: &Dados, caminho: &str) -> bool {
-    d.buffers.values().any(|b| !b.path.is_empty() && b.sujo() && dentro_de(&b.path, caminho))
-        || d.conflicts.values().any(|c| c.sujo() && dentro_de(&c.path, caminho))
-}
-
-/// Renomear ou mover: troca o caminho dos buffers e conflitos dentro de `de`, sem tocar no texto nem no `doc_id`.
-pub fn remapear_dados(d: &Dados, de: &str, para: &str) -> Dados {
-    if !caminho_arquivo_seguro(de) || !caminho_arquivo_seguro(para) {
-        return d.clone();
-    }
-    let mover = |p: &str| if dentro_de(p, de) { format!("{para}{}", &p[de.len()..]) } else { p.to_string() };
-    Dados {
-        buffers: d.buffers.iter().map(|(k, b)| (k.clone(), Buffer { path: mover(&b.path), ..b.clone() })).collect(),
-        conflicts: d
-            .conflicts
-            .values()
-            .map(|c| {
-                let path = mover(&c.path);
-                (chave_conflito(&path), RascunhoConflito { path, ..c.clone() })
-            })
-            .collect(),
-    }
-}
-
 // ---- Recuperação ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,7 +203,7 @@ const PREFIXO: &str = "orquestrador.editor:";
 pub const SEM_PROJETO: &str = "__sem-projeto__";
 
 /// Grafia única do caminho do projeto: `D:\Proj`, `d:/proj` e `D:\Proj\.` dão o mesmo texto.
-pub fn normalizar_projeto(p: &str) -> String {
+fn normalizar_projeto(p: &str) -> String {
     let mut s = p.to_lowercase().replace('/', "\\");
     loop {
         if let Some(t) = s.strip_suffix("\\.") {
@@ -444,170 +405,6 @@ fn ler_rolagem(v: &Value) -> Option<Rolagem> {
     Some(Rolagem { top: ok("top")?, left: ok("left")? })
 }
 
-// ---- Conflitos: marcadores normais e diff3, em linhas `\n`. ----
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlocoConflito {
-    pub ours: Vec<String>,
-    pub base: Option<Vec<String>>,
-    pub theirs: Vec<String>,
-    /// Linhas de marcador como estavam, para devolver um bloco pendente sem perda.
-    pub head: String,
-    pub base_head: Option<String>,
-    pub mid: String,
-    pub tail: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Peca {
-    Linha(String),
-    Bloco(BlocoConflito),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Escolha {
-    Ours,
-    Theirs,
-    Both,
-    Pending,
-}
-
-/// Exatamente sete caracteres seguidos de espaço (inclui `\r`) ou fim.
-fn marcador(linha: &str) -> Option<char> {
-    let c = linha.chars().next()?;
-    if !"<|=>".contains(c) {
-        return None;
-    }
-    let b = linha.as_bytes();
-    if b.len() < 7 || !b[..7].iter().all(|&x| x as char == c) {
-        return None;
-    }
-    match linha[7..].chars().next() {
-        None => Some(c),
-        Some(x) if x.is_whitespace() => Some(c),
-        _ => None,
-    }
-}
-
-/// Quebra em linhas e blocos; `malformado` quando um bloco não fecha.
-pub fn ler_conflito(texto: &str) -> (Vec<Peca>, bool) {
-    let linhas: Vec<&str> = texto.split('\n').collect();
-    let mut pecas = Vec::new();
-    let mut i = 0;
-    while i < linhas.len() {
-        let linha = linhas[i];
-        if marcador(linha) != Some('<') {
-            pecas.push(Peca::Linha(linha.into()));
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let mut ours = Vec::new();
-        while j < linhas.len() && !matches!(marcador(linhas[j]), Some('=') | Some('|')) {
-            ours.push(linhas[j].to_string());
-            j += 1;
-        }
-        let (mut base_head, mut base) = (None, None);
-        if j < linhas.len() && marcador(linhas[j]) == Some('|') {
-            base_head = Some(linhas[j].to_string());
-            j += 1;
-            let mut b = Vec::new();
-            while j < linhas.len() && marcador(linhas[j]) != Some('=') {
-                b.push(linhas[j].to_string());
-                j += 1;
-            }
-            base = Some(b);
-        }
-        if j >= linhas.len() {
-            return (pecas, true);
-        }
-        let mid = linhas[j].to_string();
-        j += 1;
-        let mut theirs = Vec::new();
-        while j < linhas.len() && marcador(linhas[j]) != Some('>') {
-            theirs.push(linhas[j].to_string());
-            j += 1;
-        }
-        if j >= linhas.len() {
-            return (pecas, true);
-        }
-        pecas.push(Peca::Bloco(BlocoConflito { ours, base, theirs, head: linha.into(), base_head, mid, tail: linhas[j].into() }));
-        i = j + 1;
-    }
-    (pecas, false)
-}
-
-/// Texto final: cada bloco vira o lado escolhido; `Pending` devolve o bloco com os marcadores.
-pub fn montar_conflito(pecas: &[Peca], escolhas: &[Escolha]) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut n = 0;
-    for p in pecas {
-        match p {
-            Peca::Linha(l) => out.push(l),
-            Peca::Bloco(b) => {
-                let e = escolhas.get(n).copied().unwrap_or(Escolha::Pending);
-                n += 1;
-                match e {
-                    Escolha::Ours => out.extend(b.ours.iter().map(String::as_str)),
-                    Escolha::Theirs => out.extend(b.theirs.iter().map(String::as_str)),
-                    Escolha::Both => {
-                        out.extend(b.ours.iter().map(String::as_str));
-                        out.extend(b.theirs.iter().map(String::as_str));
-                    }
-                    Escolha::Pending => {
-                        out.push(&b.head);
-                        out.extend(b.ours.iter().map(String::as_str));
-                        if let Some(bh) = &b.base_head {
-                            out.push(bh);
-                            out.extend(b.base.iter().flatten().map(String::as_str));
-                        }
-                        out.push(&b.mid);
-                        out.extend(b.theirs.iter().map(String::as_str));
-                        out.push(&b.tail);
-                    }
-                }
-            }
-        }
-    }
-    out.join("\n")
-}
-
-pub fn contar_blocos(pecas: &[Peca]) -> usize {
-    pecas.iter().filter(|p| matches!(p, Peca::Bloco(_))).count()
-}
-
-/// Ainda há linha de marcador de conflito no texto.
-pub fn tem_marcadores(texto: &str) -> bool {
-    texto.split('\n').any(|l| marcador(l).is_some())
-}
-
-/// Um bloco `@@` de um patch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlocoPatch {
-    pub header: String,
-    pub text: String,
-}
-
-pub fn blocos_patch(patch: &str) -> Vec<BlocoPatch> {
-    let mut blocos = Vec::new();
-    let mut atual: Option<Vec<&str>> = None;
-    let fechar = |atual: &mut Option<Vec<&str>>, blocos: &mut Vec<BlocoPatch>| {
-        if let Some(c) = atual.take() {
-            blocos.push(BlocoPatch { header: c[0].into(), text: c.join("\n") });
-        }
-    };
-    for l in patch.split('\n') {
-        if l.starts_with("@@") {
-            fechar(&mut atual, &mut blocos);
-            atual = Some(vec![l]);
-        } else if let Some(c) = atual.as_mut() {
-            c.push(l);
-        }
-    }
-    fechar(&mut atual, &mut blocos);
-    blocos
-}
-
 /// Recuperação num arquivo próprio em `%LOCALAPPDATA%\orquestrador\editor-recuperacao.json`: um mapa chave → texto, com
 /// a mesma semântica do `localStorage` (gravação atômica por renomeação).
 pub struct ArquivoChaves {
@@ -679,9 +476,6 @@ mod testes {
     fn buf(raw: &str, draft: &str) -> Buffer {
         Buffer { doc_id: "doc-1".into(), path: "src/a.ts".into(), raw: raw.into(), bom: false, newline: FimDeLinha::Lf, draft: draft.into(), read_only: false }
     }
-    fn com(doc: &str, path: &str, draft: &str) -> Buffer {
-        Buffer { doc_id: doc.into(), path: path.into(), ..buf("a\nb", draft) }
-    }
 
     #[test]
     fn sujeira() {
@@ -712,56 +506,6 @@ mod testes {
         let depois = Buffer { raw: para_disco("a\nb", b.newline), ..b };
         assert!(depois.sujo());
         assert!(!Buffer { draft: "a\nb".into(), raw: "a\nb".into(), ..depois }.sujo());
-    }
-
-    fn dados(buffers: Vec<Buffer>, conflitos: Vec<RascunhoConflito>) -> Dados {
-        Dados {
-            buffers: buffers.into_iter().map(|b| (b.doc_id.clone(), b)).collect(),
-            conflicts: conflitos.into_iter().map(|c| (chave_conflito(&c.path), c)).collect(),
-        }
-    }
-    fn conf(p: &str, o: &str, d: &str) -> RascunhoConflito {
-        RascunhoConflito { path: p.into(), origin: o.into(), draft: d.into(), revision: "r".into() }
-    }
-
-    #[test]
-    fn chaves_sujas_teste() {
-        let d = dados(vec![com("doc-1", "src/a.ts", "x"), com("doc-2", "b.ts", "a\nb")], vec![conf("src/c.ts", "o", "p")]);
-        let mut k: Vec<_> = chaves_sujas(&d).into_iter().collect();
-        k.sort();
-        assert_eq!(k, ["conflict:src/c.ts", "doc-1"]);
-        assert!(chaves_sujas(&dados(vec![], vec![conf("x.ts", "o", "o")])).is_empty());
-    }
-
-    #[test]
-    fn remapeamento() {
-        let d = dados(vec![com("doc-1", "src/a.ts", "x")], vec![]);
-        let m = remapear_dados(&d, "src", "lib");
-        assert_eq!(m.buffers["doc-1"].path, "lib/a.ts");
-        assert_eq!(m.buffers["doc-1"].draft, "x");
-        let d = dados(vec![com("d1", "src2/x.ts", "a\nb"), com("d2", "SRC/y.ts", "a\nb")], vec![]);
-        let m = remapear_dados(&d, "src", "novo");
-        assert_eq!(m.buffers["d1"].path, "src2/x.ts");
-        assert_eq!(m.buffers["d2"].path, "novo/y.ts");
-        let d = dados(vec![com("d1", "src/a.ts", "a\nb")], vec![]);
-        assert_eq!(remapear_dados(&d, "src", "../fora").buffers["d1"].path, "src/a.ts");
-        let d = dados(vec![com("d1", "C:/arquivos/a.ts", "a\nb")], vec![]);
-        assert_eq!(remapear_dados(&d, "C:/arquivos/a.ts", "C:/arquivos/b.ts").buffers["d1"].path, "C:/arquivos/b.ts");
-        let d = dados(vec![], vec![conf("src/c.ts", "o", "p")]);
-        let m = remapear_dados(&d, "src", "lib");
-        assert_eq!(m.conflicts.keys().cloned().collect::<Vec<_>>(), [chave_conflito("lib/c.ts")]);
-        assert_eq!(m.conflicts[&chave_conflito("lib/c.ts")].draft, "p");
-        assert_eq!(remapear_dados(&d, "outra", "nova").conflicts.keys().cloned().collect::<Vec<_>>(), [chave_conflito("src/c.ts")]);
-    }
-
-    #[test]
-    fn rascunho_em() {
-        let d = dados(vec![com("d1", "src/a.ts", "mudou")], vec![]);
-        assert!(ha_rascunho_em(&d, "src"));
-        assert!(ha_rascunho_em(&d, "src/a.ts"));
-        assert!(!ha_rascunho_em(&d, "src2"));
-        assert!(!ha_rascunho_em(&dados(vec![com("d1", "src/a.ts", "a\nb")], vec![]), "src"));
-        assert!(chaves_sujas(&dados(vec![com("d1", "src/a.ts", "nao salvo")], vec![])).contains("d1"));
     }
 
     fn sujeira_de(raw: &str, draft: &str) -> Option<Sujeira> {
@@ -927,86 +671,5 @@ mod testes {
         a.apagar("k");
         assert_eq!(ArquivoChaves::abrir(Some(arq)).ler("k"), None);
         let _ = std::fs::remove_dir_all(&pasta);
-    }
-
-    const PLAIN: &str = "antes\n<<<<<<< HEAD\nminha 1\nminha 2\n=======\ndeles 1\n>>>>>>> feature\ndepois";
-    const DIFF3: &str = "<<<<<<< HEAD\natual\n||||||| base\noriginal\n=======\nrecebida\n>>>>>>> topic";
-
-    fn bloco(p: &[Peca]) -> &BlocoConflito {
-        p.iter().find_map(|x| if let Peca::Bloco(b) = x { Some(b) } else { None }).unwrap()
-    }
-
-    #[test]
-    fn conflitos() {
-        use Escolha::*;
-        let (p, mal) = ler_conflito(PLAIN);
-        assert!(!mal);
-        assert_eq!(contar_blocos(&p), 1);
-        assert_eq!(bloco(&p).ours, ["minha 1", "minha 2"]);
-        assert_eq!(bloco(&p).theirs, ["deles 1"]);
-        assert_eq!(bloco(&p).base, None);
-        assert_eq!(montar_conflito(&p, &[Ours]), "antes\nminha 1\nminha 2\ndepois");
-        assert_eq!(montar_conflito(&p, &[Theirs]), "antes\ndeles 1\ndepois");
-        assert_eq!(montar_conflito(&p, &[Both]), "antes\nminha 1\nminha 2\ndeles 1\ndepois");
-        assert_eq!(montar_conflito(&p, &[Pending]), PLAIN);
-        assert_eq!(montar_conflito(&ler_conflito(DIFF3).0, &[Pending]), DIFF3);
-        let (p3, _) = ler_conflito(DIFF3);
-        assert_eq!(bloco(&p3).base.as_deref(), Some(&["original".to_string()][..]));
-        assert_eq!(montar_conflito(&p3, &[Ours]), "atual");
-        let dois = format!("{PLAIN}\nmeio\n{DIFF3}");
-        let (p, _) = ler_conflito(&dois);
-        assert_eq!(contar_blocos(&p), 2);
-        assert_eq!(montar_conflito(&p, &[Theirs, Ours]), "antes\ndeles 1\ndepois\nmeio\natual");
-        assert!(ler_conflito("<<<<<<< x\nalgo\n=======\nmeio").1);
-        assert!(ler_conflito("<<<<<<< x\nalgo").1);
-        let (p, _) = ler_conflito("<<<<<<< HEAD\n=======\nnovo\n>>>>>>> t");
-        assert_eq!(montar_conflito(&p, &[Ours]), "");
-        assert_eq!(montar_conflito(&p, &[Theirs]), "novo");
-    }
-
-    #[test]
-    fn marcadores_de_sete() {
-        let t = ["<<<<<<< HEAD", "Título", "=========", "<<<<<<<< nosso", "=======", "Outro", "=========", "<<<<<<<<", ">>>>>>> t"].join("\n");
-        let (p, mal) = ler_conflito(&t);
-        assert!(!mal);
-        assert_eq!(contar_blocos(&p), 1);
-        assert_eq!(bloco(&p).ours, ["Título", "=========", "<<<<<<<< nosso"]);
-        assert_eq!(bloco(&p).theirs, ["Outro", "=========", "<<<<<<<<"]);
-        assert_eq!(montar_conflito(&p, &[Escolha::Pending]), t);
-        let (p, _) = ler_conflito("<<<<<<< HEAD\r\nminha\r\n=======\r\ndeles\r\n>>>>>>> t\r\n");
-        assert_eq!(bloco(&p).ours, ["minha\r"]);
-        assert_eq!(bloco(&p).theirs, ["deles\r"]);
-        assert!(tem_marcadores(PLAIN));
-        assert!(tem_marcadores("=======\n"));
-        assert!(!tem_marcadores("========\n"));
-        assert!(!tem_marcadores("a=======b"));
-        assert!(!tem_marcadores("texto limpo"));
-        assert_eq!(chave_conflito("Src/A.ts"), chave_conflito("src/a.ts"));
-    }
-
-    #[test]
-    fn conflito_parcial() {
-        let parcial = ["antes", "<<<<<<< ours", "A", "=======", "B", ">>>>>>> theirs", "meio", "<<<<<<< ours", "C", "=======", "D", ">>>>>>> theirs", "fim"].join("\n");
-        let (p, mal) = ler_conflito(&parcial);
-        assert!(!mal);
-        assert_eq!(contar_blocos(&p), 2);
-        let prox = montar_conflito(&p, &[Escolha::Ours, Escolha::Pending]);
-        assert_eq!(contar_blocos(&ler_conflito(&prox).0), 1);
-        assert!(prox.contains('A') && !prox.contains(">>>>>>> theirs\nmeio") && prox.contains("<<<<<<< ours\nC"));
-        assert_eq!(montar_conflito(&p, &[Escolha::Pending, Escolha::Pending]), parcial);
-        assert_eq!(contar_blocos(&ler_conflito("só texto\nfinal").0), 0);
-        assert!(!tem_marcadores("só texto\nfinal"));
-    }
-
-    #[test]
-    fn patch() {
-        let patch = ["diff --git a/src/a.ts b/src/a.ts", "--- a/src/a.ts", "+++ b/src/a.ts", "@@ -1,2 +1,2 @@", "-old", "+new", " keep", "@@ -10,1 +10,2 @@", " x", "+y", ""].join("\n");
-        let h = blocos_patch(&patch);
-        assert_eq!(h.len(), 2);
-        assert_eq!(h[0].header, "@@ -1,2 +1,2 @@");
-        assert_eq!(h[1].header, "@@ -10,1 +10,2 @@");
-        assert!(!h[0].text.contains("diff --git"));
-        assert!(h[0].text.contains("+new"));
-        assert!(blocos_patch("diff --git a/x b/x\n").is_empty());
     }
 }
