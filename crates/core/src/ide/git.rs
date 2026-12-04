@@ -5,8 +5,7 @@ use crate::ide::files;
 use crate::proc;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Diff com mais texto que isto não é montado: a tela mostra só o aviso.
 const MAX_DIFF: usize = 1_048_576;
@@ -306,12 +305,17 @@ fn untracked(file: &Path, rel: &str) -> Result<Diff, String> {
         return Ok(empty);
     }
     let io = |e: std::io::Error| format!("Não foi possível ler {}: {e}", file.display());
+    // O `metadata` vem antes de abrir: o arquivo grande dá o aviso mesmo travado por outro programa. O teto corta o
+    // que crescer depois dele.
     if std::fs::metadata(file).map_err(io)?.len() > MAX_DIFF as u64 {
         return Ok(Diff { too_large: true, ..empty });
     }
-    let bytes = std::fs::read(file).map_err(io)?;
-    if files::is_binary(&bytes) {
-        return Ok(Diff { binary: true, ..empty });
+    let bytes = File::open(file).and_then(|f| files::ler_ate(f, MAX_DIFF as u64)).map_err(io)?;
+    match files::classificar(&bytes, MAX_DIFF as u64) {
+        files::Texto::Grande => return Ok(Diff { too_large: true, ..empty }),
+        files::Texto::Binario => return Ok(Diff { binary: true, ..empty }),
+        // UTF-8 inválido vira patch aproximado, com o BOM e tudo.
+        files::Texto::Lido { .. } => {}
     }
     let text = String::from_utf8_lossy(&bytes);
     let count = text.lines().count();
@@ -465,9 +469,7 @@ fn spec(rel: &str) -> Result<&str, String> {
     if rel.is_empty() {
         return Err("Caminho vazio.".into());
     }
-    if !Path::new(rel).components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(format!("Caminho fora do projeto: {rel}"));
-    }
+    files::valid_rel(rel)?;
     Ok(rel)
 }
 
@@ -1085,9 +1087,8 @@ fn read_capped(file: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
         Err(e) => return Err(format!("Não foi possível ler {rel}: {e}")),
     };
     // Lê no máximo um byte além do limite: o tamanho é conferido sem ler o arquivo inteiro.
-    let mut bytes = Vec::new();
-    handle.take(MAX_CONFLITO + 1).read_to_end(&mut bytes).map_err(|e| format!("Não foi possível ler {rel}: {e}"))?;
-    if bytes.len() as u64 > MAX_CONFLITO {
+    let bytes = files::ler_ate(handle, MAX_CONFLITO).map_err(|e| format!("Não foi possível ler {rel}: {e}"))?;
+    if matches!(files::classificar(&bytes, MAX_CONFLITO), files::Texto::Grande) {
         return Err(grande(rel));
     }
     Ok(Some(bytes))
@@ -1132,7 +1133,8 @@ pub fn conflict(dir: &Path, rel: &str) -> Result<Conflict, String> {
     let rel = spec(rel)?;
     let snap = Snap::read(dir, rel)?;
     let [_, ours, theirs] = snap.sides(dir, rel)?;
-    let binary = snap.worktree.as_deref().is_some_and(|b| files::is_binary(b) || std::str::from_utf8(sem_bom_bytes(b)).is_err());
+    // UTF-8 inválido conta como binário: a tela não o edita.
+    let binary = snap.worktree.as_deref().is_some_and(|b| !matches!(files::classificar(b, MAX_CONFLITO), files::Texto::Lido { utf8: Some(_), .. }));
     let worktree = snap.worktree.as_deref().filter(|_| !binary).map(texto_da_tela);
     let sem = |t: Option<String>| t.map(|s| sem_bom(&s).replace("\r\n", "\n"));
     Ok(Conflict { ours: sem(ours), theirs: sem(theirs), worktree, binary, revision: snap.revision() })
@@ -1305,10 +1307,11 @@ fn head_blob(dir: &Path, rel: &str) -> Result<bool, String> {
 /// o tamanho do blob não vale, um ponteiro LFS pequeno pode virar o objeto inteiro.
 fn texto_base(dir: &Path, objeto: &str) -> Result<Option<String>, String> {
     let bytes = proc::git_bytes_ate(dir, &["cat-file", "--filters", objeto], files::MAX_FILE as usize + 1)?;
-    if bytes.len() as u64 > files::MAX_FILE || files::is_binary(&bytes) {
-        return Ok(None);
+    match files::classificar(&bytes, files::MAX_FILE) {
+        files::Texto::Grande | files::Texto::Binario => Ok(None),
+        // UTF-8 inválido vira texto aproximado.
+        files::Texto::Lido { corpo, .. } => Ok(Some(String::from_utf8_lossy(corpo).into_owned())),
     }
-    Ok(Some(String::from_utf8_lossy(sem_bom_bytes(&bytes)).into_owned()))
 }
 
 /// Texto com `\r\n` e `\n` solto ao mesmo tempo: a gravação não sabe que fim de linha cada linha nova leva.
@@ -3067,5 +3070,41 @@ mod tests {
 
         let dir = conflito(&tmp, "c", "base\n", "nosso\n", "deles\n");
         assert!(write_index(&dir, "x.txt", "x\n", "nosso\n").unwrap_err().contains("não está no índice"), "em conflito");
+    }
+
+    #[test]
+    fn spec_aceita_so_caminhos_normais_com_a_mensagem_certa() {
+        let fora = |rel: &str| Err(format!("Caminho fora do projeto: {rel}"));
+        let casos: [(&str, Result<&str, String>); 9] = [
+            ("", Err("Caminho vazio.".to_string())),
+            ("..", fora("..")),
+            ("../a", fora("../a")),
+            ("a/../b", fora("a/../b")),
+            ("/a", fora("/a")),
+            ("C:/a", fora("C:/a")),
+            ("C:x", fora("C:x")),
+            ("a.txt", Ok("a.txt")),
+            ("pasta/sub/a.txt", Ok("pasta/sub/a.txt")),
+        ];
+        for (rel, esperado) in casos {
+            assert_eq!(spec(rel), esperado, "{rel:?}");
+        }
+    }
+
+    /// Um arquivo não rastreado grande, travado por outro programa sem compartilhamento, dá o aviso e não erro: o
+    /// tamanho vem do `metadata`, sem abrir o arquivo.
+    #[cfg(windows)]
+    #[test]
+    fn nao_rastreado_grande_e_travado_da_o_aviso() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = Tmp::new("orq-git", "grande-travado");
+        let dir = repo(&tmp, "r");
+        write(&dir, "grande.txt", "a\n".repeat(600_000));
+        let preso = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("grande.txt")).unwrap();
+        assert!(fs::File::open(dir.join("grande.txt")).is_err(), "o arquivo está travado");
+        let aviso = Diff { binary: false, too_large: true, patch: String::new() };
+        assert_eq!(untracked(&dir.join("grande.txt"), "grande.txt").unwrap(), aviso);
+        assert_eq!(diff(&dir, "grande.txt", false).unwrap(), aviso);
+        drop(preso);
     }
 }

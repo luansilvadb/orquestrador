@@ -463,16 +463,26 @@ fn load(dir: &Path, path: &str) -> Result<Doc, SkipReason> {
     if meta.len() > files::MAX_FILE {
         return Err(SkipReason::TooLarge);
     }
-    let bytes = std::fs::read(dir.join(path)).map_err(|_| SkipReason::Unreadable)?;
-    if files::is_binary(&bytes) {
-        return Err(SkipReason::Binary);
-    }
-    let body = bytes.strip_prefix(&files::BOM).unwrap_or(&bytes[..]);
-    let text = std::str::from_utf8(body).map_err(|_| SkipReason::NotUtf8)?.to_string();
+    std::fs::File::open(dir.join(path)).map_err(|_| SkipReason::Unreadable).and_then(ler)
+}
+
+/// Lê o texto da busca de `r` com o teto de `files::ler_ate`: corta o que o arquivo crescer depois do `metadata`.
+fn ler(r: impl std::io::Read) -> Result<Doc, SkipReason> {
+    doc(&files::ler_ate(r, files::MAX_FILE).map_err(|_| SkipReason::Unreadable)?)
+}
+
+/// Os bytes lidos (com `files::ler_ate`) como texto da busca. UTF-8 inválido fica de fora.
+fn doc(bytes: &[u8]) -> Result<Doc, SkipReason> {
+    let (text, bom) = match files::classificar(bytes, files::MAX_FILE) {
+        files::Texto::Grande => return Err(SkipReason::TooLarge),
+        files::Texto::Binario => return Err(SkipReason::Binary),
+        files::Texto::Lido { utf8: None, .. } => return Err(SkipReason::NotUtf8),
+        files::Texto::Lido { utf8: Some(text), bom, .. } => (text.to_string(), bom),
+    };
     if text.replace("\r\n", "").contains('\r') {
         return Err(SkipReason::LooseCr);
     }
-    Ok(Doc { bom: body.len() < bytes.len(), revision: files::fingerprint(&bytes), text })
+    Ok(Doc { bom, revision: files::fingerprint(bytes), text })
 }
 
 /// As linhas do texto como a busca as vê: número a partir de 1, sem CR no fim.
@@ -1032,5 +1042,24 @@ mod tests {
         assert!(junction(&t.0.join("link"), &fora.0), "mklink /J falhou");
         assert_eq!(candidates(&t.0, &Filter::default()).unwrap(), vec!["base.txt"]);
         assert_eq!(quick_open(&t.0, "segredo").unwrap().total, 0);
+    }
+
+    #[test]
+    fn arquivo_acima_do_teto_e_grande_e_no_teto_entra() {
+        let t = repo_tmp("teto");
+        write(&t.0, "grande.txt", vec![b'a'; (files::MAX_FILE + 1) as usize]);
+        assert_eq!(load(&t.0, "grande.txt").err(), Some(SkipReason::TooLarge));
+        write(&t.0, "limite.txt", vec![b'a'; files::MAX_FILE as usize]);
+        assert!(load(&t.0, "limite.txt").is_ok(), "exatamente no teto ainda entra");
+    }
+
+    /// O arquivo que cresce depois do `metadata`: um leitor sem fim só termina pelo teto da leitura, e dá grande.
+    #[test]
+    fn leitura_para_no_teto_quando_o_arquivo_cresce() {
+        use std::io::Read;
+        assert_eq!(ler(std::io::repeat(b'a')).err(), Some(SkipReason::TooLarge));
+        assert_eq!(ler(std::io::repeat(b'a').take(files::MAX_FILE + 1)).err(), Some(SkipReason::TooLarge));
+        let doc = ler(std::io::repeat(b'a').take(files::MAX_FILE)).unwrap();
+        assert_eq!(doc.text.len() as u64, files::MAX_FILE, "exatamente no teto ainda entra");
     }
 }

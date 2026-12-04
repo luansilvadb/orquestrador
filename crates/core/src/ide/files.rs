@@ -20,6 +20,37 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0)
 }
 
+/// Lê de `r` no máximo `max + 1` bytes: o byte a mais mostra que passou do teto, sem ler o resto (nem o que o arquivo
+/// cresceu depois de um `metadata`).
+pub(crate) fn ler_ate(r: impl Read, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    r.take(max + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// O que uns bytes lidos como texto são. Cada chamador decide o que fazer com o UTF-8 inválido.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Texto<'a> {
+    /// Mais que o teto.
+    Grande,
+    /// NUL no começo (`is_binary`), com o BOM contando.
+    Binario,
+    /// `corpo` é o texto sem o BOM; `bom` diz se ele estava lá; `utf8` é o corpo, se for UTF-8 válido.
+    Lido { corpo: &'a [u8], bom: bool, utf8: Option<&'a str> },
+}
+
+/// Classifica `bytes` (lidos com `ler_ate`) contra o teto `max`: grande, binário ou texto lido.
+pub(crate) fn classificar(bytes: &[u8], max: u64) -> Texto<'_> {
+    if bytes.len() as u64 > max {
+        return Texto::Grande;
+    }
+    if is_binary(bytes) {
+        return Texto::Binario;
+    }
+    let corpo = bytes.strip_prefix(&BOM).unwrap_or(bytes);
+    Texto::Lido { corpo, bom: corpo.len() < bytes.len(), utf8: std::str::from_utf8(corpo).ok() }
+}
+
 /// Impressão digital (FNV-1a de 64 bits) dos bytes. Serve de revisão: se o conteúdo mudar, a revisão muda.
 pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
@@ -148,17 +179,15 @@ fn media_ext(path: &Path, label: &str) -> Result<(), String> {
 
 fn read_path(file: &Path) -> Result<Content, String> {
     let erro = |e: std::io::Error| format!("Não foi possível ler o arquivo: {e}");
-    // O `take` limita a leitura mesmo que o arquivo cresça depois de aberto.
-    let mut bytes = Vec::new();
-    File::open(file).map_err(erro)?.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(erro)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Ok(Content { binary: false, too_large: true, read_only: false, bom: false, text: String::new() });
+    // O teto limita a leitura mesmo que o arquivo cresça depois de aberto.
+    let bytes = ler_ate(File::open(file).map_err(erro)?, MAX_FILE).map_err(erro)?;
+    let vazio = Content { binary: false, too_large: false, read_only: false, bom: false, text: String::new() };
+    match classificar(&bytes, MAX_FILE) {
+        Texto::Grande => Ok(Content { too_large: true, ..vazio }),
+        Texto::Binario => Ok(Content { binary: true, ..vazio }),
+        // UTF-8 inválido abre aproximado e só para leitura.
+        Texto::Lido { corpo, bom, utf8 } => Ok(Content { read_only: utf8.is_none(), bom, text: String::from_utf8_lossy(corpo).into_owned(), ..vazio }),
     }
-    if is_binary(&bytes) {
-        return Ok(Content { binary: true, too_large: false, read_only: false, bom: false, text: String::new() });
-    }
-    let text = bytes.strip_prefix(&BOM).unwrap_or(&bytes[..]);
-    Ok(Content { binary: false, too_large: false, read_only: std::str::from_utf8(text).is_err(), bom: text.len() != bytes.len(), text: String::from_utf8_lossy(text).into_owned() })
 }
 
 /// Imagem acima disto não é lida: a aba mostra o erro. Os bytes inteiros passam pela memória do app.
@@ -217,7 +246,7 @@ fn stream_ext(path: &Path, label: &str) -> Result<(), (u16, String)> {
 pub fn stream_path(project: &Path, rel: &str) -> Result<PathBuf, (u16, String)> {
     stream_ext(Path::new(rel), rel)?;
     plain(project, rel, false).map_err(|e| {
-        let lexical = no_git(rel).is_ok() && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)));
+        let lexical = no_git(rel).is_ok() && valid_rel(rel).is_ok();
         let missing = lexical && no_links(project, rel).is_ok() && std::fs::symlink_metadata(project.join(rel)).is_err();
         (if missing { 404 } else { 403 }, e)
     })
@@ -338,20 +367,14 @@ fn check_size(text: &str) -> Result<(), String> {
 /// `text` vai com o fim de linha que o editor escolheu (o do disco, ou o que o formatador definiu): nada é convertido.
 fn write_held(mut file: File, text: &str, base: &str, base_bom: bool) -> Result<(), String> {
     check_size(text)?;
-    let mut current = Vec::new();
-    // O `take` evita carregar tudo se um programa externo inchou o arquivo.
-    file.seek(SeekFrom::Start(0)).and_then(|_| (&mut file).take(MAX_FILE + 1).read_to_end(&mut current)).map_err(|e| format!("Não foi possível ler o arquivo: {e}"))?;
-    if current.len() as u64 > MAX_FILE {
-        return Err("O arquivo ficou grande demais para gravar aqui. Nada foi gravado.".into());
-    }
-    if is_binary(&current) {
-        return Err("Não é possível gravar um arquivo binário. Nada foi gravado.".into());
-    }
-    let content = current.strip_prefix(&BOM).unwrap_or(&current[..]);
-    let bom = content.len() < current.len();
-    if std::str::from_utf8(content).is_err() {
-        return Err("Não é possível gravar um arquivo que não é UTF-8 válido. Nada foi gravado.".into());
-    }
+    // O teto evita carregar tudo se um programa externo inchou o arquivo.
+    let current = file.seek(SeekFrom::Start(0)).and_then(|_| ler_ate(&mut file, MAX_FILE)).map_err(|e| format!("Não foi possível ler o arquivo: {e}"))?;
+    let (content, bom) = match classificar(&current, MAX_FILE) {
+        Texto::Grande => return Err("O arquivo ficou grande demais para gravar aqui. Nada foi gravado.".into()),
+        Texto::Binario => return Err("Não é possível gravar um arquivo binário. Nada foi gravado.".into()),
+        Texto::Lido { utf8: None, .. } => return Err("Não é possível gravar um arquivo que não é UTF-8 válido. Nada foi gravado.".into()),
+        Texto::Lido { corpo, bom, utf8: Some(_) } => (corpo, bom),
+    };
     if bom != base_bom || content != base.as_bytes() {
         return Err("O arquivo foi alterado por outro programa desde que foi aberto. Nada foi gravado.".into());
     }
@@ -450,13 +473,24 @@ pub fn check_name(name: &str) -> Result<(), String> {
 /// é `/`, e o `Path` do Windows também aceita `\`, o que contornaria as checagens. `:` também: o NTFS lê
 /// `.git::$INDEX_ALLOCATION` como a própria pasta `.git`.
 pub(crate) fn no_git(rel: &str) -> Result<(), String> {
-    if rel.contains(['\\', ':']) {
-        return Err(format!("Caminho inválido: {rel}. Use / como separador."));
-    }
-    if rel.split('/').any(|part| part.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")) {
+    separador_ok(rel)?;
+    if rel.split('/').any(eh_git) {
         return Err("A pasta .git não pode ser alterada aqui.".into());
     }
     Ok(())
+}
+
+/// Recusa barra invertida e `:` em caminho relativo (ver `no_git`): o separador do contrato é `/`.
+fn separador_ok(rel: &str) -> Result<(), String> {
+    if rel.contains(['\\', ':']) {
+        return Err(format!("Caminho inválido: {rel}. Use / como separador."));
+    }
+    Ok(())
+}
+
+/// Diz se uma parte de caminho é a pasta `.git`: em qualquer caixa e com ponto ou espaço no fim, que o Windows descarta.
+pub(crate) fn eh_git(parte: &str) -> bool {
+    parte.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
 }
 
 /// Recusa link simbólico ou junction em qualquer parte de `rel`, inclusive pasta do meio. Seguir um desses faria a ação
@@ -488,7 +522,7 @@ pub fn plain(project: &Path, rel: &str, dir: bool) -> Result<PathBuf, String> {
     let base = canon_project(project)?;
     let real = inside_em(&base, rel, dir)?;
     // O caminho real pega o `.git` que o nome escrito esconde, como o nome curto `GIT~1`.
-    if real.strip_prefix(&base).is_ok_and(|r| r.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))) {
+    if real.strip_prefix(&base).is_ok_and(|r| r.components().any(|c| eh_git(&c.as_os_str().to_string_lossy()))) {
         return Err("A pasta .git não pode ser alterada aqui.".into());
     }
     Ok(rel.split('/').filter(|p| !p.is_empty()).fold(project.to_path_buf(), |path, part| path.join(part)))
@@ -600,26 +634,51 @@ fn selection(project: &Path, rels: &[String]) -> Result<Vec<Item>, String> {
     }
     let items = rels.iter().map(|rel| item(project, rel)).collect::<Result<Vec<Item>, String>>()?;
     let keys: Vec<String> = items.iter().map(|it| it.rel.to_lowercase()).collect();
-    for (i, it) in items.iter().enumerate() {
-        let inner = format!("{}/", keys[i]);
-        for (j, key) in keys.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if i < j && *key == keys[i] {
-                return Err(format!("“{}” está repetido na seleção.", it.name));
-            }
-            if key.starts_with(&inner) {
-                return Err(format!("“{}” está dentro de “{}”, que também está na seleção. Escolha só um dos dois.", items[j].name, it.name));
+    // A ordem de recusa é a do item de fora: o primeiro que repete ou contém outro.
+    let primeiro = sobreposicoes(&keys, '/').into_iter().min_by_key(|s| match *s {
+        Sobreposicao::Repetido { primeiro, outro } => (primeiro, outro),
+        Sobreposicao::Dentro { dentro, fora } => (fora, dentro),
+    });
+    match primeiro {
+        Some(Sobreposicao::Repetido { primeiro, .. }) => Err(format!("“{}” está repetido na seleção.", items[primeiro].name)),
+        Some(Sobreposicao::Dentro { dentro, fora }) => {
+            Err(format!("“{}” está dentro de “{}”, que também está na seleção. Escolha só um dos dois.", items[dentro].name, items[fora].name))
+        }
+        None => Ok(items),
+    }
+}
+
+/// Um par de itens que se sobrepõem numa lista: índices na lista.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sobreposicao {
+    /// `outro` (depois de `primeiro`) tem a mesma chave.
+    Repetido { primeiro: usize, outro: usize },
+    /// `dentro` está dentro de `fora`.
+    Dentro { dentro: usize, fora: usize },
+}
+
+/// Todos os pares repetidos ou aninhados de `chaves`, em que `sep` separa as partes. Quem chama monta a chave (com ou sem
+/// caixa) e decide a reação: recusar ou reduzir.
+fn sobreposicoes(chaves: &[String], sep: char) -> Vec<Sobreposicao> {
+    let mut por_chave: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, chave) in chaves.iter().enumerate() {
+        por_chave.entry(chave.as_str()).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    for (i, chave) in chaves.iter().enumerate() {
+        out.extend(por_chave[chave.as_str()].iter().filter(|&&j| j > i).map(|&j| Sobreposicao::Repetido { primeiro: i, outro: j }));
+        for (p, _) in chave.match_indices(sep) {
+            if let Some(fora) = por_chave.get(&chave[..p]) {
+                out.extend(fora.iter().map(|&j| Sobreposicao::Dentro { dentro: i, fora: j }));
             }
         }
     }
-    Ok(items)
+    out
 }
 
 /// Roda `step` em cada item do plano, na ordem, e para no primeiro erro. Plano recusado não mexe em nada. Se alguns itens
-/// já foram feitos, o erro diz quantos e que não são desfeitos aqui.
-fn each<I, T>(plan: Result<Vec<I>, String>, mut step: impl FnMut(I) -> Result<T, String>) -> Batch<T> {
+/// já foram feitos, o erro vem de `parcial(feitos, total, motivo)`: quantos foram e que não são desfeitos aqui.
+fn executar<I, T>(plan: Result<Vec<I>, String>, parcial: fn(usize, usize, &str) -> String, mut step: impl FnMut(I) -> Result<T, String>) -> Batch<T> {
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => return refused(error),
@@ -630,10 +689,20 @@ fn each<I, T>(plan: Result<Vec<I>, String>, mut step: impl FnMut(I) -> Result<T,
         match step(item) {
             Ok(t) => done.push(t),
             Err(msg) if done.is_empty() => return Batch { done, error: Some(msg) },
-            Err(msg) => return Batch { error: Some(format!("Feitos {} de {total} antes da falha; os primeiros não são desfeitos aqui. {msg}", done.len())), done },
+            Err(msg) => return Batch { error: Some(parcial(done.len(), total, &msg)), done },
         }
     }
     Batch { done, error: None }
+}
+
+/// A falha de um movimento depois de outros.
+fn feitos(n: usize, total: usize, msg: &str) -> String {
+    format!("Feitos {n} de {total} antes da falha; os primeiros não são desfeitos aqui. {msg}")
+}
+
+/// A falha de uma colagem depois de outras.
+fn colados(n: usize, total: usize, msg: &str) -> String {
+    format!("Colados {n} de {total}; os primeiros já estão na pasta de destino. {msg}")
 }
 
 /// Confere o plano de mover `rels` para a pasta `dest`, antes de mexer em qualquer coisa. Recusa pasta dentro dela mesma ou
@@ -669,7 +738,7 @@ fn move_plan(project: &Path, rels: &[String], dest: &str) -> Result<Vec<(Item, P
 /// (ver `move_plan`); colisão não ganha nome novo, recusa. Se um movimento falha depois de outros, os que já saíram vêm em
 /// `done` e não voltam sozinhos.
 pub fn move_items(project: &Path, rels: &[String], dest: &str) -> Batch<Moved> {
-    each(move_plan(project, rels, dest), |(it, to, to_rel)| move_no_replace(&it.path, &to).map(|()| Moved { from: it.rel, to: to_rel }))
+    executar(move_plan(project, rels, dest), feitos, |(it, to, to_rel)| move_no_replace(&it.path, &to).map(|()| Moved { from: it.rel, to: to_rel }))
 }
 
 /// Põe os itens `rels` no clipboard como copiados ou recortados, com a mesma checagem de `selection`. Nada é movido ou
@@ -697,14 +766,16 @@ pub struct Exclusao {
 
 /// Os itens de `rels` sem repetido e sem o que já está dentro de outro da lista: excluir a pasta leva o resto.
 pub fn mais_externos(rels: &[String]) -> Vec<String> {
+    // Compara com caixa, ao contrário da seleção e da colagem.
     let limpos: Vec<String> = rels.iter().map(|r| limpo(r)).collect();
-    let todos: HashSet<&str> = limpos.iter().map(String::as_str).collect();
-    let mut vistos = HashSet::new();
-    limpos
-        .iter()
-        .filter(|r| !r.match_indices('/').any(|(i, _)| todos.contains(&r[..i])) && vistos.insert(r.as_str()))
-        .cloned()
-        .collect()
+    let mut sai = vec![false; limpos.len()];
+    for s in sobreposicoes(&limpos, '/') {
+        match s {
+            Sobreposicao::Repetido { outro, .. } => sai[outro] = true,
+            Sobreposicao::Dentro { dentro, .. } => sai[dentro] = true,
+        }
+    }
+    limpos.into_iter().zip(sai).filter(|(_, sai)| !sai).map(|(r, _)| r).collect()
 }
 
 /// Manda os itens `rels` para a Lixeira do Windows (arquivo, pasta inteira ou link). Pasta com `.git` ou link dentro também vai;
@@ -758,9 +829,7 @@ fn alvo_excluir(project: &Path, rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() {
         return Err("A raiz do projeto não pode ser excluída aqui.".into());
     }
-    if rel.contains(['\\', ':']) {
-        return Err(format!("Caminho inválido: {rel}. Use / como separador."));
-    }
+    separador_ok(rel)?;
     valid_rel(rel)?;
     let (pai, nome) = rel.rsplit_once('/').unwrap_or(("", rel));
     no_links(project, pai)?;
@@ -775,10 +844,9 @@ fn alvo_excluir(project: &Path, rel: &str) -> Result<PathBuf, String> {
         path.canonicalize().map_err(abrir)?
     };
     let dentro = real.strip_prefix(&base).ok().and_then(|r| r.components().next());
-    let git = |c: &std::ffi::OsStr| c.to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git");
     match dentro {
         None => Err(format!("Caminho fora do projeto: {rel}")),
-        Some(c) if git(c.as_os_str()) => Err("A pasta .git do projeto não pode ser excluída aqui.".into()),
+        Some(c) if eh_git(&c.as_os_str().to_string_lossy()) => Err("A pasta .git do projeto não pode ser excluída aqui.".into()),
         Some(_) => Ok(path),
     }
 }
@@ -901,7 +969,7 @@ fn exists(name: &str) -> String {
 /// motivo antes do envio.
 pub fn check_new_name(name: &str) -> Result<(), String> {
     check_name(name)?;
-    if name.eq_ignore_ascii_case(".git") {
+    if eh_git(name) {
         return Err("A pasta .git não pode ser alterada aqui.".into());
     }
     Ok(())
@@ -925,17 +993,11 @@ pub fn paste_detailed(project: &Path, dest: &str, snap: &Snapshot) -> Batch<Move
         Err(error) => return refused(error),
     };
     let base = dest.trim_end_matches('/');
-    let total = plan.len();
-    let mut done = Vec::with_capacity(total);
-    for (i, (src, name)) in plan.iter().enumerate() {
-        if let Err(msg) = transfer(src, &parent, name, snap.cut) {
-            let error = if i == 0 { msg } else { format!("Colados {i} de {total}; os primeiros já estão na pasta de destino. {msg}") };
-            return Batch { done, error: Some(error) };
-        }
-        let to = if base.is_empty() { name.clone() } else { format!("{base}/{name}") };
-        done.push(Moved { from: src.display().to_string(), to });
-    }
-    Batch { done, error: None }
+    executar(Ok(plan), colados, |(src, name)| {
+        transfer(&src, &parent, &name, snap.cut)?;
+        let to = if base.is_empty() { name } else { format!("{base}/{name}") };
+        Ok(Moved { from: src.display().to_string(), to })
+    })
 }
 
 /// A checagem de `paste_detailed` antes de qualquer cópia: a pasta de destino, e por item a origem e o nome que ganha lá.
@@ -957,23 +1019,19 @@ fn paste_plan(project: &Path, dest: &str, snap: &Snapshot) -> Result<(PathBuf, V
 /// Recusa a colagem em que um item aparece de novo ou está dentro de outro item. Compara o caminho do clipboard sem caixa.
 fn check_overlap(paths: &[PathBuf]) -> Result<(), String> {
     let keys: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_lowercase().replace('/', "\\")).collect();
-    let dentro: Vec<String> = keys.iter().map(|k| format!("{k}\\")).collect();
-    for (i, key) in keys.iter().enumerate() {
-        let name = paths[i].file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        for (j, other) in keys.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if i < j && other == key {
-                return Err(format!("“{name}” está repetido na colagem. Nada foi colado."));
-            }
-            if key.starts_with(&dentro[j]) {
-                let outer = paths[j].file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                return Err(format!("“{name}” está dentro de “{outer}”, que também está na colagem. Escolha só um dos dois. Nada foi colado."));
-            }
+    let name = |i: usize| paths[i].file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    // A ordem de recusa é a do item de dentro (ou do primeiro repetido).
+    let primeiro = sobreposicoes(&keys, '\\').into_iter().min_by_key(|s| match *s {
+        Sobreposicao::Repetido { primeiro, outro } => (primeiro, outro),
+        Sobreposicao::Dentro { dentro, fora } => (dentro, fora),
+    });
+    match primeiro {
+        Some(Sobreposicao::Repetido { primeiro, .. }) => Err(format!("“{}” está repetido na colagem. Nada foi colado.", name(primeiro))),
+        Some(Sobreposicao::Dentro { dentro, fora }) => {
+            Err(format!("“{}” está dentro de “{}”, que também está na colagem. Escolha só um dos dois. Nada foi colado.", name(dentro), name(fora)))
         }
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Checa um item copiado antes de colar: ainda existe, não é link, não tem `.git` no caminho nem dentro, não cai dentro de si
@@ -984,7 +1042,7 @@ fn check_source(src: &Path, dest: &Path, dest_canon: &Path, cut: bool, taken: &m
     if meta.file_type().is_symlink() {
         return Err(format!("“{name}” é um link ou junction. Links não são colados por aqui."));
     }
-    if src.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")) {
+    if src.components().any(|c| eh_git(&c.as_os_str().to_string_lossy())) {
         return Err(format!("“{name}” está dentro de uma pasta .git. Nada foi colado."));
     }
     check_new_name(&name)?;
@@ -1008,7 +1066,7 @@ fn check_tree(dir: &Path, name: &str) -> Result<(), String> {
     for entry in read {
         let entry = entry.map_err(|e| format!("Não foi possível ler “{name}”: {e}"))?;
         let inner = entry.file_name().to_string_lossy().into_owned();
-        if inner.eq_ignore_ascii_case(".git") {
+        if eh_git(&inner) {
             return Err(format!("“{name}” tem uma pasta .git dentro. Ela não é colada por aqui."));
         }
         let path = entry.path();
@@ -1080,7 +1138,7 @@ fn erro_colagem(erro: ErroShell) -> String {
 
 /// Caminho relativo ao projeto: só nomes normais (`..`, absoluto, unidade e `.` ficam de fora). É regra do pedido,
 /// não do disco: caminho inválido recusa a chamada inteira, e não uma pasta só.
-fn valid_rel(rel: &str) -> Result<(), String> {
+pub(crate) fn valid_rel(rel: &str) -> Result<(), String> {
     if Path::new(rel).components().all(|c| matches!(c, Component::Normal(_))) {
         Ok(())
     } else {
@@ -2250,5 +2308,91 @@ src/gerado/
         drop(held);
         write_checked(root, "A.txt", "novo", "base", false).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("A.txt")).unwrap(), "novo");
+    }
+
+    #[test]
+    fn eh_git_ignora_caixa_e_ponto_ou_espaco_no_fim() {
+        for (parte, esperado) in [
+            (".git", true),
+            (".GIT", true),
+            (".git.", true),
+            (".git ", true),
+            (".git. .", true),
+            (".github", false),
+            (".gitx", false),
+            ("git", false),
+        ] {
+            assert_eq!(eh_git(parte), esperado, "{parte:?}");
+        }
+    }
+
+    #[test]
+    fn classificar_texto_pelo_teto_nul_bom_e_utf8() {
+        const MAX: u64 = 10_000;
+        let bom = |rest: &[u8]| [&BOM[..], rest].concat();
+        let mut nul_tarde = vec![b'a'; BINARY_SNIFF];
+        nul_tarde.push(0);
+        let exato = vec![b'a'; MAX as usize];
+        let grande = vec![b'a'; MAX as usize + 1];
+        let bom_nul = bom(b"a\0b");
+        let bom_invalido = bom(b"a\xFFb");
+        let bom_texto = bom("olá".as_bytes());
+        let casos: [(&[u8], Texto); 6] = [
+            (&bom_nul, Texto::Binario),
+            (&exato, Texto::Lido { corpo: &exato, bom: false, utf8: Some(std::str::from_utf8(&exato).unwrap()) }),
+            (&grande, Texto::Grande),
+            (&bom_invalido, Texto::Lido { corpo: b"a\xFFb", bom: true, utf8: None }),
+            (&nul_tarde, Texto::Lido { corpo: &nul_tarde, bom: false, utf8: Some(std::str::from_utf8(&nul_tarde).unwrap()) }),
+            (&bom_texto, Texto::Lido { corpo: "olá".as_bytes(), bom: true, utf8: Some("olá") }),
+        ];
+        for (i, (bytes, esperado)) in casos.into_iter().enumerate() {
+            assert_eq!(classificar(bytes, MAX), esperado, "caso {i}");
+        }
+    }
+
+    #[test]
+    fn ler_ate_para_um_byte_depois_do_teto() {
+        assert_eq!(ler_ate(&[7u8; 50][..], 10).unwrap().len(), 11);
+        assert_eq!(ler_ate(&[7u8; 10][..], 10).unwrap().len(), 10);
+        assert!(ler_ate(&[][..], 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn falha_parcial_de_mover_e_colar_diz_quantos_foram() {
+        let falha = |parcial: fn(usize, usize, &str) -> String| {
+            let mut n = 0;
+            executar(Ok(vec![1, 2, 3]), parcial, |i| {
+                n += 1;
+                if n == 3 { Err("Motivo.".to_string()) } else { Ok(i) }
+            })
+        };
+        let movido = falha(feitos);
+        assert_eq!(movido.done, vec![1, 2]);
+        assert_eq!(movido.error.as_deref(), Some("Feitos 2 de 3 antes da falha; os primeiros não são desfeitos aqui. Motivo."));
+        let colado = falha(colados);
+        assert_eq!(colado.done, vec![1, 2]);
+        assert_eq!(colado.error.as_deref(), Some("Colados 2 de 3; os primeiros já estão na pasta de destino. Motivo."));
+        // Falha no primeiro item: o motivo vem sozinho. Plano recusado: nada roda.
+        let primeiro = executar(Ok(vec![1]), colados, |_| Err::<i32, _>("Motivo.".to_string()));
+        assert_eq!((primeiro.done, primeiro.error.as_deref()), (vec![], Some("Motivo.")));
+        let recusado = executar::<i32, i32>(Err("Recusado.".into()), feitos, |_| unreachable!());
+        assert_eq!((recusado.done, recusado.error.as_deref()), (vec![], Some("Recusado.")));
+    }
+
+    #[test]
+    fn sobreposicoes_acham_repetido_e_aninhado_e_cada_um_reage_do_seu_jeito() {
+        let chaves = rels(&["a", "a/b", "a", "ab", "c\\d"]);
+        let got = sobreposicoes(&chaves, '/');
+        assert_eq!(got.len(), 3);
+        assert!(got.contains(&Sobreposicao::Repetido { primeiro: 0, outro: 2 }));
+        assert!(got.contains(&Sobreposicao::Dentro { dentro: 1, fora: 0 }));
+        assert!(got.contains(&Sobreposicao::Dentro { dentro: 1, fora: 2 }));
+        // A exclusão compara com caixa: "A" não contém "a/b".
+        assert_eq!(mais_externos(&rels(&["A", "a/b", "a/b"])), rels(&["A", "a/b"]));
+        // A colagem compara sem caixa e com os dois separadores.
+        let erro = check_overlap(&[PathBuf::from("C:\\X\\Pasta"), PathBuf::from("c:/x/pasta/filho.txt")]).unwrap_err();
+        assert_eq!(erro, "“filho.txt” está dentro de “Pasta”, que também está na colagem. Escolha só um dos dois. Nada foi colado.");
+        let erro = check_overlap(&[PathBuf::from("C:\\X\\a.txt"), PathBuf::from("c:\\x\\A.TXT")]).unwrap_err();
+        assert_eq!(erro, "“a.txt” está repetido na colagem. Nada foi colado.");
     }
 }
