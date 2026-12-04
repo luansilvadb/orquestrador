@@ -39,7 +39,7 @@ impl Alvo {
 
     /// Título da aba: `nome · conflito`, `curto · nome` (commit) e `nome · alterações/preparadas`.
     pub fn titulo(&self) -> String {
-        let nome = dividir(self.caminho()).0;
+        let nome = orquestrador_ui::caminhos::nome_arquivo(self.caminho());
         match self {
             Alvo::Diff { lado: Lado::Preparadas, .. } => format!("{nome} · preparadas"),
             Alvo::Diff { lado: Lado::Alteracoes, .. } => format!("{nome} · alterações"),
@@ -85,12 +85,6 @@ pub fn ultima_linha(t: &str) -> String {
 
 pub fn commits(n: u32) -> String {
     format!("{n} {}", if n == 1 { "commit" } else { "commits" })
-}
-
-/// Nome e pasta de um caminho com "/".
-pub fn dividir(caminho: &str) -> (&str, &str) {
-    let (pasta, nome) = orquestrador_ui::caminhos::dividir(caminho);
-    (nome, pasta)
 }
 
 /// Letra, título e cor de cada tipo (KIND do painel e KIND_COLOR das decorações).
@@ -435,7 +429,6 @@ mod testes {
 
     #[test]
     fn titulos_e_caminhos() {
-        assert_eq!(dividir("src/lib/utils.ts"), ("utils.ts", "src/lib"));
         assert_eq!(Alvo::Commit { hash: "4b2e8d0a1c".into(), caminho: "src/lib/utils.ts".into() }.titulo(), "4b2e8d0 · utils.ts");
         assert_eq!(Alvo::Conflito { caminho: "src/dois.ts".into() }.titulo(), "dois.ts · conflito");
     }

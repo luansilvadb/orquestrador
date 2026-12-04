@@ -2,7 +2,7 @@
 //! a mensagem e o botão do commit (com o modo Commit ou Commit e Push), as seções Preparadas e Alterações (lista virtual,
 //! stage/unstage por arquivo e em lote, Ctrl+clique marca) e o Grafo. Fora do modo `repo`, só o estado vazio. O status é
 //! relido a cada 1,5 s com foco (10 s sem); cada ação relê na hora.
-use crate::comum::{self, acao, acao_secao, cor_tipo, dividir, icone_arquivo, letra, palavra, Alvo, Lado};
+use crate::comum::{self, acao, acao_secao, cor_tipo, icone_arquivo, letra, palavra, Alvo, Lado};
 use crate::fonte::{Branches, CommitDetail, CommitHoverDetail, Estado, Fonte, GitFile, GraphCommit, Kind, Status};
 use crate::grafo::LinhaGrafo;
 use crate::guarda::GuardaGit;
@@ -16,6 +16,7 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, Pixels, ScrollHandle, SharedString, Subscription, Task,
     Window,
 };
+use orquestrador_ui::caminhos::dividir;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{self, icone, Medida, TooltipTexto as _};
 use std::cell::{Cell, RefCell};
@@ -1210,7 +1211,7 @@ impl TelaGit {
     fn linha_arquivo(&self, f: &GitFile, lado: Lado, i: usize, window: &Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let Some(k) = tipo(f, lado) else { return div().into_any_element() };
         let staged = lado.staged();
-        let (nome, pasta) = dividir(&f.path);
+        let (pasta, nome) = dividir(&f.path);
         let completo = match &f.orig_path {
             Some(o) => format!("{} (renomeado de {o})", f.path),
             None => f.path.clone(),

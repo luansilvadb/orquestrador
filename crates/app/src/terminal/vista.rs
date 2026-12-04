@@ -286,18 +286,12 @@ impl VistaTerminal {
         // Só a abertura do orquestrador define `cli`; shells e executores não mostram o giro.
         if self.cli.is_some() {
             self.iniciando = true;
-            self._giro = Some(cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx| loop {
-            cx.background_executor().timer(ui::PASSO_GIRO).await;
-            let segue = this.update(cx, |v, cx| {
+            self._giro = Some(ui::laco_giro(cx, |v, cx| {
                 if v.iniciando && v.visivel {
                     cx.notify();
                 }
                 v.iniciando
-            });
-            if !matches!(segue, Ok(true)) {
-                break;
-            }
-        }));
+            }));
         }
         self.mandar_tamanho(cx);
     }
@@ -732,7 +726,7 @@ impl VistaTerminal {
                 return;
             }
             Abrir::Caminho { abs, tipo, linha, coluna } => {
-                let dentro = self.raiz.as_deref().and_then(|r| links::relativo_a(r, &abs));
+                let dentro = self.raiz.as_deref().and_then(|r| orquestrador_ui::caminhos::relativo_a(r, &abs));
                 match tipo {
                     Tipo::Pasta => match dentro {
                         Some(rel) => Alvo::Pasta(rel),

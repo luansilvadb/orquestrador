@@ -5,7 +5,8 @@
 //! que nunca muda; o caminho só diz onde o arquivo está. Dentro de um grupo uma identidade aparece no máximo uma vez,
 //! fixadas vêm primeiro, há no máximo uma prévia e fixada nunca é prévia. Toda operação devolve um estado novo; operação
 //! inválida devolve o mesmo estado. Fechar é em duas etapas: [`planejar_fechamento`] e [`fechar_abas`].
-use crate::caminhos::{dentro_de, eh_absoluto};
+use crate::caminhos::dentro_de;
+use orquestrador_ui::caminhos::eh_absoluto;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;

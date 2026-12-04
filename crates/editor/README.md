@@ -38,7 +38,7 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 ### Eventos (`EventoEditor`)
 
 `AbaAtiva(Option<Alvo>)`, `Salvo`, `AtualizarGit` (também depois de preparar um bloco), `RevelarNoExplorer(caminho)`,
-`Grupos(n)`, `RestaurarLayout(texto)`, `IrParaAlteracao { doc_id, passo }` (aviso: o editor já navegou).
+`Grupos(n)`, `RestaurarLayout(texto)`.
 
 ## Git gutter (`gutter_git`)
 

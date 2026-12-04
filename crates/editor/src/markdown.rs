@@ -15,7 +15,8 @@ pub use navegacao::Titulo;
 pub(crate) use vista::{botoes, registrar_atalhos};
 pub use vista::Previa;
 
-use crate::caminhos::{normalizar_segmentos, separar};
+use crate::caminhos::normalizar_segmentos;
+use orquestrador_ui::caminhos::dividir;
 use blocos::paleta;
 use gpui::{div, prelude::*, px, App, ImageSource, SharedString, WeakEntity, Window};
 use gpui_kit::base::text::{markdown_ast, InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextViewStyle};
@@ -54,7 +55,7 @@ pub(crate) fn seletor(previa: bool, ao_mudar: impl Fn(bool, &mut Window, &mut Ap
 
 /// Caminho relativo ao projeto a partir da pasta do `.md`; `None` se sair da raiz.
 fn resolver(base: &str, alvo: &str) -> Option<String> {
-    let pasta: Vec<&str> = if alvo.starts_with('/') { Vec::new() } else { separar(base).1.split('/').collect() };
+    let pasta: Vec<&str> = if alvo.starts_with('/') { Vec::new() } else { dividir(base).0.split('/').collect() };
     let sem_query = alvo.split(['?', '#']).next().unwrap_or("");
     let decodificado = decodificar(sem_query);
     let partes: Vec<&str> = pasta.into_iter().chain(decodificado.split('/')).collect();

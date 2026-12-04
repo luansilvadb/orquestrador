@@ -250,20 +250,6 @@ pub fn resolver_caminho(caminho: &str, raiz: Option<&str>) -> Option<String> {
     Some(tudo.join("/"))
 }
 
-/// Caminho relativo (com `/`) de `abs` dentro de `projeto`, ou `None` se fora. Sem diferença de caixa nem de barra.
-pub fn relativo_a(projeto: &str, abs: &str) -> Option<String> {
-    if projeto.is_empty() {
-        return None;
-    }
-    let raiz = projeto.trim_end_matches(['\\', '/']).replace('\\', "/");
-    let cheio = abs.replace('\\', "/");
-    let cabeca = cheio.get(..raiz.len())?;
-    if !cabeca.eq_ignore_ascii_case(&raiz) || cheio.as_bytes().get(raiz.len()) != Some(&b'/') {
-        return None;
-    }
-    Some(cheio[raiz.len() + 1..].to_string())
-}
-
 pub fn eh_url_web(url: &str) -> bool {
     let l = url.to_ascii_lowercase();
     l.starts_with("http://") || l.starts_with("https://")
@@ -355,12 +341,5 @@ mod testes {
         assert_eq!(resolver_caminho("D:\\x\\y.ts", Some("C:\\p")).as_deref(), Some("D:/x/y.ts"));
         assert_eq!(resolver_caminho("a.ts", None), None);
         assert_eq!(resolver_caminho("../../a", Some("C:/p")), None);
-    }
-
-    #[test]
-    fn relativo_ao_projeto() {
-        assert_eq!(relativo_a("D:\\Proj\\", "d:/proj/src/a.ts").as_deref(), Some("src/a.ts"));
-        assert_eq!(relativo_a("D:\\proj", "D:/projeto/a.ts"), None);
-        assert_eq!(relativo_a("", "D:/a"), None);
     }
 }

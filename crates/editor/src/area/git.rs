@@ -98,7 +98,6 @@ impl AreaEditor {
         let linha = e.blocos[i].de as u64;
         d.revelar(linha, 1, window, cx);
         self.git_aplicar(doc_id, cx);
-        cx.emit(EventoEditor::IrParaAlteracao { doc_id: doc_id.to_string(), passo });
     }
 
     pub(super) fn git_alternar(&mut self, doc_id: &str, bloco: usize, window: &mut Window, cx: &mut Context<Self>) {

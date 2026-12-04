@@ -6,7 +6,8 @@ use crate::armazem::{
     self, chave_conflito, codificar_recuperacao, decodificar_recuperacao, ler_recuperacao, normalizar_quebras, para_disco,
     quebra_de, ArquivoChaves, Buffer, BufferRecuperado, Chaves, RascunhoConflito, Recuperacao, Rolagem, Sujeira,
 };
-use crate::caminhos::{self, absoluto_no_projeto, dentro_de, eh_absoluto, nome_arquivo, relativo_a, Cursor, TipoCopia};
+use crate::caminhos::{absoluto_no_projeto, dentro_de, Cursor};
+use orquestrador_ui::caminhos::{self, dividir, eh_absoluto, nome_arquivo, relativo_a, TipoCopia};
 use crate::documento::{self, Comando, ComTemaDoEditor, Documento};
 use crate::linguagem::eh_markdown;
 use crate::modelo::{self as m, Alvo, Escopo, Grupo, Vista, Workspace};
@@ -60,8 +61,6 @@ pub enum EventoEditor {
     Grupos(usize),
     /// Layout da bancada guardado na recuperação, entregue uma vez na montagem.
     RestaurarLayout(String),
-    /// Próxima (1) ou anterior (-1) alteração do Git no documento (Alt+F5): quem cuida do gutter do Git navega.
-    IrParaAlteracao { doc_id: String, passo: i32 },
 }
 
 /// Opções de abertura (`OpenOptions`).
@@ -232,7 +231,7 @@ fn detalhes(caminhos: &[&str]) -> HashMap<String, String> {
         .iter()
         .map(|c| {
             let d = if conta[nome_arquivo(c)] > 1 {
-                let (_, pasta) = caminhos::separar(c);
+                let (pasta, _) = dividir(c);
                 if pasta.is_empty() { "raiz".to_string() } else { pasta.to_string() }
             } else {
                 String::new()
@@ -1062,7 +1061,7 @@ impl AreaEditor {
         let pasta = if !self.projeto.is_empty() {
             Some(self.projeto.clone())
         } else if eh_absoluto(&caminho) {
-            Some(caminhos::separar(&caminho.replace('\\', "/")).1.to_string())
+            Some(dividir(&caminho.replace('\\', "/")).0.to_string())
         } else {
             None
         };
@@ -1385,7 +1384,7 @@ impl AreaEditor {
     fn copiar_caminho(&mut self, tipo: TipoCopia, alvo: &Alvo, cx: &mut Context<Self>) {
         let Some(c) = alvo.caminho() else { return };
         let cursor = alvo.doc_id().and_then(|d| self.cursores.get(d)).copied();
-        if let Some(t) = caminhos::texto_caminho(tipo, c, &self.projeto, cursor) {
+        if let Some(t) = caminhos::texto_caminho(tipo, c, &self.projeto, cursor.map(|k: Cursor| (k.line, k.col))) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(t));
             avisos::mostrar(Aviso::sucesso("Caminho copiado", 2000), cx);
         }

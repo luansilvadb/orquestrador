@@ -3,7 +3,8 @@
 //! renomear e criar na própria linha, menus de contexto, diálogo de excluir, arrastar para mover e copiar, recortar e
 //! colar pelo clipboard de arquivos do Windows. A lista se atualiza sozinha (1,5 s com a
 //! janela em foco, 10 s sem foco).
-use crate::modelo::{self, Arvore, Criando, Linha, Mods, TipoCaminho, TipoLinha};
+use crate::modelo::{self, Arvore, Criando, Linha, Mods, TipoLinha};
+use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo, relativo_a, texto_caminho, TipoCopia};
 use orquestrador_core::ide::files::{self, DirListing, Entry, Exclusao, Falha, Moved};
 use orquestrador_core::ide::git::GitFile;
 use orquestrador_core::platform;
@@ -209,7 +210,7 @@ enum Acao {
     Recortar(Vec<String>),
     Copiar(Vec<String>),
     Colar(String),
-    CopiarCaminhos(TipoCaminho, Vec<String>),
+    CopiarCaminhos(TipoCopia, Vec<String>),
     Renomear(String),
     Excluir(Vec<String>),
 }
@@ -734,7 +735,7 @@ impl Explorador {
         let um = caminhos[0].clone();
         let excluir = files::mais_externos(caminhos);
         let pasta = !varios && !self.arvore.eh_arquivo(&um);
-        let dir_colar = if pasta { um.clone() } else { modelo::dividir(&um).0.to_string() };
+        let dir_colar = if pasta { um.clone() } else { dividir(&um).0.to_string() };
         let unico = |rotulo: &str, atalho: &'static str, acao: Acao| {
             if varios {
                 bloqueado(rotulo, atalho, "Escolha só um item para esta ação.")
@@ -777,12 +778,12 @@ impl Explorador {
             item(
                 if varios { "Copiar Caminhos" } else { "Copiar Caminho" },
                 "Shift+Alt+C",
-                Acao::CopiarCaminhos(TipoCaminho::Absoluto, caminhos.to_vec()),
+                Acao::CopiarCaminhos(TipoCopia::Absoluto, caminhos.to_vec()),
             ),
             item(
                 if varios { "Copiar Caminhos Relativos" } else { "Copiar Caminho Relativo" },
                 "Ctrl+K Ctrl+Shift+C",
-                Acao::CopiarCaminhos(TipoCaminho::Relativo, caminhos.to_vec()),
+                Acao::CopiarCaminhos(TipoCopia::Relativo, caminhos.to_vec()),
             ),
         ]);
         secoes.push(vec![
@@ -814,8 +815,8 @@ impl Explorador {
                 if colar { item("Colar", "Ctrl+V", Acao::Colar(String::new())) } else { bloqueado("Colar", "Ctrl+V", "Não há arquivo ou pasta copiado.") },
             ],
             vec![
-                item("Copiar o Caminho", "Shift+Alt+C", Acao::CopiarCaminhos(TipoCaminho::Absoluto, vec![String::new()])),
-                item("Copiar Caminho Relativo", "Ctrl+K Ctrl+Shift+C", Acao::CopiarCaminhos(TipoCaminho::Relativo, vec![String::new()])),
+                item("Copiar o Caminho", "Shift+Alt+C", Acao::CopiarCaminhos(TipoCopia::Absoluto, vec![String::new()])),
+                item("Copiar Caminho Relativo", "Ctrl+K Ctrl+Shift+C", Acao::CopiarCaminhos(TipoCopia::Relativo, vec![String::new()])),
             ],
         ])
     }
@@ -911,9 +912,9 @@ impl Explorador {
         );
     }
 
-    fn copiar_caminhos(&mut self, tipo: TipoCaminho, caminhos: &[String], cx: &mut Context<Self>) {
+    fn copiar_caminhos(&mut self, tipo: TipoCopia, caminhos: &[String], cx: &mut Context<Self>) {
         let projeto = self.raiz.to_string_lossy().to_string();
-        let textos: Vec<String> = caminhos.iter().map(|c| modelo::texto_caminho(tipo, c, &projeto)).collect();
+        let textos: Vec<String> = caminhos.iter().map(|c| texto_caminho(tipo, c, &projeto, None).unwrap_or_default()).collect();
         if textos.is_empty() {
             return;
         }
@@ -940,8 +941,8 @@ impl Explorador {
         let projeto = self.raiz.to_string_lossy().to_string();
         if snap.cut {
             let origens: Vec<String> =
-                snap.paths.iter().filter_map(|p| modelo::relativo_a(&projeto, &p.to_string_lossy())).collect();
-            let alvos: Vec<String> = origens.iter().map(|s| modelo::juntar(&dir, modelo::nome_de(s))).collect();
+                snap.paths.iter().filter_map(|p| relativo_a(&projeto, &p.to_string_lossy())).collect();
+            let alvos: Vec<String> = origens.iter().map(|s| juntar(&dir, nome_arquivo(s))).collect();
             if let Some(e) = self.colisao(&alvos) {
                 self.relatar(e, cx);
                 return;
@@ -961,7 +962,7 @@ impl Explorador {
                 let mut movidos = Vec::new();
                 if recorte {
                     for m in &lote.done {
-                        if let Some(de) = modelo::relativo_a(&projeto, &m.from) {
+                        if let Some(de) = relativo_a(&projeto, &m.from) {
                             movidos.push(Moved { from: de, to: m.to.clone() });
                         }
                     }
@@ -994,8 +995,8 @@ impl Explorador {
             self.aviso(Aviso::alerta(p, 4000), cx);
             return;
         }
-        let movendo: Vec<String> = caminhos.into_iter().filter(|p| modelo::dividir(p).0 != dest).collect();
-        let alvos: Vec<String> = movendo.iter().map(|p| modelo::juntar(&dest, modelo::nome_de(p))).collect();
+        let movendo: Vec<String> = caminhos.into_iter().filter(|p| dividir(p).0 != dest).collect();
+        let alvos: Vec<String> = movendo.iter().map(|p| juntar(&dest, nome_arquivo(p))).collect();
         if let Some(e) = self.colisao(&alvos) {
             self.relatar(e, cx);
             return;
@@ -1008,7 +1009,7 @@ impl Explorador {
                 if !lote.done.is_empty() {
                     cx.emit(EventoArvore::Movidos(lote.done.clone()));
                 }
-                let mut dirs: Vec<String> = movendo.iter().map(|p| modelo::dividir(p).0.to_string()).collect();
+                let mut dirs: Vec<String> = movendo.iter().map(|p| dividir(p).0.to_string()).collect();
                 dirs.push(dest.clone());
                 let saiu: Vec<String> = lote.done.iter().map(|m| m.from.clone()).collect();
                 this.assentar(dirs, &saiu, &lote.done, cx);
@@ -1029,7 +1030,7 @@ impl Explorador {
     fn dir_da_barra(&self) -> String {
         let um = if self.selecao.len() == 1 { self.selecao[0].clone() } else { String::new() };
         if !um.is_empty() && self.arvore.eh_arquivo(&um) {
-            modelo::dividir(&um).0.to_string()
+            dividir(&um).0.to_string()
         } else {
             um
         }
@@ -1045,7 +1046,7 @@ impl Explorador {
         self.criando = Some(CriandoItem { pasta, dir: dir.clone(), erro: String::new(), ocupado: false });
         self.mudou();
         self.preparar_campo("", 0, window, cx);
-        self.rolar_para = Some(format!("{}/", modelo::juntar(&dir, "\0novo")));
+        self.rolar_para = Some(format!("{}/", juntar(&dir, "\0novo")));
         cx.notify();
     }
 
@@ -1057,7 +1058,7 @@ impl Explorador {
         }
         self.criando = None;
         self.mudou();
-        let nome = modelo::nome_de(&caminho).to_string();
+        let nome = nome_arquivo(&caminho).to_string();
         let fim = modelo::fim_do_nome_base(&nome, self.arvore.eh_arquivo(&caminho));
         self.renomeando = Some(Renomeando { caminho: caminho.clone(), erro: String::new(), ocupado: false });
         self.preparar_campo(&nome, fim, window, cx);
@@ -1219,7 +1220,7 @@ impl Explorador {
             return;
         }
         let nome = self.valor_campo(cx);
-        if nome == modelo::nome_de(&r.caminho) {
+        if nome == nome_arquivo(&r.caminho) {
             self.cancelar_campo(saindo, window, cx);
             return;
         }
@@ -1240,7 +1241,7 @@ impl Explorador {
                 Ok(novo) => {
                     this.renomeando = None;
                     cx.emit(EventoArvore::Renomeado { de: r.caminho.clone(), para: novo.clone() });
-                    let dir = modelo::dividir(&r.caminho).0.to_string();
+                    let dir = dividir(&r.caminho).0.to_string();
                     let saiu = if pasta { vec![r.caminho.clone()] } else { Vec::new() };
                     this.assentar(vec![dir], &saiu, &[Moved { from: r.caminho.clone(), to: novo.clone() }], cx);
                     this.selecao = vec![novo.clone()];
@@ -1312,7 +1313,7 @@ impl Explorador {
         if !lote.done.is_empty() {
             cx.emit(EventoArvore::Excluidos(lote.done.clone()));
         }
-        let dirs = antes.caminhos.iter().map(|p| modelo::dividir(p).0.to_string()).collect();
+        let dirs = antes.caminhos.iter().map(|p| dividir(p).0.to_string()).collect();
         self.assentar(dirs, &lote.done, &[], cx);
         let mut falhas = antes.falhas;
         let (grandes, outras): (Vec<Falha>, Vec<Falha>) = lote.falhas.into_iter().partition(|f| f.sem_lixeira);
@@ -1484,14 +1485,14 @@ impl Explorador {
                 }
                 if ctrl && m.shift && tecla == "c" && !alvos.is_empty() {
                     cx.stop_propagation();
-                    self.copiar_caminhos(TipoCaminho::Relativo, &alvos, cx);
+                    self.copiar_caminhos(TipoCopia::Relativo, &alvos, cx);
                 }
                 return;
             }
         }
         let pasta = real && !self.arvore.eh_arquivo(&caminho);
         let dir_de = if real {
-            if pasta { caminho.clone() } else { modelo::dividir(&caminho).0.to_string() }
+            if pasta { caminho.clone() } else { dividir(&caminho).0.to_string() }
         } else {
             String::new()
         };
@@ -1520,7 +1521,7 @@ impl Explorador {
             cx.emit(EventoArvore::Pesquisar(dir_de));
         } else if alt_shift && tecla == "c" {
             let alvos = if real { alvos.clone() } else { vec![String::new()] };
-            self.copiar_caminhos(TipoCaminho::Absoluto, &alvos, cx);
+            self.copiar_caminhos(TipoCopia::Absoluto, &alvos, cx);
         } else {
             tratado = tecla == "enter";
         }

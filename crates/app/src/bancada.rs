@@ -285,7 +285,7 @@ impl Bancada {
 
     fn abrir_arquivo_externo(&mut self, caminho: &Path, cx: &mut Context<Self>) {
         let texto = caminho.to_string_lossy().into_owned();
-        let dentro = self.abas.iter().find_map(|a| relativo(&a.caminho, &texto).map(|r| (a.id.clone(), r)));
+        let dentro = self.abas.iter().find_map(|a| orquestrador_ui::caminhos::relativo_a(&a.caminho, &texto).map(|r| (a.id.clone(), r)));
         let (id, rel) = match dentro {
             Some((id, rel)) => (Some(id), rel),
             None => (self.ativa.clone(), texto.replace('\\', "/")),
@@ -571,13 +571,3 @@ impl Bancada {
 /// `orquestrador_git::init` e os atalhos da mídia, uma vez por app.
 struct GitIniciado;
 impl gpui_kit::Global for GitIniciado {}
-
-/// Caminho relativo (com `/`) de `caminho` dentro de `raiz`, sem diferenciar maiúsculas (Windows).
-pub fn relativo(raiz: &str, caminho: &str) -> Option<String> {
-    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_string();
-    let (r, c) = (norm(raiz), norm(caminho));
-    if c.len() <= r.len() || !c[..r.len()].eq_ignore_ascii_case(&r) || c.as_bytes()[r.len()] != b'/' {
-        return None;
-    }
-    Some(c[r.len() + 1..].to_string())
-}

@@ -553,8 +553,6 @@ impl Bancada {
                 }
             }
             EventoEditor::RestaurarLayout(texto) => self.restaurar_layout(texto, cx),
-            // O gutter do Git (próxima/anterior alteração) não está ligado nesta bancada.
-            EventoEditor::IrParaAlteracao { .. } => {}
         }
     }
 

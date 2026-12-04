@@ -1,6 +1,6 @@
 //! Seção Grafo da tela Git e a lista de commits paginada e o commit aberto, comuns
 //! ao grafo e ao histórico.
-use crate::comum::{self, cor_faixa, cor_tipo, dividir, etiqueta, icone_arquivo, letra, palavra, Alvo};
+use crate::comum::{self, cor_faixa, cor_tipo, etiqueta, icone_arquivo, letra, palavra, Alvo};
 use crate::fonte::{CommitFile, GraphCommit, RefKind, Status};
 use crate::grafo::{montar_grafo, LinhaGrafo, Metade};
 use crate::tela::{EstadoHover, EventoGit, Ocupado, Remoto, TelaGit, GRAFO_MIN, ARQUIVOS_MIN, LINHA, PAGINA};
@@ -9,6 +9,7 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, Context, Hsla,
     MouseButton, PathBuilder, Pixels, Point, Window,
 };
+use orquestrador_ui::caminhos::{dividir, nome_arquivo};
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{botao_icone, icone, Medida, TooltipTexto as _};
 use std::time::Duration;
@@ -251,7 +252,7 @@ impl TelaGit {
     pub(crate) fn arquivos_commit(&self, hash: &str, arquivos: &[CommitFile], vao: Option<&LinhaGrafo>, cx: &mut Context<Self>) -> AnyElement {
         let mut lista = div().flex().flex_col();
         for (i, f) in arquivos.iter().enumerate() {
-            let (nome, pasta) = dividir(&f.path);
+            let (pasta, nome) = dividir(&f.path);
             let aberto = matches!(&self.selecionado, Some(Alvo::Commit { hash: h, caminho }) if h.eq_ignore_ascii_case(hash) && *caminho == f.path);
             let completo = match &f.orig_path {
                 Some(o) => format!("{} (renomeado de {o})", f.path),
@@ -829,7 +830,7 @@ impl TelaGit {
                 .px(px(12.))
                 .py(px(4.))
                 .child(icone_arquivo(&p, 14.))
-                .child(div().flex_1().min_w_0().truncate().font_family(tema::FONTE_MONO).text_size(tema::TEXTO_LABEL).child(dividir(&p).0.to_string()))
+                .child(div().flex_1().min_w_0().truncate().font_family(tema::FONTE_MONO).text_size(tema::TEXTO_LABEL).child(nome_arquivo(&p).to_string()))
                 .child(
                     div()
                         .id("projeto-inteiro")

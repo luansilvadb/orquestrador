@@ -179,7 +179,7 @@ impl Render for AbrirRapido {
         let tela = window.viewport_size();
         let mut lista = div().id("abrir-rapido-lista").flex().flex_col().min_h_0().overflow_y_scroll().track_scroll(&self.rolagem);
         for (i, c) in caminhos.iter().enumerate() {
-            let (nome, pasta) = crate::caminhos::separar(c);
+            let (pasta, nome) = orquestrador_ui::caminhos::dividir(c);
             let sel = i == self.indice;
             lista = lista.child(
                 div()

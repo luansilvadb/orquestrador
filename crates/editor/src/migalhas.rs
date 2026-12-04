@@ -106,7 +106,7 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
             }
         });
     if !s.pasta.is_empty() {
-        let (ent, acima) = (ent.clone(), crate::caminhos::separar(&s.pasta).1.to_string());
+        let (ent, acima) = (ent.clone(), orquestrador_ui::caminhos::dividir(&s.pasta).0.to_string());
         caixa = caixa.child(
             div()
                 .flex()
@@ -144,7 +144,7 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
         lista = lista.child(div().px(px(8.)).py(px(4.)).text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child("Lendo a pasta…"));
     }
     for (i, e) in s.entradas.iter().flatten().enumerate() {
-        let cheio = crate::caminhos::juntar(&s.pasta, &e.name);
+        let cheio = orquestrador_ui::caminhos::juntar(&s.pasta, &e.name);
         let marcado = cheio == s.marcado;
         let (ent, c, pasta) = (ent.clone(), cheio.clone(), e.dir);
         lista = lista.child(

@@ -484,14 +484,6 @@ fn fechar_janela_com_nao_salvos_pergunta_e_salva(cx: &mut TestAppContext) {
     assert!(disco.starts_with('x'), "Salvar gravou: {disco:?}");
 }
 
-#[test]
-fn caminho_relativo_ao_projeto() {
-    use crate::bancada::relativo;
-    assert_eq!(relativo("C:\\p\\exemplo", "c:\\P\\exemplo\\src\\a.rs").as_deref(), Some("src/a.rs"));
-    assert_eq!(relativo("C:\\p\\exemplo", "C:\\p\\exemplo2\\a.rs"), None);
-    assert_eq!(relativo("C:\\p\\exemplo", "C:\\p\\exemplo"), None);
-}
-
 #[gpui_kit::test]
 fn fabrica_cria_midia_e_conflito(cx: &mut TestAppContext) {
     use crate::telas::Conteudo;

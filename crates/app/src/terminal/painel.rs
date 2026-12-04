@@ -210,16 +210,11 @@ impl Terminais {
         })
         .detach();
         // Giro dos executores rodando: o painel redesenha a cada passo, e só enquanto há algum.
-        let giro = cx.spawn(async move |this: WeakEntity<Self>, cx| loop {
-            cx.background_executor().timer(ui::PASSO_GIRO).await;
-            let ok = this.update(cx, |this, cx| {
-                if this.projetos.values().any(|p| p.executores.iter().any(|e| e.estado == "running")) {
-                    cx.notify();
-                }
-            });
-            if ok.is_err() {
-                break;
+        let giro = ui::laco_giro(cx, |this, cx| {
+            if this.projetos.values().any(|p| p.executores.iter().any(|e| e.estado == "running")) {
+                cx.notify();
             }
+            true
         });
         Terminais {
             janela: None,

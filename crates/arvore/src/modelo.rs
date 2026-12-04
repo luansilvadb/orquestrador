@@ -2,22 +2,8 @@
 //! avisos. Caminhos relativos ao projeto com "/"; a raiz é "".
 use orquestrador_core::ide::files::{self, Entry, Falha, Moved};
 use orquestrador_core::ide::git::{GitFile, Kind};
+use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo};
 use std::collections::{HashMap, HashSet};
-
-pub fn juntar(dir: &str, nome: &str) -> String {
-    if dir.is_empty() {
-        nome.to_string()
-    } else {
-        format!("{dir}/{nome}")
-    }
-}
-
-/// ("a/b", "c.txt") de "a/b/c.txt"; ("", "c.txt") na raiz.
-pub use orquestrador_ui::caminhos::dividir;
-
-pub fn nome_de(caminho: &str) -> &str {
-    dividir(caminho).1
-}
 
 pub fn dentro(dir: &str, caminho: &str) -> bool {
     caminho.len() > dir.len() + 1 && caminho.starts_with(dir) && caminho.as_bytes()[dir.len()] == b'/'
@@ -261,7 +247,7 @@ pub fn remapear(caminho: &str, movidos: &[Moved]) -> String {
 /// pasta não tem o que mover.
 pub fn problema_soltar(caminhos: &[String], dest: &str) -> Option<String> {
     if let Some(p) = caminhos.iter().find(|p| sob(p, dest)) {
-        return Some(format!("Não dá para mover “{}” para dentro dele mesmo.", nome_de(p)));
+        return Some(format!("Não dá para mover “{}” para dentro dele mesmo.", nome_arquivo(p)));
     }
     if caminhos.iter().all(|p| dividir(p).0 == dest) {
         return Some(if dest.is_empty() { "Os itens já estão na raiz do projeto." } else { "Os itens já estão nesta pasta." }.into());
@@ -367,7 +353,7 @@ pub fn decoracoes(arquivos: &[GitFile]) -> HashMap<String, Decoracao> {
 /// Pergunta e detalhe do diálogo de Excluir, com os textos do VS Code.
 pub fn textos_excluir(caminhos: &[String], tem_pasta: bool) -> (String, String) {
     if let [um] = caminhos {
-        let nome = nome_de(um);
+        let nome = nome_arquivo(um);
         let pergunta = format!("Tem certeza de que deseja excluir '{nome}'{}?", if tem_pasta { " e o conteúdo dela" } else { "" });
         let detalhe = format!("Você pode restaurar {} da Lixeira.", if tem_pasta { "essa pasta" } else { "esse arquivo" });
         return (pergunta, detalhe);
@@ -385,7 +371,7 @@ pub fn textos_excluir(caminhos: &[String], tem_pasta: bool) -> (String, String) 
 pub fn textos_excluir_de_vez(caminhos: &[String]) -> (String, String) {
     if let [um] = caminhos {
         return (
-            format!("'{}' não cabe na Lixeira. Deseja excluir permanentemente?", nome_de(um)),
+            format!("'{}' não cabe na Lixeira. Deseja excluir permanentemente?", nome_arquivo(um)),
             "Esta ação é irreversível: não dá para restaurar esse item.".into(),
         );
     }
@@ -459,54 +445,6 @@ pub fn texto_excluidos(n: usize, de_vez: bool) -> String {
         (1, true) => "Excluído permanentemente".into(),
         (_, true) => format!("{n} itens excluídos permanentemente"),
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TipoCaminho {
-    Relativo,
-    Absoluto,
-}
-
-/// O texto copiado de um caminho do projeto (`pathText`): relativo com o separador do projeto ("." na raiz) ou absoluto
-/// (a pasta do projeto sem barra final na raiz; `D:\` mantém a barra).
-pub fn texto_caminho(tipo: TipoCaminho, caminho: &str, projeto: &str) -> String {
-    let sep = if projeto.contains('\\') { "\\" } else { "/" };
-    if caminho.is_empty() {
-        return match tipo {
-            TipoCaminho::Relativo => ".".into(),
-            TipoCaminho::Absoluto => {
-                let b = projeto.as_bytes();
-                let raiz_unidade = b.len() >= 3
-                    && b[0].is_ascii_alphabetic()
-                    && b[1] == b':'
-                    && projeto[2..].chars().all(|c| c == '\\' || c == '/');
-                if raiz_unidade {
-                    projeto.into()
-                } else {
-                    let t = projeto.trim_end_matches(['\\', '/']);
-                    if t.is_empty() { projeto.into() } else { t.into() }
-                }
-            }
-        };
-    }
-    let relativo = caminho.split('/').collect::<Vec<_>>().join(sep);
-    match tipo {
-        TipoCaminho::Relativo => relativo,
-        TipoCaminho::Absoluto => format!("{}{sep}{relativo}", projeto.trim_end_matches(['\\', '/'])),
-    }
-}
-
-/// Caminho relativo ("/") de um absoluto dentro do projeto, sem diferença de caixa nem de barra; None se está fora.
-pub fn relativo_a(projeto: &str, absoluto: &str) -> Option<String> {
-    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
-    let raiz = norm(projeto);
-    let abs = absoluto.replace('\\', "/");
-    let comparavel = abs.to_lowercase();
-    if raiz.is_empty() || !comparavel.starts_with(&format!("{raiz}/")) {
-        return None;
-    }
-    let resto = abs[raiz.len() + 1..].trim_matches('/');
-    (!resto.is_empty()).then(|| resto.to_string())
 }
 
 #[cfg(test)]
@@ -712,11 +650,5 @@ mod testes {
         assert_eq!(texto_movidos(2, ""), "2 itens movidos para a raiz do projeto");
         assert_eq!(texto_colados(0, ""), "Itens colados na raiz do projeto");
         assert_eq!(sujos_de(&["docs".into(), "src".into()], &["docs/a.md".into()]), ["docs"]);
-        assert_eq!(texto_caminho(TipoCaminho::Relativo, "a/b.md", "C:\\p"), "a\\b.md");
-        assert_eq!(texto_caminho(TipoCaminho::Absoluto, "a/b.md", "C:\\p\\"), "C:\\p\\a\\b.md");
-        assert_eq!(texto_caminho(TipoCaminho::Absoluto, "", "D:\\"), "D:\\");
-        assert_eq!(texto_caminho(TipoCaminho::Relativo, "", "D:\\p"), ".");
-        assert_eq!(relativo_a("C:\\P", "c:\\p\\docs\\a.md").as_deref(), Some("docs/a.md"));
-        assert_eq!(relativo_a("C:\\P", "C:\\Q\\a.md"), None);
     }
 }
