@@ -1114,6 +1114,43 @@ mod tests {
         assert!(waited < Duration::from_millis(500), "o lock ficou preso {waited:?} durante a limpeza");
     }
 
+    /// Parado na fila depois que a admissão já concedeu a vaga, mas antes de a concessão pegar o lock: a concessão
+    /// chega, não abre nada e devolve a vaga.
+    #[test]
+    fn parar_na_fila_com_a_vaga_ja_concedida_nao_abre_e_devolve_a_vaga() {
+        use crate::core::capacity::Memory;
+        use std::sync::mpsc;
+        const GIB: u64 = 1 << 30;
+        // 2,5 GiB livres e 2 de reserva: uma vaga só, para a devolução aparecer na próxima concessão.
+        let memory = Memory { total: 64 * GIB, available: GIB * 5 / 2, commit: 64 * GIB };
+        let global = Global::new(Resources { cpus: Some(32), memory: Arc::new(move || Some(memory)) });
+        let root = Tmp::new("orq-core", "parar-concedido");
+        let fake = String::from("fake");
+        let places = session::Places { temp: root.0.join("temp"), codex_rules: root.0.join("rules") };
+        let core = Core::with_capacity(
+            Exes::new(fake.clone(), fake.clone(), fake), places, root.0.join("config.json"), Arc::new(|_: &str, _: Value| {}),
+            global.clone(), "projeto".into(), Arc::new(Mutex::new(())),
+        );
+
+        let mut inner = core.inner.lock().unwrap();
+        inner.choice = Some(Choice::new("claude", "", ""));
+        // A pasta do executor fica no temporário: se a concessão atrasada abrisse algo, nada iria para o repositório.
+        inner.nodes.push(Node { dir: root.0.join("exec-1"), ..test_node(1, NodeState::Queued) });
+        core.request_start("exec-1", "test");
+        // A concessão sai e o `start_granted` fica esperando este lock.
+        std::thread::sleep(Duration::from_millis(400));
+        let outcome = Outcome { text: "interrompido pelo usuário".into(), exit: "interrompido".into(), ok: false };
+        core.finish(&mut inner, 0, NodeState::Stopped, outcome);
+        drop(inner);
+
+        let (tx, rx) = mpsc::channel();
+        global.request("outro", "lote", "x", move |grant| drop(tx.send(grant)));
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "a vaga voltou para a fila");
+        let inner = core.inner.lock().unwrap();
+        assert_eq!(inner.nodes[0].info.state, NodeState::Stopped, "a concessão atrasada não mexe no parado");
+        assert!(!inner.slots.contains_key("exec-1"), "nada foi aberto");
+    }
+
     /// Um Core sem projeto, com CLIs falsas e a configuração e as sessões na pasta `root`.
     fn core_vazio(root: &Path, emit: Emit) -> Core {
         let fake = String::from("fake");
