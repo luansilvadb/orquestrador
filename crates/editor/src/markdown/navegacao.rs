@@ -250,7 +250,7 @@ pub fn numero_rodape(fonte: &str, id: &str) -> usize {
             }
         }
     }
-    ordem.len() + extras.iter().position(|i| *i == id).map_or(extras.len(), |p| p) + 1
+    ordem.len() + extras.iter().position(|i| *i == id).unwrap_or(extras.len()) + 1
 }
 
 /// Linha da definição da nota `id`.

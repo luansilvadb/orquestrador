@@ -359,7 +359,10 @@ pub struct Svg {
 }
 
 /// Desenhos já feitos, pela fonte: digitar no editor com o Preview aberto não desenha de novo o que não mudou.
-static FEITOS: LazyLock<Mutex<HashMap<String, Result<Arc<Svg>, String>>>> = LazyLock::new(Default::default);
+static FEITOS: LazyLock<Mutex<HashMap<String, Desenho>>> = LazyLock::new(Default::default);
+
+/// Desenho pronto ou o motivo de não ter saído.
+type Desenho = Result<Arc<Svg>, String>;
 
 fn em_cache(chave: String, fazer: impl FnOnce() -> Result<Svg, String>) -> Result<Arc<Svg>, String> {
     if let Some(r) = FEITOS.lock().ok().and_then(|m| m.get(&chave).cloned()) {
