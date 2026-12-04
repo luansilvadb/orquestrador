@@ -3,7 +3,7 @@ use crate::agents::cli::Exes;
 use crate::agents::session::Places;
 use crate::config::{self, Choice, Options};
 use crate::core::capacity::{Global, Resources};
-use crate::core::{Core, Emit, TermOut};
+use crate::core::{update_config, Core, Emit, TermOut};
 use crate::proc;
 use serde::Serialize;
 use serde_json::Value;
@@ -35,6 +35,13 @@ struct Entry {
 struct Registry {
     next: u64,
     entries: Vec<Entry>,
+}
+
+/// O projeto já aberto na mesma pasta que `project`, marcado como `existing`.
+fn already_open(registry: &Registry, project: &str) -> Option<Opened> {
+    registry.entries.iter()
+        .find(|entry| proc::mesma_pasta(Path::new(&entry.opened.project), Path::new(project)))
+        .map(|entry| Opened { existing: true, ..entry.opened.clone() })
 }
 
 /// Estado compartilhado pelo app: configuração e capacidade globais, estado de execução por projeto.
@@ -84,43 +91,30 @@ impl Projects {
 
     pub fn open_project(&self, folder: &Path) -> Result<Opened, String> {
         let resolved = Core::resolve_project(folder)?;
-        if let Some(opened) = self.find_path(&resolved.project) {
-            let mut opened = opened;
-            opened.existing = true;
-            return Ok(opened);
+        if let Some(existing) = already_open(&self.registry.lock().unwrap_or_else(|e| e.into_inner()), &resolved.project) {
+            return Ok(existing);
         }
         let id = {
             let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             registry.next += 1;
             format!("project-{}", registry.next)
         };
-        let core = Core::with_capacity(
+        let mut core = Core::with_capacity(
             self.exes.clone(), self.places.clone(), self.cfg_path.clone(), scoped_emit(self.emit.clone(), Some(&id)),
             self.capacity.clone(), id.clone(), self.config_lock.clone(),
         );
-        let mut core = core;
         if let Some(sink) = &self.term_sink {
             core.term_out = scoped_term(sink, Some(&id));
         }
         let opened = core.set_project(folder)?;
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = registry.entries.iter().find(|entry| {
-            proc::mesma_pasta(Path::new(&entry.opened.project), Path::new(&opened.project))
-        }) {
-            let mut existing = entry.opened.clone();
-            existing.existing = true;
+        if let Some(existing) = already_open(&registry, &opened.project) {
             core.shutdown();
             return Ok(existing);
         }
         let result = Opened { id, project: opened.project, subfolder: opened.subfolder, existing: false };
         registry.entries.push(Entry { opened: result.clone(), core });
         Ok(result)
-    }
-
-    fn find_path(&self, project: &str) -> Option<Opened> {
-        self.registry.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
-            .find(|entry| proc::mesma_pasta(Path::new(&entry.opened.project), Path::new(project)))
-            .map(|entry| entry.opened.clone())
     }
 
     pub fn close_project(&self, id: &str) -> Result<(), String> {
@@ -168,12 +162,7 @@ impl Projects {
     pub fn set_executor_choice(&self, id: &str, choice: Choice) -> Result<(), String> {
         config::check_choice("executor", &choice)?;
         let core = self.core(id)?;
-        {
-            let _config = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cfg = config::read(&self.cfg_path)?;
-            cfg.executor = choice.clone();
-            config::save(&self.cfg_path, &cfg)?;
-        }
+        update_config(&self.config_lock, &self.cfg_path, |cfg| cfg.executor = choice.clone())?;
         core.apply_executor_choice(choice)
     }
 

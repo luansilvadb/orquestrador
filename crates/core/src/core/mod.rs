@@ -1,7 +1,6 @@
 //! O estado do app: o orquestrador, os lotes delegados, a fila e os executores. Não conhece a
 //! interface: os eventos saem por `Emit`, que os testes trocam por um canal.
 pub mod capacity;
-pub mod frame;
 pub mod projects;
 pub mod pty;
 
@@ -9,7 +8,7 @@ use crate::agents::cli::{self, Exes};
 use crate::agents::delegate;
 use crate::agents::hook;
 use crate::agents::session::{self, Places, Session};
-use crate::config::{self, Choice, Options};
+use crate::config::{self, Choice, Config};
 use crate::core::capacity::{Global, Grant, Resources};
 use crate::core::pty::{write_to, Buffer, Shared, Term, WeakWriter};
 use crate::ide::files;
@@ -96,6 +95,15 @@ pub struct Outcome {
     pub ok: bool,
 }
 
+/// Lê, altera e grava a configuração sob o lock dela, que é um só para todos os projetos; devolve a gravada.
+fn update_config(lock: &Mutex<()>, path: &Path, change: impl FnOnce(&mut Config)) -> Result<Config, String> {
+    let _config = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = config::read(path)?;
+    change(&mut cfg);
+    config::save(path, &cfg)?;
+    Ok(cfg)
+}
+
 /// `title` = primeira linha da tarefa, cortada em 80 caracteres.
 pub fn title(task: &str) -> String {
     task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(80).collect()
@@ -104,16 +112,13 @@ pub fn title(task: &str) -> String {
 /// Quantas linhas do `git status` o resultado do lote mostra; o resto vira uma linha de contagem.
 const MAX_LINHAS_GIT: usize = 200;
 
-/// O Git do projeto no fim do lote: a saída do `git status --porcelain` (no modo com repositório), ou o modo sem Git.
-pub enum GitLote {
-    Status(String),
-    NoRepo,
-    NoGit,
-    RepoAbove(String),
-}
-
-/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`).
-pub fn format_result(items: &[(String, Outcome)], git: &Result<GitLote, String>) -> String {
+/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`). `modo` é como o projeto se liga ao Git;
+/// `status` dá a saída do `git status --porcelain` e só roda no modo com repositório.
+pub fn format_result(
+    items: &[(String, Outcome)],
+    modo: Result<git::Modo, String>,
+    status: impl FnOnce() -> Result<String, String>,
+) -> String {
     let mut out = String::new();
     for (i, (title, outcome)) in items.iter().enumerate() {
         out += &format!("--- EXECUTOR {}/{} ---\n{title}\n{}\n", i + 1, items.len(), outcome.text.trim_end());
@@ -123,13 +128,14 @@ pub fn format_result(items: &[(String, Outcome)], git: &Result<GitLote, String>)
     // antes aparece junto. Sem Git, a seção diz só o motivo.
     const CABECALHO: &str = "git status (tudo o que está alterado agora, inclusive o que já estava pendente antes desta delegação):\n";
     out += "--- GIT ---\n";
-    out += &match git {
-        Err(why) => format!("{CABECALHO}(git status falhou: {why})\n"),
-        Ok(GitLote::Status(status)) => format!("{CABECALHO}{}", lista(status)),
-        Ok(GitLote::NoRepo) => "(sem Git: a pasta não é um repositório Git)\n".to_string(),
-        Ok(GitLote::NoGit) => "(sem Git: o Git não foi encontrado neste computador)\n".to_string(),
-        Ok(GitLote::RepoAbove(root)) => format!("(sem Git: a pasta está dentro do repositório {root}, que não é a raiz do projeto)\n"),
+    let section = match modo {
+        Ok(git::Modo::Repo) => status().map(|status| format!("{CABECALHO}{}", lista(&status))),
+        Ok(git::Modo::NoRepo) => Ok("(sem Git: a pasta não é um repositório Git)\n".to_string()),
+        Ok(git::Modo::NoGit) => Ok("(sem Git: o Git não foi encontrado neste computador)\n".to_string()),
+        Ok(git::Modo::RepoAbove(root)) => Ok(format!("(sem Git: a pasta está dentro do repositório {root}, que não é a raiz do projeto)\n")),
+        Err(why) => Err(why),
     };
+    out += &section.unwrap_or_else(|why| format!("{CABECALHO}(git status falhou: {why})\n"));
     out += "--- FIM ---\n";
     out
 }
@@ -312,10 +318,6 @@ impl Core {
         self.inner.lock().map_err(|_| INTERNAL_ERROR.into())
     }
 
-    fn config_lock(&self) -> MutexGuard<'_, ()> {
-        self.config_lock.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     pub fn resolve_project(folder: &Path) -> Result<Opened, String> {
         if !folder.exists() {
             return Err(format!("A pasta {} não existe.", folder.display()));
@@ -385,18 +387,6 @@ impl Core {
         run(Path::new(&project))
     }
 
-    pub fn options(&self) -> Result<Options, String> {
-        let (path, codex) = {
-            let inner = self.lock()?;
-            (inner.cfg_path.clone(), inner.exes.codex())
-        };
-        let cfg = {
-            let _config = self.config_lock();
-            config::read(&path)?
-        };
-        Ok(config::options(&cfg, &codex))
-    }
-
     pub fn start_orchestrator(&self, choice: Choice, cols: u16, rows: u16) -> Result<(), String> {
         config::check_choice("orchestrator", &choice)?;
         // Sessões antigas de dono morto saem antes do lock: cada pasta pode esperar uns 2 s por arquivo preso, e o lock
@@ -408,11 +398,7 @@ impl Core {
         if inner.session.is_some() {
             return Err("Já há um orquestrador aberto.".into());
         }
-        let _config = self.config_lock();
-        let mut cfg = config::read(&inner.cfg_path)?;
-        cfg.orchestrator = choice.clone();
-        config::save(&inner.cfg_path, &cfg)?;
-        drop(_config);
+        let cfg = update_config(&self.config_lock, &inner.cfg_path, |cfg| cfg.orchestrator = choice.clone())?;
 
         let (session, created) = Session::create(&inner.places, &inner.exes.app, &project, &cfg);
         let started = created.and_then(|_| {
@@ -481,7 +467,7 @@ impl Core {
     pub fn apply_executor_choice(&self, choice: Choice) -> Result<(), String> {
         let mut inner = self.lock()?;
         inner.choice = Some(choice);
-        self.schedule(&mut inner);
+        self.schedule_from(&mut inner, 0, false);
         Ok(())
     }
 
@@ -758,10 +744,6 @@ impl Core {
         }
     }
 
-    fn schedule(&self, inner: &mut Inner) {
-        self.schedule_from(inner, 0, false);
-    }
-
     /// Registra os executores na fila compartilhada; a admissão e a ordem são globais entre projetos.
     /// Sem escolha de executor ninguém abre. Os nós a partir de `new_from` são novos (quando
     /// `announce`): saem como `node-added` em vez de `node-state`.
@@ -769,18 +751,16 @@ impl Core {
         for i in 0..inner.nodes.len() {
             let is_new = announce && i >= new_from;
             let before = inner.nodes[i].info.state;
-            if matches!(before, NodeState::AwaitingChoice | NodeState::Queued)
-                && inner.choice.is_some() {
-                    inner.nodes[i].info.state = NodeState::Queued;
-                    let id = inner.nodes[i].info.id.clone();
-                    if is_new || before != NodeState::Queued {
-                        self.announce(&inner.nodes[i].info, is_new);
-                    }
-                    self.request_start(&id, &inner.nodes[i].info.batch);
-                    continue;
-                }
-            if is_new || inner.nodes[i].info.state != before {
-                self.announce(&inner.nodes[i].info, is_new);
+            let queue = matches!(before, NodeState::AwaitingChoice | NodeState::Queued) && inner.choice.is_some();
+            if queue {
+                inner.nodes[i].info.state = NodeState::Queued;
+            }
+            let info = &inner.nodes[i].info;
+            if is_new || info.state != before {
+                self.announce(info, is_new);
+            }
+            if queue {
+                self.request_start(&info.id, &info.batch);
             }
         }
     }
@@ -867,14 +847,8 @@ impl Core {
         // O `git status` leva segundos num repositório grande: roda fora do lock do Core, que segura teclado e terminais.
         std::thread::spawn(move || {
             let dir = Path::new(&project);
-            let git = match git::modo(dir) {
-                Ok(git::Modo::Repo) => proc::git_saida(dir, &["status", "--porcelain", "--untracked-files=all"]).map(GitLote::Status),
-                Ok(git::Modo::NoRepo) => Ok(GitLote::NoRepo),
-                Ok(git::Modo::NoGit) => Ok(GitLote::NoGit),
-                Ok(git::Modo::RepoAbove(root)) => Ok(GitLote::RepoAbove(root)),
-                Err(why) => Err(why),
-            };
-            write_result(&results, &batch, &format_result(&items, &git));
+            let status = || proc::git_saida(dir, &["status", "--porcelain", "--untracked-files=all"]);
+            write_result(&results, &batch, &format_result(&items, git::modo(dir), status));
         });
     }
 }
@@ -940,7 +914,7 @@ mod tests {
     #[test]
     fn resultado_de_um_lote_concluido() {
         let items = [("Tarefa A".to_string(), ok("Fiz A.\ncódigo 0\n")), ("Tarefa B".to_string(), ok("Fiz B."))];
-        let text = format_result(&items, &Ok(GitLote::Status(" M a.txt\n?? b.txt\n".into())));
+        let text = format_result(&items, Ok(git::Modo::Repo), || Ok(" M a.txt\n?? b.txt\n".into()));
         assert_eq!(
             text,
             "--- EXECUTOR 1/2 ---\nTarefa A\nFiz A.\ncódigo 0\nexecutor_exit: 0\n\
@@ -957,11 +931,11 @@ mod tests {
             ("B".to_string(), Outcome { text: "interrompido pelo usuário".into(), exit: "interrompido".into(), ok: false }),
             ("C".to_string(), Outcome { text: "O executor terminou sem sinal de fim de rodada (código de saída 3).".into(), exit: "3".into(), ok: false }),
         ];
-        let text = format_result(&items, &Ok(GitLote::Status("\n".into())));
+        let text = format_result(&items, Ok(git::Modo::Repo), || Ok("\n".into()));
         assert!(text.contains("--- EXECUTOR 2/3 ---\nB\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n"));
         assert!(text.contains("--- EXECUTOR 3/3 ---\nC\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n"));
         assert!(text.ends_with("delegação):\n(nada)\n--- FIM ---\n"));
-        let text = format_result(&items[..1], &Err("código 128".into()));
+        let text = format_result(&items[..1], Err("código 128".into()), || unreachable!("sem modo não roda o git status"));
         assert!(text.ends_with("(git status falhou: código 128)\n--- FIM ---\n"));
     }
 
@@ -969,15 +943,15 @@ mod tests {
     fn resultado_sem_git_diz_so_o_motivo_em_uma_linha() {
         let items = [("A".to_string(), ok("feito"))];
         let casos = [
-            (GitLote::NoRepo, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n--- FIM ---\n"),
-            (GitLote::NoGit, "--- GIT ---\n(sem Git: o Git não foi encontrado neste computador)\n--- FIM ---\n"),
+            (git::Modo::NoRepo, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n--- FIM ---\n"),
+            (git::Modo::NoGit, "--- GIT ---\n(sem Git: o Git não foi encontrado neste computador)\n--- FIM ---\n"),
             (
-                GitLote::RepoAbove("D:\\raiz".into()),
+                git::Modo::RepoAbove("D:\\raiz".into()),
                 "--- GIT ---\n(sem Git: a pasta está dentro do repositório D:\\raiz, que não é a raiz do projeto)\n--- FIM ---\n",
             ),
         ];
-        for (git, secao) in casos {
-            let text = format_result(&items, &Ok(git));
+        for (modo, secao) in casos {
+            let text = format_result(&items, Ok(modo), || unreachable!("sem Git não roda o git status"));
             assert!(text.ends_with(secao), "{text}");
             assert!(!text.contains("git status"), "sem Git não há a linha do git status: {text}");
         }
@@ -987,10 +961,10 @@ mod tests {
     fn resultado_corta_o_git_status_em_200_linhas_e_conta_o_resto() {
         let items = [("A".to_string(), ok("feito"))];
         let status: String = (1..=203).map(|n| format!(" M arq{n}.txt\n")).collect();
-        let text = format_result(&items, &Ok(GitLote::Status(status)));
+        let text = format_result(&items, Ok(git::Modo::Repo), || Ok(status));
         assert!(text.contains(" M arq200.txt\n(… e mais 3 arquivos; rode git status para ver todos)\n--- FIM ---\n"), "{text}");
         assert!(!text.contains("arq201.txt"));
-        let text = format_result(&items, &Ok(GitLote::Status((1..=200).map(|n| format!(" M a{n}\n")).collect())));
+        let text = format_result(&items, Ok(git::Modo::Repo), || Ok((1..=200).map(|n| format!(" M a{n}\n")).collect()));
         assert!(!text.contains("e mais"), "exatamente 200 linhas não tem contagem: {text}");
     }
 

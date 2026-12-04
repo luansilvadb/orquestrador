@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const NO_CLI: &str = "Nenhum formatador de linha de comando para esta extensão.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Engine {
@@ -364,6 +365,18 @@ fn editorconfig_options(directory: &Path, file: &Path) -> Result<Map<String, Val
     Ok(options)
 }
 
+/// O formatador de linha de comando do motor: o primeiro, na ordem de preferência, que está no PATH; sem nenhum, a
+/// mensagem que diz isso.
+fn cli_formatter(engine: Engine) -> Result<&'static str, &'static str> {
+    let (names, missing): (&[&'static str], _) = match engine {
+        Engine::Python => (&["ruff", "black"], "ruff ou black não encontrado no PATH"),
+        Engine::Rust => (&["rustfmt"], "rustfmt não encontrado no PATH"),
+        Engine::Go => (&["gofmt"], "gofmt não encontrado no PATH"),
+        Engine::Prettier => (&[], NO_CLI),
+    };
+    names.iter().copied().find(|name| executable_in_path(name)).ok_or(missing)
+}
+
 pub fn info(path: &Path) -> Result<Info, String> {
     let directory = validate_path(path)?;
     match engine(path) {
@@ -387,13 +400,10 @@ pub fn info(path: &Path) -> Result<Info, String> {
                 }),
             }
         }
-        Some(Engine::Python) if executable_in_path("ruff") => Ok(Info::Cli { formatter: "ruff" }),
-        Some(Engine::Python) if executable_in_path("black") => Ok(Info::Cli { formatter: "black" }),
-        Some(Engine::Python) => Ok(Info::Unavailable { reason: "ruff ou black não encontrado no PATH".into() }),
-        Some(Engine::Rust) if executable_in_path("rustfmt") => Ok(Info::Cli { formatter: "rustfmt" }),
-        Some(Engine::Rust) => Ok(Info::Unavailable { reason: "rustfmt não encontrado no PATH".into() }),
-        Some(Engine::Go) if executable_in_path("gofmt") => Ok(Info::Cli { formatter: "gofmt" }),
-        Some(Engine::Go) => Ok(Info::Unavailable { reason: "gofmt não encontrado no PATH".into() }),
+        Some(engine) => Ok(match cli_formatter(engine) {
+            Ok(formatter) => Info::Cli { formatter },
+            Err(reason) => Info::Unavailable { reason: reason.into() },
+        }),
         None => {
             let ext = path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_else(|| "sem extensão".into());
             Ok(Info::Unavailable { reason: format!("Nenhum formatador para {ext}") })
@@ -473,27 +483,13 @@ fn run(command: Command, input: &str, timeout: Duration) -> Result<String, Strin
 
 pub fn format_cli(path: &Path, text: &str) -> Result<String, String> {
     let directory = validate_path(path)?;
-    let mut command = match engine(path) {
-        Some(Engine::Python) if executable_in_path("ruff") => {
-            let mut cmd = crate::proc::quiet("ruff");
-            cmd.args(["format", "--stdin-filename"]).arg(path).arg("-");
-            cmd
-        }
-        Some(Engine::Python) if executable_in_path("black") => {
-            let mut cmd = crate::proc::quiet("black");
-            cmd.arg("-q").arg("--stdin-filename").arg(path).arg("-");
-            cmd
-        }
-        Some(Engine::Rust) if executable_in_path("rustfmt") => {
-            let mut cmd = crate::proc::quiet("rustfmt");
-            cmd.args(["--emit", "stdout", "--edition"]).arg(cargo_edition(directory));
-            cmd
-        }
-        Some(Engine::Go) if executable_in_path("gofmt") => crate::proc::quiet("gofmt"),
-        Some(Engine::Python) => return Err("ruff ou black não encontrado no PATH".into()),
-        Some(Engine::Rust) => return Err("rustfmt não encontrado no PATH".into()),
-        Some(Engine::Go) => return Err("gofmt não encontrado no PATH".into()),
-        _ => return Err("Nenhum formatador de linha de comando para esta extensão.".into()),
+    let formatter = engine(path).ok_or(NO_CLI).and_then(cli_formatter)?;
+    let mut command = crate::proc::quiet(formatter);
+    match formatter {
+        "ruff" => command.args(["format", "--stdin-filename"]).arg(path).arg("-"),
+        "black" => command.arg("-q").arg("--stdin-filename").arg(path).arg("-"),
+        "rustfmt" => command.args(["--emit", "stdout", "--edition"]).arg(cargo_edition(directory)),
+        _ => &mut command,
     };
     command.current_dir(directory);
     run(command, text, TIMEOUT)

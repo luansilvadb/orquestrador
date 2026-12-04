@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const TOOLS: [&str; 2] = ["claude", "codex"];
 
@@ -175,20 +175,9 @@ struct ModelosEmConsulta {
 
 impl ModelosEmConsulta {
     fn aguardar(&self) -> Vec<ModelOption> {
-        let mut resultado = self.resultado.lock().unwrap();
-        let limite = Instant::now() + PRAZO_MODELOS;
-        while resultado.is_none() {
-            let restante = limite.saturating_duration_since(Instant::now());
-            if restante.is_zero() {
-                return Vec::new();
-            }
-            let (novo, tempo) = self.pronto.wait_timeout(resultado, restante).unwrap();
-            resultado = novo;
-            if tempo.timed_out() && resultado.is_none() {
-                return Vec::new();
-            }
-        }
-        resultado.as_ref().unwrap().clone()
+        let resultado = self.resultado.lock().unwrap();
+        let (resultado, _) = self.pronto.wait_timeout_while(resultado, PRAZO_MODELOS, |r| r.is_none()).unwrap();
+        resultado.clone().unwrap_or_default()
     }
 }
 
@@ -292,6 +281,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
+    use std::time::Instant;
 
     const CLIENTES_CONCORRENTES: usize = 8;
     const PRAZO_TESTE: Duration = Duration::from_secs(10);

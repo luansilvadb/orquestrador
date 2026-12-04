@@ -10,21 +10,9 @@ mod windows;
 mod other;
 
 #[cfg(windows)]
-pub use windows::{
-    abrir_para_gravar, abrir_pasta_no_explorador, clear_if_same, cli_do_processo, copiar_ou_mover, em_uso,
-    ja_existe, local_padrao_do_cli, cabe_na_lixeira, mandar_para_lixeira, memoria, mover_sem_substituir, open_url, pastas_do_path_registrado,
-    por_no_path_do_usuario, powershell_do_sistema,
-    pasta_local_do_usuario, pasta_pessoal, revelar_no_explorador,
-    sem_janela, set_files, situacao_do_processo, snapshot, spawn_com_prazo, start_time, symlink_arquivo, Job, SHELLS,
-};
+pub use windows::*;
 #[cfg(not(windows))]
-pub use other::{
-    abrir_para_gravar, abrir_pasta_no_explorador, clear_if_same, cli_do_processo, copiar_ou_mover, em_uso,
-    ja_existe, local_padrao_do_cli, cabe_na_lixeira, mandar_para_lixeira, memoria, mover_sem_substituir, open_url, pastas_do_path_registrado,
-    por_no_path_do_usuario, powershell_do_sistema,
-    pasta_local_do_usuario, pasta_pessoal, revelar_no_explorador,
-    sem_janela, set_files, situacao_do_processo, snapshot, spawn_com_prazo, start_time, symlink_arquivo, Job, SHELLS,
-};
+pub use other::*;
 
 /// Uma pasta na forma de comparar: sem espaços nem aspas em volta, sem a barra final (`\` ou `/`) e em minúsculas.
 pub fn normalizar_pasta(p: &str) -> String {

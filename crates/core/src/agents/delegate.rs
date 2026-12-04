@@ -37,9 +37,18 @@ pub fn check_session(session: &Path) -> Result<(), String> {
 pub const MANIFEST: &str = "tarefas.json";
 pub(super) const MAX_TASKS_PER_BATCH: usize = 1_000;
 
-fn check_batch_size(count: usize) -> Result<(), String> {
+/// As tarefas de um lote: até `MAX_TASKS_PER_BATCH`, pelo menos uma e nenhuma em branco. `empty` e `blank` são as
+/// mensagens dos dois últimos casos, que mudam conforme o lado (quem publica ou quem lê o manifesto).
+fn check_tasks(tasks: &[String], empty: &str, blank: &str) -> Result<(), String> {
+    let count = tasks.len();
     if count > MAX_TASKS_PER_BATCH {
         return Err(format!("O lote tem {count} tarefas. O máximo por lote é {MAX_TASKS_PER_BATCH}."));
+    }
+    if tasks.is_empty() {
+        return Err(empty.into());
+    }
+    if tasks.iter().any(|task| task.trim().is_empty()) {
+        return Err(blank.into());
     }
     Ok(())
 }
@@ -47,13 +56,7 @@ fn check_batch_size(count: usize) -> Result<(), String> {
 /// Publica as tarefas como um lote novo, na ordem em que vieram, exatamente como vieram. O manifesto é o único
 /// arquivo do lote e vai junto com a pasta, publicada por renomeação.
 pub fn publish(session: &Path, tasks: &[String]) -> Result<String, String> {
-    check_batch_size(tasks.len())?;
-    if tasks.is_empty() {
-        return Err("Nenhuma tarefa: `tarefas` precisa ter pelo menos um texto.".into());
-    }
-    if tasks.iter().any(|task| task.trim().is_empty()) {
-        return Err("Tarefa vazia.".into());
-    }
+    check_tasks(tasks, "Nenhuma tarefa: `tarefas` precisa ter pelo menos um texto.", "Tarefa vazia.")?;
     let id = hook::unique();
     let requests = session.join("requests");
     let tmp = requests.join(format!("{id}.tmp"));
@@ -75,13 +78,7 @@ pub fn read_manifest(batch: &Path) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(&file).map_err(|e| format!("não foi possível abrir {}: {e}", file.display()))?;
     let tasks: Vec<String> =
         serde_json::from_slice(&bytes).map_err(|e| format!("o manifesto não é uma lista de textos: {e}"))?;
-    check_batch_size(tasks.len())?;
-    if tasks.is_empty() {
-        return Err("o lote chegou sem tarefas".into());
-    }
-    if tasks.iter().any(|task| task.trim().is_empty()) {
-        return Err("o lote tem tarefa vazia".into());
-    }
+    check_tasks(&tasks, "o lote chegou sem tarefas", "o lote tem tarefa vazia")?;
     Ok(tasks)
 }
 

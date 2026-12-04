@@ -627,11 +627,6 @@ fn folder_em(dir: &Path, registros: &[Vec<u8>], rel: &str) -> bool {
     dir.join(rel).is_dir() || registros.iter().any(|r| registro_caminho(r).starts_with(under.as_bytes()))
 }
 
-/// Caminho que é um arquivo do índice, pelo nome exato (não pasta, nem prefixo de outro nome).
-fn tracked_file(dir: &Path, rel: &str) -> Result<bool, String> {
-    Ok(tracked_em(&index_registros(dir, rel)?, rel))
-}
-
 fn stale(rel: &str) -> String {
     format!("{rel} mudou desde que o diff foi lido. Atualize o diff antes de agir.")
 }
@@ -696,7 +691,7 @@ pub fn discard_file(dir: &Path, rel: &str, revision_seen: &str) -> Result<(), St
 
 /// O patch que o descarte de `rel` desfaz, conferido com a revisão. `None` é binário: o patch não traz o conteúdo.
 fn discard_patch(dir: &Path, rel: &str, revision_seen: &str) -> Result<Option<Vec<u8>>, String> {
-    if !tracked_file(dir, rel)? {
+    if !tracked_em(&index_registros(dir, rel)?, rel) {
         return Err(format!("{rel} não está rastreado: o Git não o descarta. Mande-o para a Lixeira pela tela."));
     }
     // O patch inteiro: o `git apply -R` precisa dele, mesmo quando a tela só mostrou o aviso de diff grande.
@@ -1300,11 +1295,6 @@ fn entry_em(registros: &[Vec<u8>], rel: &str) -> Option<(String, String)> {
     })
 }
 
-/// Modo e hash de `rel` no estágio 0 do índice, lidos agora.
-fn index_entry(dir: &Path, rel: &str) -> Result<Option<(String, String)>, String> {
-    Ok(entry_em(&index_registros(dir, rel)?, rel))
-}
-
 /// `rel` está no HEAD como blob. Registro de `ls-tree`: `modo SP tipo SP hash TAB caminho`.
 fn head_blob(dir: &Path, rel: &str) -> Result<bool, String> {
     let raw = proc::git_bytes(dir, &["ls-tree", "-z", "HEAD", "--", rel])?;
@@ -1395,7 +1385,7 @@ pub fn write_index(dir: &Path, rel: &str, text: &str, expected: &str) -> Result<
     let hash = proc::git_entrada_saida(dir, &args, novo.as_bytes())?;
     // Um `git add` de agente entre a leitura e aqui seria desfeito pelo `update-index`: confere o hash de novo.
     // shortcut: sobra a janela entre esta conferência e o `update-index`, um processo só; o Git não tem troca condicional.
-    if index_entry(dir, rel)?.map(|(_, h)| h) != Some(antes) {
+    if entry_em(&index_registros(dir, rel)?, rel).map(|(_, h)| h) != Some(antes) {
         return Err(mudou());
     }
     let info = format!("{perm},{},{rel}", hash.trim());

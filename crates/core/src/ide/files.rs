@@ -323,8 +323,7 @@ pub fn write_checked_at(path: &Path, text: &str, base: &str, base_bom: bool) -> 
         }
         // Antes de criar: recusa depois do `create_new` deixaria um arquivo vazio.
         check_size(text)?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path).map_err(open_err)?;
-        return write_held(file, text, base, base_bom);
+        std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path).map_err(open_err)?
     };
     write_held(file, text, base, base_bom)
 }
@@ -387,9 +386,9 @@ fn hold(project: &Path, rel: &str) -> Result<File, String> {
     Ok(file)
 }
 
-/// Abre um arquivo escolhido fora do projeto sem permitir gravação, renomeação ou troca do destino durante a checagem.
+/// Abre um arquivo escolhido fora do projeto (caminho já conferido como absoluto) sem permitir gravação, renomeação ou
+/// troca do destino durante a checagem.
 fn hold_absolute(path: &Path) -> Result<File, String> {
-    absoluto(path)?;
     let real = path.canonicalize().map_err(open_err)?;
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return Err(format!("{} não é um arquivo.", path.display()));
@@ -802,13 +801,9 @@ fn tamanho_da_entrada(entrada: &std::fs::DirEntry) -> u64 {
 /// Manda o arquivo ou a pasta `rel` para a Lixeira do Windows, com a checagem estrita de `item`. Só conta como feito se a
 /// operação não foi abortada e o arquivo saiu do lugar; senão é erro.
 pub fn recycle(project: &Path, rel: &str) -> Result<(), String> {
-    recycle_path(&item(project, rel)?.path)
-}
-
-/// Manda `file` (arquivo ou pasta já validada) para a Lixeira e confere que saiu do lugar.
-fn recycle_path(file: &Path) -> Result<(), String> {
-    platform::mandar_para_lixeira(file).map_err(erro_lixeira)?;
-    if std::fs::symlink_metadata(file).is_ok() {
+    let file = item(project, rel)?.path;
+    platform::mandar_para_lixeira(&file).map_err(erro_lixeira)?;
+    if std::fs::symlink_metadata(&file).is_ok() {
         return Err("A Lixeira não recebeu o arquivo. Nada foi excluído.".into());
     }
     Ok(())

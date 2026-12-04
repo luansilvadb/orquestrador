@@ -196,12 +196,10 @@ pub fn search(dir: &Path, query: &Query) -> Result<Results, String> {
             }
         };
         let mut matches = Vec::new();
-        let mut stop = false;
         for (line, body) in lines(&doc.text) {
             let Some(at) = first_hit(&re, body) else { continue };
             if hits == MAX_LINES {
                 out.truncated = true;
-                stop = true;
                 break;
             }
             hits += 1;
@@ -211,7 +209,7 @@ pub fn search(dir: &Path, query: &Query) -> Result<Results, String> {
         if !matches.is_empty() {
             out.files.push(FileMatches { path, matches });
         }
-        if stop {
+        if out.truncated {
             break;
         }
     }
