@@ -10,7 +10,7 @@ use gpui_kit::{
     MouseButton, PathBuilder, Pixels, Point, Window,
 };
 use orquestrador_ui::tema::{self, cor};
-use orquestrador_ui::widgets::{icone, TooltipTexto as _};
+use orquestrador_ui::widgets::{botao_icone, icone, Medida, TooltipTexto as _};
 use std::time::Duration;
 
 /// Faixas de 11 px (a primeira começa em 11); linha de 22.
@@ -561,7 +561,7 @@ impl TelaGit {
         let botao_remoto = |id: &'static str, r: Remoto, caminho: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             let tipo = if r == Remoto::Push { comum::Animacao::Subir } else { comum::Animacao::Descer };
             let svg = comum::icone_animado(caminho, 14., cor::text_tertiary(), self.anim(id, tipo), window);
-            comum::acao_secao_com(id, svg, !travado)
+            botao_icone(id, svg, Medida::Secao, !travado)
                 .when(rodando == Some(r), |d| d.opacity(0.6))
                 .tooltip_texto(rotulo(r))
                 .on_click(cx.listener(move |this, _, w, cx| {
@@ -596,9 +596,10 @@ impl TelaGit {
             .child(botao_remoto("enviar", Remoto::Push, "icons/arrow-up-from-line.svg", window, cx))
             .child(botao_remoto("receber", Remoto::Pull, "icons/arrow-down-to-line.svg", window, cx))
             .child(
-                comum::acao_secao_com(
+                botao_icone(
                     "atualizar-grafo",
                     comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("grafo", comum::Animacao::Giro), window),
+                    Medida::Secao,
                     true,
                 )
                 .tooltip_texto("Atualizar o gráfico")
@@ -805,9 +806,10 @@ impl TelaGit {
             )
             .when(!no_detalhe, |d| {
                 d.child(
-                    comum::acao_com(
+                    botao_icone(
                         "atualizar-historico",
                         comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("historico", comum::Animacao::Giro), window),
+                        Medida::Pequena,
                         true,
                     )
                         .tooltip_texto("Atualizar o histórico")

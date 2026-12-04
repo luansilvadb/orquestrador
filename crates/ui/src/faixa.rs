@@ -10,9 +10,9 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 /// Arrasto só começa depois deste deslocamento, para o clique seguir só selecionando (`DRAG_START`).
-pub const ARRASTO_INICIO: f32 = 4.;
+pub(crate) const ARRASTO_INICIO: f32 = 4.;
 /// A menos disto da borda da faixa, ela rola sozinha 8 px por quadro (`EDGE`).
-pub const BORDA: f32 = 24.;
+pub(crate) const BORDA: f32 = 24.;
 
 /// Aba segurada, com as posições de antes do arrasto (coordenadas do conteúdo da faixa), como `trackTabDrag`.
 /// `lo..=hi` limita onde ela pode entrar (as fixadas andam só entre as fixadas).
@@ -31,19 +31,19 @@ pub struct ArrastoAba {
 }
 
 impl ArrastoAba {
-    pub fn new(de: usize, slots: Vec<(f32, f32)>, x: f32, rolagem: f32) -> Self {
+    pub(crate) fn new(de: usize, slots: Vec<(f32, f32)>, x: f32, rolagem: f32) -> Self {
         let hi = slots.len().saturating_sub(1);
         ArrastoAba { de, slots, inicio_x: x, x, rolagem_inicio: rolagem, movendo: false, dx: 0., alvo: de, lo: 0, hi }
     }
 
-    pub fn com_intervalo(mut self, lo: usize, hi: usize) -> Self {
+    pub(crate) fn com_intervalo(mut self, lo: usize, hi: usize) -> Self {
         self.lo = lo.min(self.de);
         self.hi = hi.max(self.de).min(self.slots.len() - 1);
         self
     }
 
     /// A rolagem conta no deslocamento; a vizinha é passada quando a borda da frente cruza o meio dela.
-    pub fn atualizar(&mut self, rolagem: f32) {
+    pub(crate) fn atualizar(&mut self, rolagem: f32) {
         let (esq, larg) = self.slots[self.de];
         let (ult_esq, ult_larg) = self.slots[self.hi];
         let min = self.slots[self.lo].0 - esq;
@@ -131,7 +131,7 @@ impl EstadoFaixa {
     }
 
     /// Rolagem atual, em px a partir do começo (o `scrollLeft`).
-    pub fn rolagem_x(&self) -> f32 {
+    pub(crate) fn rolagem_x(&self) -> f32 {
         -f32::from(self.0.rolagem.offset().x)
     }
 
@@ -332,11 +332,6 @@ impl FaixaAbas {
             ao_iniciar: None,
             estilo_arrastada: None,
         }
-    }
-
-    pub fn aba(mut self, aba: Aba) -> Self {
-        self.abas.push(aba);
-        self
     }
 
     pub fn abas(mut self, abas: impl IntoIterator<Item = Aba>) -> Self {

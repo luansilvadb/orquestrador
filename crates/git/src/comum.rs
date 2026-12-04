@@ -7,7 +7,7 @@ use orquestrador_ui::avisos::{self, Aviso};
 use gpui_kit::{div, img, prelude::*, px, rgb, AnyElement, App, ClickEvent, Div, Hsla, MouseDownEvent, SharedString, Stateful, Window};
 use std::collections::HashMap;
 use orquestrador_ui::tema::{self, cor};
-use orquestrador_ui::widgets::icone;
+use orquestrador_ui::widgets::{botao_icone, icone, Medida};
 
 /// Lado de um diff do índice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -194,46 +194,14 @@ pub fn icone_animado(
     }
 }
 
-/// Ação de cabeçalho de seção: 22 px, ícone de 14 px, raio 4 (SECTION_ACTION).
+/// Ação de cabeçalho de seção (SECTION_ACTION): 22 px, raio 4, ícone de 14 px em cinza terciário.
 pub fn acao_secao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
-    acao_secao_com(id, icone(caminho, 14., cor::text_tertiary()), habilitada)
+    botao_icone(id, icone(caminho, 14., cor::text_tertiary()), Medida::Secao, habilitada)
 }
 
-pub fn acao_secao_com(id: impl Into<gpui_kit::ElementId>, svg: gpui_kit::Svg, habilitada: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_none()
-        .size(px(22.))
-        .rounded(tema::RAIO_XS)
-        .when(habilitada, |d| d.cursor_pointer().hover(|s| s.bg(cor::fill_hover())))
-        .when(!habilitada, |d| d.opacity(0.35))
-        .child(svg)
-}
-
-/// Ação pequena sem borda (`ActionIcon size="small"`): 24 px, ícone 14.
+/// Ação pequena sem borda (`ActionIcon size="small"`): 24 px, ícone de 14 px em cinza terciário.
 pub fn acao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
-    acao_cor(id, caminho, habilitada, cor::text_tertiary())
-}
-
-pub fn acao_cor(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool, c: Hsla) -> Stateful<Div> {
-    acao_com(id, icone(caminho, 14., c), habilitada)
-}
-
-pub fn acao_com(id: impl Into<gpui_kit::ElementId>, svg: gpui_kit::Svg, habilitada: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_none()
-        .size(px(24.))
-        .rounded(tema::RAIO_SM)
-        .when(habilitada, |d| d.cursor_pointer().hover(|s| s.bg(cor::fill_hover())))
-        .when(!habilitada, |d| d.opacity(0.35))
-        .child(svg)
+    botao_icone(id, icone(caminho, 14., cor::text_tertiary()), Medida::Pequena, habilitada)
 }
 
 /// Linha de status no lugar de uma lista (lendo, vazio, erro).

@@ -13,7 +13,7 @@ use gpui_kit::{
 use orquestrador_core::ide::search::{self, ApplyRequest, Pick, Preview, Query, Results};
 use orquestrador_ui::estado::{self, Secao};
 use orquestrador_ui::tema::{self, cor};
-use orquestrador_ui::widgets::{self, icone, TooltipTexto};
+use orquestrador_ui::widgets::{self, icone, Medida, TooltipTexto};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -588,21 +588,13 @@ impl TelaPesquisa {
         if self.giro.is_some() {
             return;
         }
-        self.giro = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(orquestrador_ui::widgets::PASSO_GIRO).await;
-            let segue = this
-                .update(cx, |this, cx| {
-                    this.passo_giro = (this.passo_giro + 1) % 30;
-                    cx.notify();
-                    if !this.pendente {
-                        this.giro = None;
-                    }
-                    this.pendente
-                })
-                .unwrap_or(false);
-            if !segue {
-                break;
+        self.giro = Some(widgets::laco_giro(cx, |this, cx| {
+            this.passo_giro = (this.passo_giro + 1) % 30;
+            cx.notify();
+            if !this.pendente {
+                this.giro = None;
             }
+            this.pendente
         }));
     }
 
@@ -877,25 +869,23 @@ impl TelaPesquisa {
 
     /// Dispensar só tira da tela. Com `indice` (clique ou tecla), o foco passa à vizinha.
     fn dispensar_ocorrencia(&mut self, chave: String, indice: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let vizinha = indice.and_then(|i| logica::vizinha(&self.linhas, i));
         self.ocorrencias_fora.insert(chave);
-        self.depois_de_dispensar(indice.is_some(), vizinha, window, cx);
+        self.depois_de_dispensar(indice, window, cx);
     }
 
     fn dispensar_arquivo(&mut self, caminho: String, indice: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let vizinha = indice.and_then(|i| logica::vizinha(&self.linhas, i));
         self.arquivos_fora.insert(caminho);
-        self.depois_de_dispensar(indice.is_some(), vizinha, window, cx);
+        self.depois_de_dispensar(indice, window, cx);
     }
 
-    fn depois_de_dispensar(&mut self, mover: bool, vizinha: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// As linhas ainda são as de antes de dispensar: a vizinha sai delas, e o foco vai a ela se continuar na tela.
+    fn depois_de_dispensar(&mut self, indice: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let vizinha = indice.and_then(|i| logica::vizinha(&self.linhas, i));
         self.refazer_visiveis();
         self.refazer_substitutos();
-        if mover {
-            match vizinha.filter(|k| self.linhas.iter().any(|l| l.chave() == k)) {
-                Some(k) => self.focar_linha(Some(k), window, cx),
-                None => self.focar_linha(None, window, cx),
-            }
+        if indice.is_some() {
+            let k = vizinha.filter(|k| self.linhas.iter().any(|l| l.chave() == k));
+            self.focar_linha(k, window, cx);
         }
         cx.notify();
     }
@@ -983,36 +973,35 @@ impl TelaPesquisa {
 
     // ---------- desenho ----------
 
-    #[allow(clippy::too_many_arguments)]
-    fn acao_cabecalho(
-        &self,
-        id: &'static str,
-        caminho: &'static str,
-        dica: &'static str,
-        habilitada: bool,
-        girar: bool,
-        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Ação do cabeçalho: ícone de 16 px com dica; quem chama liga o clique só quando habilitada.
+    fn acao_cabecalho(&self, id: &'static str, caminho: &'static str, dica: &'static str, habilitada: bool, girar: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
         let mut ic = icone(caminho, 16., cor::text_secondary());
         if girar {
             ic = ic.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(self.passo_giro as f32 / 30.)));
         }
+        widgets::botao_icone(id, ic, Medida::Secao, habilitada).tooltip_texto(dica)
+    }
+
+    /// Clique numa pasta ou num arquivo: foca a linha e abre ou fecha.
+    fn ao_alternar(chave: String) -> impl Fn(&mut Self, &gpui_kit::ClickEvent, &mut Window, &mut Context<Self>) + 'static {
+        move |this, _, w, cx| {
+            this.linha_focada = Some(chave.clone());
+            this.foco_lista.focus(w, cx);
+            this.alternar_linha(&chave, cx);
+        }
+    }
+
+    /// Começo das linhas de pasta e de arquivo: a seta e o ícone do Material Icon Theme.
+    fn cabeca_recolhivel(aberta: bool, icone_img: SharedString) -> gpui_kit::Div {
         div()
-            .id(id)
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_center()
-            .justify_center()
-            .flex_none()
-            .size(px(22.))
-            .rounded(tema::RAIO_XS)
-            .when(habilitada, |d| {
-                d.cursor_pointer().hover(|s| s.bg(cor::fill_hover())).on_click(cx.listener(move |this, _, w, cx| f(this, w, cx)))
-            })
-            .when(!habilitada, |d| d.opacity(0.35))
-            .tooltip_texto(dica)
-            .child(ic)
-            .into_any_element()
+            .pl(px(8.))
+            .child(icone(if aberta { icones::SETA_ABERTA } else { icones::SETA }, 16., cor::text_secondary()))
+            .child(img(icone_img).size(px(16.)).flex_none().ml(px(6.)))
     }
 
     /// Botão de 20 px dentro do campo, com ícone de 16 px; ligado fica com fundo e borda.
@@ -1098,20 +1087,9 @@ impl TelaPesquisa {
                     ),
                 ))
                 .child(
-                    div()
-                        .id("substituir-tudo")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_none()
-                        .size(px(24.))
-                        .rounded(tema::RAIO_SM)
-                        .when(pode, |d| {
-                            d.cursor_pointer().hover(|s| s.bg(cor::fill_hover())).on_click(cx.listener(|this, _, _, cx| this.substituir_tudo(cx)))
-                        })
-                        .when(!pode, |d| d.opacity(0.35))
-                        .tooltip_texto("Substituir Tudo (Ctrl+Alt+Enter)")
-                        .child(icone(icones::SUBSTITUIR_TUDO, 16., cor::text_secondary())),
+                    widgets::botao_icone("substituir-tudo", icone(icones::SUBSTITUIR_TUDO, 16., cor::text_secondary()), Medida::Pequena, pode)
+                        .when(pode, |d| d.on_click(cx.listener(|this, _, _, cx| this.substituir_tudo(cx))))
+                        .tooltip_texto("Substituir Tudo (Ctrl+Alt+Enter)"),
                 )
         });
         let seta = div()
@@ -1379,23 +1357,10 @@ impl TelaPesquisa {
             }
             Linha::Pasta { chave, caminho, rotulo, total, .. } => {
                 let aberta = !self.recolhidos.contains(chave);
-                let k = chave.clone();
                 base(SharedString::from(format!("p-{chave}")))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.linha_focada = Some(k.clone());
-                        this.foco_lista.focus(w, cx);
-                        this.alternar_linha(&k, cx);
-                    }))
+                    .on_click(cx.listener(Self::ao_alternar(chave.clone())))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .pl(px(8.))
-                            .child(icone(if aberta { icones::SETA_ABERTA } else { icones::SETA }, 16., cor::text_secondary()))
-                            .child(img(icone_arquivo(caminho, true, aberta)).size(px(16.)).flex_none().ml(px(6.)))
+                        Self::cabeca_recolhivel(aberta, icone_arquivo(caminho, true, aberta))
                             .child(div().ml(px(6.)).flex_1().min_w_0().truncate().child(rotulo.clone()))
                             .child(contador(*total)),
                     )
@@ -1407,27 +1372,15 @@ impl TelaPesquisa {
                 let aberto = !self.recolhidos.contains(chave);
                 let (pasta, nome) = logica::dividir(&caminho);
                 let alterado = self.alterados.contains(&caminho);
-                let (k, c1, c2, c3) = (chave.clone(), caminho.clone(), caminho.clone(), caminho.clone());
+                let (c1, c2, c3) = (caminho.clone(), caminho.clone(), caminho.clone());
                 let mostra = self.mostra_substituicao();
                 let aplicando = self.aplicando;
                 let ocorrencias = f.ocorrencias.clone();
                 let e1 = eu.clone();
                 base(SharedString::from(format!("a-{chave}")))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.linha_focada = Some(k.clone());
-                        this.foco_lista.focus(w, cx);
-                        this.alternar_linha(&k, cx);
-                    }))
+                    .on_click(cx.listener(Self::ao_alternar(chave.clone())))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .pl(px(8.))
-                            .child(icone(if aberto { icones::SETA_ABERTA } else { icones::SETA }, 16., cor::text_secondary()))
-                            .child(img(icone_arquivo(&caminho, false, false)).size(px(16.)).flex_none().ml(px(6.)))
+                        Self::cabeca_recolhivel(aberto, icone_arquivo(&caminho, false, false))
                             .child(
                                 div()
                                     .ml(px(6.))
@@ -1728,34 +1681,35 @@ impl Render for TelaPesquisa {
                     .text_color(cor::text_secondary())
                     .child("Pesquisar"),
             )
-            .child(self.acao_cabecalho("cab-atualizar", icones::ATUALIZAR, "Atualizar", tem, girar, |t, _, cx| t.agora(cx), cx))
-            .child(self.acao_cabecalho(
-                "cab-limpar",
-                icones::LIMPAR,
-                "Limpar os Resultados da Pesquisa",
-                pode_limpar,
-                false,
-                |t, w, cx| t.limpar(w, cx),
-                cx,
-            ))
-            .child(self.acao_cabecalho(
-                "cab-visao",
-                if lista { icones::ARVORE } else { icones::LISTA },
-                if lista { "Exibir como Árvore" } else { "Exibir como Lista" },
-                true,
-                false,
-                |t, _, cx| t.alternar_visao(cx),
-                cx,
-            ))
-            .child(self.acao_cabecalho(
-                "cab-recolher",
-                if aberto { icones::RECOLHER } else { icones::EXPANDIR },
-                if aberto { "Recolher Tudo" } else { "Expandir Tudo" },
-                !self.arquivos.is_empty(),
-                false,
-                |t, _, cx| t.alternar_tudo(cx),
-                cx,
-            ));
+            .child(
+                self.acao_cabecalho("cab-atualizar", icones::ATUALIZAR, "Atualizar", tem, girar)
+                    .when(tem, |d| d.on_click(cx.listener(|t, _, _, cx| t.agora(cx)))),
+            )
+            .child(
+                self.acao_cabecalho("cab-limpar", icones::LIMPAR, "Limpar os Resultados da Pesquisa", pode_limpar, false)
+                    .when(pode_limpar, |d| d.on_click(cx.listener(|t, _, w, cx| t.limpar(w, cx)))),
+            )
+            .child(
+                self.acao_cabecalho(
+                    "cab-visao",
+                    if lista { icones::ARVORE } else { icones::LISTA },
+                    if lista { "Exibir como Árvore" } else { "Exibir como Lista" },
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(|t, _, _, cx| t.alternar_visao(cx))),
+            )
+            .child({
+                let ha_arquivos = !self.arquivos.is_empty();
+                self.acao_cabecalho(
+                    "cab-recolher",
+                    if aberto { icones::RECOLHER } else { icones::EXPANDIR },
+                    if aberto { "Recolher Tudo" } else { "Expandir Tudo" },
+                    ha_arquivos,
+                    false,
+                )
+                .when(ha_arquivos, |d| d.on_click(cx.listener(|t, _, _, cx| t.alternar_tudo(cx))))
+            });
         let linhas = self.linhas.clone();
         let eu = cx.weak_entity();
         let resultados = div()

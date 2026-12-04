@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 mod svgs;
 
 /// Prefixo dos caminhos de asset dos ícones.
-pub const PREFIXO: &str = "file-icons/";
+pub(crate) const PREFIXO: &str = "file-icons/";
 
 type Mapa = HashMap<String, String>;
 
@@ -48,7 +48,7 @@ fn extensoes(nome: &str) -> Vec<String> {
 }
 
 /// A chave do ícone (ex.: "typescript", "folder-src") do último segmento do caminho.
-pub fn chave_icone(caminho: &str, pasta: bool, aberta: bool) -> &'static str {
+pub(crate) fn chave_icone(caminho: &str, pasta: bool, aberta: bool) -> &'static str {
     let t = tema();
     let nome = caminho.rsplit(['/', '\\']).next().unwrap_or(caminho).to_lowercase();
     if pasta {
@@ -65,7 +65,7 @@ pub fn chave_icone(caminho: &str, pasta: bool, aberta: bool) -> &'static str {
 }
 
 /// Nome do SVG (em `assets/file-icons/icons/`) da chave.
-pub fn arquivo_da_chave(chave: &str) -> Option<&'static str> {
+pub(crate) fn arquivo_da_chave(chave: &str) -> Option<&'static str> {
     tema().icons.get(chave).map(String::as_str)
 }
 

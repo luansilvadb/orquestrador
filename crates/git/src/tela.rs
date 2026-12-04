@@ -17,7 +17,7 @@ use gpui_kit::{
     Window,
 };
 use orquestrador_ui::tema::{self, cor};
-use orquestrador_ui::widgets::{self, icone, TooltipTexto as _};
+use orquestrador_ui::widgets::{self, icone, Medida, TooltipTexto as _};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -880,7 +880,7 @@ impl TelaGit {
                             .child(s.behind.to_string()),
                     )
                     .child(
-                        comum::acao_com("atualizar-status", comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("status", comum::Animacao::Giro), window), true)
+                        widgets::botao_icone("atualizar-status", comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("status", comum::Animacao::Giro), window), Medida::Pequena, true)
                             .tooltip_texto("Atualizar status do Git")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.giro("status");

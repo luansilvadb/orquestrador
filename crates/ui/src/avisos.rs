@@ -9,7 +9,7 @@ use gpui_kit::{div, prelude::*, px, AnyElement, App, FontWeight, Global, Hsla, S
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TipoAviso {
+pub(crate) enum TipoAviso {
     Sucesso,
     Info,
     Alerta,
@@ -18,13 +18,13 @@ pub enum TipoAviso {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aviso {
-    pub tipo: TipoAviso,
+    pub(crate) tipo: TipoAviso,
     pub titulo: SharedString,
     pub duracao: Duration,
 }
 
 impl Aviso {
-    pub fn new(tipo: TipoAviso, titulo: impl Into<SharedString>, ms: u64) -> Self {
+    pub(crate) fn new(tipo: TipoAviso, titulo: impl Into<SharedString>, ms: u64) -> Self {
         Aviso { tipo, titulo: titulo.into(), duracao: Duration::from_millis(ms) }
     }
     pub fn sucesso(titulo: impl Into<SharedString>, ms: u64) -> Self {

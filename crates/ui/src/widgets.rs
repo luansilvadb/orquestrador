@@ -2,8 +2,8 @@
 use crate::tema::{self, cor};
 use gpui_kit::component::tooltip::{registrar_clique, Tooltip};
 use gpui_kit::{
-    canvas, div, prelude::*, px, svg, AnyElement, App, Div, ElementId, FontWeight, Hsla, Pixels, SharedString, Stateful, Svg, Window,
-    WindowControlArea,
+    canvas, div, prelude::*, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight, Hsla, Pixels, SharedString, Stateful, Svg,
+    Task, Window, WindowControlArea,
 };
 
 pub fn icone(caminho: &'static str, tamanho: f32, cor: Hsla) -> Svg {
@@ -39,9 +39,9 @@ pub fn botao(id: &'static str, rotulo: impl Into<SharedString>, variante: Varian
         Variante::Padrao => base
             .bg(cor::pitch_black())
             .border_1()
-            .border_color(gpui_kit::rgba(0xffffff26))
+            .border_color(cor::borda_botao())
             .text_color(cor::text_primary())
-            .when(!ocupado, |d| d.hover(|s| s.border_color(gpui_kit::rgba(0xffffff4d)))),
+            .when(!ocupado, |d| d.hover(|s| s.border_color(cor::borda_botao_hover()))),
     };
     base.child(rotulo.into())
 }
@@ -59,14 +59,25 @@ pub fn botao_pequeno(id: impl Into<gpui_kit::ElementId>) -> Stateful<Div> {
         .rounded(tema::RAIO_XS)
         .bg(cor::pitch_black())
         .border_1()
-        .border_color(gpui_kit::rgba(0xffffff26))
+        .border_color(cor::borda_botao())
         .text_size(tema::TEXTO_LABEL)
         .cursor_pointer()
-        .hover(|s| s.border_color(gpui_kit::rgba(0xffffff4d)))
+        .hover(|s| s.border_color(cor::borda_botao_hover()))
 }
 
 /// Passo do giro: 30 passos por volta de 1,5 s, 20 quadros/s.
 pub const PASSO_GIRO: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Laço do giro: chama `passo` na entidade a cada [`PASSO_GIRO`] (quem notifica é ele) até devolver `false` ou a
+/// entidade sumir.
+pub fn laco_giro<T: 'static>(cx: &mut Context<T>, mut passo: impl FnMut(&mut T, &mut Context<T>) -> bool + 'static) -> Task<()> {
+    cx.spawn(async move |this, cx| loop {
+        cx.background_executor().timer(PASSO_GIRO).await;
+        if !this.update(cx, |t, cx| passo(t, cx)).unwrap_or(false) {
+            break;
+        }
+    })
+}
 
 /// Ícone do estado do executor; o de "executando" gira em passos, pelo relógio comum (quem redesenha é o painel, a 20 Hz).
 pub fn icone_estado(estado: &str, caminho: &'static str, tamanho: f32, cor: Hsla) -> Svg {
@@ -79,19 +90,36 @@ pub fn icone_estado(estado: &str, caminho: &'static str, tamanho: f32, cor: Hsla
     svg.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(passo as f32 / 30.)))
 }
 
-/// Ícone sem borda de 24 px (`ActionIcon size="small" variant="borderless"`).
-pub fn acao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
+/// Medida do [`botao_icone`]: a ação pequena (24 px, raio 6) ou a do cabeçalho de seção (22 px, raio 4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Medida {
+    Pequena,
+    Secao,
+}
+
+/// Botão de ícone sem borda (`ActionIcon variant="borderless"`): habilitado tem cursor e fundo no hover, desabilitado
+/// fica a 35%. Quem chama acrescenta o `on_click` (e a dica).
+pub fn botao_icone(id: impl Into<ElementId>, svg: Svg, medida: Medida, habilitado: bool) -> Stateful<Div> {
+    let (lado, raio) = match medida {
+        Medida::Pequena => (24., tema::RAIO_SM),
+        Medida::Secao => (22., tema::RAIO_XS),
+    };
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
         .flex_none()
-        .size(px(24.))
-        .rounded(tema::RAIO_SM)
-        .when(habilitada, |d| d.cursor_pointer().hover(|s| s.bg(cor::fill_hover())))
-        .when(!habilitada, |d| d.opacity(0.35))
-        .child(icone(caminho, 14., cor::text_secondary()))
+        .size(px(lado))
+        .rounded(raio)
+        .when(habilitado, |d| d.cursor_pointer().hover(|s| s.bg(cor::fill_hover())))
+        .when(!habilitado, |d| d.opacity(0.35))
+        .child(svg)
+}
+
+/// Ícone sem borda de 24 px (`ActionIcon size="small" variant="borderless"`).
+pub fn acao(id: impl Into<ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
+    botao_icone(id, icone(caminho, 14., cor::text_secondary()), Medida::Pequena, habilitada)
 }
 
 /// Controle da janela: 46 px, hover branco a 10% (Fechar vermelho com o ícone branco), sem estado ativo. A área nativa
@@ -115,11 +143,6 @@ pub fn botao_janela(id: &'static str, caminho: &'static str, area: WindowControl
                 .when(perigo, |s| s.group_hover(id, |s| s.text_color(cor::text_primary()))),
         )
         .test_support()
-}
-
-/// Envolve o elemento numa caixa de altura total com a dica.
-pub fn com_dica(id: &'static str, dica: &'static str, elemento: impl IntoElement) -> impl IntoElement {
-    div().id(id).h_full().tooltip_texto(dica).child(elemento)
 }
 
 /// Item de menu como no lobehub: rótulo e atalho em cinza a 70% à direita. Para `PopupMenu::menu_element`.

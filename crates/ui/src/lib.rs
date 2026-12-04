@@ -12,7 +12,7 @@ pub mod gatilho;
 pub mod icones_arquivo;
 pub mod janela;
 pub mod lista;
-pub mod quebra;
+pub(crate) mod quebra;
 pub mod recursos;
 pub mod tema;
 pub mod widgets;

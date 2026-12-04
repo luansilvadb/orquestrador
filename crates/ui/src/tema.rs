@@ -11,7 +11,7 @@ pub mod cor {
 
     pub fn ink_white() -> Hsla { rgb(0xeeeeee).into() }
     pub fn ink_white_hover() -> Hsla { rgb(0xffffff).into() }
-    pub fn ink_white_active() -> Hsla { rgb(0xcccccc).into() }
+    pub(crate) fn ink_white_active() -> Hsla { rgb(0xcccccc).into() }
     pub fn pitch_black() -> Hsla { rgb(0x000000).into() }
     pub fn panel_black() -> Hsla { rgb(0x0d0d0d).into() }
     pub fn raised_black() -> Hsla { rgb(0x1a1a1a).into() }
@@ -25,6 +25,10 @@ pub mod cor {
     pub fn fill_muted() -> Hsla { rgba(0xffffff0f).into() }
     /// Branco a 10%.
     pub fn fill_hover() -> Hsla { rgba(0xffffff1a).into() }
+    /// Branco a 15%: borda dos botões com contorno.
+    pub fn borda_botao() -> Hsla { rgba(0xffffff26).into() }
+    /// Branco a 30%: a mesma borda no hover.
+    pub fn borda_botao_hover() -> Hsla { rgba(0xffffff4d).into() }
     pub fn signal_error() -> Hsla { rgb(0xf4416c).into() }
     pub fn signal_success() -> Hsla { rgb(0xc4f042).into() }
     pub fn signal_warning() -> Hsla { rgb(0xffb224).into() }
@@ -54,7 +58,6 @@ pub mod cor {
 pub const FONTE: &str = "Inter Variable Text";
 /// Fonte do sistema, como em `src/terminal/term.ts`; o app não a empacota.
 pub const FONTE_MONO: &str = "Cascadia Mono";
-pub const TEXTO_HEADLINE: Pixels = px(20.);
 pub const TEXTO_TITLE: Pixels = px(16.);
 pub const TEXTO_BODY: Pixels = px(14.);
 pub const TEXTO_MENU: Pixels = px(13.);
@@ -74,7 +77,6 @@ pub const RAIO_MD: Pixels = px(8.);
 pub const RAIO_LG: Pixels = px(12.);
 
 /// Espaçamentos e alturas.
-pub const LINHA: Pixels = px(24.);
 pub const ITEM_MENU: Pixels = px(26.);
 pub const FAIXA: Pixels = px(36.);
 pub const NAV: Pixels = px(44.);

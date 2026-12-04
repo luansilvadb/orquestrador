@@ -106,7 +106,7 @@ impl ItemLista {
 }
 
 /// O gatilho padrão: o ícone de lista com a contagem.
-pub fn botao_lista(id: impl Into<ElementId>, n: usize) -> Stateful<Div> {
+pub(crate) fn botao_lista(id: impl Into<ElementId>, n: usize) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
