@@ -10,7 +10,6 @@ name = "orquestrador_git"
 orquestrador-core = { path = "../core" }
 orquestrador-ui = { path = "../ui" }
 orquestrador-editor = { path = "../editor" }
-orquestrador-hunks = { path = "../hunks" }
 gpui-kit = "=0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

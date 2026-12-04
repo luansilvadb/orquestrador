@@ -19,7 +19,7 @@ use orquestrador_ui::tema::{self, cor};
 
 actions!(visao_conflito, [Salvar]);
 
-pub fn init(cx: &mut App) {
+pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-s", Salvar, Some("VisaoConflito"))]);
 }
 
@@ -394,7 +394,7 @@ impl Render for VisaoConflito {
                 .flex_1()
                 .p(px(16.))
                 .text_size(tema::TEXTO_BODY)
-                .text_color(if perigo { comum::perigo() } else { comum::descricao() })
+                .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
                 .child(t)
         };
         let (Some(c), Some(r)) = (&self.conflito, &self.rascunho) else {
@@ -429,12 +429,12 @@ impl Render for VisaoConflito {
                     .truncate()
                     .font_family(tema::FONTE_MONO)
                     .text_size(tema::TEXTO_LABEL)
-                    .text_color(comum::descricao())
+                    .text_color(cor::text_tertiary())
                     .child(self.caminho.clone()),
             )
-            .child(texto("conflito", comum::descricao()))
-            .when(self.velho, |d| d.child(texto("A pasta mudou desde o seu rascunho.", comum::perigo())))
-            .when(!self.erro.is_empty(), |d| d.child(texto(self.erro.clone(), comum::perigo())))
+            .child(texto("conflito", cor::text_tertiary()))
+            .when(self.velho, |d| d.child(texto("A pasta mudou desde o seu rascunho.", cor::signal_error())))
+            .when(!self.erro.is_empty(), |d| d.child(texto(self.erro.clone(), cor::signal_error())))
             .child(
                 div()
                     .ml_auto()
@@ -461,7 +461,7 @@ impl Render for VisaoConflito {
         if self.arquivo_sujo {
             corpo = corpo.child(faixa().items_center().h(px(28.)).child(texto(
                 "Este arquivo também está aberto no editor com alterações. Salve ou descarte antes de gravar a resolução.",
-                comum::perigo(),
+                cor::signal_error(),
             )));
         }
         if ausente {
@@ -475,7 +475,7 @@ impl Render for VisaoConflito {
                     .flex_col()
                     .gap(px(6.))
                     .py(px(6.))
-                    .child(texto(format!("O arquivo não existe na pasta. {frase}"), comum::descricao()))
+                    .child(texto(format!("O arquivo não existe na pasta. {frase}"), cor::text_tertiary()))
                     .child(
                         div()
                             .flex()
@@ -505,14 +505,14 @@ impl Render for VisaoConflito {
         if remocao && !ausente {
             corpo = corpo.child(faixa().items_center().py(px(4.)).child(texto(
                 "Um lado apagou o arquivo. Marcar como resolvido mantém o arquivo como está.",
-                comum::descricao(),
+                cor::text_tertiary(),
             )));
         }
         if remocao {
             corpo = corpo.child(
                 faixa().items_center().py(px(4.)).child(
                     botao("aceitar-remocao", "Aceitar a remoção", !bloq)
-                        .text_color(comum::perigo())
+                        .text_color(cor::signal_error())
                         .on_click(cx.listener(|this, _, w, cx| {
                             if !this.travado && !this.ocupado {
                                 this.aceitar_remocao(w, cx)
@@ -524,7 +524,7 @@ impl Render for VisaoConflito {
         if !ausente && malformado {
             corpo = corpo.child(faixa().py(px(6.)).child(texto(
                 "Marcadores de conflito incompletos: edite o texto final à mão.",
-                comum::descricao(),
+                cor::text_tertiary(),
             )));
         }
         if !ausente && !malformado && n > 0 {
@@ -541,7 +541,7 @@ impl Render for VisaoConflito {
                 .border_color(cor::hairline())
                 .child(texto(
                     format!("{} no texto atual:", if n == 1 { "1 trecho com conflito".to_string() } else { format!("{n} trechos com conflito") }),
-                    comum::descricao(),
+                    cor::text_tertiary(),
                 ));
             for i in 0..n {
                 let mut linha = div()

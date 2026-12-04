@@ -1,14 +1,6 @@
 //! Modelo do comparador contínuo: o
-//! arquivo inteiro (patch com todo o contexto) vira linhas, em lado a lado e unificado. Cada linha de mudança aponta para a
+//! arquivo inteiro (patch com todo o contexto) vira linhas unificadas. Cada linha de mudança aponta para a
 //! sua unidade: o bloco do Git (-U3), que é onde as ações agem, ou, sem blocos (commit), cada trecho de mudança.
-
-/// Uma linha do lado a lado: o número da linha de cada lado. `unidade` é `None` no contexto.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinhaLado {
-    pub esquerda: Option<usize>,
-    pub direita: Option<usize>,
-    pub unidade: Option<usize>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tipo {
@@ -33,18 +25,15 @@ pub enum TipoUnidade {
     Troca,
 }
 
-/// Uma unidade de navegação: a primeira linha do arquivo novo, as linhas (inclusive) em cada modo e o que ela muda.
+/// Uma unidade de navegação: a primeira linha do arquivo novo e o que ela muda.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unidade {
     pub linha: usize,
-    pub lado: Option<(usize, usize)>,
-    pub unificado: Option<(usize, usize)>,
     pub tipo: TipoUnidade,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Comparacao {
-    pub lado: Vec<LinhaLado>,
     pub unificado: Vec<LinhaUnificada>,
     pub unidades: Vec<Unidade>,
 }
@@ -77,22 +66,6 @@ pub fn cabecalho(linha: &str) -> Option<Intervalo> {
 /// Os intervalos dos blocos de um patch, na ordem em que aparecem (a mesma numeração da revisão).
 pub fn intervalos(patch: &str) -> Vec<Intervalo> {
     patch.split('\n').filter_map(cabecalho).collect()
-}
-
-/// As chaves das linhas de mudança, `d` + número antigo e `a` + número novo; contexto não tem chave.
-pub fn chaves(linha: &LinhaLado) -> Vec<String> {
-    if linha.unidade.is_none() {
-        return Vec::new();
-    }
-    linha.esquerda.map(|n| format!("d{n}")).into_iter().chain(linha.direita.map(|n| format!("a{n}"))).collect()
-}
-
-pub fn chave_unificada(linha: &LinhaUnificada) -> Option<String> {
-    linha.unidade?;
-    match linha.tipo {
-        Tipo::Incluida => linha.nova.map(|n| format!("a{n}")),
-        _ => linha.antiga.map(|n| format!("d{n}")),
-    }
 }
 
 /// O comparador de um patch com o arquivo inteiro. `blocos` são os blocos (-U3) das unidades; sem eles, cada trecho de
@@ -151,39 +124,9 @@ pub fn comparar(completo: &str, blocos: Option<&[Intervalo]>) -> Comparacao {
             }
         };
     }
-    // Lado a lado: contexto nos dois lados; cada trecho alinha remoções com inclusões e o que sobra fica vazio.
-    let mut lado = Vec::new();
-    let mut i = 0;
-    while i < unificado.len() {
-        let l = unificado[i];
-        if l.tipo == Tipo::Contexto {
-            lado.push(LinhaLado { esquerda: l.antiga, direita: l.nova, unidade: None });
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        while j < unificado.len() && unificado[j].tipo != Tipo::Contexto {
-            j += 1;
-        }
-        let dels: Vec<_> = unificado[i..j].iter().filter(|x| x.tipo == Tipo::Removida).collect();
-        let adds: Vec<_> = unificado[i..j].iter().filter(|x| x.tipo == Tipo::Incluida).collect();
-        for k in 0..dels.len().max(adds.len()) {
-            let (d, a) = (dels.get(k), adds.get(k));
-            lado.push(LinhaLado {
-                esquerda: d.and_then(|d| d.antiga),
-                direita: a.and_then(|a| a.nova),
-                unidade: d.or(a).and_then(|x| x.unidade),
-            });
-        }
-        i = j;
-    }
     let total = match blocos {
         Some(rs) => rs.len(),
         None => (trecho + 1) as usize,
-    };
-    let faixa = |unidades: &mut dyn Iterator<Item = Option<usize>>, u: usize| -> Option<(usize, usize)> {
-        let marcadas: Vec<usize> = unidades.enumerate().filter(|(_, x)| *x == Some(u)).map(|(k, _)| k).collect();
-        Some((*marcadas.first()?, *marcadas.last()?))
     };
     let mut unidades = Vec::new();
     for u in 0..total {
@@ -203,14 +146,9 @@ pub fn comparar(completo: &str, blocos: Option<&[Intervalo]>) -> Comparacao {
             (true, false) => TipoUnidade::Inclusao,
             _ => TipoUnidade::Remocao,
         };
-        unidades.push(Unidade {
-            linha: linha.unwrap_or(1),
-            lado: faixa(&mut lado.iter().map(|r| r.unidade), u),
-            unificado: faixa(&mut unificado.iter().map(|r| r.unidade), u),
-            tipo,
-        });
+        unidades.push(Unidade { linha: linha.unwrap_or(1), tipo });
     }
-    Comparacao { lado, unificado, unidades }
+    Comparacao { unificado, unidades }
 }
 
 /// Um bloco `@@` do patch: o cabeçalho e o texto (cabeçalho e corpo), que a tela mostra ao confirmar um descarte.
@@ -253,14 +191,6 @@ pub fn arquivo_novo(patch: &str) -> bool {
     cabecalho_arquivo(patch).lines().any(|l| l.starts_with("new file mode "))
 }
 
-pub fn normalizar_quebras(texto: &str) -> String {
-    if texto.contains('\r') {
-        texto.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        texto.to_string()
-    }
-}
-
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -276,12 +206,6 @@ mod testes {
         assert_eq!(c.unidades[1].tipo, TipoUnidade::Remocao);
         // A remoção da linha 5 antiga: a linha nova de referência é a seguinte à última nova vista.
         assert_eq!(c.unidades[1].linha, 6);
-        // Lado a lado: b/B na mesma linha, B2 sozinho à direita.
-        assert_eq!(c.lado[1], LinhaLado { esquerda: Some(2), direita: Some(2), unidade: Some(0) });
-        assert_eq!(c.lado[2], LinhaLado { esquerda: None, direita: Some(3), unidade: Some(0) });
-        assert_eq!(c.unidades[0].lado, Some((1, 2)));
-        assert_eq!(c.unidades[0].unificado, Some((1, 3)));
-        assert_eq!(chaves(&c.lado[1]), ["d2", "a2"]);
     }
 
     #[test]

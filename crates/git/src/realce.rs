@@ -40,11 +40,6 @@ fn cor(c: syntect::highlighting::Color) -> Hsla {
     Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: c.a as f32 / 255. }.into()
 }
 
-/// Cor padrão do texto no Dark+ (`editor.foreground`).
-pub fn cor_texto() -> Hsla {
-    TEMA.settings.foreground.map(cor).unwrap_or_else(|| gpui_kit::rgb(0xd4d4d4).into())
-}
-
 /// Faixas de bytes de `texto` com cor, itálico e negrito. `caminho` escolhe a gramática pela extensão.
 pub fn realcar(caminho: &str, texto: &str) -> Vec<(Range<usize>, HighlightStyle)> {
     let Some(sintaxe) = sintaxe(caminho) else { return Vec::new() };

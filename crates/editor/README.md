@@ -32,7 +32,7 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 | `colchetes_sem_par(caminho)` | Colchetes sob o cursor sem par, pintados de vermelho. |
 | `definir_fonte_git(Arc<dyn FonteGutter>, cx)` | De onde vêm a base do Git e a gravação do índice do git gutter (padrão: `gutter_git::FonteCore`, os comandos do core no projeto). A bancada passa a sua para serializar com a `GuardaGit`. |
 | `alteracoes_git(doc_id)`, `alteracao_aberta(doc_id)` | Blocos do Git do documento e o aberto. |
-| `pre_carregar(caminho, w, cx)`, `pre_carregado(caminho)` | Pré-leitura: árvore, pesquisa e Git chamam ao passar o mouse ou apertar o botão num arquivo (`EventoGit::PreCarregar` com alvo de arquivo). Lê o texto e carrega a gramática; abrir usa o resultado. Vence 5 s depois de pedida ou 3 s depois de pronta, com teto de 16 entradas; mídia e arquivo aberto ficam de fora. |
+| `pre_carregar(caminho, w, cx)`, `pre_carregado(caminho)` | Pré-leitura: árvore e pesquisa chamam ao passar o mouse ou apertar o botão num arquivo. Lê o texto e carrega a gramática; abrir usa o resultado. Vence 5 s depois de pedida ou 3 s depois de pronta, com teto de 16 entradas; mídia e arquivo aberto ficam de fora. |
 | `definir_rascunho_conflito(caminho, origem, texto, revisao, cx)`, `rascunho_conflito(caminho)` | Rascunho da aba de conflito: a bancada repassa cada `EventoConflito::Rascunho` (campo a campo) e a fábrica de conteúdo devolve o guardado (`armazem::RascunhoConflito`, convertido) ao criar a `VisaoConflito`. Sujo marca a aba, entra na recuperação e no "fechar com não salvos". |
 | `ao_descartar_conflito(AoDescartarConflito)` | Chamado com o caminho quando o editor descarta o rascunho de um conflito: a bancada chama `VisaoConflito::carregar(true, ..)`. |
 

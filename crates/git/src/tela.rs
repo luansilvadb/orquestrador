@@ -2,7 +2,7 @@
 //! a mensagem e o botão do commit (com o modo Commit ou Commit e Push), as seções Preparadas e Alterações (lista virtual,
 //! stage/unstage por arquivo e em lote, Ctrl+clique marca) e o Grafo. Fora do modo `repo`, só o estado vazio. O status é
 //! relido a cada 1,5 s com foco (10 s sem); cada ação relê na hora.
-use crate::comum::{self, acao, acao_secao, cor_tipo, descricao, dividir, icone_arquivo, letra, palavra, secundario, Alvo, Lado};
+use crate::comum::{self, acao, acao_secao, cor_tipo, dividir, icone_arquivo, letra, palavra, Alvo, Lado};
 use crate::fonte::{Branches, CommitDetail, CommitHoverDetail, Estado, Fonte, GitFile, GraphCommit, Kind, Status};
 use crate::grafo::LinhaGrafo;
 use crate::guarda::GuardaGit;
@@ -24,20 +24,18 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// Linha das listas (cabeçalho de seção, arquivo, commit do grafo).
-pub const LINHA: f32 = 22.;
+pub(crate) const LINHA: f32 = 22.;
 /// Commits por página, no histórico e no grafo.
-pub const PAGINA: usize = 50;
+pub(crate) const PAGINA: usize = 50;
 /// Altura mínima do grafo aberto e da lista de arquivos ao arrastar o divisor; setas andam de 16 em 16.
-pub const GRAFO_MIN: f32 = 96.;
-pub const ARQUIVOS_MIN: f32 = 96.;
+pub(crate) const GRAFO_MIN: f32 = 96.;
+pub(crate) const ARQUIVOS_MIN: f32 = 96.;
 
 /// O que a tela pede à bancada.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EventoGit {
     /// Clique abre em prévia; duplo clique abre de vez (`permanente`).
     AbrirAlvo { alvo: Alvo, permanente: bool },
-    /// Mouse pressionado ou parado num arquivo: a bancada pode ler o diff antes do clique.
-    PreCarregar { alvo: Alvo, hover: bool },
     AbrirArquivo { caminho: String, permanente: bool },
     /// O estado do Git mudou (badge da navegação e barra de status). `None` enquanto não há leitura.
     Estado(Option<Estado>),
@@ -143,7 +141,7 @@ struct Recolhido {
 gpui_kit::actions!(tela_git, [MenuContexto]);
 
 /// Shift+F10 e a tecla de menu abrem o menu de contexto da linha focada.
-pub fn init(cx: &mut App) {
+pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         gpui_kit::KeyBinding::new("shift-f10", MenuContexto, Some("TelaGit")),
         gpui_kit::KeyBinding::new("menu", MenuContexto, Some("TelaGit")),
@@ -196,12 +194,13 @@ pub struct TelaGit {
     pub(crate) grafo_rolagem: ScrollHandle,
     pub(crate) hover: Hover,
     pub(crate) hovers: HashMap<String, EstadoHover>,
-    pub(crate) linhas_grafo: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    /// Foco de cada linha com menu e onde ela foi desenhada, para o menu pelo teclado.
+    /// Foco de cada linha com menu e onde ela foi desenhada, para o menu pelo teclado e o cartão de hover do grafo
+    /// (chave `c:` + hash).
     focos_linha: RefCell<HashMap<String, FocusHandle>>,
     pub(crate) limites_linha: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) arrasto: Option<(f32, f32, f32)>,
-    pub(crate) medidas: Rc<Cell<(f32, f32, f32)>>,
+    /// Alturas da lista de arquivos e do grafo (com o cabeçalho) no último desenho, para o divisor.
+    pub(crate) medidas: Rc<Cell<(f32, f32)>>,
     // Histórico.
     pub(crate) historico: Paginada,
     pub(crate) historico_detalhe: Detalhe,
@@ -210,7 +209,6 @@ pub struct TelaGit {
     pub(crate) historico_rolagem: ScrollHandle,
     pub(crate) detalhes: HashMap<String, CommitDetail>,
     pub(crate) lendo_detalhe: HashSet<String>,
-    pub(crate) hover_arquivo: Option<Task<()>>,
     pub(crate) giro: HashMap<&'static str, std::time::Instant>,
     _subs: Vec<Subscription>,
     pub(crate) _tarefas: Vec<Task<()>>,
@@ -288,7 +286,6 @@ impl TelaGit {
             grafo_rolagem: ScrollHandle::new(),
             hover: Hover::default(),
             hovers: HashMap::new(),
-            linhas_grafo: Rc::default(),
             focos_linha: RefCell::default(),
             limites_linha: Rc::default(),
             arrasto: None,
@@ -300,7 +297,6 @@ impl TelaGit {
             historico_rolagem: ScrollHandle::new(),
             detalhes: HashMap::new(),
             lendo_detalhe: HashSet::new(),
-            hover_arquivo: None,
             giro: HashMap::new(),
             _subs: subs,
             _tarefas: Vec::new(),
@@ -710,30 +706,35 @@ impl TelaGit {
     }
 
     fn trocar_branch(&mut self, nome: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.branches.as_ref().is_some_and(|b| b.current == nome) || self.ocupado.is_some() {
+        if self.branches.as_ref().is_some_and(|b| b.current == nome) {
             return;
         }
-        if self.travado {
-            comum::aviso(comum::TRAVADO, window, cx);
-            return;
-        }
-        self.com_ocupado(Ocupado::Branch, move |f| f.switch(&nome), |this, r, _, _| {
-            if r.is_ok() {
-                this.branch_aberto = false;
-            }
-        }, window, cx);
+        self.mudar_branch(move |f| f.switch(&nome), window, cx);
     }
 
     fn criar_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let nome = self.nome_branch.read(cx).value().trim().to_string();
-        if nome.is_empty() || self.ocupado.is_some() {
+        if nome.is_empty() {
+            return;
+        }
+        self.mudar_branch(move |f| f.create_branch(&nome), window, cx);
+    }
+
+    /// Troca ou cria a branch; executores vivos explicam a recusa. Deu certo, o popup fecha.
+    fn mudar_branch<R: Send + 'static>(
+        &mut self,
+        trabalho: impl FnOnce(&dyn crate::FonteGit) -> Result<R, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ocupado.is_some() {
             return;
         }
         if self.travado {
             comum::aviso(comum::TRAVADO, window, cx);
             return;
         }
-        self.com_ocupado(Ocupado::Branch, move |f| f.create_branch(&nome), |this, r, _, _| {
+        self.com_ocupado(Ocupado::Branch, trabalho, |this, r, _, _| {
             if r.is_ok() {
                 this.branch_aberto = false;
             }
@@ -759,7 +760,7 @@ impl TelaGit {
                 .cursor_pointer()
                 .text_size(tema::TEXTO_BODY)
                 .when(ativa, |d| d.text_color(cor::text_primary()).font_weight(gpui_kit::FontWeight::MEDIUM))
-                .when(!ativa, |d| d.text_color(secundario()).hover(|s| s.text_color(cor::text_primary())))
+                .when(!ativa, |d| d.text_color(cor::text_secondary()).hover(|s| s.text_color(cor::text_primary())))
                 .child(rotulo)
                 .when_some(extra, |d, e| d.child(div().text_size(px(12.6)).opacity(0.7).child(e)))
                 .when(ativa, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(cor::ink_white())))
@@ -789,7 +790,7 @@ impl TelaGit {
             .gap(px(12.))
             .px(px(12.))
             .py(px(8.))
-            .child(widgets::texto_pretty("git-vazio", texto, tema::TEXTO_LABEL, gpui_kit::FontWeight::NORMAL, window, cx).line_height(px(19.)).text_color(descricao()))
+            .child(widgets::texto_pretty("git-vazio", texto, tema::TEXTO_LABEL, gpui_kit::FontWeight::NORMAL, window, cx).line_height(px(19.)).text_color(cor::text_tertiary()))
             .when(matches!(estado, Estado::NoRepo), |d| {
                 d.child(
                     div()
@@ -820,7 +821,7 @@ impl TelaGit {
 
     fn cabecalho_branch(&self, s: &Status, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let titulo = format!("{} a enviar, {} a receber", comum::commits(s.ahead), comum::commits(s.behind));
-        let seta = |c: &'static str| icone(c, 12., descricao());
+        let seta = |c: &'static str| icone(c, 12., cor::text_tertiary());
         let botao_branch = self.sobre_branch.marcar(div()
             .id("branch")
             .flex()
@@ -870,7 +871,7 @@ impl TelaGit {
                             .flex_none()
                             .items_center()
                             .text_size(tema::TEXTO_LABEL)
-                            .text_color(descricao())
+                            .text_color(cor::text_tertiary())
                             .tooltip_texto(titulo)
                             .child(seta("icons/arrow-up.svg"))
                             .child(s.ahead.to_string())
@@ -879,7 +880,7 @@ impl TelaGit {
                             .child(s.behind.to_string()),
                     )
                     .child(
-                        comum::acao_com("atualizar-status", comum::icone_animado("icons/refresh-cw.svg", 14., descricao(), self.anim("status", comum::Animacao::Giro), window), true)
+                        comum::acao_com("atualizar-status", comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("status", comum::Animacao::Giro), window), true)
                             .tooltip_texto("Atualizar status do Git")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.giro("status");
@@ -890,7 +891,7 @@ impl TelaGit {
                     ),
             )
             .when_some(self.ocupado.filter(|o| !matches!(o, Ocupado::Remoto(_))), |d, o| {
-                d.child(div().text_size(tema::TEXTO_LABEL).text_color(descricao()).child(o.texto()))
+                d.child(div().text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child(o.texto()))
             })
     }
 
@@ -916,13 +917,13 @@ impl TelaGit {
             }));
         let texto = |t: String, c: Hsla| div().px(px(4.)).text_size(tema::TEXTO_LABEL).text_color(c).child(t);
         if let Some(o) = self.ocupado {
-            corpo = corpo.child(texto(o.texto().into(), descricao()));
+            corpo = corpo.child(texto(o.texto().into(), cor::text_tertiary()));
         }
         if !self.erro_branch.is_empty() {
-            corpo = corpo.child(texto(self.erro_branch.clone(), comum::perigo()));
+            corpo = corpo.child(texto(self.erro_branch.clone(), cor::signal_error()));
         }
         match &self.branches {
-            None if self.erro_branch.is_empty() => corpo = corpo.child(texto("Lendo as branches…".into(), descricao())),
+            None if self.erro_branch.is_empty() => corpo = corpo.child(texto("Lendo as branches…".into(), cor::text_tertiary())),
             None => {}
             Some(b) => {
                 let mut lista = div().id("lista-branches").flex().flex_col().gap(px(2.)).max_h(px(240.)).overflow_y_scroll();
@@ -996,7 +997,7 @@ impl TelaGit {
         let (fundo, frente, hover) = if pode {
             (cor::ink_white(), cor::pitch_black(), cor::ink_white_hover())
         } else {
-            (cor::fill_hover(), secundario(), gpui_kit::rgba(0xffffff26).into())
+            (cor::fill_hover(), cor::text_secondary(), gpui_kit::rgba(0xffffff26).into())
         };
         let commitando = self.ocupado == Some(Ocupado::Commit);
         let modo = self.modo;
@@ -1120,7 +1121,7 @@ impl TelaGit {
             .py(px(4.))
             .child(campo)
             .child(div().flex().flex_col().items_end().child(div().w_full().child(botao)).children(menu))
-            .when(preparados == 0, |d| d.child(div().text_size(tema::TEXTO_LABEL).text_color(descricao()).child(dica)))
+            .when(preparados == 0, |d| d.child(div().text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child(dica)))
     }
 
     fn itens(&self, s: &Status) -> Vec<Item> {
@@ -1201,11 +1202,7 @@ impl TelaGit {
             .child(
                 acao_secao(if staged { "tirar-todas" } else { "preparar-todas" }, if staged { "icons/minus.svg" } else { "icons/plus.svg" }, habilitada)
                     .tooltip_texto(rotulo)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if this.ocupado.is_none() {
-                            this.preparar(Vec::new(), staged, w, cx)
-                        }
-                    })),
+                    .on_click(cx.listener(move |this, _, w, cx| this.preparar(Vec::new(), staged, w, cx))),
             )
             .into_any_element()
     }
@@ -1238,7 +1235,6 @@ impl TelaGit {
         let f2 = f.clone();
         let f3 = f.clone();
         let f4 = f.clone();
-        let f5 = f.clone();
         let entidade = cx.entity();
         let menu_f = f.clone();
         let rotulo_menu = rotulo_stage.clone();
@@ -1297,12 +1293,7 @@ impl TelaGit {
                     .pr(px(4.))
                     .text_size(px(13.))
                     .tooltip_texto(format!("{completo}: {}. Ver alterações (duplo clique abre de vez; Ctrl+clique marca)", palavra(k)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, e: &gpui_kit::MouseDownEvent, window, cx| {
-                        window.focus(&foco_clique, cx);
-                        if !e.modifiers.control && !e.modifiers.shift && !e.modifiers.platform && tipo(&f5, lado) != Some(Kind::Conflicted) {
-                            cx.emit(EventoGit::PreCarregar { alvo: Alvo::Diff { lado, caminho: f5.path.clone() }, hover: false });
-                        }
-                    }))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&foco_clique, cx))
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         if e.click_count() >= 2 {
                             cx.emit(EventoGit::AbrirAlvo { alvo: TelaGit::alvo_de(&f2, lado), permanente: true });
@@ -1335,11 +1326,7 @@ impl TelaGit {
                     .child(
                         acao("stage-linha", if staged { "icons/minus.svg" } else { "icons/plus.svg" }, !ocupado)
                             .tooltip_texto(if staged { "Tirar do preparo" } else { "Preparar" })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if this.ocupado.is_none() {
-                                    this.preparar_linha(&f4, lado, w, cx)
-                                }
-                            })),
+                            .on_click(cx.listener(move |this, _, w, cx| this.preparar_linha(&f4, lado, w, cx))),
                     ),
             )
             .child(
@@ -1416,7 +1403,7 @@ impl TelaGit {
                                 .py(px(4.))
                                 .text_size(tema::TEXTO_LABEL)
                                 .line_height(px(12. * 1.5715))
-                                .text_color(descricao())
+                                .text_color(cor::text_tertiary())
                                 .child("Nenhuma alteração.")
                                 .into_any_element(),
                             None => div().into_any_element(),
@@ -1427,9 +1414,8 @@ impl TelaGit {
             )
             .child(
                 canvas(move |b, _, _| {
-                    let (l, _, g) = medidas.get();
-                    let _ = l;
-                    medidas.set((f32::from(b.size.height), 0., g));
+                    let (_, g) = medidas.get();
+                    medidas.set((f32::from(b.size.height), g));
                 }, |_, _, _, _| {})
                 .absolute()
                 .size_full(),
@@ -1476,7 +1462,7 @@ impl TelaGit {
         }
         let Some(s) = self.status().cloned() else {
             let texto = if self.erro.is_empty() { "Lendo o Git…".to_string() } else { self.erro.clone() };
-            return raiz.child(div().p(px(12.)).text_size(tema::TEXTO_LABEL).text_color(if self.erro.is_empty() { descricao() } else { comum::perigo() }).child(texto));
+            return raiz.child(div().p(px(12.)).text_size(tema::TEXTO_LABEL).text_color(if self.erro.is_empty() { cor::text_tertiary() } else { cor::signal_error() }).child(texto));
         };
         raiz.child(self.cabecalho_branch(&s, window, cx))
             .child(self.bloco_commit(&s, cx))

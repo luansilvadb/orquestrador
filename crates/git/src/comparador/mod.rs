@@ -88,9 +88,6 @@ pub mod cores {
     pub fn atual() -> Hsla {
         rgb(0x007fd4).into()
     }
-    pub fn divisor() -> Hsla {
-        rgb(0x6e6e6e).into()
-    }
     pub fn selecao() -> Hsla {
         rgb(0x264f78).into()
     }
@@ -338,7 +335,6 @@ pub struct Comparador {
     /// Unidade de cada linha do patch.
     unidade_de: Vec<Option<usize>>,
     pub unidades: Vec<FaixaUnidade>,
-    pub caminho: String,
     pub lado: bool,
     pub pct: f32,
     pub rolagem: f32,
@@ -359,7 +355,7 @@ pub struct Comparador {
 
 impl Comparador {
     /// `unidades` é a unidade de cada linha `+`/`-`/` ` do patch, na ordem (a de `comparar::comparar`).
-    pub fn new(patch: &str, caminho: &str, unidades: &[Option<usize>], total: usize) -> Comparador {
+    pub fn new(patch: &str, unidades: &[Option<usize>], total: usize) -> Comparador {
         let modelo = modelo::montar(patch);
         let exibidos = modelo.linhas.iter().map(|l| Exibido::de(&l.texto)).collect();
         let unidade_de: Vec<Option<usize>> = (0..modelo.linhas.len()).map(|i| unidades.get(i).copied().flatten()).collect();
@@ -378,7 +374,6 @@ impl Comparador {
             exibidos,
             unidade_de,
             unidades: faixas,
-            caminho: caminho.to_string(),
             lado,
             pct: 50.,
             rolagem: 0.,
@@ -1213,7 +1208,7 @@ mod testes {
         let patch = "--- a/x\n+++ b/x\n@@ -1,6 +1,7 @@\n a\n-b\n+B\n+B2\n c\n d\n-e\n f\n";
         let c = crate::comparar::comparar(patch, None);
         let u: Vec<_> = c.unificado.iter().map(|l| l.unidade).collect();
-        let cmp = Comparador::new(patch, "x.ts", &u, c.unidades.len());
+        let cmp = Comparador::new(patch, &u, c.unidades.len());
         assert_eq!(cmp.unidades[0], FaixaUnidade { lado: Some((1, 2)), unificado: Some((1, 3)) });
         assert_eq!(cmp.unidades[1], FaixaUnidade { lado: Some((5, 5)), unificado: Some((6, 6)) });
         assert_eq!(cmp.unidade_em(1, true), Some(0));
@@ -1232,7 +1227,7 @@ mod testes {
     fn comparador(patch: &str, blocos: Option<&[crate::comparar::Intervalo]>) -> Comparador {
         let cmp = crate::comparar::comparar(patch, blocos);
         let u: Vec<_> = cmp.unificado.iter().map(|l| l.unidade).collect();
-        Comparador::new(patch, "x.ts", &u, cmp.unidades.len())
+        Comparador::new(patch, &u, cmp.unidades.len())
     }
 
     const LONGO: &str = "--- a/x

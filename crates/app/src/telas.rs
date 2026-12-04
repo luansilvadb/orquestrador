@@ -485,8 +485,6 @@ impl Bancada {
                 let alvo = do_git(alvo);
                 t.editor.update(cx, |ed, cx| ed.abrir_alvo(alvo, op, window, cx));
             }
-            // Os alvos do Git são diff, commit e conflito; a pré-leitura do editor só cobre arquivos de texto.
-            EventoGit::PreCarregar { .. } => {}
             EventoGit::AbrirArquivo { caminho, permanente } => {
                 let op = Abertura { permanente: *permanente, ..Default::default() };
                 t.editor.update(cx, |ed, cx| ed.abrir_arquivo(caminho, op, window, cx));

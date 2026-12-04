@@ -1,9 +1,11 @@
 //! Tipos e peças comuns às telas do Git: o alvo de uma aba, cores e letras de cada tipo de alteração, datas em pt-BR,
 //! caminhos e os botões pequenos do painel.
 use crate::fonte::{GitRef, Kind, RefKind};
+use crate::tela::Paginada;
 use chrono::{DateTime, Datelike, Local, Timelike};
 use orquestrador_ui::avisos::{self, Aviso};
-use gpui_kit::{div, img, prelude::*, px, rgb, App, Div, Hsla, SharedString, Stateful, Window};
+use gpui_kit::{div, img, prelude::*, px, rgb, AnyElement, App, ClickEvent, Div, Hsla, MouseDownEvent, SharedString, Stateful, Window};
+use std::collections::HashMap;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::icone;
 
@@ -141,20 +143,6 @@ pub fn cor_faixa(n: usize) -> Hsla {
     rgb(P[n % P.len()]).into()
 }
 
-/// `--ant-color-text-secondary` (#AAAAAA): abas inativas, cabeçalho e segunda linha do histórico, botão desabilitado.
-pub fn secundario() -> Hsla {
-    cor::text_secondary()
-}
-
-/// O `Text type="secondary"` e a cor dos `ActionIcon` do Lobe (#6F6F6F): avisos, contadores, dicas.
-pub fn descricao() -> Hsla {
-    cor::text_tertiary()
-}
-
-pub fn perigo() -> Hsla {
-    cor::signal_error()
-}
-
 /// Ícone do arquivo (Material Icon Theme), colorido: `img`, não `svg`.
 pub fn icone_arquivo(caminho: &str, tamanho: f32) -> impl IntoElement {
     img(orquestrador_ui::icone_arquivo(caminho, false, false)).size(px(tamanho)).flex_none()
@@ -208,7 +196,7 @@ pub fn icone_animado(
 
 /// Ação de cabeçalho de seção: 22 px, ícone de 14 px, raio 4 (SECTION_ACTION).
 pub fn acao_secao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
-    acao_secao_com(id, icone(caminho, 14., descricao()), habilitada)
+    acao_secao_com(id, icone(caminho, 14., cor::text_tertiary()), habilitada)
 }
 
 pub fn acao_secao_com(id: impl Into<gpui_kit::ElementId>, svg: gpui_kit::Svg, habilitada: bool) -> Stateful<Div> {
@@ -227,7 +215,7 @@ pub fn acao_secao_com(id: impl Into<gpui_kit::ElementId>, svg: gpui_kit::Svg, ha
 
 /// Ação pequena sem borda (`ActionIcon size="small"`): 24 px, ícone 14.
 pub fn acao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
-    acao_cor(id, caminho, habilitada, descricao())
+    acao_cor(id, caminho, habilitada, cor::text_tertiary())
 }
 
 pub fn acao_cor(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool, c: Hsla) -> Stateful<Div> {
@@ -249,13 +237,59 @@ pub fn acao_com(id: impl Into<gpui_kit::ElementId>, svg: gpui_kit::Svg, habilita
 }
 
 /// Linha de status no lugar de uma lista (lendo, vazio, erro).
-pub fn nota(texto: impl Into<SharedString>, perigo_: bool) -> Div {
+pub fn nota(texto: impl Into<SharedString>, perigo: bool) -> Div {
     div()
         .px(px(12.))
         .py(px(6.))
         .text_size(tema::TEXTO_LABEL)
-        .text_color(if perigo_ { perigo() } else { descricao() })
+        .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
         .child(texto.into())
+}
+
+/// O que uma lista paginada de commits mostra no lugar dos itens: `lendo` antes da primeira página, `vazia` sem commits,
+/// o erro em vez dos dois. `None` quando há commits para listar.
+pub(crate) fn nota_paginada(p: &Paginada, lendo: &str, vazia: &str) -> Option<AnyElement> {
+    let texto = match p.itens.as_deref() {
+        Some([_, ..]) => return None,
+        _ if !p.erro.is_empty() => &p.erro,
+        None => lendo,
+        Some([]) => vazia,
+    };
+    Some(nota(texto.to_string(), !p.erro.is_empty()).into_any_element())
+}
+
+/// O fim de uma lista paginada: o erro da última página e o "Carregar mais".
+pub(crate) fn fim_paginada(
+    lista: Div,
+    p: &Paginada,
+    id: &'static str,
+    carregar: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    lista.when(!p.erro.is_empty(), |d| d.child(nota(p.erro.clone(), true))).when(p.mais, |d| {
+        d.child(
+            div()
+                .px(px(12.))
+                .py(px(6.))
+                .child(botao(id, if p.lendo { "Carregando…" } else { "Carregar mais" }, !p.lendo).w_full().on_click(carregar)),
+        )
+    })
+}
+
+/// Clique sem Ctrl, Shift nem a tecla do sistema: só ele pré-lê o commit.
+pub(crate) fn sem_modificadores(e: &MouseDownEvent) -> bool {
+    !e.modifiers.control && !e.modifiers.shift && !e.modifiers.platform
+}
+
+/// Teto dos caches de commit (detalhe e cartão de hover).
+pub(crate) const LIMITE_CACHE: usize = 500;
+
+/// Cache cheio: tira uma entrada qualquer para caber a próxima.
+pub(crate) fn abrir_vaga<V>(cache: &mut HashMap<String, V>) {
+    if cache.len() >= LIMITE_CACHE {
+        if let Some(k) = cache.keys().next().cloned() {
+            cache.remove(&k);
+        }
+    }
 }
 
 /// Botão pequeno do Lobe (`Button size="small"`), padrão ou texto.

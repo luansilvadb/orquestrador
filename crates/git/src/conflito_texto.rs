@@ -2,7 +2,7 @@
 //! linhas `\n`, como o texto que o backend devolve.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlocoConflito {
+pub(crate) struct BlocoConflito {
     pub nossas: Vec<String>,
     pub base: Option<Vec<String>>,
     pub deles: Vec<String>,
@@ -14,7 +14,7 @@ pub struct BlocoConflito {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Peca {
+pub(crate) enum Peca {
     Linha(String),
     Bloco(BlocoConflito),
 }
@@ -60,7 +60,7 @@ fn e(linha: &str, c: char) -> bool {
 }
 
 /// Quebra o texto em linhas e blocos; `malformado` quando um bloco não fecha (sem ação por trecho).
-pub fn ler_conflito(texto: &str) -> (Vec<Peca>, bool) {
+pub(crate) fn ler_conflito(texto: &str) -> (Vec<Peca>, bool) {
     let linhas: Vec<&str> = texto.split('\n').collect();
     let mut pecas = Vec::new();
     let mut i = 0;
@@ -116,7 +116,7 @@ pub fn ler_conflito(texto: &str) -> (Vec<Peca>, bool) {
 }
 
 /// Texto final: cada bloco vira o lado escolhido; `Pendente` devolve o bloco com os marcadores originais.
-pub fn montar_conflito(pecas: &[Peca], escolhas: &[Escolha]) -> String {
+pub(crate) fn montar_conflito(pecas: &[Peca], escolhas: &[Escolha]) -> String {
     let mut saida: Vec<&str> = Vec::new();
     let mut n = 0;
     for p in pecas {
@@ -147,12 +147,12 @@ pub fn montar_conflito(pecas: &[Peca], escolhas: &[Escolha]) -> String {
     saida.join("\n")
 }
 
-pub fn contar_blocos(pecas: &[Peca]) -> usize {
+pub(crate) fn contar_blocos(pecas: &[Peca]) -> usize {
     pecas.iter().filter(|p| matches!(p, Peca::Bloco(_))).count()
 }
 
 /// Ainda há linha de marcador no texto.
-pub fn tem_marcadores(texto: &str) -> bool {
+pub(crate) fn tem_marcadores(texto: &str) -> bool {
     texto.split('\n').any(|l| marcador(l).is_some())
 }
 

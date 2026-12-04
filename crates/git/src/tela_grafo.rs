@@ -1,6 +1,6 @@
 //! Seção Grafo da tela Git e a lista de commits paginada e o commit aberto, comuns
 //! ao grafo e ao histórico.
-use crate::comum::{self, cor_faixa, cor_tipo, descricao, dividir, etiqueta, icone_arquivo, letra, palavra, secundario, Alvo};
+use crate::comum::{self, cor_faixa, cor_tipo, dividir, etiqueta, icone_arquivo, letra, palavra, Alvo};
 use crate::fonte::{CommitFile, GraphCommit, RefKind, Status};
 use crate::grafo::{montar_grafo, LinhaGrafo, Metade};
 use crate::tela::{EstadoHover, EventoGit, Ocupado, Remoto, TelaGit, GRAFO_MIN, ARQUIVOS_MIN, LINHA, PAGINA};
@@ -18,7 +18,6 @@ const FAIXA: f32 = 11.;
 const FECHAR_HOVER: Duration = Duration::from_millis(120);
 const VIZINHAS: Duration = Duration::from_millis(80);
 const ESPERA_CARTAO: Duration = Duration::from_millis(500);
-const PRE_LEITURA_ARQUIVO: Duration = Duration::from_millis(100);
 
 fn x_faixa(f: usize) -> f32 {
     (f as f32 + 1.) * FAIXA
@@ -164,7 +163,7 @@ impl TelaGit {
 
     // ---- Commit aberto ----
 
-    /// Lê o detalhe uma vez (cache de 500); a pré-leitura do mousedown só aquece o cache.
+    /// Lê o detalhe uma vez (cache de `LIMITE_CACHE`); a pré-leitura do mousedown só aquece o cache.
     pub(crate) fn pre_ler_commit(&mut self, hash: &str, cx: &mut Context<Self>) {
         if self.detalhes.contains_key(hash) || !self.lendo_detalhe.insert(hash.to_string()) {
             return;
@@ -179,11 +178,7 @@ impl TelaGit {
                 this.lendo_detalhe.remove(&h);
                 let erro = match r {
                     Ok(d) => {
-                        if this.detalhes.len() >= 500 {
-                            if let Some(k) = this.detalhes.keys().next().cloned() {
-                                this.detalhes.remove(&k);
-                            }
-                        }
+                        comum::abrir_vaga(&mut this.detalhes);
                         this.detalhes.insert(h.clone(), d);
                         String::new()
                     }
@@ -263,7 +258,6 @@ impl TelaGit {
                 None => f.path.clone(),
             };
             let alvo = Alvo::Commit { hash: hash.to_string(), caminho: f.path.clone() };
-            let (a1, a2, a3) = (alvo.clone(), alvo.clone(), alvo);
             let c = cor_tipo(f.kind);
             lista = lista.child(
                 div()
@@ -287,25 +281,9 @@ impl TelaGit {
                             .hover(|d| d.bg(cor::fill_muted()))
                             .when(aberto, |d| d.bg(cor::fill_muted()).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(cor::ink_white())))
                             .tooltip_texto(format!("{completo}: {}. Ver a alteração neste commit (duplo clique abre de vez)", palavra(f.kind)))
-                            .on_hover(cx.listener(move |this, dentro: &bool, _, cx| {
-                                this.hover_arquivo = None;
-                                if *dentro {
-                                    let alvo = a1.clone();
-                                    this.hover_arquivo = Some(cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(PRE_LEITURA_ARQUIVO).await;
-                                        let _ = this.update(cx, |_, cx| cx.emit(EventoGit::PreCarregar { alvo, hover: true }));
-                                    }));
-                                }
-                            }))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
-                                this.hover_arquivo = None;
-                                if !e.modifiers.control && !e.modifiers.shift && !e.modifiers.platform {
-                                    cx.emit(EventoGit::PreCarregar { alvo: a2.clone(), hover: false });
-                                }
-                            }))
                             .on_click(cx.listener(move |_, e: &gpui_kit::ClickEvent, _, cx| {
                                 let permanente = e.click_count() >= 2;
-                                cx.emit(EventoGit::AbrirAlvo { alvo: a3.clone(), permanente });
+                                cx.emit(EventoGit::AbrirAlvo { alvo: alvo.clone(), permanente });
                             }))
                             .child(icone_arquivo(&f.path, 16.))
                             .child(div().flex_shrink_0().max_w(gpui_kit::relative(0.7)).truncate().text_color(c).child(nome.to_string()))
@@ -341,11 +319,7 @@ impl TelaGit {
         self._tarefas.push(cx.spawn(async move |this, cx| {
             let r = tarefa.await;
             let _ = this.update(cx, |this, cx| {
-                if this.hovers.len() > 500 {
-                    if let Some(k) = this.hovers.keys().next().cloned() {
-                        this.hovers.remove(&k);
-                    }
-                }
+                comum::abrir_vaga(&mut this.hovers);
                 this.hovers.insert(h.clone(), match r {
                     Ok(d) => EstadoHover::Pronto(d),
                     Err(e) => EstadoHover::Erro(e),
@@ -446,7 +420,7 @@ impl TelaGit {
     pub(crate) fn cartao_hover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let hash = self.hover.cartao.clone()?;
         let commit = self.grafo.itens.as_ref()?.iter().find(|c| c.commit.hash == hash)?.clone();
-        let ancora = self.linhas_grafo.borrow().get(&hash).copied()?;
+        let ancora = self.limites_linha.borrow().get(&format!("c:{hash}")).copied()?;
         let estado = self.hovers.get(&hash).cloned();
         let c = &commit.commit;
         let mut corpo = div()
@@ -478,15 +452,15 @@ impl TelaGit {
                     .child(
                         div()
                             .text_size(tema::TEXTO_LABEL)
-                            .text_color(descricao())
+                            .text_color(cor::text_tertiary())
                             .child(format!(" {} · {}", comum::data_relativa(&c.date), comum::quando_longo(&c.date))),
                     ),
             );
         match estado {
             Some(EstadoHover::Lendo) | None => {
-                corpo = corpo.child(div().text_size(tema::TEXTO_LABEL).text_color(descricao()).child("Lendo detalhes…"))
+                corpo = corpo.child(div().text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child("Lendo detalhes…"))
             }
-            Some(EstadoHover::Erro(e)) => corpo = corpo.child(div().text_size(tema::TEXTO_LABEL).text_color(comum::perigo()).child(e)),
+            Some(EstadoHover::Erro(e)) => corpo = corpo.child(div().text_size(tema::TEXTO_LABEL).text_color(cor::signal_error()).child(e)),
             Some(EstadoHover::Pronto(d)) => {
                 let refs: Vec<_> = commit.refs.iter().filter(|r| r.kind != RefKind::Head).cloned().collect();
                 let ins = if d.insertions == 1 { "inserção(+)" } else { "inserções(+)" };
@@ -586,7 +560,7 @@ impl TelaGit {
         };
         let botao_remoto = |id: &'static str, r: Remoto, caminho: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             let tipo = if r == Remoto::Push { comum::Animacao::Subir } else { comum::Animacao::Descer };
-            let svg = comum::icone_animado(caminho, 14., descricao(), self.anim(id, tipo), window);
+            let svg = comum::icone_animado(caminho, 14., cor::text_tertiary(), self.anim(id, tipo), window);
             comum::acao_secao_com(id, svg, !travado)
                 .when(rodando == Some(r), |d| d.opacity(0.6))
                 .tooltip_texto(rotulo(r))
@@ -624,7 +598,7 @@ impl TelaGit {
             .child(
                 comum::acao_secao_com(
                     "atualizar-grafo",
-                    comum::icone_animado("icons/refresh-cw.svg", 14., descricao(), self.anim("grafo", comum::Animacao::Giro), window),
+                    comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("grafo", comum::Animacao::Giro), window),
                     true,
                 )
                 .tooltip_texto("Atualizar o gráfico")
@@ -658,8 +632,8 @@ impl TelaGit {
                     .track_scroll(&self.grafo_rolagem)
                     .child(self.lista_grafo(s, cx))
                     .child(canvas(move |b, _, _| {
-                        let (l, _, _) = medidas.get();
-                        medidas.set((l, 0., f32::from(b.size.height) + LINHA));
+                        let (l, _) = medidas.get();
+                        medidas.set((l, f32::from(b.size.height) + LINHA));
                     }, |_, _, _, _| {}).absolute().size_full()),
             );
         }
@@ -676,7 +650,7 @@ impl TelaGit {
                     .track_focus(&self.foco_divisor)
                     .focus(|d| d.bg(cor::text_tertiary()))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui_kit::MouseDownEvent, w, cx| {
-                        let (lista, _, grafo) = this.medidas.get();
+                        let (lista, grafo) = this.medidas.get();
                         let inicio = this.altura_grafo.unwrap_or(grafo);
                         this.arrasto = Some((f32::from(e.position.y), inicio, lista + inicio - ARQUIVOS_MIN));
                         w.focus(&this.foco_divisor, cx);
@@ -690,7 +664,7 @@ impl TelaGit {
                             _ => return,
                         };
                         cx.stop_propagation();
-                        let (lista, _, grafo) = this.medidas.get();
+                        let (lista, grafo) = this.medidas.get();
                         let atual = this.altura_grafo.unwrap_or(grafo);
                         this.altura_grafo = Some((atual + passo).clamp(GRAFO_MIN, (lista + atual - ARQUIVOS_MIN).max(GRAFO_MIN)));
                         cx.notify();
@@ -703,39 +677,18 @@ impl TelaGit {
     }
 
     fn lista_grafo(&self, s: &Status, cx: &mut Context<Self>) -> AnyElement {
-        let Some(itens) = &self.grafo.itens else {
-            let e = &self.grafo.erro;
-            return comum::nota(if e.is_empty() { "Lendo o gráfico…".to_string() } else { e.clone() }, !e.is_empty()).into_any_element();
-        };
-        if itens.is_empty() {
-            let e = &self.grafo.erro;
-            let t = if !e.is_empty() {
-                e.clone()
-            } else if s.head.is_empty() {
-                "Este repositório ainda não tem commit.".into()
-            } else {
-                "Nenhum commit para mostrar.".into()
-            };
-            return comum::nota(t, !e.is_empty()).into_any_element();
+        let vazia = if s.head.is_empty() { "Este repositório ainda não tem commit." } else { "Nenhum commit para mostrar." };
+        if let Some(nota) = comum::nota_paginada(&self.grafo, "Lendo o gráfico…", vazia) {
+            return nota;
         }
+        let itens = self.grafo.itens.as_deref().unwrap_or_default();
         let largura_painel = f32::from(self.grafo_rolagem.bounds().size.width);
         let mut lista = div().flex().flex_col();
         for (i, c) in itens.iter().enumerate() {
             let Some(linha) = self.grafo_linhas.get(i).cloned() else { continue };
             lista = lista.child(self.linha_grafo(c, i, linha, s, largura_painel, cx));
         }
-        lista
-            .when(!self.grafo.erro.is_empty(), |d| d.child(comum::nota(self.grafo.erro.clone(), true)))
-            .when(self.grafo.mais, |d| {
-                d.child(
-                    div().px(px(12.)).py(px(6.)).child(
-                        comum::botao("mais-grafo", if self.grafo.lendo { "Carregando…" } else { "Carregar mais" }, !self.grafo.lendo)
-                            .w_full()
-                            .on_click(cx.listener(|this, _, _, cx| this.carregar_mais(true, cx))),
-                    ),
-                )
-            })
-            .into_any_element()
+        comum::fim_paginada(lista, &self.grafo, "mais-grafo", cx.listener(|this, _, _, cx| this.carregar_mais(true, cx))).into_any_element()
     }
 
     fn linha_grafo(&self, c: &GraphCommit, i: usize, linha: LinhaGrafo, s: &Status, largura: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -745,11 +698,9 @@ impl TelaGit {
         let (h1, h2, h3) = (hash.clone(), hash.clone(), hash.clone());
         let assunto = assunto(&c.commit.subject);
         let (copia_hash, copia_assunto) = (c.commit.hash.clone(), c.commit.subject.clone());
-        let registro = self.linhas_grafo.clone();
-        let chave = hash.clone();
         let chave_foco = format!("c:{hash}");
         let foco_l = self.foco_linha(&chave_foco, cx);
-        let (foco_clique, registro2, k2) = (foco_l.clone(), self.limites_linha.clone(), chave_foco.clone());
+        let (foco_clique, registro, chave) = (foco_l.clone(), self.limites_linha.clone(), chave_foco.clone());
         let detalhe = aberto.then(|| match &self.grafo_detalhe.detalhe {
             Some(d) if d.commit.hash == c.commit.hash => {
                 if d.files.is_empty() {
@@ -787,7 +738,7 @@ impl TelaGit {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, window, cx| {
                 window.focus(&foco_clique, cx);
-                if !e.modifiers.control && !e.modifiers.shift && !e.modifiers.platform {
+                if comum::sem_modificadores(e) {
                     this.pre_ler_commit(&h2, cx);
                 }
             }))
@@ -799,7 +750,6 @@ impl TelaGit {
             })
             .child(canvas(move |b, _, _| {
                 registro.borrow_mut().insert(chave.clone(), b);
-                registro2.borrow_mut().insert(k2.clone(), b);
             }, |_, _, _, _| {}).absolute().size_full())
             .child(faixas_commit(linha, head))
             .child(
@@ -850,14 +800,14 @@ impl TelaGit {
                     .truncate()
                     .text_size(tema::TEXTO_LABEL)
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(secundario())
+                    .text_color(cor::text_secondary())
                     .child(if no_detalhe { "Commit" } else { "Histórico" }),
             )
             .when(!no_detalhe, |d| {
                 d.child(
                     comum::acao_com(
                         "atualizar-historico",
-                        comum::icone_animado("icons/refresh-cw.svg", 14., descricao(), self.anim("historico", comum::Animacao::Giro), window),
+                        comum::icone_animado("icons/refresh-cw.svg", 14., cor::text_tertiary(), self.anim("historico", comum::Animacao::Giro), window),
                         true,
                     )
                         .tooltip_texto("Atualizar o histórico")
@@ -932,8 +882,8 @@ impl TelaGit {
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .child(assunto(&c.subject)),
                         )
-                        .child(div().font_family(tema::FONTE_MONO).text_size(px(11.)).text_color(descricao()).child(c.hash.clone()))
-                        .child(div().text_size(tema::TEXTO_LABEL).text_color(descricao()).child(format!("{} · {}", c.author, comum::quando_medio(&c.date)))),
+                        .child(div().font_family(tema::FONTE_MONO).text_size(px(11.)).text_color(cor::text_tertiary()).child(c.hash.clone()))
+                        .child(div().text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child(format!("{} · {}", c.author, comum::quando_medio(&c.date)))),
                 )
                 .when(det.files.is_empty(), |x| x.child(comum::nota("Nenhum arquivo neste commit.", false)))
                 .when(!det.files.is_empty(), |x| {
@@ -942,7 +892,7 @@ impl TelaGit {
                             .px(px(12.))
                             .py(px(4.))
                             .text_size(tema::TEXTO_LABEL)
-                            .text_color(descricao())
+                            .text_color(cor::text_tertiary())
                             .child(if det.files.len() == 1 { "1 arquivo".to_string() } else { format!("{} arquivos", det.files.len()) }),
                     )
                     .child(self.arquivos_commit(&c.hash, &det.files, None, cx))
@@ -950,20 +900,11 @@ impl TelaGit {
                 .into_any_element();
         }
         let h = &self.historico;
-        let Some(itens) = &h.itens else {
-            return comum::nota(if h.erro.is_empty() { "Lendo o histórico…".to_string() } else { h.erro.clone() }, !h.erro.is_empty())
-                .into_any_element();
-        };
-        if itens.is_empty() {
-            let t = if !h.erro.is_empty() {
-                h.erro.clone()
-            } else if h.escopo.is_some() {
-                "Nenhum commit mudou este arquivo.".into()
-            } else {
-                "Nenhum commit neste repositório.".into()
-            };
-            return comum::nota(t, !h.erro.is_empty()).into_any_element();
+        let vazia = if h.escopo.is_some() { "Nenhum commit mudou este arquivo." } else { "Nenhum commit neste repositório." };
+        if let Some(nota) = comum::nota_paginada(h, "Lendo o histórico…", vazia) {
+            return nota;
         }
+        let itens = h.itens.as_deref().unwrap_or_default();
         let largura = f32::from(self.historico_rolagem.bounds().size.width);
         let mut lista = div().flex().flex_col();
         for (i, c) in itens.iter().enumerate() {
@@ -981,7 +922,7 @@ impl TelaGit {
                     .hover(|d| d.bg(cor::fill_muted()))
                     .tooltip_texto(format!("{} · {}", c.commit.short, c.commit.subject))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
-                        if !e.modifiers.control && !e.modifiers.shift && !e.modifiers.platform {
+                        if comum::sem_modificadores(e) {
                             this.pre_ler_commit(&h1, cx);
                         }
                     }))
@@ -1011,7 +952,7 @@ impl TelaGit {
                             .items_center()
                             .gap(px(6.))
                             .text_size(px(11.))
-                            .text_color(secundario())
+                            .text_color(cor::text_secondary())
                             .child(
                                 div()
                                     .flex()
@@ -1032,18 +973,7 @@ impl TelaGit {
                     ),
             );
         }
-        lista
-            .when(!h.erro.is_empty(), |d| d.child(comum::nota(h.erro.clone(), true)))
-            .when(h.mais, |d| {
-                d.child(
-                    div().px(px(12.)).py(px(6.)).child(
-                        comum::botao("mais-historico", if h.lendo { "Carregando…" } else { "Carregar mais" }, !h.lendo)
-                            .w_full()
-                            .on_click(cx.listener(|this, _, _, cx| this.carregar_mais(false, cx))),
-                    ),
-                )
-            })
-            .into_any_element()
+        comum::fim_paginada(lista, h, "mais-historico", cx.listener(|this, _, _, cx| this.carregar_mais(false, cx))).into_any_element()
     }
 }
 
@@ -1064,7 +994,7 @@ fn nota_vao(linha: &LinhaGrafo, texto: &str, perigo: bool) -> AnyElement {
                 .items_center()
                 .pl(px(20.))
                 .text_size(tema::TEXTO_LABEL)
-                .text_color(if perigo { comum::perigo() } else { descricao() })
+                .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
                 .child(texto.to_string()),
         )
         .into_any_element()

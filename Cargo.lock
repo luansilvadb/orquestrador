@@ -5913,7 +5913,6 @@ dependencies = [
  "gpui-kit",
  "orquestrador-core",
  "orquestrador-editor",
- "orquestrador-hunks",
  "orquestrador-ui",
  "serde",
  "serde_json",

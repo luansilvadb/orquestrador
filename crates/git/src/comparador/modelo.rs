@@ -195,11 +195,6 @@ impl Modelo {
         if lado { &self.lado } else { &self.unificado }
     }
 
-    /// Fileira de cada linha do patch no modo.
-    pub fn fileira(&self, lado: bool, linha: usize) -> usize {
-        if lado { self.fileira_lado[linha] } else { self.fileira_unificado[linha] }
-    }
-
     /// Número mostrado na calha de uma célula: a linha antiga na coluna original, a nova na modificada; no unificado,
     /// a antiga só nas remoções.
     pub fn numero(&self, c: Celula, coluna_b: bool, lado: bool) -> Option<usize> {
