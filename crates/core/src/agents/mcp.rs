@@ -1,8 +1,9 @@
 //! O servidor MCP do orquestrador: `orquestrador.exe --mcp <pasta da sessão>`. O CLI do orquestrador o abre como
 //! servidor stdio e fala com ele em JSON-RPC 2.0, uma mensagem por linha, pela entrada e pela saída padrão. As
-//! ferramentas são `delegar` e `aguardar`, e cada uma age sobre o lote da sessão (`delegate.rs`).
-use crate::agents::delegate::{self, Waited};
+//! ferramentas são `delegar` e `aguardar`, e as duas agem sobre os lotes da sessão (`delegate.rs`).
+use crate::agents::delegate::{self, Claims, Waited};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,10 @@ use std::time::Duration;
 
 /// A versão do protocolo que o servidor responde quando o cliente não pede uma.
 const PROTOCOL: &str = "2025-06-18";
-const RUNNING: &str = "O lote segue em andamento; chame aguardar para continuar esperando.\n--- EM ANDAMENTO ---\n";
+/// O prazo acabou sem resultado.
+const RUNNING: &str = "Os lotes pendentes seguem em andamento, e cancelar esta chamada não os interrompe; chame aguardar para receber o resultado.\n--- EM ANDAMENTO ---\n";
+/// Os lotes esperados saíram na resposta de outra chamada simultânea. Não é erro.
+const TAKEN: &str = "O resultado esperado já foi entregue em outra chamada.";
 
 /// Ponto de entrada: `args` são os argumentos depois de `--mcp`, e o primeiro é a pasta da sessão. Responde até a
 /// entrada padrão fechar, e sai com 0. Uma chamada que ainda espera o lote morre junto com o processo, sem marca de
@@ -24,10 +28,13 @@ pub fn serve(args: &[String]) -> i32 {
 }
 
 /// O laço de leitura: cada linha é uma mensagem. `tools/call` roda numa thread própria, para a leitura não parar
-/// enquanto uma chamada espera o lote; as respostas saem uma de cada vez, com o lock da saída. Devolve as threads
-/// das chamadas: o `serve` não as espera, e os testes esperam por elas.
+/// enquanto uma chamada espera o lote; devolve essas threads, que só os testes esperam. A chamada cancelada
+/// (`notifications/cancelled`) não responde e devolve o lote à próxima espera.
 pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, session: PathBuf, window: Duration) -> Vec<JoinHandle<()>> {
     let out = Arc::new(Mutex::new(output));
+    // As chamadas em curso, pelo `id` (em JSON), e se foram canceladas.
+    let in_flight: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
+    let claims: Arc<Claims> = Arc::default();
     let mut calls = Vec::new();
     for line in input.lines() {
         let Ok(line) = line else { break };
@@ -43,30 +50,44 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
             continue;
         }
         // Sem `id` é notificação, e notificação não tem resposta.
-        let Some(id) = msg.get("id").cloned() else { continue };
+        let Some(id) = msg.get("id").cloned() else {
+            if msg["method"] == "notifications/cancelled" {
+                if let Some(cancelled) = in_flight.lock().unwrap().get_mut(&msg["params"]["requestId"].to_string()) {
+                    *cancelled = true;
+                }
+            }
+            continue;
+        };
         if msg["method"] != "tools/call" {
             write(&out, &handle(id, &msg));
             continue;
         }
         let name = msg["params"]["name"].as_str().unwrap_or_default().to_string();
         let args = msg["params"]["arguments"].clone();
-        let (out, session) = (Arc::clone(&out), session.clone());
+        let (out, session, in_flight, claims) = (Arc::clone(&out), session.clone(), Arc::clone(&in_flight), Arc::clone(&claims));
+        let key = id.to_string();
+        in_flight.lock().unwrap().insert(key.clone(), false);
         calls.push(std::thread::spawn(move || {
-            // Erro vira resposta com `isError`; a marca do lote só vem com o resultado.
-            let (text, is_error, marker) = match dispatch(&session, &name, &args, window) {
-                Ok(Waited::Result { text, marker }) => (text, false, Some(marker)),
+            let cancelled = || in_flight.lock().unwrap().get(&key).copied().unwrap_or(false);
+            // Erro vira resposta com `isError`; só o resultado traz um lote reservado.
+            let (text, is_error, batch) = match dispatch(&session, &name, &args, window, &cancelled, &claims) {
+                Ok(Waited::Result { id, text }) => (text, false, Some(id)),
                 Ok(Waited::Running) => (RUNNING.into(), false, None),
+                Ok(Waited::Taken) => (TAKEN.into(), false, None),
                 Err(why) => (why, true, None),
             };
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }], "isError": is_error } });
-            // A marca só entra depois que a resposta saiu inteira: se a saída falhar, o lote segue pendente.
-            if write(&out, &reply) {
-                if let Some(marker) = marker {
-                    // Sem a marca, o próximo `aguardar` entrega o mesmo lote de novo; o stderr vai para o log do CLI.
-                    if let Err(e) = std::fs::write(&marker, "") {
-                        eprintln!("Aviso: a marca de entregue {} não foi gravada: {e}", marker.display());
-                    }
-                }
+            // O cancelamento e a resposta decidem sob o mesmo lock: cancelada antes, a chamada não responde; respondida,
+            // o cancelamento que chegar depois não muda nada.
+            let written = {
+                let mut in_flight = in_flight.lock().unwrap();
+                in_flight.remove(&key) != Some(true) && write(&out, &reply)
+            };
+            // A marca só entra depois que a resposta saiu inteira; sem resposta, o lote volta para a próxima espera.
+            match batch {
+                Some(batch) if written => claims.deliver(&session, &batch),
+                Some(batch) => claims.release(&batch),
+                None => {}
             }
         }));
     }
@@ -97,7 +118,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "delegar",
-            "description": "Delega um lote de tarefas aos executores e espera o resultado.",
+            "description": "Delega um lote de tarefas aos executores e espera o resultado dele. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -114,20 +135,21 @@ fn tools() -> Value {
         },
         {
             "name": "aguardar",
-            "description": "Espera de novo um lote ainda não entregue, sem publicar nada: o mais recente já pronto ou, sem nenhum pronto, o mais recente.",
+            "description": "Espera os lotes ainda não entregues, sem publicar nada, e devolve o resultado de um deles: o mais antigo já pronto ou, sem nenhum pronto, o primeiro que ficar pronto. Pode não ser o último delegado; chame de novo para os demais.",
             "inputSchema": { "type": "object", "properties": {} },
         },
     ])
 }
 
-/// Roda a ferramenta `name` sobre a sessão e espera o lote por até `window`.
-fn dispatch(session: &Path, name: &str, args: &Value, window: Duration) -> Result<Waited, String> {
+/// Roda a ferramenta `name` e espera por até `window`, ou até `stop`: `delegar` espera o lote que publicou, e
+/// `aguardar`, os lotes ainda não entregues.
+fn dispatch(session: &Path, name: &str, args: &Value, window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
     if !matches!(name, "delegar" | "aguardar") {
         return Err(format!("Ferramenta desconhecida: {name}."));
     }
     delegate::check_session(session)?;
-    let id = if name == "delegar" { delegate::publish(session, &tasks(args)?)? } else { delegate::resume(session)? };
-    delegate::wait(session, &id, window)
+    let ids = if name == "delegar" { vec![delegate::publish(session, &tasks(args)?)?] } else { delegate::pending(session, claims)? };
+    delegate::wait(session, &ids, window, stop, claims)
 }
 
 fn tasks(args: &Value) -> Result<Vec<String>, String> {
@@ -378,8 +400,8 @@ mod tests {
         let (text, is_error) = text_of(&got[0]);
         assert!(!is_error);
         assert_eq!(text, RUNNING);
-        assert!(text.ends_with("--- EM ANDAMENTO ---\n") && text.starts_with("O lote segue em andamento; chame aguardar para continuar esperando."));
-        let id = std::fs::read_dir(s.join("requests")).unwrap().next().unwrap().unwrap().file_name().to_string_lossy().into_owned();
+        assert!(text.ends_with("--- EM ANDAMENTO ---\n") && text.contains("cancelar esta chamada não os interrompe; chame aguardar"));
+        let id = delegate::requests(s).pop().unwrap();
         assert!(!s.join("results").join(format!("{id}.delivered")).exists(), "em andamento não entrega nada");
         // O app grava o resultado; `aguardar` o pega, e só então o lote fica entregue.
         std::fs::write(s.join("results").join(format!("{id}.txt")), "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\nexecutor_exit: 0\n--- FIM ---\n").unwrap();
@@ -393,14 +415,99 @@ mod tests {
     #[test]
     fn marca_de_entregue_so_entra_depois_que_a_resposta_sai() {
         let s = &session("orq-mcp", "marca", true).0;
-        std::fs::create_dir_all(s.join("requests").join("B1")).unwrap();
+        std::fs::write(delegate::request_file(s, "B1"), "[\"x\"]").unwrap();
         std::fs::write(s.join("results").join("B1.txt"), "--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n").unwrap();
-        // O resultado devolvido traz a marca, que quem chama grava; a função em si não grava nada.
-        let Ok(Waited::Result { marker, .. }) = dispatch(s, "aguardar", &json!({}), SHORT) else { panic!("o resultado traz a marca") };
+        // Devolver o resultado não grava a marca: quem grava é o laço, depois da resposta.
+        let claims = Claims::default();
+        let Ok(Waited::Result { id, .. }) = dispatch(s, "aguardar", &json!({}), SHORT, &|| false, &claims) else { panic!("o resultado devia sair") };
+        let marker = s.join("results").join("B1.delivered");
         assert!(!marker.exists(), "devolver o resultado não grava a marca");
+        claims.release(&id);
         // Pelo laço, a marca entra depois da resposta escrita.
         let _ = talk(&call(18, "aguardar", json!({})), s);
         assert!(marker.exists());
+    }
+
+    /// O cliente cancela o `delegar` (a chamada interrompida ou cortada por tempo): a chamada não responde nem grava a
+    /// marca de entregue, e o `aguardar` seguinte recebe o lote.
+    #[test]
+    fn delegar_cancelado_nao_grava_marca_e_o_aguardar_seguinte_recebe_o_lote() {
+        let s = &session("orq-mcp", "cancelado", true).0;
+        let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 40, "reason": "timeout" } });
+        let got = talk(&[call(40, "delegar", json!({ "tarefas": ["Tarefa A"] })), cancel.to_string()].join("\n"), s);
+        assert!(got.iter().all(|r| r["id"] != 40), "a chamada cancelada não responde: {got:?}");
+        let id = delegate::requests(s).pop().expect("o lote foi publicado");
+        let marker = s.join("results").join(format!("{id}.delivered"));
+        assert!(!marker.exists(), "cancelada, a chamada não entrega o lote");
+        std::fs::write(s.join("results").join(format!("{id}.txt")), "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\n--- FIM ---\n").unwrap();
+        let got = talk(&call(41, "aguardar", json!({})), s);
+        assert_eq!(text_of(&got[0]), ("--- EXECUTOR 1/1 ---\nTarefa A\nfeito\n--- FIM ---\n".into(), false));
+        assert!(marker.exists(), "o aguardar entregou, então a marca entra");
+        // Cancelar uma chamada que não está em curso não faz nada.
+        let got = talk(&[cancel.to_string(), call(40, "aguardar", json!({}))].join("\n"), s);
+        assert_eq!(text_of(&got[0]), ("Nenhum lote aguardando entrega.".into(), true));
+    }
+
+    /// Duas esperas simultâneas com um lote pronto (e outro rodando): só uma recebe o pronto; a outra o pula e
+    /// segue esperando o seguinte até o prazo. O `delegar` cujo lote saiu em outra chamada diz isso, sem erro.
+    #[test]
+    fn duas_esperas_simultaneas_nao_entregam_o_mesmo_lote() {
+        let s = &session("orq-mcp", "simultaneas", true).0;
+        for id in ["L1", "L2"] {
+            std::fs::write(delegate::request_file(s, id), "[\"x\"]").unwrap();
+        }
+        std::fs::write(s.join("results").join("L1.txt"), "--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n").unwrap();
+        let got = talk(&[call(50, "aguardar", json!({})), call(51, "aguardar", json!({}))].join("\n"), s);
+        let mut texts: Vec<(String, bool)> = got.iter().map(text_of).collect();
+        texts.sort();
+        assert_eq!(texts, [("--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n".into(), false), (RUNNING.into(), false)], "{got:?}");
+        assert!(s.join("results").join("L1.delivered").exists());
+
+        // `delegar` e `aguardar` juntos: o `aguardar` leva o lote, e o `delegar` não o devolve de novo.
+        let out = Output::default();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let input = std::io::BufReader::new(Pipe(rx));
+        let server = {
+            let (out, s) = (out.clone(), s.to_path_buf());
+            std::thread::spawn(move || serve_io(input, out, s, Duration::from_secs(2)))
+        };
+        tx.send(call(52, "delegar", json!({ "tarefas": ["Tarefa D"] }))).unwrap();
+        let id = loop {
+            if let Some(id) = delegate::requests(s).into_iter().find(|id| !id.starts_with('L')) {
+                break id;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        tx.send(call(53, "aguardar", json!({}))).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(s.join("results").join(format!("{id}.txt")), "D\n--- FIM ---\n").unwrap();
+        drop(tx);
+        for handle in server.join().unwrap() {
+            handle.join().unwrap();
+        }
+        let got = out.lines();
+        let by_id = |n: u64| text_of(got.iter().find(|r| r["id"] == n).unwrap());
+        let replies = [by_id(52), by_id(53)];
+        let delivered = replies.iter().filter(|r| r.0 == "D\n--- FIM ---\n").count();
+        assert_eq!(delivered, 1, "{replies:?}");
+        assert!(replies.contains(&(TAKEN.into(), false)) || replies.contains(&(RUNNING.into(), false)), "{replies:?}");
+    }
+
+    /// Uma entrada que o teste alimenta aos poucos: cada texto é uma linha.
+    struct Pipe(std::sync::mpsc::Receiver<String>);
+
+    impl std::io::Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.recv() {
+                Ok(line) => {
+                    let line = format!("{line}\n");
+                    assert!(line.len() <= buf.len());
+                    buf[..line.len()].copy_from_slice(line.as_bytes());
+                    Ok(line.len())
+                }
+                Err(_) => Ok(0),
+            }
+        }
     }
 
     #[test]

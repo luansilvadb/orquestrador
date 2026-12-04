@@ -252,27 +252,22 @@ impl Bench {
         Mcp::open(&self.core.session_dir().expect("a sessão do orquestrador está aberta"))
     }
 
-    /// Quantas pastas de lote há na sessão: `aguardar` não pode acrescentar nenhuma.
+    /// Quantos lotes há na sessão: `aguardar` não pode acrescentar nenhum.
     fn requests(&self) -> usize {
-        std::fs::read_dir(self.core.session_dir().unwrap().join("requests")).unwrap().flatten().count()
+        delegate::requests(&self.core.session_dir().unwrap()).len()
     }
 
-    /// A pasta do lote publicado por último (o nome é cronológico).
+    /// O arquivo do lote publicado por último (o nome é cronológico).
     fn last_batch(&self) -> PathBuf {
-        let dir = self.core.session_dir().unwrap().join("requests");
-        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".tmp")).collect();
-        names.sort();
-        dir.join(names.pop().expect("um lote publicado"))
+        let session = self.core.session_dir().unwrap();
+        delegate::request_file(&session, &delegate::requests(&session).pop().expect("um lote publicado"))
     }
 
     /// Espera todo lote publicado ter a marca de entregue, que o servidor grava depois de a resposta sair.
     fn entregues(&self) {
         let dir = self.core.session_dir().unwrap();
         until("os lotes entregues", || {
-            std::fs::read_dir(dir.join("requests")).unwrap().flatten().all(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.ends_with(".tmp") || dir.join("results").join(format!("{name}.delivered")).exists()
-            })
+            delegate::requests(&dir).iter().all(|id| dir.join("results").join(format!("{id}.delivered")).exists())
         });
     }
 
@@ -413,8 +408,8 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
 fn lote_ilegivel_volta_como_resposta_e_nao_trava_o_aguardar() {
     let b = bench("ilegivel", "temp", Some(8));
     b.pronto();
-    // Diretório no lugar do arquivo: a leitura do manifesto falha como falharia com o arquivo travado.
-    std::fs::create_dir_all(b.core.session_dir().unwrap().join("requests").join("zzzz-lote-ilegivel").join(delegate::MANIFEST)).unwrap();
+    // Diretório no lugar do arquivo: a leitura do lote falha como falharia com o arquivo travado.
+    std::fs::create_dir_all(delegate::request_file(&b.core.session_dir().unwrap(), "zzzz-lote-ilegivel")).unwrap();
     let mut m = b.mcp();
     let started = Instant::now();
     let (text, is_error) = m.call("aguardar", json!({}));
@@ -533,6 +528,55 @@ fn pergunta_do_executor_e_aceita_na_hora() {
         !is_error && out.starts_with("--- EXECUTOR 1/2 ---\nPERGUNTA: remover o log\naceito\nexecutor_exit: 0\n--- EXECUTOR 2/2 ---\nTarefa B: coração\nfeito: Tarefa B: coração\nexecutor_exit: 0\n--- GIT ---\n"),
         "{out}"
     );
+}
+
+/// O executor Claude que deixa tarefa em segundo plano segue rodando depois do primeiro `Stop` (que ainda a lista) e
+/// termina no `Stop` da rodada que o Claude abre sozinho quando ela acaba. O `Stop` só com agendamento da sessão termina
+/// a rodada, e o relato diz o que ficou agendado. Os sinais que não eram o fim ficam no disco como chegaram.
+#[test]
+fn executor_com_segundo_plano_segue_ate_o_stop_sem_ele_e_agendamento_termina() {
+    let b = bench("segundo-plano", "temp", Some(8));
+    b.pronto();
+    let mut m = b.mcp();
+    let run = m.start("delegar", json!({ "tarefas": ["SEGUNDO PLANO: espere o sleep", "AGENDADO: veja o CI"] }));
+    let nodes = b.added(2);
+    let (fundo, agenda) = (id(&nodes[0]), id(&nodes[1]));
+    b.states(&[(fundo.as_str(), "done"), (agenda.as_str(), "done")]);
+    let (out, is_error) = m.done(run);
+    assert!(!is_error, "{out}");
+    assert!(
+        out.starts_with(
+            "--- EXECUTOR 1/2 ---\nSEGUNDO PLANO: espere o sleep\nTERMINOU\nexecutor_exit: 0\n\
+             --- EXECUTOR 2/2 ---\nAGENDADO: veja o CI\nfeito: AGENDADO: veja o CI\n\n\
+             O executor terminou a rodada com agendamento da sessão, encerrado junto com ele:\n- agendamento */5 * * * *: ver o CI\n\
+             executor_exit: 0\n--- GIT ---\n"
+        ),
+        "{out}"
+    );
+    let hook = b.core.session_dir().unwrap().join("exec").join(&fundo).join("hook");
+    let sinais: Vec<String> = std::fs::read_dir(&hook).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+    assert_eq!(sinais.len(), 2, "os dois `Stop` ficam no disco: {sinais:?}");
+    assert!(sinais.iter().any(|s| s.contains("INICIADO")) && sinais.iter().any(|s| s.contains("TERMINOU")));
+}
+
+/// O `notify` do Codex dispara o hook sem esperar: o processo do executor sai antes de o sinal ser gravado. A saída não
+/// mata o hook que ainda roda (o terminal só sai com o estado final), e o sinal que chega dentro da tolerância conclui.
+#[test]
+fn executor_codex_que_sai_antes_do_sinal_conclui() {
+    let b = bench("sai-antes", "temp", Some(8));
+    b.core.start_orchestrator(Choice::new("claude", "", ""), 100, 30).unwrap();
+    b.core.apply_executor_choice(Choice::new("codex", "", "")).unwrap();
+    until("o orquestrador falso desenhar", || b.screen(ORCHESTRATOR).contains("orquestrador falso pronto"));
+    let mut m = b.mcp();
+    let run = m.start("delegar", json!({ "tarefas": ["SAI ANTES: entregue depois"] }));
+    let node = id(&b.added(1)[0]);
+    let (out, is_error) = m.done(run);
+    assert!(
+        !is_error && out.starts_with("--- EXECUTOR 1/1 ---\nSAI ANTES: entregue depois\nfeito: SAI ANTES: entregue depois\nexecutor_exit: 0\n--- GIT ---\n"),
+        "{out}"
+    );
+    b.state(&node, "done");
+    assert_eq!(b.core.term_snapshot(&node).unwrap().seq, 0, "o slot do executor concluído saiu");
 }
 
 /// Pouca memória livre deixa um executor só. O resto espera, e a fila só anda quando a memória volta; quem já

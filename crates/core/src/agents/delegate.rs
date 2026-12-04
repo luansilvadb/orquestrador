@@ -1,12 +1,11 @@
-//! O lote do orquestrador: publica as tarefas na pasta da sessão e espera o resultado que o app grava. Quem chama
-//! é o servidor MCP (`mcp.rs`): `delegar` publica e espera, e `aguardar` volta a esperar o lote mais recente ainda
-//! não entregue.
-//! O app lê `requests\` e grava `results\<lote>.txt`; este módulo nunca escreve o resultado. A marca
-//! `results\<lote>.delivered` é gravada por quem chama, só depois que a resposta saiu: sem ela, `aguardar`
-//! pega o lote de novo.
+//! O lote do lado do servidor MCP (`mcp.rs`): publica `requests\<lote>.json` e espera `results\<lote>.txt`, que só o app
+//! grava. Cada arquivo tem um único escritor, e quem lê nunca o renomeia nem apaga.
 use crate::agents::hook;
-use crate::agents::session::owner_gone;
+use crate::agents::session::{owner_gone, owner_of, Declared};
+use crate::publicar::publicar;
+use std::collections::hash_map::{Entry, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Quanto uma chamada espera o lote antes de devolver `--- EM ANDAMENTO ---`.
@@ -14,27 +13,82 @@ pub const WINDOW: Duration = Duration::from_secs(840);
 const POLL: Duration = Duration::from_millis(250);
 const NOT_ACTIVE: &str = "A pasta não é uma sessão ativa do orquestrador.";
 const DEAD: &str = "A sessão do orquestrador terminou antes do fim do lote.";
+const NONE_PENDING: &str = "Nenhum lote aguardando entrega.";
 
-/// O que a espera devolve: o resultado do lote, com a marca que só deve ser gravada depois da entrega, ou o prazo
-/// sem resultado.
+/// O que a espera devolve: o resultado do lote `id`, já reservado; o prazo sem resultado; ou os lotes esperados já
+/// entregues por outra chamada.
 #[derive(Debug)]
 pub enum Waited {
-    Result { text: String, marker: PathBuf },
+    Result { id: String, text: String },
     Running,
+    Taken,
+}
+
+/// As reservas das chamadas deste processo, por lote: `false` até a resposta sair, `true` depois. A marca em disco só
+/// é gravada depois da resposta e pode falhar; a reserva é o que impede duas chamadas simultâneas de entregarem o mesmo
+/// lote, e o que o mantém entregue neste processo mesmo sem a marca.
+#[derive(Default)]
+pub struct Claims(Mutex<HashMap<String, bool>>);
+
+impl Claims {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, bool>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reserva `id`; falso se outra chamada já o tem.
+    fn claim(&self, id: &str) -> bool {
+        let mut map = self.map();
+        let Entry::Vacant(free) = map.entry(id.to_string()) else { return false };
+        free.insert(false);
+        true
+    }
+
+    /// Solta a reserva de um lote que não foi entregue: a próxima espera o pega.
+    pub fn release(&self, id: &str) {
+        self.map().remove(id);
+    }
+
+    /// O lote `id` saiu na resposta: fica entregue neste processo e ganha a marca, que um servidor reaberto lê.
+    pub fn deliver(&self, session: &Path, id: &str) {
+        self.map().insert(id.to_string(), true);
+        let marker = marker(session, id);
+        if let Err(e) = publicar(&marker, b"") {
+            // O stderr vai para o log do CLI.
+            eprintln!("Aviso: a marca de entregue {} não foi gravada: {e}", marker.display());
+        }
+    }
+
+    fn delivered(&self, session: &Path, id: &str) -> bool {
+        let here = self.map().get(id) == Some(&true);
+        here || marker(session, id).exists()
+    }
 }
 
 /// A pasta é uma sessão ativa: o app a criou e declara o dono em `owner`. Sem isso, nenhuma ferramenta age.
 pub fn check_session(session: &Path) -> Result<(), String> {
-    if session.join("owner").is_file() {
-        Ok(())
-    } else {
-        Err(NOT_ACTIVE.into())
+    match owner_of(session) {
+        Declared::Missing => Err(NOT_ACTIVE.into()),
+        _ => Ok(()),
     }
 }
 
-/// O manifesto de um lote: as tarefas, na ordem, num arquivo só. O app lê este arquivo de uma vez, então um lote
-/// não pode ser aceito pela metade.
-pub const MANIFEST: &str = "tarefas.json";
+/// O lote `id`: um arquivo só, com as tarefas na ordem, que o app lê de uma vez.
+pub fn request_file(session: &Path, id: &str) -> PathBuf {
+    session.join("requests").join(format!("{id}.json"))
+}
+
+/// Os lotes publicados na sessão, em ordem (o nome é cronológico). O temporário de uma publicação não termina em `.json`.
+pub fn requests(session: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = std::fs::read_dir(session.join("requests"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").filter(|id| !id.is_empty()).map(String::from))
+        .collect();
+    ids.sort();
+    ids
+}
+
 pub(super) const MAX_TASKS_PER_BATCH: usize = 1_000;
 
 /// As tarefas de um lote: até `MAX_TASKS_PER_BATCH`, pelo menos uma e nenhuma em branco. `empty` e `blank` são as
@@ -53,68 +107,63 @@ fn check_tasks(tasks: &[String], empty: &str, blank: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Publica as tarefas como um lote novo, na ordem em que vieram, exatamente como vieram. O manifesto é o único
-/// arquivo do lote e vai junto com a pasta, publicada por renomeação.
+/// Publica as tarefas como um lote novo, na ordem em que vieram, exatamente como vieram, num arquivo só.
 pub fn publish(session: &Path, tasks: &[String]) -> Result<String, String> {
     check_tasks(tasks, "Nenhuma tarefa: `tarefas` precisa ter pelo menos um texto.", "Tarefa vazia.")?;
     let id = hook::unique();
-    let requests = session.join("requests");
-    let tmp = requests.join(format!("{id}.tmp"));
-    let io = |e: std::io::Error| format!("Não foi possível publicar o lote em {}: {e}", requests.display());
+    let file = request_file(session, &id);
     let manifest = serde_json::to_vec(tasks).map_err(|e| format!("Não foi possível publicar o lote: {e}"))?;
-    std::fs::create_dir(&tmp).map_err(io)?;
-    let published = std::fs::write(tmp.join(MANIFEST), manifest).and_then(|()| hook::rename_retrying(&tmp, &requests.join(&id)));
-    if let Err(e) = published {
-        // O lote não saiu: a pasta temporária não fica para trás.
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(io(e));
-    }
+    publicar(&file, &manifest).map_err(|e| format!("Não foi possível publicar o lote em {}: {e}", file.display()))?;
     Ok(id)
 }
 
-/// Lê e valida o manifesto de um lote publicado. Quem chama recusa o lote inteiro se houver erro.
-pub fn read_manifest(batch: &Path) -> Result<Vec<String>, String> {
-    let file = batch.join(MANIFEST);
-    let bytes = std::fs::read(&file).map_err(|e| format!("não foi possível abrir {}: {e}", file.display()))?;
+/// Lê e valida o arquivo de um lote publicado. Quem chama recusa o lote inteiro se houver erro.
+pub fn read_manifest(file: &Path) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(file).map_err(|e| format!("não foi possível abrir {}: {e}", file.display()))?;
     let tasks: Vec<String> =
         serde_json::from_slice(&bytes).map_err(|e| format!("o manifesto não é uma lista de textos: {e}"))?;
     check_tasks(&tasks, "o lote chegou sem tarefas", "o lote tem tarefa vazia")?;
     Ok(tasks)
 }
 
-/// O lote que `aguardar` espera, entre os que ainda não foram entregues: o mais recente já pronto, ou, sem nenhum
-/// pronto, o mais recente. Um lote que não termina (não há prazo total) não esconde o resultado de outro.
-pub fn resume(session: &Path) -> Result<String, String> {
-    let results = session.join("results");
-    let mut pending: Vec<String> = std::fs::read_dir(session.join("requests"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|id| !id.ends_with(".tmp") && !results.join(format!("{id}.delivered")).exists())
-        .collect();
-    pending.sort();
-    let ready = pending.iter().rposition(|id| results.join(format!("{id}.txt")).is_file());
-    let pick = ready.or(pending.len().checked_sub(1));
-    pick.map(|i| pending.swap_remove(i)).ok_or_else(|| "Nenhum lote aguardando entrega.".to_string())
+fn marker(session: &Path, id: &str) -> PathBuf {
+    session.join("results").join(format!("{id}.delivered"))
 }
 
-/// Espera o resultado do lote por até `window`. A espera acaba com o resultado, que segue inteiro ao orquestrador,
-/// ou com o prazo. Se a sessão morrer antes, falha em vez de esperar para sempre.
-pub fn wait(session: &Path, id: &str, window: Duration) -> Result<Waited, String> {
-    let result = session.join("results").join(format!("{id}.txt"));
+/// Os lotes que `aguardar` espera: os publicados que ainda não foram entregues, do mais antigo ao mais novo.
+pub fn pending(session: &Path, claims: &Claims) -> Result<Vec<String>, String> {
+    let ids: Vec<String> = requests(session).into_iter().filter(|id| !claims.delivered(session, id)).collect();
+    if ids.is_empty() {
+        return Err(NONE_PENDING.into());
+    }
+    Ok(ids)
+}
+
+/// Espera por até `window` (ou até `stop`) o resultado de um dos lotes `ids` e o devolve inteiro: o mais antigo já
+/// pronto, ou o primeiro que ficar pronto, sem que um lote que não termina esconda outro. O lote é reservado no mesmo
+/// passo em que é visto pronto; quem recebe `Result` e não responde o solta. Lote reservado por outra chamada é
+/// pulado, e o que ela entregou sai do conjunto. A sessão que morre encerra a espera com erro.
+pub fn wait(session: &Path, ids: &[String], window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
+    let result = |id: &str| session.join("results").join(format!("{id}.txt"));
     let started = Instant::now();
     loop {
-        if result.is_file() {
-            let text = std::fs::read_to_string(&result).map_err(|e| format!("Não foi possível ler {}: {e}", result.display()))?;
-            let marker = session.join("results").join(format!("{id}.delivered"));
-            return Ok(Waited::Result { text, marker });
+        let left: Vec<&String> = ids.iter().filter(|id| !claims.delivered(session, id)).collect();
+        if left.is_empty() {
+            return Ok(Waited::Taken);
+        }
+        if let Some(id) = left.into_iter().find(|id| result(id).is_file() && claims.claim(id)) {
+            return match std::fs::read_to_string(result(id)) {
+                Ok(text) => Ok(Waited::Result { id: id.clone(), text }),
+                Err(e) => {
+                    claims.release(id);
+                    Err(format!("Não foi possível ler {}: {e}", result(id).display()))
+                }
+            };
         }
         if owner_gone(session) {
             return Err(DEAD.into());
         }
-        if started.elapsed() >= window {
+        if started.elapsed() >= window || stop() {
             return Ok(Waited::Running);
         }
         std::thread::sleep(POLL);
@@ -124,34 +173,44 @@ pub fn wait(session: &Path, id: &str, window: Duration) -> Result<Waited, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{session, write};
+    use crate::testutil::session;
+
+    const NEVER: &dyn Fn() -> bool = &|| false;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
 
     #[test]
-    fn lote_sai_inteiro_e_renomeado_com_o_texto_exato() {
+    fn lote_sai_inteiro_num_arquivo_com_o_texto_exato() {
         let dir = &session("orq-delegar", "publica", true).0;
         let tasks = ["Tarefa A\nlinha 2 d'água", "Diga \"oi\" e \\\"tchau\\\" e a barra \\", "{\"a\":\"b\\\"c\"}"];
         let id = publish(dir, &tasks.map(String::from)).unwrap();
-        let batch = dir.join("requests").join(&id);
-        let manifest: Vec<String> = serde_json::from_slice(&std::fs::read(batch.join(MANIFEST)).unwrap()).unwrap();
-        assert_eq!(manifest, tasks, "o texto exato, na ordem, no manifesto");
-        assert_eq!(read_manifest(&batch).unwrap(), tasks, "o leitor devolve o que o escritor gravou");
-        let names: Vec<String> = std::fs::read_dir(&batch).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, [MANIFEST], "o manifesto é o único arquivo do lote");
-        let names: Vec<String> = std::fs::read_dir(dir.join("requests")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, [id]);
+        let file = request_file(dir, &id);
+        let manifest: Vec<String> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(manifest, tasks, "o texto exato, na ordem, no arquivo do lote");
+        assert_eq!(read_manifest(&file).unwrap(), tasks, "o leitor devolve o que o escritor gravou");
+        assert_eq!(names(&dir.join("requests")), [format!("{id}.json")], "o lote é um arquivo só, sem temporário");
+        assert_eq!(requests(dir), [id]);
     }
 
     #[test]
     fn manifesto_gravado_diretamente_respeita_o_teto() {
         let dir = &session("orq-delegar", "teto", true).0;
-        let batch = dir.join("requests").join("direto");
+        let file = request_file(dir, "direto");
         let mut tasks: Vec<_> = (1..=MAX_TASKS_PER_BATCH).map(|n| format!("Tarefa {n}")).collect();
-        write(&batch, MANIFEST, serde_json::to_vec(&tasks).unwrap());
-        assert_eq!(read_manifest(&batch).unwrap(), tasks);
+        std::fs::write(&file, serde_json::to_vec(&tasks).unwrap()).unwrap();
+        assert_eq!(read_manifest(&file).unwrap(), tasks);
 
         tasks.push("Tarefa extra".into());
-        write(&batch, MANIFEST, serde_json::to_vec(&tasks).unwrap());
-        assert_eq!(read_manifest(&batch).unwrap_err(), "O lote tem 1001 tarefas. O máximo por lote é 1000.");
+        std::fs::write(&file, serde_json::to_vec(&tasks).unwrap()).unwrap();
+        assert_eq!(read_manifest(&file).unwrap_err(), "O lote tem 1001 tarefas. O máximo por lote é 1000.");
     }
 
     #[test]
@@ -163,58 +222,150 @@ mod tests {
     }
 
     #[test]
-    fn aguardar_pega_o_lote_mais_recente_que_nao_foi_entregue() {
-        let dir = &session("orq-delegar", "retoma", true).0;
-        for id in ["00000000000000000001-aaaaaaaa", "00000000000000000002-bbbbbbbb", "00000000000000000003-cccccccc", "00000000000000000004-dddddddd.tmp"] {
-            std::fs::create_dir_all(dir.join("requests").join(id)).unwrap();
+    fn pendentes_sao_os_lotes_publicados_nao_entregues_em_ordem() {
+        let dir = &session("orq-delegar", "pendentes", true).0;
+        for name in ["00000000000000000003-cccccccc.json", "00000000000000000001-aaaaaaaa.json", "00000000000000000002-bbbbbbbb.json", "00000000000000000004-dddddddd.json.1-0.tmp"] {
+            std::fs::write(dir.join("requests").join(name), "[\"x\"]").unwrap();
         }
-        std::fs::write(dir.join("results").join("00000000000000000003-cccccccc.delivered"), "").unwrap();
-        assert_eq!(resume(dir).unwrap(), "00000000000000000002-bbbbbbbb");
+        std::fs::write(marker(dir, "00000000000000000003-cccccccc"), "").unwrap();
+        let claims = Claims::default();
+        assert_eq!(pending(dir, &claims).unwrap(), ["00000000000000000001-aaaaaaaa", "00000000000000000002-bbbbbbbb"]);
         for id in ["00000000000000000001-aaaaaaaa", "00000000000000000002-bbbbbbbb"] {
-            std::fs::write(dir.join("results").join(format!("{id}.delivered")), "").unwrap();
+            std::fs::write(marker(dir, id), "").unwrap();
         }
-        assert_eq!(resume(dir).unwrap_err(), "Nenhum lote aguardando entrega.");
+        assert_eq!(pending(dir, &claims).unwrap_err(), NONE_PENDING);
     }
 
+    /// A e B prontos, C ainda rodando: sai o mais antigo dos prontos, e C não esconde nenhum deles.
     #[test]
-    fn aguardar_prefere_um_lote_ja_pronto_a_um_mais_recente_ainda_rodando() {
+    fn aguardar_entrega_o_mais_antigo_ja_pronto() {
         let dir = &session("orq-delegar", "pronto", true).0;
         let (a, b, c) = ("00000000000000000001-aaaaaaaa", "00000000000000000002-bbbbbbbb", "00000000000000000003-cccccccc");
         for id in [a, b, c] {
-            std::fs::create_dir_all(dir.join("requests").join(id)).unwrap();
+            std::fs::write(request_file(dir, id), "[\"x\"]").unwrap();
         }
-        // A e B prontos, C ainda rodando: sai o mais recente dos prontos, e C não esconde nenhum deles.
         for id in [a, b] {
-            std::fs::write(dir.join("results").join(format!("{id}.txt")), "--- FIM ---\n").unwrap();
+            std::fs::write(dir.join("results").join(format!("{id}.txt")), format!("{id}\n--- FIM ---\n")).unwrap();
         }
-        assert_eq!(resume(dir).unwrap(), b);
-        std::fs::write(dir.join("results").join(format!("{b}.delivered")), "").unwrap();
-        assert_eq!(resume(dir).unwrap(), a);
-        std::fs::write(dir.join("results").join(format!("{a}.delivered")), "").unwrap();
-        // Sem nenhum pronto, volta a esperar o mais recente.
-        assert_eq!(resume(dir).unwrap(), c);
+        let claims = Claims::default();
+        let next = || match wait(dir, &pending(dir, &claims).unwrap(), Duration::from_millis(300), NEVER, &claims).unwrap() {
+            Waited::Result { id, text } => {
+                claims.deliver(dir, &id);
+                text
+            }
+            other => format!("{other:?}"),
+        };
+        assert!(next().starts_with(a));
+        assert!(next().starts_with(b));
+        assert_eq!(next(), "Running", "sem nenhum pronto, a espera acaba no prazo");
+    }
+
+    /// Dois pendentes, nenhum pronto: o mais antigo termina durante a espera e sai na hora, sem esperar o mais novo.
+    #[test]
+    fn o_mais_antigo_que_termina_durante_a_espera_sai_sem_esperar_o_mais_novo() {
+        let dir = &session("orq-delegar", "durante", true).0;
+        let (a, b) = ("00000000000000000001-aaaaaaaa", "00000000000000000002-bbbbbbbb");
+        for id in [a, b] {
+            std::fs::write(request_file(dir, id), "[\"x\"]").unwrap();
+        }
+        let result = dir.join("results").join(format!("{a}.txt"));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            std::fs::write(result, "A pronto\n--- FIM ---\n").unwrap();
+        });
+        let started = Instant::now();
+        let claims = Claims::default();
+        let Waited::Result { id, text } = wait(dir, &pending(dir, &claims).unwrap(), Duration::from_secs(30), NEVER, &claims).unwrap() else { panic!("A devia sair") };
+        writer.join().unwrap();
+        assert_eq!((id.as_str(), text.as_str()), (a, "A pronto\n--- FIM ---\n"));
+        assert!(started.elapsed() < Duration::from_secs(5), "esperou {:?}", started.elapsed());
+    }
+
+    /// Lote que outra chamada entregou enquanto esta esperava sai do conjunto: não é entregue duas vezes.
+    #[test]
+    fn lote_entregue_por_outra_chamada_sai_da_espera() {
+        let dir = &session("orq-delegar", "outra", true).0;
+        std::fs::write(marker(dir, "x"), "").unwrap();
+        std::fs::write(dir.join("results").join("x.txt"), "--- FIM ---\n").unwrap();
+        assert!(matches!(wait(dir, &ids(&["x"]), WINDOW, NEVER, &Claims::default()), Ok(Waited::Taken)));
+    }
+
+    /// Lote reservado por outra chamada (que ainda vai responder) é pulado: a espera pega o seguinte ou acaba no
+    /// prazo. Solta a reserva, ele volta a sair.
+    #[test]
+    fn lote_reservado_por_outra_chamada_e_pulado_ate_ser_solto() {
+        let dir = &session("orq-delegar", "reservado", true).0;
+        for id in ["a", "b"] {
+            std::fs::write(dir.join("results").join(format!("{id}.txt")), format!("{id}\n--- FIM ---\n")).unwrap();
+        }
+        let claims = Claims::default();
+        let got = |list: &[&str]| match wait(dir, &ids(list), Duration::from_millis(300), NEVER, &claims).unwrap() {
+            Waited::Result { id, .. } => id,
+            other => format!("{other:?}"),
+        };
+        assert_eq!(got(&["a", "b"]), "a");
+        assert_eq!(got(&["a", "b"]), "b", "a está reservado: sai o seguinte");
+        assert_eq!(got(&["a", "b"]), "Running", "os dois reservados: nada sai até o prazo");
+        claims.release("a");
+        assert_eq!(got(&["a"]), "a", "a reserva solta, o lote volta a sair");
     }
 
     #[test]
-    fn espera_devolve_o_resultado_inteiro_e_a_marca() {
+    fn espera_devolve_o_resultado_inteiro() {
         let dir = &session("orq-delegar", "espera", true).0;
         std::fs::write(dir.join("results").join("x.txt"), "--- EXECUTOR 1/1 ---\nok\n").unwrap();
-        let Waited::Result { text, marker } = wait(dir, "x", WINDOW).unwrap() else { panic!("o resultado devia sair") };
-        assert_eq!(text, "--- EXECUTOR 1/1 ---\nok\n");
-        assert!(marker.ends_with("x.delivered"));
+        let Waited::Result { id, text } = wait(dir, &ids(&["x"]), WINDOW, NEVER, &Claims::default()).unwrap() else { panic!("o resultado devia sair") };
+        assert_eq!((id.as_str(), text.as_str()), ("x", "--- EXECUTOR 1/1 ---\nok\n"));
+    }
+
+    /// A resposta saiu, mas a marca não pôde ser gravada: neste processo o lote segue entregue pela reserva, e
+    /// `aguardar` não o espera de novo (nem passa 840 s para devolver EM ANDAMENTO de um lote já entregue).
+    #[test]
+    fn lote_entregue_sem_marca_nao_volta_a_ser_esperado() {
+        let dir = &session("orq-delegar", "sem-marca", true).0;
+        std::fs::write(request_file(dir, "x"), "[\"x\"]").unwrap();
+        std::fs::write(dir.join("results").join("x.txt"), "--- FIM ---\n").unwrap();
+        let claims = Claims::default();
+        let Waited::Result { id, .. } = wait(dir, &pending(dir, &claims).unwrap(), WINDOW, NEVER, &claims).unwrap() else { panic!("o resultado devia sair") };
+        // A marca vai para uma pasta que não existe: a gravação falha.
+        claims.deliver(&dir.join("sumida"), &id);
+        assert!(!marker(dir, "x").exists());
+        assert_eq!(pending(dir, &claims).unwrap_err(), NONE_PENDING);
+        let started = Instant::now();
+        assert!(matches!(wait(dir, &ids(&["x"]), WINDOW, NEVER, &claims), Ok(Waited::Taken)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(pending(dir, &Claims::default()).unwrap(), ["x"], "sem a reserva (outro processo), segue pendente");
+    }
+
+    #[test]
+    fn quem_desiste_para_a_espera_sem_resultado() {
+        let dir = &session("orq-delegar", "desiste", true).0;
+        let started = Instant::now();
+        assert!(matches!(wait(dir, &ids(&["nunca"]), WINDOW, &|| true, &Claims::default()), Ok(Waited::Running)));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
     fn sessao_morta_com_lote_pendente_falha_em_vez_de_esperar() {
         let dir = &session("orq-delegar", "morta", false).0;
-        assert_eq!(wait(dir, "nunca", WINDOW).unwrap_err(), DEAD);
+        assert_eq!(wait(dir, &ids(&["nunca"]), WINDOW, NEVER, &Claims::default()).unwrap_err(), DEAD);
     }
 
     #[test]
     fn sessao_apagada_no_meio_da_espera_falha_em_vez_de_esperar() {
         let dir = &session("orq-delegar", "apagada", true).0;
         std::fs::remove_file(dir.join("owner")).unwrap();
-        assert_eq!(wait(dir, "nunca", WINDOW).unwrap_err(), DEAD);
+        assert_eq!(wait(dir, &ids(&["nunca"]), WINDOW, NEVER, &Claims::default()).unwrap_err(), DEAD);
+    }
+
+    /// `owner` que existe mas não pôde ser lido não é a sessão sumida: a espera segue até o prazo.
+    #[test]
+    fn owner_ilegivel_nao_encerra_a_espera() {
+        let dir = &session("orq-delegar", "ilegivel", true).0;
+        std::fs::remove_file(dir.join("owner")).unwrap();
+        std::fs::create_dir(dir.join("owner")).unwrap();
+        assert!(check_session(dir).is_ok(), "a sessão segue ativa");
+        assert!(matches!(wait(dir, &ids(&["nunca"]), Duration::from_millis(600), NEVER, &Claims::default()), Ok(Waited::Running)));
     }
 
     #[test]

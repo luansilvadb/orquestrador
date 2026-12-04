@@ -108,29 +108,48 @@ fn is_session_name(name: &str) -> bool {
     name.strip_prefix("strategist-").is_some_and(|id| id.len() == 32 && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
 }
 
-/// O dono que a pasta declara em `owner`: pid, hora de início e o nome da sessão.
-fn owner_of(dir: &Path) -> Option<(u32, u64, String)> {
-    let owner = std::fs::read_to_string(dir.join("owner")).unwrap_or_default();
+/// O que a pasta declara em `owner`.
+#[derive(Debug, PartialEq)]
+pub enum Declared {
+    /// A pasta ou o `owner` dela não existe: a sessão sumiu.
+    Missing,
+    /// O `owner` existe mas não pôde ser lido agora (arquivo preso, erro de E/S, conteúdo fora do formato): isso não
+    /// prova nada sobre a sessão.
+    Unreadable,
+    /// O dono: pid, hora de início e o nome da sessão.
+    Owner(u32, u64, String),
+}
+
+/// O dono que a pasta declara em `owner`. Só `NotFound` é a sessão sumida; outro erro de leitura é `Unreadable`.
+pub fn owner_of(dir: &Path) -> Declared {
+    let owner = match std::fs::read_to_string(dir.join("owner")) {
+        Ok(owner) => owner,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Declared::Missing,
+        Err(_) => return Declared::Unreadable,
+    };
     let parts: Vec<&str> = owner.trim().split(' ').collect();
-    let [pid, started, session] = parts[..] else { return None };
-    Some((pid.parse().ok()?, started.parse().ok()?, session.to_string()))
+    let parsed = match parts[..] {
+        [pid, started, session] => pid.parse().ok().zip(started.parse().ok()).map(|(pid, started)| (pid, started, session)),
+        _ => None,
+    };
+    parsed.map_or(Declared::Unreadable, |(pid, started, session)| Declared::Owner(pid, started, session.to_string()))
 }
 
-/// A sessão desta pasta acabou: a pasta (ou o `owner` dela) sumiu, ou o dono está comprovadamente morto.
+/// A sessão desta pasta acabou: a pasta (ou o `owner` dela) sumiu, ou o dono está comprovadamente morto. O que não
+/// pôde ser lido agora (o `owner` ilegível, uma consulta ao processo que falhou) não encerra a sessão, como em
+/// `recover_orphans`: a espera de 840 s consulta o dono umas 3.000 vezes, e uma falha passageira não pode virar "a
+/// sessão terminou" com o app vivo.
 pub fn owner_gone(dir: &Path) -> bool {
-    gone(owner_of(dir).map(|(pid, started, _)| owner_state(pid, started)))
-}
-
-/// Dono que não pôde ser lido agora (`Unknown`: uma consulta ao processo que falhou) não encerra a sessão, como em
-/// `recover_orphans`: a espera de 840 s consulta o dono umas 3.000 vezes, e uma falha passageira não pode virar
-/// "a sessão terminou" com o app vivo.
-fn gone(owner: Option<Owner>) -> bool {
-    matches!(owner, None | Some(Owner::Dead))
+    match owner_of(dir) {
+        Declared::Missing => true,
+        Declared::Unreadable => false,
+        Declared::Owner(pid, started, _) => owner_state(pid, started) == Owner::Dead,
+    }
 }
 
 /// A pasta se declara aquela sessão e o dono está comprovadamente morto.
 fn owner_dead(dir: &Path, name: &str) -> bool {
-    owner_of(dir).is_some_and(|(pid, started, session)| session == name && owner_state(pid, started) == Owner::Dead)
+    matches!(owner_of(dir), Declared::Owner(pid, started, session) if session == name && owner_state(pid, started) == Owner::Dead)
 }
 
 /// A primeira linha é o marcador que versões antigas deste app escreviam para a pasta `dir`, exato: outro nome ou
@@ -192,16 +211,40 @@ pub fn recover_orphans(places: &Places) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::agents::delegate;
     use crate::config::Choice;
     use crate::testutil::Tmp;
 
     #[test]
     fn so_dono_morto_ou_sumido_encerra_a_sessao() {
-        assert!(gone(None), "sem owner legível, a pasta foi apagada");
-        assert!(gone(Some(Owner::Dead)));
-        assert!(!gone(Some(Owner::Alive)));
-        assert!(!gone(Some(Owner::Unknown)), "consulta que falhou não prova a morte do dono");
+        let tmp = Tmp::new("orq-ses", "dono");
+        let dir = &tmp.0;
+        assert!(owner_gone(dir), "sem owner, a pasta foi apagada");
+        let me = std::process::id();
+        std::fs::write(dir.join("owner"), format!("{me} {} strategist-x", start_time(me).unwrap())).unwrap();
+        assert!(!owner_gone(dir), "dono vivo");
+        std::fs::write(dir.join("owner"), format!("{me} {} strategist-x", start_time(me).unwrap() + 1)).unwrap();
+        assert!(owner_gone(dir), "outro processo com o mesmo pid: o dono morreu");
+    }
+
+    /// Só o `owner` que não existe é a sessão sumida: preso, ilegível ou fora do formato é `Unreadable`, e não
+    /// encerra a espera.
+    #[test]
+    fn owner_ilegivel_nao_e_sessao_sumida() {
+        let tmp = Tmp::new("orq-ses", "owner-ilegivel");
+        let dir = &tmp.0;
+        assert_eq!(owner_of(dir), Declared::Missing);
+        assert_eq!(owner_of(&dir.join("sumida")), Declared::Missing);
+        assert!(owner_gone(dir));
+        // Uma pasta no lugar do arquivo: a leitura falha com outro erro que não `NotFound`.
+        std::fs::create_dir(dir.join("owner")).unwrap();
+        assert_eq!(owner_of(dir), Declared::Unreadable);
+        assert!(!owner_gone(dir), "leitura que falhou não prova que a sessão acabou");
+        std::fs::remove_dir(dir.join("owner")).unwrap();
+        std::fs::write(dir.join("owner"), "cortado").unwrap();
+        assert_eq!(owner_of(dir), Declared::Unreadable);
+        assert!(!owner_gone(dir));
+        std::fs::write(dir.join("owner"), "1 2 strategist-x").unwrap();
+        assert_eq!(owner_of(dir), Declared::Owner(1, 2, "strategist-x".into()));
     }
 
     /// O caminho do app que as sessões de teste põem no servidor MCP.
@@ -240,8 +283,9 @@ pub mod tests {
         assert!(!s.dir.join("claude-settings.json").exists() && !s.dir.join("mcp.json").exists());
 
         // O que o app deixa na pasta durante o uso também sai.
-        std::fs::create_dir_all(s.dir.join("requests").join("x")).unwrap();
-        std::fs::write(s.dir.join("requests").join("x").join(delegate::MANIFEST), "[]").unwrap();
+        std::fs::write(s.dir.join("requests").join("x.json"), "[]").unwrap();
+        std::fs::write(s.dir.join("results").join("x.txt"), "--- FIM ---
+").unwrap();
         assert_eq!(remove_dir(&s.dir), None);
         assert!(!s.dir.exists());
     }

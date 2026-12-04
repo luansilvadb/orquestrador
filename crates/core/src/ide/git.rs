@@ -97,7 +97,15 @@ pub enum Estado {
 /// Em qual modo o projeto está. `Err` só quando há `.git` acima da pasta e o Git recusa (dono diferente, repositório
 /// corrompido): o texto é o do Git, e não se oferece `git init` por cima de um repositório que existe.
 pub fn modo(dir: &Path) -> Result<Modo, String> {
-    let top = match proc::git_falha(dir, &["rev-parse", "--show-toplevel"]) {
+    modo_de(dir, proc::git_falha(dir, TOPO))
+}
+
+/// O comando do Git que dá a raiz do repositório, de que o modo sai.
+pub const TOPO: &[&str] = &["rev-parse", "--show-toplevel"];
+
+/// O `modo` pela resposta do `TOPO` rodado em `dir`, para quem roda o Git de outro jeito (com prazo, no lote).
+pub fn modo_de(dir: &Path, top: Result<String, proc::Falha>) -> Result<Modo, String> {
+    let top = match top {
         Ok(top) => top.trim().to_string(),
         Err(proc::Falha::Ausente(_)) => return Ok(Modo::NoGit),
         Err(proc::Falha::Erro(why)) => {

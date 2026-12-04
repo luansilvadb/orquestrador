@@ -7,5 +7,6 @@ pub mod ide;
 pub mod open_paths;
 pub mod platform;
 pub mod proc;
+pub mod publicar;
 #[cfg(test)]
 mod testutil;

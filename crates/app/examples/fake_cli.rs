@@ -3,6 +3,10 @@
 // `orquestrador.exe --hook`) e fica aberto, como um CLI interativo. O comportamento vem do texto
 // da tarefa: FALHAR sai com 3 sem sinal; DORMIR nunca termina; PERGUNTA pede confirmação de um comando
 // ao hook `PermissionRequest` da configuração, como o Claude Code faz, e termina a rodada com a decisão.
+// No Claude, SEGUNDO PLANO manda dois `Stop` como os medidos no Claude Code 2.1.336 (o primeiro com a tarefa em
+// segundo plano rodando, o segundo da rodada que ele abre sozinho quando ela acaba), e AGENDADO manda um `Stop` só
+// com um agendamento da sessão. No Codex, SAI ANTES sai logo depois da rodada do título e deixa um filho que entrega o fim
+// de rodada ~300 ms depois, como o `notify`, que dispara o hook sem esperar.
 // Para o `cargo xtask medir`, opcionais e desligados sem as variáveis: ORQ_FAKE_DELEGAR=<n> faz o orquestrador delegar n
 // tarefas pelo servidor MCP do `--mcp-config`; ORQ_FAKE_SEGUNDOS=<s> faz o executor desenhar uma TUI por s segundos antes do fim de rodada.
 use std::io::{BufRead, Write};
@@ -10,6 +14,12 @@ use std::process::{Command, Stdio};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // O filho do SAI ANTES: espera o pai sair e roda o hook (`--atrasado <comando> <args...>`).
+    if let Some(hook) = args.strip_prefix(&["--atrasado".to_string()]) {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Command::new(&hook[0]).args(&hook[1..]).status().unwrap();
+        return;
+    }
     let prompt = args.last().cloned().unwrap_or_default();
     let settings = args.iter().position(|a| a == "--settings").map(|i| std::fs::read_to_string(&args[i + 1]).unwrap());
     let settings: Option<serde_json::Value> = settings.and_then(|s| serde_json::from_str(&s).ok());
@@ -37,15 +47,32 @@ fn main() {
         };
         send(format!("Generate a concise, single-line task title.\n\nUser prompt:\n{prompt}"), "{\"title\":\"x\"}");
         println!("{answer}");
+        if prompt.contains("SAI ANTES") {
+            let json = serde_json::json!({ "type": "agent-turn-complete", "input-messages": [prompt], "last-assistant-message": answer });
+            Command::new(std::env::current_exe().unwrap()).arg("--atrasado").args(&n).arg(json.to_string()).spawn().unwrap();
+            std::process::exit(0);
+        }
         send(prompt.clone(), &answer);
     } else if let Some(hook) = stop.filter(|h| h["command"].is_string()) {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let hook_args: Vec<String> = serde_json::from_value(hook["args"].clone()).unwrap();
+        let send = |json: serde_json::Value| {
+            let mut child = Command::new(hook["command"].as_str().unwrap()).args(&hook_args).stdin(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(json.to_string().as_bytes()).unwrap();
+            child.wait().unwrap();
+        };
         println!("{answer}");
-        let mut child = Command::new(hook["command"].as_str().unwrap()).args(hook_args).stdin(Stdio::piped()).spawn().unwrap();
-        let json = serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": answer });
-        child.stdin.take().unwrap().write_all(json.to_string().as_bytes()).unwrap();
-        child.wait().unwrap();
+        if prompt.contains("SEGUNDO PLANO") {
+            let task = serde_json::json!({ "id": "b1", "type": "shell", "status": "running", "command": "sleep 1 && echo pronto" });
+            send(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": "INICIADO", "background_tasks": [task], "session_crons": [] }));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            send(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": "TERMINOU", "background_tasks": [], "session_crons": [] }));
+        } else if prompt.contains("AGENDADO") {
+            let cron = serde_json::json!({ "id": "c1", "schedule": "*/5 * * * *", "recurring": true, "prompt": "ver o CI" });
+            send(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": answer, "background_tasks": [], "session_crons": [cron] }));
+        } else {
+            send(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": answer }));
+        }
     }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));

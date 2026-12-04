@@ -1,14 +1,15 @@
 //! O modo `--hook` do executável, sem janela, chamado pelos CLIs dos executores no fim de cada rodada.
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `orquestrador.exe --hook <pasta> [json]`: o sinal de fim de rodada. O Claude Code entrega o
 /// JSON do hook `Stop` por stdin; o Codex, como último argumento do `notify`. Grava o que recebeu,
-/// sem interpretar, num arquivo novo da pasta (publicado por renomeação); quem lê é o app.
-/// Um arquivo por chamada: medido no Codex 0.162, o `notify` também dispara para a rodada interna
-/// que gera o título da conversa, e uma chamada não pode apagar a outra.
+/// sem interpretar, num arquivo novo da pasta, de que é o único escritor; quem lê é o app, que nunca o
+/// renomeia nem apaga. Gravado direto, sem renomeação: o app pode pegar o JSON pela metade, que é
+/// inválido, e o relê na volta seguinte. Um arquivo por chamada: medido no Codex 0.162, o `notify`
+/// também dispara para a rodada interna que gera o título da conversa, e uma chamada não pode apagar a outra.
 pub fn run(args: &[String]) -> i32 {
     let Some(dir) = args.first() else { return 2 };
     let payload = match args.get(1) {
@@ -19,7 +20,7 @@ pub fn run(args: &[String]) -> i32 {
             buf
         }
     };
-    match put(Path::new(dir), &format!("{}.json", unique()), &payload) {
+    match put(&Path::new(dir).join(format!("{}.json", unique())), &payload) {
         Ok(()) => 0,
         // Vai para o log do CLI: sem o sinal, o app não vê o fim da rodada e o executor fica rodando.
         Err(e) => {
@@ -31,8 +32,8 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Nome de um arquivo novo da pasta: os nanossegundos com zeros à esquerda (a ordem alfabética é a
 /// cronológica) e o pid, para duas chamadas no mesmo instante não se confundirem. No mesmo processo
-/// (o servidor MCP publica todos os lotes da sessão, e a ordem deles decide o `aguardar`) o número só
-/// cresce, mesmo que o relógio volte.
+/// (o servidor MCP publica todos os lotes da sessão: um nome repetido cobriria o outro lote, e a ordem
+/// decide qual dos prontos o `aguardar` entrega primeiro) o número só cresce, mesmo que o relógio volte.
 pub fn unique() -> String {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
@@ -45,27 +46,9 @@ fn next(last: &AtomicU64, now: u64) -> u64 {
     now.max(prev + 1)
 }
 
-/// Publica `bytes` como `dir\name`, por renomeação: quem lê a pasta nunca pega o arquivo pela metade.
-fn put(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    rename_retrying(&tmp, &dir.join(name))
-}
-
-/// Renomeia `from` para `to`, tentando de novo por até 1 s. No Windows, um antivírus ou o indexador que abre o
-/// arquivo (ou a pasta) recém-gravado faz a renomeação falhar com acesso negado por um instante, e uma falha aqui
-/// custa caro: sem o sinal de fim, o lote não fecha.
-pub fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut tries = 1;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(_) if tries < 10 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            done => return done,
-        }
-    }
+/// Grava `bytes` num arquivo que ainda não existe: um nome repetido falha em vez de cobrir o sinal de outra chamada.
+fn put(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(file)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -104,24 +87,13 @@ mod tests {
         assert_eq!(next(&last, 5_000), 5_000, "andou: o relógio de novo");
     }
 
-    /// Um antivírus ou o indexador com o arquivo recém-gravado aberto (sem compartilhar exclusão) faz a renomeação
-    /// falhar por um instante; a nova tentativa passa quando ele solta.
-    #[cfg(windows)]
+    /// O nome já ocupado não é coberto: o sinal que estava lá fica intacto.
     #[test]
-    fn renomeacao_espera_o_arquivo_preso_por_um_instante() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = &Tmp::new("orq-hook", "preso").0;
-        let (from, to) = (dir.join("a.json.tmp"), dir.join("a.json"));
-        std::fs::write(&from, "{}").unwrap();
-        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&from).unwrap(); // só FILE_SHARE_READ
-        assert!(std::fs::rename(&from, &to).is_err(), "preso, a renomeação simples falha");
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(held);
-        });
-        rename_retrying(&from, &to).unwrap();
-        release.join().unwrap();
-        assert_eq!(std::fs::read_to_string(&to).unwrap(), "{}");
-        assert!(!from.exists());
+    fn nome_repetido_nao_cobre_o_sinal_anterior() {
+        let dir = &Tmp::new("orq-hook", "repetido").0;
+        let file = dir.join("a.json");
+        put(&file, b"primeiro").unwrap();
+        assert!(put(&file, b"segundo").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "primeiro");
     }
 }

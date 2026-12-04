@@ -237,6 +237,20 @@ pub fn git_bytes_ate(dir: &Path, args: &[&str], limite: usize) -> Result<Vec<u8>
     Err(motivo(status, &err, &out))
 }
 
+/// O Git de `git_falha` com `prazo`: no estouro, a árvore é encerrada e volta `None`.
+pub fn git_com_prazo(dir: &Path, args: &[&str], prazo: Duration) -> Option<Result<String, Falha>> {
+    let saida = match saida_com_prazo(comando(dir, &["--literal-pathspecs"], args), b"", prazo) {
+        Ok(saida) if saida.estourou => return None,
+        Ok(saida) => saida,
+        Err(FalhaPrazo::Iniciar(e)) => return Some(Err(Falha::Ausente(format!("git não pôde ser executado: {e}")))),
+        Err(FalhaPrazo::Aguardar(e) | FalhaPrazo::Ler(e)) => return Some(Err(Falha::Erro(format!("git não pôde ser acompanhado: {e}")))),
+    };
+    if !saida.status.success() {
+        return Some(Err(Falha::Erro(motivo(saida.status, &saida.err, &saida.out))));
+    }
+    Some(Ok(String::from_utf8_lossy(&saida.out).into_owned()))
+}
+
 /// O Git com `entrada` pela entrada padrão, como o `git apply` que recebe o patch. Na falha, o erro é o de `run`.
 pub fn git_entrada(dir: &Path, args: &[&str], entrada: &[u8]) -> Result<(), String> {
     run(dir, args, Some(entrada)).map(drop).map_err(String::from)
