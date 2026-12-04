@@ -6,7 +6,7 @@ use super::cores;
 use super::links::{self, Link};
 use super::motor::{Chave, Motor, Registro};
 use super::teclas;
-use super::ui;
+use orquestrador_ui::widgets as ui;
 use gpui_kit::TestSupportExt;
 use crate::tema::{self, cor};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -55,7 +55,7 @@ pub mod medir {
     /// `d`: tecla até o quadro; `saida`: tecla até a saída processada pelo motor (o resto é a janela).
     pub fn amostra(d: Duration, saida: Option<Duration>) {
         static A: Mutex<Vec<(f64, f64)>> = Mutex::new(Vec::new());
-        let mut a = A.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = crate::terminal::motor::travar(&A);
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         a.push((ms(d), saida.map_or(0., ms)));
         if a.len().is_multiple_of(50) {
@@ -83,31 +83,28 @@ pub enum Alvo {
 
 /// Ponto de extensão para a fase de Arquivos: quem abre arquivo no editor (na linha) e revela pasta na árvore. Sem
 /// ele, Ctrl+clique em caminho não faz nada; URL abre sempre.
-#[derive(Default)]
-pub struct AbrirLinks(pub Option<AoAbrir>);
+pub struct AbrirLinks(pub AoAbrir);
 
 pub type AoAbrir = Rc<dyn Fn(&Alvo, &mut Window, &mut App)>;
 
 impl gpui_kit::Global for AbrirLinks {}
 
 /// Troca quem abre URL (os testes); sem ela, o navegador padrão pelo core.
-#[derive(Default)]
-pub struct AbrirUrl(pub Option<AoAbrirUrl>);
+pub struct AbrirUrl(pub AoAbrirUrl);
 
 pub type AoAbrirUrl = Rc<dyn Fn(&str)>;
 
 impl gpui_kit::Global for AbrirUrl {}
 
 /// Erros dos terminais (colagem impossível, falha do core) para o aviso da janela.
-#[derive(Default)]
-pub struct AvisarErro(pub Option<AoAvisar>);
+pub struct AvisarErro(pub AoAvisar);
 
 pub type AoAvisar = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 impl gpui_kit::Global for AvisarErro {}
 
 pub fn avisar(msg: String, window: &mut Window, cx: &mut App) {
-    let f = cx.try_global::<AvisarErro>().and_then(|a| a.0.clone());
+    let f = cx.try_global::<AvisarErro>().map(|a| a.0.clone());
     match f {
         Some(f) => f(msg, window, cx),
         None => eprintln!("{msg}"),
@@ -127,13 +124,13 @@ fn tipo_do_caminho(abs: &str) -> Option<Tipo> {
     let cache = CACHE.get_or_init(Default::default);
     let chave = abs.to_lowercase();
     let agora = Instant::now();
-    if let Some((quando, tipo)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&chave) {
+    if let Some((quando, tipo)) = crate::terminal::motor::travar(cache).get(&chave) {
         if agora.duration_since(*quando) < VALIDADE_CAMINHO {
             return *tipo;
         }
     }
     let tipo = std::fs::metadata(Path::new(abs)).ok().map(|m| if m.is_dir() { Tipo::Pasta } else { Tipo::Arquivo });
-    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = crate::terminal::motor::travar(cache);
     if c.len() > 500 {
         c.retain(|_, (q, _)| agora.duration_since(*q) < VALIDADE_CAMINHO);
     }
@@ -426,20 +423,21 @@ impl VistaTerminal {
             let (projeto, id) = &self.chave;
             self.projetos.shell_core(projeto.as_deref()).ok()?.term_cli(id).ok().flatten().and_then(Cli::de)
         });
-        let bracketed = self.modo().contains(TermMode::BRACKETED_PASTE);
-        match colar::colagem(cli, &arquivos, imagem, &texto, bracketed) {
-            Colagem::Escrever(s) => self.digitar(&s, cx),
-            Colagem::Colar(s) => self.digitar(&colar::texto_colado(&s, bracketed), cx),
-            Colagem::Erro(msg) => avisar(msg, window, cx),
-        }
+        self.colar_arquivos(cli, &arquivos, imagem, &texto, window, cx);
     }
 
-    /// Ponto de extensão da fase de Arquivos ("copiar caminho para o orquestrador").
-    #[allow(dead_code)]
     /// Cola caminhos como arquivos copiados no Explorer (o "copiar caminho para o orquestrador"). Não manda Enter.
     pub fn colar_caminhos(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.colar_arquivos(self.cli, &caminhos, false, "", window, cx);
+    }
+
+    /// Escreve ou cola o que `colar::colagem` decidir para a CLI; o que não dá para colar vira aviso.
+    fn colar_arquivos(
+        &mut self, cli: Option<Cli>, arquivos: &[String], imagem: bool, texto: &str, window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let bracketed = self.modo().contains(TermMode::BRACKETED_PASTE);
-        match colar::colagem(self.cli, &caminhos, false, "", bracketed) {
+        match colar::colagem(cli, arquivos, imagem, texto, bracketed) {
             Colagem::Escrever(s) => self.digitar(&s, cx),
             Colagem::Colar(s) => self.digitar(&colar::texto_colado(&s, bracketed), cx),
             Colagem::Erro(msg) => avisar(msg, window, cx),
@@ -554,11 +552,10 @@ impl VistaTerminal {
         }
         if self.selecionando {
             let Geometria { origem, celula } = self.geo;
-            let (c, l) = self.motor.tamanho();
+            let (_, l) = self.motor.tamanho();
             let fundo = origem.y + celula.height * l as f32;
             // Arrastar para fora rola o histórico, como no xterm.
             let rolar = if e.position.y < origem.y { 1 } else if e.position.y > fundo { -1 } else { 0 };
-            let _ = c;
             let (p, lado) = self.celula(e.position);
             let mut est = self.motor.travar();
             if rolar != 0 {
@@ -724,7 +721,7 @@ impl VistaTerminal {
     fn abrir(&mut self, abrir: Abrir, window: &mut Window, cx: &mut Context<Self>) {
         let alvo = match abrir {
             Abrir::Url(url) => {
-                if let Some(f) = cx.try_global::<AbrirUrl>().and_then(|a| a.0.clone()) {
+                if let Some(f) = cx.try_global::<AbrirUrl>().map(|a| a.0.clone()) {
                     f(&url);
                     return;
                 }
@@ -745,7 +742,7 @@ impl VistaTerminal {
                 }
             }
         };
-        let f = cx.try_global::<AbrirLinks>().and_then(|a| a.0.clone());
+        let f = cx.try_global::<AbrirLinks>().map(|a| a.0.clone());
         if let Some(f) = f {
             f(&alvo, window, cx);
         }
@@ -1032,7 +1029,7 @@ impl Element for GradeTerminal {
         // Tecla → eco no quadro: a primeira preparação de desenho com saída nova depois da tecla.
         if let Some((t0, g0)) = tecla_em {
             if motor.assinatura_cursor() != g0 {
-                let p = *motor.processado_em.lock().unwrap_or_else(|e| e.into_inner());
+                let p = *crate::terminal::motor::travar(&motor.processado_em);
                 medir::amostra(t0.elapsed(), p.map(|p| p.saturating_duration_since(t0)));
                 self.vista.update(cx, |v, _| v.tecla_em = None);
             }

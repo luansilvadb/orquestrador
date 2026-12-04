@@ -3,7 +3,7 @@
 //! seu estado, e nenhum terminal é destruído ao trocar de tela ou de projeto.
 use super::escolha::{self, EventoEscolha, FormEscolha};
 use super::motor::{chave, Chave, TAMANHO_EXECUTOR};
-use super::ui::{self, Variante};
+use orquestrador_ui::widgets::{self as ui, Variante};
 use super::vista::{EventoVista, VistaTerminal};
 use super::colar::Cli;
 use crate::backend::Backend;
@@ -39,6 +39,15 @@ pub fn estado_info(estado: &str) -> (&'static str, &'static str, Hsla) {
 
 pub fn finalizado(estado: &str) -> bool {
     matches!(estado, "done" | "stopped" | "failed")
+}
+
+/// O menor número a partir de 1 que não está `ocupado`.
+fn menor_livre(ocupado: impl Fn(usize) -> bool) -> usize {
+    let mut n = 1;
+    while ocupado(n) {
+        n += 1;
+    }
+    n
 }
 
 fn cancelavel(estado: &str) -> bool {
@@ -147,7 +156,6 @@ pub struct Terminais {
     largura_cabecalho: Rc<Cell<f32>>,
     seq_shell: u64,
     ultimo_programa: String,
-    assinaturas: HashMap<Chave, Subscription>,
     /// O portão de abertura: sem ele liberado, nenhum terminal abre.
     pub abertura: Entity<super::portao::Abertura>,
     /// A janela, guardada na primeira ação com ela: o que chega do core (sem janela) abre o formulário e avisa erros por ela.
@@ -175,6 +183,10 @@ impl Terminais {
                 }
             }
         });
+        // Erros dos terminais viram o aviso de erro do Kit.
+        cx.set_global(super::vista::AvisarErro(Rc::new(|msg, _window, cx| {
+            orquestrador_ui::avisos::mostrar(orquestrador_ui::avisos::Aviso::erro(msg, 7000), cx)
+        })));
         let exes = backend.projetos.exes().clone();
         let abertura = cx.new(|cx| super::portao::Abertura::new(exes.clone(), cx));
         // Com o portão liberado, a lista de modelos do Codex sai do clique em "Abrir terminal".
@@ -223,18 +235,8 @@ impl Terminais {
             largura_cabecalho: Rc::new(Cell::new(f32::MAX)),
             seq_shell: 0,
             ultimo_programa: String::new(),
-            assinaturas: HashMap::new(),
             _tarefas: vec![tarefa, giro],
         }
-        .com_avisos(cx)
-    }
-
-    /// Erros dos terminais viram o aviso de erro do Kit.
-    fn com_avisos(self, cx: &mut Context<Self>) -> Self {
-        cx.set_global(super::vista::AvisarErro(Some(Rc::new(|msg, _window, cx| {
-            orquestrador_ui::avisos::mostrar(orquestrador_ui::avisos::Aviso::erro(msg, 7000), cx)
-        }))));
-        self
     }
 
     pub fn projeto(&mut self, p: &Option<String>) -> &mut Projeto {
@@ -249,17 +251,22 @@ impl Terminais {
         let motor = self.backend.terminais.motor(k, c, l);
         let (registro, projetos) = (self.backend.terminais.clone(), self.backend.projetos.clone());
         let v = cx.new(|cx| VistaTerminal::new(registro, projetos, motor, escrevivel, raiz, cx));
-        let assinatura = cx.subscribe(&v, |this, v, e: &EventoVista, cx| match e {
-            EventoVista::Medido => this.medido(v, cx),
-        });
-        self.assinaturas.insert(k.clone(), assinatura);
+        // Só a vista que ainda está no mapa conta: uma largada não abre shell.
+        let chave = k.clone();
+        cx.subscribe(&v, move |this, v, e: &EventoVista, cx| match e {
+            EventoVista::Medido => {
+                if this.vistas.get(&chave) == Some(&v) {
+                    this.medido(v, cx)
+                }
+            }
+        })
+        .detach();
         self.vistas.insert(k.clone(), v.clone());
         v
     }
 
     fn largar_vista(&mut self, k: &Chave, fim: bool) {
         self.vistas.remove(k);
-        self.assinaturas.remove(k);
         self.backend.terminais.remover(k, fim);
     }
 
@@ -277,15 +284,15 @@ impl Terminais {
                 if p.orquestrador.is_none() || p.executores.iter().any(|e| e.id == id) {
                     return;
                 }
-                let mut n = 1;
-                while p.executores.iter().any(|e| e.n == n) {
-                    n += 1;
-                }
+                let n = menor_livre(|n| p.executores.iter().any(|e| e.n == n));
                 p.executores.push(Executor { id: id.clone(), titulo: texto("title"), estado, escolha: escolha(), n });
                 // O executor nasce no tamanho do painel, como o TermHost escondido que já tem o tamanho do contêiner.
                 let k = chave(projeto.as_deref(), &id);
-                let tamanho = self.vistas.get(&chave(projeto.as_deref(), ORCHESTRATOR)).map(|v| v.read(cx).tamanho());
-                let raiz = self.vistas.get(&chave(projeto.as_deref(), ORCHESTRATOR)).and_then(|v| v.read(cx).raiz.clone());
+                let (tamanho, raiz) = self
+                    .vistas
+                    .get(&chave(projeto.as_deref(), ORCHESTRATOR))
+                    .map(|v| (Some(v.read(cx).tamanho()), v.read(cx).raiz.clone()))
+                    .unwrap_or_default();
                 let v = self.vista(&k, false, raiz, cx);
                 v.update(cx, |v, cx| {
                     if let Some((c, l)) = tamanho {
@@ -354,7 +361,6 @@ impl Terminais {
         let p = Some(id.to_string());
         self.projetos.remove(&p);
         self.vistas.retain(|(proj, _), _| proj.as_deref() != Some(id));
-        self.assinaturas.retain(|(proj, _), _| proj.as_deref() != Some(id));
         self.backend.terminais.remover_projeto(id);
         if self.form.as_ref().is_some_and(|(fp, _, _)| *fp == p) {
             self.form = None;
@@ -576,6 +582,13 @@ impl Terminais {
         }
     }
 
+    /// O terminal pega o foco no próximo desenho.
+    fn pedir_foco(&self, k: &Chave, cx: &mut App) {
+        if let Some(v) = self.vistas.get(k) {
+            v.update(cx, |v, _| v.pedir_foco = true);
+        }
+    }
+
     /// O foco está num terminal (os atalhos de projeto deixam a tecla seguir para ele).
     pub fn foco_em_terminal(&self, window: &Window, cx: &App) -> bool {
         self.vistas.values().any(|v| v.read(cx).foco.is_focused(window))
@@ -612,10 +625,7 @@ impl Terminais {
         let id = format!("shell-{}", self.seq_shell);
         let programa = self.ultimo_programa.clone();
         let p = self.projeto(&projeto);
-        let mut n = 1;
-        while p.shells.iter().any(|s| s.n == n) {
-            n += 1;
-        }
+        let n = menor_livre(|n| p.shells.iter().any(|s| s.n == n));
         p.shells.push(Shell { id: id.clone(), n, programa, cwd: cwd.filter(|c| !c.is_empty()) });
         p.shell_ativa = id.clone();
         // A aba nova entra na área visível da faixa.
@@ -623,8 +633,8 @@ impl Terminais {
         self.faixa_shells.rolagem().scroll_to_item(ultima);
         let k = chave(projeto.as_deref(), &id);
         self.backend.terminais.recriar(&k, 80, 24);
-        let v = self.vista(&k, true, raiz, cx);
-        v.update(cx, |v, _| v.pedir_foco = true);
+        self.vista(&k, true, raiz, cx);
+        self.pedir_foco(&k, cx);
         cx.notify();
     }
 
@@ -635,9 +645,7 @@ impl Terminais {
             self.adicionar_shell(projeto, raiz, cx);
         } else {
             let k = chave(projeto.as_deref(), &p.shell_ativa.clone());
-            if let Some(v) = self.vistas.get(&k) {
-                v.update(cx, |v, _| v.pedir_foco = true);
-            }
+            self.pedir_foco(&k, cx);
         }
     }
 
@@ -698,9 +706,7 @@ impl Terminais {
         } else if p.shell_ativa == id {
             p.shell_ativa = p.shells.get(i).or_else(|| i.checked_sub(1).and_then(|j| p.shells.get(j))).map(|s| s.id.clone()).unwrap_or_default();
             let k = chave(projeto.as_deref(), &p.shell_ativa.clone());
-            if let Some(v) = self.vistas.get(&k) {
-                v.update(cx, |v, _| v.pedir_foco = true);
-            }
+            self.pedir_foco(&k, cx);
         }
         self.largar_vista(&chave(projeto.as_deref(), id), true);
         if vazio {
@@ -726,9 +732,7 @@ impl Terminais {
 
     pub(crate) fn selecionar_shell(&mut self, projeto: &Option<String>, id: String, cx: &mut Context<Self>) {
         self.projeto(projeto).shell_ativa = id.clone();
-        if let Some(v) = self.vistas.get(&chave(projeto.as_deref(), &id)) {
-            v.update(cx, |v, _| v.pedir_foco = true);
-        }
+        self.pedir_foco(&chave(projeto.as_deref(), &id), cx);
         if let Some(i) = self.projeto(projeto).shells.iter().position(|s| s.id == id) {
             self.faixa_shells.rolagem().scroll_to_item(i);
         }
@@ -993,14 +997,8 @@ impl Terminais {
         let mut area = div().id("area-orquestrador").relative().flex_1().min_h_0().overflow_hidden().bg(cor::terminal_black());
         if orq.is_some() {
             let k = chave(projeto.as_deref(), &ativa);
-            let v = if ativa == ORCHESTRATOR {
-                Some(self.vista(&k, true, raiz.clone(), cx))
-            } else {
-                Some(self.vista(&k, false, raiz.clone(), cx))
-            };
-            if let Some(v) = v {
-                area = area.child(div().absolute().inset_0().child(v));
-            }
+            let v = self.vista(&k, ativa == ORCHESTRATOR, raiz.clone(), cx);
+            area = area.child(div().absolute().inset_0().child(v));
             if let Some(texto) = no.as_ref().and_then(|n| texto_da_capa(&n.estado)) {
                 area = area.child(
                     div()

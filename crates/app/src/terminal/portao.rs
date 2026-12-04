@@ -1,7 +1,7 @@
 //! O portão de abertura: no instalado, antes de liberar o uso, o app se atualiza (`crate::atualizacao`) e os dois CLIs
 //! são garantidos (`clis::garantir_todos`), com o andamento na tela (porte de update.rs e da tela `Screen` do App.tsx).
 //! O build de desenvolvimento libera direto.
-use super::ui::{self, Variante};
+use orquestrador_ui::widgets::{self as ui, Variante};
 use crate::tema::{self, cor};
 use gpui_kit::TestSupportExt;
 use gpui_kit::{
@@ -136,7 +136,7 @@ pub fn dispensar(mut dispensados: AvisosDispensados, mostrados: &[Aviso]) -> Avi
 }
 
 /// O quadro de texto do portão, com o fundo e a borda no tom de `tom`.
-fn quadro(id: &'static str, tom: Hsla, texto: String) -> impl IntoElement {
+pub(super) fn quadro(id: &'static str, tom: Hsla, texto: String) -> impl IntoElement {
     div()
         .id(id)
         .text_left()

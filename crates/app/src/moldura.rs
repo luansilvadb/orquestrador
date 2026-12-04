@@ -19,8 +19,7 @@ use gpui_kit::{
 // Itens do menu Arquivo que vão ao editor do projeto ativo.
 actions!(orquestrador, [NovoArquivo, AbrirArquivo, Salvar, SalvarComo]);
 
-pub use orquestrador_ui::widgets::icone;
-use orquestrador_ui::widgets::{item_menu, TooltipTexto as _};
+use orquestrador_ui::widgets::{icone, item_menu, TooltipTexto as _};
 use orquestrador_ui::{Aba, FaixaAbas, MoverAba};
 
 fn menu_arquivo(
@@ -79,7 +78,7 @@ impl Render for Bancada {
             .on_action(cx.listener(|this, _: &AbrirArquivo, _, cx| this.escolher_arquivo(cx)))
             .on_action(cx.listener(|this, _: &Salvar, window, cx| this.no_editor(window, cx, |e, w, cx| e.salvar_ativa(w, cx))))
             .on_action(cx.listener(|this, _: &SalvarComo, window, cx| this.no_editor(window, cx, |e, w, cx| e.salvar_ativa_como(w, cx))))
-            .on_action(cx.listener(|this, a: &AbrirRecente, _, cx| this.abrir_recente(&a.0, cx)))
+            .on_action(cx.listener(|this, a: &AbrirRecente, _, cx| this.abrir(std::path::PathBuf::from(&a.0), cx)))
             .on_action(cx.listener(|this, _: &Sair, window, cx| this.sair(window, cx)))
             .on_mouse_move(cx.listener(|this, e: &gpui_kit::MouseMoveEvent, window, cx| {
                 if this.arrasto.is_some() {
@@ -146,11 +145,7 @@ impl Bancada {
         let consumir = |cx: &mut Context<Self>| cx.stop_propagation();
         if pronto && !no_terminal {
             if let Some(t) = self.acorde_k.take() {
-                if !matches!(tecla, "control" | "shift" | "alt" | "platform")
-                    && t.elapsed() < std::time::Duration::from_millis(1500)
-                    && so_ctrl
-                    && tecla == "o"
-                {
+                if t.elapsed() < std::time::Duration::from_millis(1500) && so_ctrl && tecla == "o" {
                     consumir(cx);
                     self.escolher_pasta(cx);
                     return;
@@ -414,9 +409,7 @@ impl Bancada {
             .id(SharedString::from(format!("dica-janela-{coluna}")))
             .h_full()
             .on_hover(cx.listener(move |this, dentro: &bool, window, cx| {
-                this.dica_janela = None;
-                this.dica_vista = None;
-                this.dica_tarefa = None;
+                this.esconder_dica();
                 if *dentro {
                     this.dica_tarefa = Some(cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
@@ -429,12 +422,17 @@ impl Bancada {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.dica_janela = None;
-                this.dica_vista = None;
-                this.dica_tarefa = None;
+                this.esconder_dica();
                 cx.notify();
             }))
             .child(botao)
+    }
+
+    /// Some a dica dos botões da janela e a espera para mostrá-la.
+    fn esconder_dica(&mut self) {
+        self.dica_janela = None;
+        self.dica_vista = None;
+        self.dica_tarefa = None;
     }
 
     /// A dica dos botões da janela: 4 px abaixo da titlebar e 4 px para dentro da borda direita do botão.

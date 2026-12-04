@@ -4,40 +4,23 @@
 use super::motor::chave;
 use super::painel::Terminais;
 use super::vista::{AbrirLinks, AbrirUrl, Alvo, VistaTerminal};
-use crate::backend::Backend;
+use crate::apoio_testes::{desenhar, exes_padrao, montar, Tmp};
 use crate::bancada::Bancada;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as TPoint};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    point, px, size, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Point,
-    TestAppContext, WindowBounds, WindowHandle, WindowOptions,
+    point, px, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, TestAppContext,
+    WindowHandle,
 };
-use orquestrador_core::agents::{cli, session};
+use orquestrador_core::agents::cli;
 use orquestrador_core::config::Choice;
 use orquestrador_core::core::ORCHESTRATOR;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-
-struct Tmp(PathBuf);
-
-impl Tmp {
-    fn new(tag: &str) -> Tmp {
-        let dir = std::env::temp_dir().join(format!("orq-gpui-term-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("pasta temporária");
-        Tmp(dir)
-    }
-}
-
-impl Drop for Tmp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// O CLI falso e o executável do app que atende `--hook` e `--mcp` compilados pelo
 /// `cargo test --workspace`.
@@ -54,41 +37,6 @@ fn falsos() -> Option<(PathBuf, PathBuf)> {
         .find(|d| d.join("examples").join("fake_cli.exe").is_file() && d.join("orquestrador.exe").is_file())?;
     let (fake, app) = (pasta.join("examples").join("fake_cli.exe"), pasta.join("orquestrador.exe"));
     Some((fake, app))
-}
-
-fn montar(cx: &mut TestAppContext, tmp: &Tmp, exes: cli::Exes) -> (WindowHandle<Root>, Entity<Bancada>) {
-    let places = session::Places { temp: tmp.0.join("temp"), codex_rules: tmp.0.join("rules") };
-    for p in [&places.temp, &places.codex_rules] {
-        std::fs::create_dir_all(p).expect("pasta da sessão");
-    }
-    let (backend, _tx, eventos) =
-        Backend::com(exes, places, tmp.0.join("config.json"), Some(tmp.0.join("interface.json")));
-    let backend = Rc::new(backend);
-    // As threads do PTY e do core acordam tarefas da janela, como no app.
-    cx.executor().allow_parking();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::tema::aplicar(cx);
-        let opcoes = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: Point::default(),
-                size: size(px(crate::tema::JANELA_LARGURA), px(crate::tema::JANELA_ALTURA)),
-            })),
-            ..Default::default()
-        };
-        let (janela, bancada) =
-            gpui_kit::open_window(opcoes, cx, move |_, cx| cx.new(|cx| Bancada::new(backend, eventos, Vec::new(), cx)))
-                .expect("janela de teste");
-        (janela.downcast::<Root>().expect("Root do Kit"), bancada)
-    })
-}
-
-fn exes_padrao() -> cli::Exes {
-    cli::Exes::new("claude.exe", "codex.exe", "orquestrador.exe")
-}
-
-fn desenhar(cx: &mut TestAppContext, janela: WindowHandle<Root>) {
-    cx.update_window(janela.into(), |_, window, cx| window.render_frame(cx)).expect("janela");
 }
 
 /// Roda o app até `pronto`, dando tempo às threads do PTY e do core.
@@ -181,7 +129,7 @@ fn evento(cx: &mut TestAppContext, janela: WindowHandle<Root>, e: gpui_kit::Plat
 #[gpui_kit::test]
 fn arrastar_aba_de_shell_como_a_de_projeto(cx: &mut TestAppContext) {
     use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-    let tmp = Tmp::new("arrasto-shell");
+    let tmp = Tmp::new("gpui-term", "arrasto-shell");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 3);
     let t = terminais(cx, &b);
@@ -222,7 +170,7 @@ fn arrastar_aba_de_shell_como_a_de_projeto(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn lista_de_abas_pelo_teclado(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("lista-teclado");
+    let tmp = Tmp::new("gpui-term", "lista-teclado");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 3);
     let t = terminais(cx, &b);
@@ -251,7 +199,7 @@ fn lista_de_abas_pelo_teclado(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn abas_de_shell_ordem_selecao_e_vizinha_ao_fechar(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("abas");
+    let tmp = Tmp::new("gpui-term", "abas");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 3);
     let (a, bb, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
@@ -287,12 +235,12 @@ fn abas_de_shell_ordem_selecao_e_vizinha_ao_fechar(cx: &mut TestAppContext) {
             .expect("janela");
         esperar(cx, janela, Duration::from_secs(10), |cx| !shells(cx, &t).contains(&id));
     }
-    assert!(cx.update(|cx| !b.read(cx).terminal_aberto), "sem abas o painel se esconde");
+    assert!(cx.update(|cx| !b.read(cx).vista.terminal_aberto), "sem abas o painel se esconde");
 }
 
 #[gpui_kit::test]
 fn fechar_shell_no_meio_ou_inativa(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("abas-meio");
+    let tmp = Tmp::new("gpui-term", "abas-meio");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 4);
     let t = terminais(cx, &b);
@@ -326,7 +274,7 @@ fn executor_ativo_que_termina_volta_ao_orquestrador() {
 
 #[gpui_kit::test]
 fn escondido_nao_desenha_e_ao_voltar_mostra_o_atual_sem_redimensionar(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("escondido");
+    let tmp = Tmp::new("gpui-term", "escondido");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 4);
     let t = terminais(cx, &b);
@@ -365,7 +313,7 @@ fn escondido_nao_desenha_e_ao_voltar_mostra_o_atual_sem_redimensionar(cx: &mut T
 
 #[gpui_kit::test]
 fn ctrl_sublinha_e_ctrl_clique_abre_caminho_na_linha_e_url(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("links");
+    let tmp = Tmp::new("gpui-term", "links");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(pasta.join("src")).expect("pasta");
     std::fs::write(pasta.join("src").join("App.tsx"), "export function App() {\n}\n").expect("arquivo");
@@ -377,8 +325,8 @@ fn ctrl_sublinha_e_ctrl_clique_abre_caminho_na_linha_e_url(cx: &mut TestAppConte
     let urls: Rc<RefCell<Vec<String>>> = Rc::default();
     let (a2, u2) = (abertos.clone(), urls.clone());
     cx.update(|cx| {
-        cx.set_global(AbrirLinks(Some(Rc::new(move |alvo, _, _| a2.borrow_mut().push(alvo.clone())))));
-        cx.set_global(AbrirUrl(Some(Rc::new(move |u| u2.borrow_mut().push(u.to_string())))));
+        cx.set_global(AbrirLinks(Rc::new(move |alvo, _, _| a2.borrow_mut().push(alvo.clone()))));
+        cx.set_global(AbrirUrl(Rc::new(move |u| u2.borrow_mut().push(u.to_string()))));
     });
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, cx| window.click("status-terminal", cx)).expect("janela");
@@ -435,7 +383,7 @@ fn ctrl_sublinha_e_ctrl_clique_abre_caminho_na_linha_e_url(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn executor_escondido_guarda_a_saida_com_cor_e_aparece_na_aba(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("executor");
+    let tmp = Tmp::new("gpui-term", "executor");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
@@ -486,7 +434,7 @@ fn executor_escondido_guarda_a_saida_com_cor_e_aparece_na_aba(cx: &mut TestAppCo
 fn portao_na_fase_clis_mostra_as_linhas_sem_tentar_de_novo(cx: &mut TestAppContext) {
     use super::portao::{Abertura, Portao};
     use orquestrador_core::clis::{Andamento, Passo};
-    let tmp = Tmp::new("portao");
+    let tmp = Tmp::new("gpui-term", "portao");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let abertura = cx.update(|cx| b.read(cx).terminais.read(cx).abertura.clone());
     abertura.update(cx, |a: &mut Abertura, cx| {
@@ -513,7 +461,7 @@ fn update_que_falhou_vira_notificacao_depois_do_continuar(cx: &mut TestAppContex
     use super::portao::{Abertura, Portao};
     use orquestrador_core::clis::{Aviso, Cli};
     use orquestrador_ui::avisos;
-    let tmp = Tmp::new("notificacao");
+    let tmp = Tmp::new("gpui-term", "notificacao");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let abertura = cx.update(|cx| b.read(cx).terminais.read(cx).abertura.clone());
     let path = Aviso::Path { cli: Cli::Claude, chave: r"c:\x|5".into(), texto: "sem PATH".into() };
@@ -539,7 +487,7 @@ fn update_que_falhou_vira_notificacao_depois_do_continuar(cx: &mut TestAppContex
 fn so_update_libera_na_hora_com_as_notificacoes(cx: &mut TestAppContext) {
     use super::portao::{Abertura, Portao};
     use orquestrador_core::clis::Aviso;
-    let tmp = Tmp::new("so-update");
+    let tmp = Tmp::new("gpui-term", "so-update");
     let (_janela, b) = montar(cx, &tmp, exes_padrao());
     let abertura = cx.update(|cx| b.read(cx).terminais.read(cx).abertura.clone());
     abertura.update(cx, |a: &mut Abertura, cx| a.chegou(Portao::Aviso(vec![Aviso::Update("u".into())]), cx));
@@ -555,7 +503,7 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     let Some((fake, app)) = falsos() else {
         panic!("falta examples\\fake_cli.exe e o executável do app em target (rode `cargo test --workspace`)");
     };
-    let tmp = Tmp::new("fluxo");
+    let tmp = Tmp::new("gpui-term", "fluxo");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&pasta).output().expect("git");
@@ -602,7 +550,7 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn tab_no_terminal_fica_no_shell(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("tab-shell");
+    let tmp = Tmp::new("gpui-term", "tab-shell");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 1);
     let t = terminais(cx, &b);
@@ -620,7 +568,7 @@ fn tab_no_terminal_fica_no_shell(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn shell_sem_projeto_morre_ao_abrir_pasta_e_abre_de_novo_ao_fechar(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("shell-sem-projeto");
+    let tmp = Tmp::new("gpui-term", "shell-sem-projeto");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
@@ -633,12 +581,12 @@ fn shell_sem_projeto_morre_ao_abrir_pasta_e_abre_de_novo_ao_fechar(cx: &mut Test
     esperar(cx, janela, Duration::from_secs(10), |cx| shells(cx, &t).is_empty());
     assert!(cx.update(|cx| !t.read(cx).vistas.contains_key(&chave(None, &primeiro[0]))));
     let id = cx.update(|cx| b.read(cx).ativa.clone()).expect("ativa");
-    if cx.update(|cx| b.read(cx).terminal_aberto) {
+    if cx.update(|cx| b.read(cx).vista.terminal_aberto) {
         b.update(cx, |b, cx| b.alternar_terminal(cx));
     }
     b.update(cx, |b, cx| b.fechar_confirmado(&id, cx));
     esperar(cx, janela, Duration::from_secs(10), |cx| cx.update(|cx| b.read(cx).abas.is_empty()));
-    if cx.update(|cx| b.read(cx).terminal_aberto) {
+    if cx.update(|cx| b.read(cx).vista.terminal_aberto) {
         b.update(cx, |b, cx| b.alternar_terminal(cx));
     }
     let novo = abrir_shells(cx, janela, &b, 1);
@@ -650,7 +598,7 @@ fn shell_sem_projeto_morre_ao_abrir_pasta_e_abre_de_novo_ao_fechar(cx: &mut Test
 
 #[gpui_kit::test]
 fn executor_em_execucao_nao_muda_o_titulo_e_marca_a_aba(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("executor-titulo");
+    let tmp = Tmp::new("gpui-term", "executor-titulo");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
@@ -683,7 +631,7 @@ fn executor_em_execucao_nao_muda_o_titulo_e_marca_a_aba(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn iniciando_mostra_o_giro_ate_o_primeiro_texto_visivel(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("iniciando");
+    let tmp = Tmp::new("gpui-term", "iniciando");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 1);
     let t = terminais(cx, &b);
@@ -713,7 +661,7 @@ fn iniciando_mostra_o_giro_ate_o_primeiro_texto_visivel(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn ligar_shell_sem_cli_nao_mostra_o_giro(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("iniciando-shell");
+    let tmp = Tmp::new("gpui-term", "iniciando-shell");
     let (janela, b) = montar(cx, &tmp, exes_padrao());
     let ids = abrir_shells(cx, janela, &b, 1);
     let t = terminais(cx, &b);
@@ -726,7 +674,7 @@ fn ligar_shell_sem_cli_nao_mostra_o_giro(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn abrir_terminal_fica_ocupado_ate_o_formulario_e_ignora_o_segundo_clique(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("ocupado");
+    let tmp = Tmp::new("gpui-term", "ocupado");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let (janela, b) = montar(cx, &tmp, exes_padrao());

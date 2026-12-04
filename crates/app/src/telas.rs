@@ -12,7 +12,7 @@ use orquestrador_git::{
 use orquestrador_midia::{EventoMidia, VisaoMidia};
 use orquestrador_pesquisa::{EventoPesquisa, TelaPesquisa};
 use orquestrador_ui::avisos::{self, Aviso};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -50,6 +50,8 @@ pub struct Telas {
     pub grupos: usize,
     pub sincronizando: bool,
     pub conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>,
+    /// Executores vivos no projeto, lido pelas abas de diff e conflito que nascem depois.
+    travado: Rc<Cell<bool>>,
     aplicado: Option<Aplicado>,
     /// Últimas abas e sujos repassados à árvore e à pesquisa.
     abas_sujos: (Vec<String>, Vec<String>),
@@ -134,7 +136,7 @@ fn na_janela(janela: AnyWindowHandle, cx: &mut App, f: impl FnOnce(&mut Window, 
 #[allow(clippy::too_many_arguments)]
 fn fabrica(
     raiz: String, fonte: Fonte, guarda: GuardaGit, editor: WeakEntity<AreaEditor>, git: WeakEntity<TelaGit>,
-    conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>, travado: Rc<std::cell::Cell<bool>>, bancada: WeakEntity<Bancada>,
+    conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>, travado: Rc<Cell<bool>>, bancada: WeakEntity<Bancada>,
     projeto: String,
 ) -> FabricaConteudo {
     Rc::new(move |alvo: &Alvo, window: &mut Window, cx: &mut App| -> Option<AnyView> {
@@ -286,8 +288,10 @@ impl Bancada {
         let pesquisa = cx.new(|cx| TelaPesquisa::new(Some(PathBuf::from(&raiz)), window, cx));
         let git = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
         let conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>> = Default::default();
-        let travado = self.travado_rc(&id);
+        let travado: Rc<Cell<bool>> = Default::default();
         let eu = cx.weak_entity();
+        // Descartar o rascunho de um conflito relê a vista do zero.
+        let cs = conteudos.clone();
         editor.update(cx, |ed, _| {
             ed.definir_fabrica_conteudo(fabrica(
                 raiz.clone(),
@@ -296,14 +300,10 @@ impl Bancada {
                 editor.downgrade(),
                 git.downgrade(),
                 conteudos.clone(),
-                travado,
+                travado.clone(),
                 eu,
                 id.clone(),
-            ))
-        });
-        // Descartar o rascunho de um conflito relê a vista do zero.
-        let cs = conteudos.clone();
-        editor.update(cx, |ed, _| {
+            ));
             ed.ao_descartar_conflito(Rc::new(move |caminho: &str, window: &mut Window, cx: &mut App| {
                 let vista = cs.borrow().iter().find_map(|(a, c)| match (a, c) {
                     (Alvo::Conflict { path }, Conteudo::Conflito(v)) if path == caminho => v.upgrade(),
@@ -342,6 +342,7 @@ impl Bancada {
                 grupos: 1,
                 sincronizando: false,
                 conteudos,
+                travado,
                 aplicado: None,
                 abas_sujos: Default::default(),
                 _subs: subs,
@@ -392,7 +393,16 @@ impl Bancada {
     }
 
     pub fn telas_ativas(&self) -> Option<&Telas> {
-        self.ativa.as_ref().and_then(|id| self.telas.get(id))
+        self.telas_de(self.ativa.as_deref())
+    }
+
+    /// As telas do projeto (nenhuma sem projeto).
+    fn telas_de(&self, p: Option<&str>) -> Option<&Telas> {
+        p.and_then(|p| self.telas.get(p))
+    }
+
+    fn telas_de_mut(&mut self, p: Option<&str>) -> Option<&mut Telas> {
+        p.and_then(|p| self.telas.get_mut(p))
     }
 
     pub(crate) fn abrir_no_editor(
@@ -421,8 +431,8 @@ impl Bancada {
             EventoArvore::AbrirNoTerminal(dir) => {
                 let projeto = Some(p.to_string());
                 self.terminais.update(cx, |t, cx| t.adicionar_shell_em(projeto, Some(raiz), Some(dir), cx));
-                if !self.terminal_aberto {
-                    self.terminal_aberto = true;
+                if !self.vista.terminal_aberto {
+                    self.vista.terminal_aberto = true;
                     self.salvar_paineis();
                 }
             }
@@ -436,14 +446,14 @@ impl Bancada {
             }
             EventoArvore::HistoricoGit(caminho) => {
                 t.git.update(cx, |g, cx| g.pedir_historico(Some(caminho), cx));
-                self.rota = Rota::Git;
+                self.vista.rota = Rota::Git;
             }
             EventoArvore::Pesquisar(dir) => {
                 t.pesquisa.update(cx, |s, cx| {
                     s.pesquisar_na_pasta(&dir, window, cx);
                     s.focar(window, cx);
                 });
-                self.rota = Rota::Pesquisa;
+                self.vista.rota = Rota::Pesquisa;
             }
             EventoArvore::Renomeado { de, para } => editor.update(cx, |ed, cx| ed.remapear(&de, &para, cx)),
             EventoArvore::Excluidos(caminhos) => editor.update(cx, |ed, cx| ed.remover(&caminhos, cx)),
@@ -508,7 +518,7 @@ impl Bancada {
     fn evento_editor(&mut self, p: Option<&str>, e: &EventoEditor, window: &mut Window, cx: &mut Context<Self>) {
         match e {
             EventoEditor::AbaAtiva(alvo) => {
-                if let Some(t) = p.and_then(|p| self.telas.get_mut(p)) {
+                if let Some(t) = self.telas_de_mut(p) {
                     t.alvo = alvo.clone();
                     let aberto = alvo.as_ref().and_then(|a| a.caminho()).map(str::to_string);
                     t.arvore.update(cx, |a, cx| a.definir_aberto(aberto, cx));
@@ -519,25 +529,25 @@ impl Bancada {
                 self.repassar_abas(p, cx);
             }
             EventoEditor::Salvo => {
-                if let Some(t) = p.and_then(|p| self.telas.get(p)) {
+                if let Some(t) = self.telas_de(p) {
                     t.pesquisa.update(cx, |s, cx| s.atualizar_apos_gravar(cx));
                 }
             }
             EventoEditor::AtualizarGit => {
-                if let Some(t) = p.and_then(|p| self.telas.get(p)) {
+                if let Some(t) = self.telas_de(p) {
                     t.git.read(cx).cutucar();
                 }
             }
             EventoEditor::RevelarNoExplorer(caminho) => {
-                if let Some(t) = p.and_then(|p| self.telas.get(p)) {
+                if let Some(t) = self.telas_de(p) {
                     let c = caminho.clone();
                     t.arvore.update(cx, |a, cx| a.revelar(c, window, cx));
-                    self.rota = Rota::Arquivos;
+                    self.vista.rota = Rota::Arquivos;
                     cx.notify();
                 }
             }
             EventoEditor::Grupos(n) => {
-                if let Some(t) = p.and_then(|p| self.telas.get_mut(p)) {
+                if let Some(t) = self.telas_de_mut(p) {
                     t.grupos = *n;
                     cx.notify();
                 }
@@ -550,7 +560,7 @@ impl Bancada {
 
     /// Abas abertas e arquivos sujos do editor para a árvore (colisões, aviso de excluir) e a pesquisa.
     fn repassar_abas(&mut self, p: Option<&str>, cx: &mut Context<Self>) {
-        let Some(t) = p.and_then(|p| self.telas.get_mut(p)) else { return };
+        let Some(t) = self.telas_de_mut(p) else { return };
         let ed = t.editor.read(cx);
         let atual = (ed.caminhos_abertos(), ed.nao_salvos());
         if t.abas_sujos == atual {
@@ -571,7 +581,7 @@ impl Bancada {
 
     /// Mídia fora de vista pausa; diff à vista relê; conflito que volta a ser o atual relê o arquivo.
     pub(crate) fn atualizar_visiveis(&mut self, p: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = p.and_then(|p| self.telas.get(p)) else { return };
+        let Some(t) = self.telas_de(p) else { return };
         let ws = t.editor.read(cx).workspace();
         let visiveis: Vec<Alvo> = ws
             .groups
@@ -623,8 +633,8 @@ impl Bancada {
             };
             let novo = Aplicado {
                 projeto_ativo,
-                arquivos: projeto_ativo && self.rota == Rota::Arquivos,
-                git: projeto_ativo && self.rota == Rota::Git,
+                arquivos: projeto_ativo && self.vista.rota == Rota::Arquivos,
+                git: projeto_ativo && self.vista.rota == Rota::Git,
                 travado,
                 chat,
             };
@@ -645,9 +655,7 @@ impl Bancada {
             }
             if antes.travado != novo.travado {
                 t.git.update(cx, |g, cx| g.definir_travado(novo.travado, cx));
-                if let Some(c) = self.travados.get(&id) {
-                    c.set(novo.travado);
-                }
+                t.travado.set(novo.travado);
                 for (_, c) in t.conteudos.borrow().iter() {
                     match c {
                         Conteudo::Diff(w) => {
@@ -676,17 +684,13 @@ impl Bancada {
         }
     }
 
-    fn travado_rc(&mut self, id: &str) -> Rc<std::cell::Cell<bool>> {
-        self.travados.entry(id.to_string()).or_default().clone()
-    }
-
     /// Layout da bancada guardado na recuperação do editor do projeto ativo (`layoutText` no App.tsx).
     pub(crate) fn enviar_layout(&self, cx: &mut Context<Self>) {
         let Some(t) = self.telas_ativas() else { return };
         let texto = serde_json::json!({
-            "sideWidth": self.largura_lateral,
-            "panelWidth": self.largura_painel,
-            "shellHeight": self.altura_terminal,
+            "sideWidth": self.vista.largura_lateral,
+            "panelWidth": self.vista.largura_painel,
+            "shellHeight": self.vista.altura_terminal,
         })
         .to_string();
         t.editor.update(cx, |ed, cx| ed.definir_layout(Some(texto), cx));
@@ -696,13 +700,13 @@ impl Bancada {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(texto) else { return };
         let ler = |k: &str, min: f32| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).filter(|x| x.is_finite() && *x >= min);
         if let Some(x) = ler("sideWidth", crate::tema::LATERAL_MIN) {
-            self.largura_lateral = x;
+            self.vista.largura_lateral = x;
         }
         if let Some(x) = ler("panelWidth", crate::tema::PAINEL_MIN) {
-            self.largura_painel = x;
+            self.vista.largura_painel = x;
         }
         if let Some(x) = ler("shellHeight", crate::tema::TERMINAL_MIN) {
-            self.altura_terminal = x;
+            self.vista.altura_terminal = x;
         }
         self.salvar_paineis();
         cx.notify();
@@ -713,12 +717,6 @@ impl Bancada {
         if let Some(t) = self.telas.get(projeto) {
             t.git.read(cx).cutucar();
         }
-    }
-
-    /// Solta as telas do projeto fechado; a recuperação do editor já foi gravada.
-    pub(crate) fn soltar_telas(&mut self, id: &str) {
-        self.telas.remove(id);
-        self.travados.remove(id);
     }
 
     /// Ctrl+Shift+F: a seleção do editor vira a consulta; a pesquisa abre com o campo focado.
@@ -732,7 +730,7 @@ impl Bancada {
             }
             s.focar(window, cx);
         });
-        self.rota = Rota::Pesquisa;
+        self.vista.rota = Rota::Pesquisa;
         cx.notify();
     }
 
@@ -740,7 +738,7 @@ impl Bancada {
     pub(crate) fn passo_pesquisa(&mut self, dir: i32, cx: &mut Context<Self>) {
         let Some(t) = self.telas_ativas() else { return };
         t.pesquisa.update(cx, |s, cx| s.passo(dir, cx));
-        self.rota = Rota::Pesquisa;
+        self.vista.rota = Rota::Pesquisa;
         cx.notify();
     }
 
@@ -762,7 +760,7 @@ impl Bancada {
                 if let Some(t) = self.telas_ativas() {
                     let c = rel.clone();
                     t.arvore.update(cx, |a, cx| a.revelar(c, window, cx));
-                    self.rota = Rota::Arquivos;
+                    self.vista.rota = Rota::Arquivos;
                     cx.notify();
                 }
             }

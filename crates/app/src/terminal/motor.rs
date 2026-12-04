@@ -73,6 +73,11 @@ impl Dimensions for Tamanho {
     }
 }
 
+/// Trava o mutex mesmo envenenado: um pânico noutra thread não deixa o terminal inteiro sem uso.
+pub(crate) fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Recolhe o que o emulador pede para fora: respostas ao programa (DSR, DA) e o título.
 #[derive(Clone, Default)]
 pub struct Ouvinte {
@@ -82,7 +87,7 @@ pub struct Ouvinte {
 impl EventListener for Ouvinte {
     fn send_event(&self, evento: Event) {
         if let Event::PtyWrite(texto) = evento {
-            self.respostas.lock().unwrap_or_else(|e| e.into_inner()).push(texto);
+            travar(&self.respostas).push(texto);
         }
     }
 }
@@ -114,7 +119,7 @@ impl Motor {
     }
 
     pub fn travar(&self) -> MutexGuard<'_, Estado> {
-        self.estado.lock().unwrap_or_else(|e| e.into_inner())
+        travar(&self.estado)
     }
 
     /// Processa a saída e devolve as respostas do emulador. `true` em `avisar` quando a janela precisa saber.
@@ -125,9 +130,9 @@ impl Motor {
             processador.advance(term, pedaco);
         }
         if super::vista::medir::ligado() {
-            *self.processado_em.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            *travar(&self.processado_em) = Some(std::time::Instant::now());
         }
-        let respostas = std::mem::take(&mut *self.ouvinte.respostas.lock().unwrap_or_else(|e| e.into_inner()));
+        let respostas = std::mem::take(&mut *travar(&self.ouvinte.respostas));
         (respostas, !self.sujo.swap(true, Ordering::AcqRel))
     }
 
@@ -187,7 +192,7 @@ pub struct Registro {
     aviso: async_channel::Sender<Chave>,
     projetos: Arc<OnceLock<Weak<Projects>>>,
     /// Entrada dos terminais numa thread própria: um PTY que não lê não trava a janela; a ordem das teclas fica.
-    escritor: Mutex<std::sync::mpsc::Sender<(Chave, String)>>,
+    escritor: std::sync::mpsc::Sender<(Chave, String)>,
 }
 
 /// Medido: o PowerShell só ecoa a tecla no tique seguinte do timer do Windows, de 15,6 ms por
@@ -239,7 +244,7 @@ impl Registro {
             esquecidos: Mutex::default(),
             aviso,
             projetos,
-            escritor: Mutex::new(escritor),
+            escritor,
         };
         (Arc::new(registro), avisos)
     }
@@ -249,11 +254,11 @@ impl Registro {
     }
 
     fn mapa(&self) -> MutexGuard<'_, HashMap<Chave, Arc<Motor>>> {
-        self.motores.lock().unwrap_or_else(|e| e.into_inner())
+        travar(&self.motores)
     }
 
     pub fn escrever(&self, chave: &Chave, texto: String) {
-        let _ = self.escritor.lock().unwrap_or_else(|e| e.into_inner()).send((chave.clone(), texto));
+        let _ = self.escritor.send((chave.clone(), texto));
     }
 
     #[cfg(test)]
@@ -268,7 +273,7 @@ impl Registro {
 
     /// Um terminal novo no lugar do anterior com a mesma chave (outra sessão do orquestrador).
     pub fn recriar(&self, chave: &Chave, colunas: u16, linhas: u16) -> Arc<Motor> {
-        self.esquecidos.lock().unwrap_or_else(|e| e.into_inner()).remove(chave);
+        travar(&self.esquecidos).remove(chave);
         let motor = Arc::new(Motor::novo(chave.clone(), colunas, linhas));
         self.mapa().insert(chave.clone(), motor.clone());
         motor
@@ -277,7 +282,7 @@ impl Registro {
     /// Solta a memória do terminal; `fim` também ignora a saída que ainda chegar dele.
     pub fn remover(&self, chave: &Chave, fim: bool) {
         if fim {
-            self.esquecidos.lock().unwrap_or_else(|e| e.into_inner()).insert(chave.clone());
+            travar(&self.esquecidos).insert(chave.clone());
         }
         self.mapa().remove(chave);
     }
@@ -289,7 +294,7 @@ impl Registro {
     /// Saída do PTY, na thread de envio do terminal no core.
     pub fn receber(&self, projeto: Option<&str>, id: &str, bytes: &[u8]) {
         let chave = chave(projeto, id);
-        if self.esquecidos.lock().unwrap_or_else(|e| e.into_inner()).contains(&chave) {
+        if travar(&self.esquecidos).contains(&chave) {
             return;
         }
         let (c, l) = if orquestrador_core::core::is_interactive(id) { (80, 24) } else { TAMANHO_EXECUTOR };

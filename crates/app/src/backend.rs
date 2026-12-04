@@ -5,10 +5,9 @@ use orquestrador_core::config;
 use orquestrador_core::core::projects::{Projects, TermSink};
 use orquestrador_core::core::Emit;
 use crate::estado::Estado;
-pub use crate::estado::RECENTES_MAX;
 use std::cell::RefCell;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// O que chega de fora da thread da janela.
@@ -61,8 +60,4 @@ impl Backend {
 /// Último segmento do caminho, com `\` ou `/`.
 pub fn nome_da_pasta(caminho: &str) -> String {
     caminho.split(['\\', '/']).rfind(|s| !s.is_empty()).unwrap_or(caminho).to_string()
-}
-
-pub fn eh_pasta(caminho: &Path) -> bool {
-    caminho.is_dir()
 }

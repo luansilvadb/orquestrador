@@ -37,7 +37,7 @@ pub fn quadro(window: &mut Window, cx: &mut Context<Bancada>) {
                 if b.ativa.is_none() {
                     return false;
                 }
-                if !b.terminal_aberto {
+                if !b.vista.terminal_aberto {
                     b.alternar_terminal(cx);
                 }
                 let (ativa, raiz) = (b.ativa.clone(), b.aba_ativa().map(|a| a.caminho.clone()));

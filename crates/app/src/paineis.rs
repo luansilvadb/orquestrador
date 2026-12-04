@@ -1,7 +1,6 @@
 //! Navegação (nav.tsx), faixa lateral, coluna central, painéis Terminal e Orquestrador e barra de status (status-bar.tsx).
 use crate::bancada::{Bancada, Divisor, Rota};
-use crate::moldura::icone;
-use orquestrador_ui::widgets::{Borda, TooltipTexto as _};
+use orquestrador_ui::widgets::{icone, Borda, TooltipTexto as _};
 use crate::recursos::icone as ic;
 use crate::tema::{self, cor};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -98,7 +97,7 @@ impl Bancada {
     fn botao_nav(
         &self, id: &'static str, rota: Rota, caminho: &'static str, badge: usize, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ativo = self.lateral_visivel() && self.rota == rota;
+        let ativo = self.lateral_visivel() && self.vista.rota == rota;
         div()
             .relative()
             .flex()
@@ -147,12 +146,12 @@ impl Bancada {
 
     pub(crate) fn lateral(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let telas = self.telas_ativas();
-        let conteudo: Option<gpui_kit::AnyElement> = telas.map(|t| match self.rota {
+        let conteudo: Option<gpui_kit::AnyElement> = telas.map(|t| match self.vista.rota {
             Rota::Arquivos => t.arvore.clone().into_any_element(),
             Rota::Pesquisa => t.pesquisa.clone().into_any_element(),
             Rota::Git => t.git.clone().into_any_element(),
         });
-        let (id, titulo, convite) = match self.rota {
+        let (id, titulo, convite) = match self.vista.rota {
             Rota::Arquivos => ("tela-arquivos", "Arquivos", "Abra uma pasta para explorar os arquivos."),
             Rota::Pesquisa => ("tela-pesquisa", "Pesquisar", "Abra uma pasta para pesquisar nos arquivos."),
             Rota::Git => ("tela-git", "Git", "Abra uma pasta para usar o Git."),
@@ -163,7 +162,7 @@ impl Bancada {
             .flex_col()
             .flex_none()
             // A linha do DraggablePanel fica fora dos 280 px.
-            .w(px(self.largura_lateral + 1.))
+            .w(px(self.vista.largura_lateral + 1.))
             .h_full()
             .bg(cor::pitch_black())
             .border_r_1()
@@ -201,7 +200,7 @@ impl Bancada {
                     .when_some(editor, |d, e| d.child(e))
                     .test_support(),
             )
-            .when(self.terminal_aberto, |d| d.child(self.painel_terminal(cx)))
+            .when(self.vista.terminal_aberto, |d| d.child(self.painel_terminal(cx)))
     }
 
     fn painel_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -211,7 +210,7 @@ impl Bancada {
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(self.altura_terminal))
+            .h(px(self.vista.altura_terminal))
             .bg(cor::painel_arrastavel())
             .border_t_1()
             .border_color(cor::hairline_soft())
@@ -222,7 +221,7 @@ impl Bancada {
 
     /// Visibilidade dos terminais e, com projeto aberto, o fim dos shells sem projeto.
     fn ajustar_terminais(&self, cx: &mut Context<Self>) {
-        let (ativa, aberto) = (self.ativa.clone(), self.terminal_aberto);
+        let (ativa, aberto) = (self.ativa.clone(), self.vista.terminal_aberto);
         self.terminais.update(cx, |t, cx| {
             if ativa.is_some() {
                 t.soltar_sem_projeto(cx);
@@ -240,7 +239,10 @@ impl Bancada {
             }
             t.painel_terminal(ativa, raiz, cx)
         });
-        self.ajustar_terminais(cx);
+        // Com projeto, o painel do Orquestrador vem depois no quadro e ajusta por ambos.
+        if self.ativa.is_none() {
+            self.ajustar_terminais(cx);
+        }
         el
     }
 
@@ -258,7 +260,7 @@ impl Bancada {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(self.largura_painel))
+            .w(px(self.vista.largura_painel))
             .h_full()
             .bg(cor::painel_arrastavel())
             .border_l_1()
@@ -316,7 +318,7 @@ impl Bancada {
             .child(
                 item_status("status-terminal")
                     .ml_auto()
-                    .when(self.terminal_aberto, |d| d.bg(cor::fill_hover()))
+                    .when(self.vista.terminal_aberto, |d| d.bg(cor::fill_hover()))
                     .on_click(cx.listener(|this, _, _, cx| this.alternar_terminal(cx)))
                     .tooltip_texto("Painel Terminal (Ctrl+`)")
                     .child(icone(ic::TERMINAL, 14., cor::text_primary()))

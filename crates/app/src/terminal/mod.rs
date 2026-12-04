@@ -7,7 +7,6 @@ pub mod teclas;
 pub mod vista;
 pub mod escolha;
 pub mod painel;
-pub mod ui;
 pub mod portao;
 #[cfg(test)]
 mod testes;

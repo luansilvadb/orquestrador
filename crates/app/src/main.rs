@@ -2,6 +2,8 @@
 // A saída dos macros do GPUI aponta para `gpui::`; o alias resolve tudo pelo Kit.
 extern crate gpui_kit as gpui;
 
+#[cfg(test)]
+mod apoio_testes;
 mod atualizacao;
 mod backend;
 mod bancada;

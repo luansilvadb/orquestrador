@@ -1,6 +1,6 @@
 //! O formulário de ferramenta, modelo e esforço numa janela (porte de `choice-form.tsx`): o mesmo para o orquestrador e
 //! para os executores.
-use super::ui::{self, Variante};
+use orquestrador_ui::widgets::{self as ui, Variante};
 use crate::tema::{self, cor};
 use gpui_kit::TestSupportExt;
 use gpui_kit::{
@@ -216,9 +216,14 @@ impl FormEscolha {
     }
 
     fn select(&self, campo: Campo, cx: &mut Context<Self>) -> impl IntoElement {
-        let (id, valor, mono) = match campo {
-            Campo::Modelo => ("escolha-modelo", self.escolha.model.clone(), !self.escolha.model.is_empty()),
-            Campo::Esforco => ("escolha-esforco", rotulo_esforco(&self.escolha.effort).to_string(), false),
+        let (id, atual, valor, mono) = match campo {
+            Campo::Modelo => {
+                let m = self.escolha.model.clone();
+                ("escolha-modelo", m.clone(), m, !self.escolha.model.is_empty())
+            }
+            Campo::Esforco => {
+                ("escolha-esforco", self.escolha.effort.clone(), rotulo_esforco(&self.escolha.effort).to_string(), false)
+            }
         };
         let texto = if valor.is_empty() { ROTULO_PADRAO.to_string() } else { valor };
         let aberto = self.aberto == Some(campo);
@@ -233,10 +238,6 @@ impl FormEscolha {
                 }
             }
             v
-        };
-        let atual = match campo {
-            Campo::Modelo => self.escolha.model.clone(),
-            Campo::Esforco => self.escolha.effort.clone(),
         };
         div()
             .relative()
@@ -366,20 +367,7 @@ impl Render for FormEscolha {
                     .child(div().flex().flex_col().gap(px(8.)).child(Self::rotulo("Ferramenta")).child(self.segmentado(cx)))
                     .child(div().flex().flex_col().gap(px(8.)).child(Self::rotulo("Modelo")).child(self.select(Campo::Modelo, cx)))
                     .child(div().flex().flex_col().gap(px(8.)).child(Self::rotulo("Esforço")).child(self.select(Campo::Esforco, cx)))
-                    .when_some(self.erro.clone(), |d, e| {
-                        d.child(
-                            div()
-                                .id("escolha-erro")
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(tema::RAIO_SM)
-                                .bg(gpui_kit::rgba(0xf4416c1f))
-                                .border_1()
-                                .border_color(gpui_kit::rgba(0xf4416c66))
-                                .text_size(tema::TEXTO_BODY)
-                                .child(e),
-                        )
-                    })
+                    .when_some(self.erro.clone(), |d, e| d.child(super::portao::quadro("escolha-erro", cor::signal_error(), e)))
                     .child(
                         div()
                             .flex()

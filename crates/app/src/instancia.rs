@@ -2,7 +2,7 @@
 //! manda os argumentos e a pasta atual por um pipe nomeado e sai. A primeira os converte com `open_paths::extract_paths`.
 use crate::backend::{Evento, Remetente};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
 struct Pedido {
@@ -114,7 +114,7 @@ pub fn escutar(remetente: Remetente) {
             continue;
         }
         if let Ok(pedido) = serde_json::from_str::<Pedido>(&texto) {
-            let caminhos = caminhos_do_pedido(&pedido.args, Path::new(&pedido.cwd));
+            let caminhos = orquestrador_core::open_paths::extract_paths(&pedido.args, Path::new(&pedido.cwd));
             if remetente.send_blocking(Evento::AbrirCaminhos(caminhos)).is_err() {
                 return;
             }
@@ -124,8 +124,3 @@ pub fn escutar(remetente: Remetente) {
 
 #[cfg(not(windows))]
 pub fn escutar(_remetente: Remetente) {}
-
-/// Só caminhos, sem as opções.
-pub fn caminhos_do_pedido(args: &[String], cwd: &Path) -> Vec<PathBuf> {
-    orquestrador_core::open_paths::extract_paths(args, cwd)
-}

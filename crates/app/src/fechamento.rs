@@ -58,6 +58,15 @@ pub enum Resposta {
     Fechar,
 }
 
+/// O estilo de um botão do rodapé.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tom {
+    Padrao,
+    /// Perigo suave: borda e texto vermelhos.
+    Perigo,
+    Preenchido,
+}
+
 /// O parágrafo do diálogo quando o projeto tem trabalho e nada a salvar.
 pub(crate) fn texto_do_trabalho(t: &ProjectSnapshot) -> String {
     let mut s = String::new();
@@ -136,10 +145,8 @@ impl Bancada {
         let trabalho = self.backend.projetos.snapshot(id).ok();
         let ocupado = trabalho.as_ref().is_some_and(tem_trabalho);
         let arquivos = self.nao_salvos(&escopo, cx);
-        if !arquivos.is_empty() {
+        if !arquivos.is_empty() || ocupado {
             self.perguntar(escopo, arquivos, ocupado, trabalho.filter(|_| ocupado), window, cx);
-        } else if ocupado {
-            self.perguntar(escopo, Vec::new(), true, trabalho, window, cx);
         } else {
             self.gravar_recuperacoes(&escopo, cx);
             self.fechar_confirmado(id, cx);
@@ -274,7 +281,6 @@ impl Bancada {
     fn tecla_fechamento(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(f) = self.fechamento.as_ref() else { return };
         let k = &e.keystroke;
-        let botoes = f.botoes();
         match k.key.as_str() {
             "escape" => {
                 cx.stop_propagation();
@@ -284,11 +290,11 @@ impl Bancada {
                 cx.stop_propagation();
                 self.mover_foco_fechamento(!k.modifiers.shift, cx);
             }
-            // Enter e espaço acionam o botão focado; o Salvar em andamento (loading) não responde.
+            // Enter e espaço acionam o botão focado; o Salvar em andamento (loading) não responde (`responder_fechamento`).
             "enter" | "space" => {
                 cx.stop_propagation();
                 let b = f.focado;
-                if botoes.contains(&b) && !(f.salvando && b == Resposta::Salvar) {
+                if f.botoes().contains(&b) {
                     self.responder_fechamento(b, window, cx);
                 }
             }
@@ -335,9 +341,9 @@ impl Bancada {
         }
         let salvando = f.salvando;
         let anel = f.teclado.then_some(f.focado);
-        let botao = |id: &'static str, rotulo: SharedString, tipo: u8, resposta: Resposta| {
-            // 0: padrão, 1: perigo suave, 2: preenchido.
-            let borda = if tipo == 2 { 0. } else { 1. };
+        let botao = |id: &'static str, rotulo: SharedString, tipo: Tom, resposta: Resposta| {
+            let preenchido = tipo == Tom::Preenchido;
+            let borda = if preenchido { 0. } else { 1. };
             div()
                 .relative()
                 .id(id)
@@ -349,23 +355,23 @@ impl Bancada {
                 .rounded(tema::RAIO_SM)
                 .text_size(tema::TEXTO_BODY)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .when(tipo == 0, |d| {
+                .when(tipo == Tom::Padrao, |d| {
                     d.bg(cor::pitch_black())
                         .border_1()
                         .border_color(cor::hairline())
                         .text_color(cor::text_primary())
                         .hover(|s| s.border_color(rgba(0xffffff4d)))
                 })
-                .when(tipo == 1, |d| {
+                .when(tipo == Tom::Perigo, |d| {
                     d.bg(cor::pitch_black())
                         .border_1()
                         .border_color(cor::signal_error())
                         .text_color(cor::signal_error())
                         .hover(|s| s.bg(cor::signal_error().opacity(0.1)))
                 })
-                .when(tipo == 2, |d| d.bg(cor::fill_hover()).text_color(cor::text_primary()).hover(|s| s.bg(rgba(0xffffff26))))
-                .when(salvando && tipo != 2, |d| d.opacity(0.4))
-                .when(!(salvando && tipo != 2), |d| d.cursor_pointer())
+                .when(preenchido, |d| d.bg(cor::fill_hover()).text_color(cor::text_primary()).hover(|s| s.bg(rgba(0xffffff26))))
+                .when(salvando && !preenchido, |d| d.opacity(0.4))
+                .when(!(salvando && !preenchido), |d| d.cursor_pointer())
                 // O anel de foco do antd: contorno de 2 px afastado 2 px da borda, fora do layout.
                 .when(anel == Some(resposta), |d| {
                     let fora = px(-(4. + borda));
@@ -388,7 +394,7 @@ impl Bancada {
         };
         let encerrar = f.terminais;
         let mut rodape = div().flex().flex_wrap().justify_end().gap(px(8.)).pt(px(24.)).child(
-            botao("fechar-cancelar", "Cancelar".into(), 0, Resposta::Cancelar)
+            botao("fechar-cancelar", "Cancelar".into(), Tom::Padrao, Resposta::Cancelar)
                 .on_click(cx.listener(|this, _, w, cx| this.responder_fechamento(Resposta::Cancelar, w, cx))),
         );
         if n > 0 {
@@ -397,7 +403,7 @@ impl Bancada {
                     botao(
                         "fechar-descartar",
                         if encerrar { "Descartar e encerrar todos" } else { "Descartar" }.into(),
-                        1,
+                        Tom::Perigo,
                         Resposta::Descartar,
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.responder_fechamento(Resposta::Descartar, w, cx))),
@@ -413,7 +419,7 @@ impl Bancada {
                             "Salvar"
                         }
                         .into(),
-                        2,
+                        Tom::Preenchido,
                         Resposta::Salvar,
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.responder_fechamento(Resposta::Salvar, w, cx))),
@@ -423,7 +429,7 @@ impl Bancada {
                 botao(
                     "fechar-encerrar",
                     if f.trabalho.is_some() { "Fechar projeto e encerrar" } else { "Fechar e encerrar todos" }.into(),
-                    1,
+                    Tom::Perigo,
                     Resposta::Fechar,
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.responder_fechamento(Resposta::Fechar, w, cx))),

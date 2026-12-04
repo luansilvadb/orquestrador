@@ -1,6 +1,6 @@
 //! A janela principal: estado da moldura (abas de projeto, tela da navegação, painéis) e a ligação com o core.
-use crate::backend::{self, Backend, Evento, Receptor, RECENTES_MAX};
-use crate::estado::{Paineis, Projetos};
+use crate::backend::{self, Backend, Evento, Receptor};
+use crate::estado::{Paineis, Projetos, RECENTES_MAX};
 use crate::fechamento::Fechamento;
 use crate::telas::Telas;
 use crate::tema;
@@ -10,7 +10,6 @@ use gpui_kit::{
     Task, WeakEntity, Window,
 };
 use orquestrador_editor::{Abertura, AreaEditor};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -53,6 +52,7 @@ pub struct Arrasto {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vista {
     pub rota: Rota,
+    /// Sem projeto, a navegação abre e fecha a faixa lateral.
     pub lateral_aberta: bool,
     pub terminal_aberto: bool,
     pub largura_lateral: f32,
@@ -65,18 +65,12 @@ pub struct Bancada {
     pub abas: Vec<Aba>,
     pub ativa: Option<String>,
     pub recentes: Vec<String>,
-    pub rota: Rota,
-    /// Sem projeto, a navegação abre e fecha a faixa lateral.
-    pub lateral_aberta: bool,
-    pub terminal_aberto: bool,
-    pub largura_lateral: f32,
-    pub largura_painel: f32,
-    pub altura_terminal: f32,
-    /// A vista de cada projeto fora de foco (o `None` é o modo sem projeto); a do ativo está nos campos acima.
+    /// A vista do projeto ativo (ou do modo sem projeto).
+    pub vista: Vista,
+    /// A vista de cada projeto fora de foco (o `None` é o modo sem projeto); a do ativo está em `vista`.
     pub vistas: HashMap<Option<String>, Vista>,
     /// A vista com que um projeto nasce (as medidas gravadas em `paineis`).
     pub vista_inicial: Vista,
-    pub erro: Option<String>,
     pub arrasto: Option<Arrasto>,
     pub foco: FocusHandle,
     /// Arrasto e rolagem da faixa de abas de projeto (moldura.rs).
@@ -87,8 +81,6 @@ pub struct Bancada {
     pub telas: HashMap<String, Telas>,
     /// O editor sem projeto.
     pub solto: Option<Entity<AreaEditor>>,
-    /// Executores vivos por projeto, lido pelas abas de diff e conflito que nascem depois.
-    pub travados: HashMap<String, Rc<Cell<bool>>>,
     pub assinaturas_editor: Vec<Subscription>,
     /// Arquivos pedidos (linha de comando, outra instância) para projetos que ainda não têm telas.
     pub pendentes: HashMap<String, Vec<String>>,
@@ -147,7 +139,7 @@ impl Bancada {
         cx.observe(&terminais, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&terminais, |this, _, e: &EventoTerminais, cx| match e {
             EventoTerminais::FecharPainel => {
-                if this.terminal_aberto {
+                if this.vista.terminal_aberto {
                     this.alternar_terminal(cx);
                 }
             }
@@ -155,9 +147,9 @@ impl Bancada {
         .detach();
         // Ctrl+clique de caminho nos terminais vai ao editor e à árvore do projeto ativo.
         let eu = cx.weak_entity();
-        cx.set_global(crate::terminal::vista::AbrirLinks(Some(Rc::new(move |alvo, window, cx| {
+        cx.set_global(crate::terminal::vista::AbrirLinks(Rc::new(move |alvo, window, cx| {
             let _ = eu.update(cx, |b, cx| b.abrir_link(alvo, window, cx));
-        }))));
+        })));
         let vista_inicial = Vista {
             rota: Rota::Arquivos,
             lateral_aberta: false,
@@ -172,21 +164,14 @@ impl Bancada {
             abas: Vec::new(),
             ativa: None,
             recentes: salvas.recentes.clone(),
-            rota: Rota::Arquivos,
-            lateral_aberta: false,
-            terminal_aberto: false,
-            largura_lateral: 0.,
-            largura_painel: 0.,
-            altura_terminal: 0.,
+            vista: vista_inicial,
             vistas: HashMap::new(),
             vista_inicial,
-            erro: None,
             arrasto: None,
             foco: cx.focus_handle(),
             abas_ui: Default::default(),
             telas: HashMap::new(),
             solto: None,
-            travados: HashMap::new(),
             assinaturas_editor: Vec::new(),
             pendentes: HashMap::new(),
             soltos_pendentes: Vec::new(),
@@ -199,7 +184,6 @@ impl Bancada {
             dica_tarefa: None,
             _tarefas: tarefas,
         };
-        bancada.aplicar_vista(vista_inicial);
         bancada.restaurar(salvas, iniciais, cx);
         bancada
     }
@@ -210,27 +194,7 @@ impl Bancada {
 
     /// A faixa lateral aparece com projeto aberto ou quando a navegação a abriu.
     pub fn lateral_visivel(&self) -> bool {
-        self.ativa.is_some() || self.lateral_aberta
-    }
-
-    pub fn vista_atual(&self) -> Vista {
-        Vista {
-            rota: self.rota,
-            lateral_aberta: self.lateral_aberta,
-            terminal_aberto: self.terminal_aberto,
-            largura_lateral: self.largura_lateral,
-            largura_painel: self.largura_painel,
-            altura_terminal: self.altura_terminal,
-        }
-    }
-
-    fn aplicar_vista(&mut self, v: Vista) {
-        self.rota = v.rota;
-        self.lateral_aberta = v.lateral_aberta;
-        self.terminal_aberto = v.terminal_aberto;
-        self.largura_lateral = v.largura_lateral;
-        self.largura_painel = v.largura_painel;
-        self.altura_terminal = v.altura_terminal;
+        self.ativa.is_some() || self.vista.lateral_aberta
     }
 
     /// Executores ativos (rodando ou na fila) do projeto: o ponto na aba.
@@ -297,7 +261,12 @@ impl Bancada {
             }
             Evento::AbrirCaminhos(caminhos) => {
                 self.abrir_caminhos(caminhos, cx);
-                cx.emit_activate();
+                // Traz a janela para a frente quando outra instância repassa caminhos.
+                cx.defer(|cx| {
+                    if let Some(janela) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+                        let _ = janela.update(cx, |_, window, _| window.activate_window());
+                    }
+                });
             }
         }
     }
@@ -306,7 +275,7 @@ impl Bancada {
     /// (o `openAbsolute` do App.tsx).
     pub fn abrir_caminhos(&mut self, caminhos: Vec<PathBuf>, cx: &mut Context<Self>) {
         for caminho in caminhos {
-            if backend::eh_pasta(&caminho) {
+            if caminho.is_dir() {
                 self.abrir(caminho, cx);
             } else if caminho.is_file() {
                 self.abrir_arquivo_externo(&caminho, cx);
@@ -325,7 +294,7 @@ impl Bancada {
             Some(id) => {
                 self.pendentes.entry(id.clone()).or_default().push(rel);
                 self.selecionar(&id, cx);
-                self.rota = Rota::Arquivos;
+                self.vista.rota = Rota::Arquivos;
             }
             None => self.soltos_pendentes.push(texto),
         }
@@ -382,7 +351,6 @@ impl Bancada {
             let _ = this.update(cx, |this, cx| {
                 match resultado {
                     Ok(aberto) => {
-                        this.erro = None;
                         this.incluir(aberto.id.clone(), aberto.project.clone());
                         this.lembrar(&aberto.project);
                         this.selecionar(&aberto.id, cx);
@@ -395,8 +363,7 @@ impl Bancada {
                         }
                     }
                     Err(e) => {
-                        orquestrador_ui::avisos::mostrar(orquestrador_ui::avisos::Aviso::erro(e.clone(), 7000), cx);
-                        this.erro = Some(e);
+                        orquestrador_ui::avisos::mostrar(orquestrador_ui::avisos::Aviso::erro(e, 7000), cx);
                     }
                 }
                 cx.notify();
@@ -418,10 +385,9 @@ impl Bancada {
             return;
         }
         if self.ativa.as_deref() != Some(id) {
-            let atual = self.vista_atual();
-            self.vistas.insert(self.ativa.clone(), atual);
             let nova = self.vistas.remove(&Some(id.to_string())).unwrap_or(self.vista_inicial);
-            self.aplicar_vista(nova);
+            let antiga = std::mem::replace(&mut self.vista, nova);
+            self.vistas.insert(self.ativa.clone(), antiga);
             self.ativa = Some(id.to_string());
         }
         self.salvar();
@@ -482,10 +448,11 @@ impl Bancada {
                 Some(_) => self.vista_inicial,
                 None => Vista { lateral_aberta: false, ..self.vista_inicial },
             });
-            self.aplicar_vista(nova);
+            self.vista = nova;
             self.ativa = proxima;
         }
-        self.soltar_telas(id);
+        // A recuperação do editor já foi gravada.
+        self.telas.remove(id);
         self.terminais.update(cx, |t, cx| t.fechar_projeto(id, cx));
         self.salvar();
         cx.notify();
@@ -508,27 +475,27 @@ impl Bancada {
 
     pub fn salvar_paineis(&mut self) {
         let paineis = Paineis {
-            largura_lateral: Some(self.largura_lateral),
-            largura_painel: Some(self.largura_painel),
-            altura_terminal: Some(self.altura_terminal),
-            terminal_aberto: self.terminal_aberto,
+            largura_lateral: Some(self.vista.largura_lateral),
+            largura_painel: Some(self.vista.largura_painel),
+            altura_terminal: Some(self.vista.altura_terminal),
+            terminal_aberto: self.vista.terminal_aberto,
         };
-        self.vista_inicial = Vista { rota: Rota::Arquivos, lateral_aberta: false, ..self.vista_atual() };
+        self.vista_inicial = Vista { rota: Rota::Arquivos, lateral_aberta: false, ..self.vista };
         self.backend.estado.borrow_mut().gravar(&paineis);
     }
 
     /// Navegação: sem projeto, o botão da tela aberta fecha a faixa (como `go` no App.tsx).
     pub fn ir(&mut self, rota: Rota, cx: &mut Context<Self>) {
         if self.ativa.is_none() {
-            self.lateral_aberta = !self.lateral_aberta || rota != self.rota;
+            self.vista.lateral_aberta = !self.vista.lateral_aberta || rota != self.vista.rota;
         }
-        self.rota = rota;
+        self.vista.rota = rota;
         cx.notify();
     }
 
     pub fn alternar_terminal(&mut self, cx: &mut Context<Self>) {
-        self.terminal_aberto = !self.terminal_aberto;
-        if self.terminal_aberto {
+        self.vista.terminal_aberto = !self.vista.terminal_aberto;
+        if self.vista.terminal_aberto {
             let raiz = self.aba_ativa().map(|a| a.caminho.clone());
             let ativa = self.ativa.clone();
             self.terminais.update(cx, |t, cx| t.painel_aberto(ativa, raiz, cx));
@@ -539,9 +506,9 @@ impl Bancada {
 
     pub fn comecar_arrasto(&mut self, divisor: Divisor, inicio: Point<Pixels>) {
         let valor = match divisor {
-            Divisor::Lateral => self.largura_lateral,
-            Divisor::Painel => self.largura_painel,
-            Divisor::Terminal => self.altura_terminal,
+            Divisor::Lateral => self.vista.largura_lateral,
+            Divisor::Painel => self.vista.largura_painel,
+            Divisor::Terminal => self.vista.altura_terminal,
         };
         self.arrasto = Some(Arrasto { divisor, inicio, valor });
     }
@@ -557,22 +524,22 @@ impl Bancada {
         let dx = f32::from(posicao.x - a.inicio.x);
         let dy = f32::from(posicao.y - a.inicio.y);
         let largura = f32::from(janela.width) - f32::from(tema::NAV);
-        let painel = if self.ativa.is_some() { self.largura_painel } else { 0. };
-        let lateral = if self.lateral_visivel() { self.largura_lateral } else { 0. };
+        let painel = if self.ativa.is_some() { self.vista.largura_painel } else { 0. };
+        let lateral = if self.lateral_visivel() { self.vista.largura_lateral } else { 0. };
         let centro_min = self.centro_min();
         match a.divisor {
             Divisor::Lateral => {
                 let max = (largura - painel - centro_min).max(tema::LATERAL_MIN);
-                self.largura_lateral = (a.valor + dx).clamp(tema::LATERAL_MIN, max);
+                self.vista.largura_lateral = (a.valor + dx).clamp(tema::LATERAL_MIN, max);
             }
             Divisor::Painel => {
                 let max = (largura - lateral - centro_min).max(tema::PAINEL_MIN);
-                self.largura_painel = (a.valor - dx).clamp(tema::PAINEL_MIN, max);
+                self.vista.largura_painel = (a.valor - dx).clamp(tema::PAINEL_MIN, max);
             }
             Divisor::Terminal => {
                 let centro = f32::from(janela.height) - f32::from(tema::TITLEBAR) - f32::from(tema::STATUS_BAR);
                 let max = (centro - tema::ARQUIVO_MIN).max(tema::TERMINAL_MIN);
-                self.altura_terminal = (a.valor - dy).clamp(tema::TERMINAL_MIN, max);
+                self.vista.altura_terminal = (a.valor - dy).clamp(tema::TERMINAL_MIN, max);
             }
         }
         cx.notify();
@@ -591,10 +558,6 @@ impl Bancada {
             Some(a) => format!("{} - Orquestrador", backend::nome_da_pasta(&a.caminho)),
             None => "Orquestrador".into(),
         }
-    }
-
-    pub fn abrir_recente(&mut self, caminho: &str, cx: &mut Context<Self>) {
-        self.abrir(PathBuf::from(caminho), cx);
     }
 
     /// Arquivo > Sair: o mesmo caminho do X da janela (pergunta antes, se preciso).
@@ -617,19 +580,4 @@ pub fn relativo(raiz: &str, caminho: &str) -> Option<String> {
         return None;
     }
     Some(c[r.len() + 1..].to_string())
-}
-
-/// Traz a janela para a frente quando outra instância repassa caminhos.
-trait Ativar {
-    fn emit_activate(&mut self);
-}
-
-impl Ativar for Context<'_, Bancada> {
-    fn emit_activate(&mut self) {
-        self.defer(|cx| {
-            if let Some(janela) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
-                let _ = janela.update(cx, |_, window, _| window.activate_window());
-            }
-        });
-    }
 }

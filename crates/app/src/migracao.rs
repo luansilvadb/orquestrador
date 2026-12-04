@@ -204,6 +204,7 @@ pub fn texto_chromium(b: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod testes {
     use super::*;
+    use crate::apoio_testes::Tmp;
 
     fn latin1(s: &str) -> Vec<u8> {
         std::iter::once(1).chain(s.chars().map(|c| c as u8)).collect()
@@ -213,18 +214,6 @@ mod testes {
     }
     fn chave(origem: &str, k: Vec<u8>) -> Vec<u8> {
         [format!("_{origem}\0").into_bytes(), k].concat()
-    }
-
-    struct Tmp(PathBuf);
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    fn tmp(nome: &str) -> Tmp {
-        let p = std::env::temp_dir().join(format!("orq-migracao-teste-{nome}-{}", agora()));
-        std::fs::create_dir_all(&p).unwrap();
-        Tmp(p)
     }
 
     const ORIGEM: &str = "http://tauri.localhost";
@@ -258,8 +247,8 @@ mod testes {
 
     #[test]
     fn migra_uma_vez_sem_sobrescrever() {
-        let web = tmp("web");
-        let dest = tmp("dest");
+        let web = Tmp::new("migracao-teste", "web");
+        let dest = Tmp::new("migracao-teste", "dest");
         gerar(&web.0);
         // Dado GPUI mais novo na pesquisa: fica.
         let mut e = Estado::abrir(Some(dest.0.join("interface.json")));
@@ -284,8 +273,8 @@ mod testes {
 
     #[test]
     fn marcador_evita_segunda_leitura() {
-        let web = tmp("web4");
-        let dest = tmp("dest4");
+        let web = Tmp::new("migracao-teste", "web4");
+        let dest = Tmp::new("migracao-teste", "dest4");
         gerar(&web.0);
         assert!(executar_em(&web.0, &dest.0));
         assert!(dest.0.join(MARCADOR).exists());
@@ -296,14 +285,14 @@ mod testes {
 
     #[test]
     fn pesquisa_vira_arvore_sem_pasta_marca() {
-        let web = tmp("web2");
-        let dest = tmp("dest2");
+        let web = Tmp::new("migracao-teste", "web2");
+        let dest = Tmp::new("migracao-teste", "dest2");
         gerar(&web.0);
         migrar(&web.0, &dest.0).unwrap();
         let p: PreferenciaPesquisa = Estado::abrir(Some(dest.0.join("interface.json"))).ler();
         assert_eq!(p.historico, vec!["fn ação", "x"]);
         assert_eq!(p.visao, orquestrador_pesquisa::logica::Visao::Arvore);
-        let dest3 = tmp("dest3");
+        let dest3 = Tmp::new("migracao-teste", "dest3");
         assert!(migrar(&dest3.0.join("nada"), &dest3.0).unwrap().unwrap().chaves.is_empty());
         assert!(migrar(&dest3.0.join("nada"), &dest3.0).unwrap().is_none());
     }
@@ -313,7 +302,7 @@ mod testes {
     #[ignore]
     fn perfil_real() {
         let web = PathBuf::from(std::env::var("MIGRACAO_WEBVIEW").unwrap());
-        let dest = tmp("real");
+        let dest = Tmp::new("migracao-teste", "real");
         let t = std::time::Instant::now();
         assert!(executar_em(&web, &dest.0));
         let pendente = t.elapsed().as_secs_f64() * 1000.0;
