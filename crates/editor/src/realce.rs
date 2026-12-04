@@ -1191,6 +1191,17 @@ A interface usa **Lobe UI** com `npm run build` e `Consolas`.
         assert_eq!(em("código").color, Some(gpui::rgb(0xce9178).into()));
     }
 
+    /// 6c739db: a gramática recebe a linha CRLF sem o `\r`, como o vscode-textmate.
+    #[test]
+    fn crlf_chega_na_gramatica_sem_o_cr() {
+        let s = sintaxe("typescript", "a.ts");
+        let m = Motor::novo(s, Rope::from("const a = 1;\r\nlet b;"));
+        assert_eq!(m.texto_linha(0), "const a = 1;\n");
+        assert_eq!(m.texto_linha(1), "let b;");
+        let (crlf, lf) = ("const a = 1;\r\nlet b;", "const a = 1;\nlet b;");
+        assert_eq!(cor_de(&colorir(s, crlf), crlf, "let"), cor_de(&colorir(s, lf), lf, "let"));
+    }
+
     #[test]
     fn estilos_cobrem_o_alcance() {
         let mut m = Motor::novo(None, Rope::from("ab(c)\nx"));

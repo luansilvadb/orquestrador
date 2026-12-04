@@ -71,53 +71,116 @@ pub fn tamanho_js(t: &str) -> usize {
     }
 }
 
-/// Buffer de um documento. `path` vazio é rascunho (sem arquivo ainda).
+/// Buffer de um documento. `path` vazio é rascunho (sem arquivo ainda). O resto só muda pelos escritores abaixo, que
+/// mantêm o `draft` em LF e a sujeira em dia.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buffer {
     pub doc_id: String,
     pub path: String,
-    pub raw: String,
-    pub bom: bool,
-    pub newline: FimDeLinha,
-    pub draft: String,
-    pub read_only: bool,
+    raw: String,
+    bom: bool,
+    draft: String,
+    read_only: bool,
+    /// Fim de linha que o formatador escolheu e ainda não foi gravado; sem ele, vale o do `raw`.
+    quebra_formatador: Option<FimDeLinha>,
+    sujo: bool,
 }
 
 impl Buffer {
     /// Buffer recém-lido do disco.
     pub fn do_disco(doc_id: &str, path: &str, raw: String, bom: bool, read_only: bool) -> Buffer {
-        Buffer {
-            doc_id: doc_id.into(),
-            path: path.into(),
-            newline: quebra_de(&raw),
-            draft: normalizar_quebras(&raw),
-            raw,
-            bom,
-            read_only,
-        }
+        let draft = normalizar_quebras(&raw);
+        Buffer { doc_id: doc_id.into(), path: path.into(), raw, bom, draft, read_only, quebra_formatador: None, sujo: false }
     }
 
     /// Rascunho vazio, sem caminho.
     pub fn vazio(doc_id: &str) -> Buffer {
-        Buffer { doc_id: doc_id.into(), path: String::new(), raw: String::new(), bom: false, newline: FimDeLinha::Lf, draft: String::new(), read_only: false }
+        Buffer::do_disco(doc_id, "", String::new(), false, false)
     }
 
-    /// Compara com o `raw` normalizado sem copiá-lo.
+    /// Buffer de um rascunho recuperado. O `draft` volta em LF (a 0.2.12 o guardava com `\r\n`); o `newline` diferente
+    /// do fim de linha do `raw` é a escolha do formatador.
+    pub fn recuperado(doc_id: &str, path: &str, s: Sujeira) -> Buffer {
+        let mut b = Buffer::do_disco(doc_id, path, s.raw, s.bom, s.read_only);
+        b.quebra_formatador = Some(s.newline);
+        b.editado(normalizar_quebras(&s.draft));
+        b
+    }
+
+    /// O que a recuperação guarda.
+    pub fn sujeira(&self) -> Sujeira {
+        Sujeira { raw: self.raw.clone(), bom: self.bom, newline: self.quebra_sobre(&self.raw), draft: self.draft.clone(), read_only: self.read_only }
+    }
+
+    /// Texto como veio do disco (ou como foi gravado), sem BOM.
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// Texto do editor, em LF.
+    pub fn draft(&self) -> &str {
+        &self.draft
+    }
+
+    pub fn bom(&self) -> bool {
+        self.bom
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn sujo(&self) -> bool {
-        difere_do_disco(&self.raw, &self.draft)
+        self.sujo
     }
 
-    /// `texto` do disco é a base deste buffer com outro fim de linha, e nada mais mudou.
-    pub fn so_mudou_quebra(&self, texto: &str, bom: bool) -> bool {
-        self.bom == bom && self.raw != texto && normalizar_quebras(&self.raw) == normalizar_quebras(texto)
+    /// Fim de linha de uma gravação sobre `base`: o do formatador, senão o da base.
+    pub fn quebra_sobre(&self, base: &str) -> FimDeLinha {
+        self.quebra_formatador.unwrap_or_else(|| quebra_de(base))
     }
 
-    /// Aceita o fim de linha do disco. O que o formatador escolheu e ainda não foi salvo continua valendo.
-    pub fn adotar_quebra(&mut self, texto: String) {
-        if self.newline == quebra_de(&self.raw) {
-            self.newline = quebra_de(&texto);
-        }
+    /// `texto` do disco é a base deste buffer, talvez com outro fim de linha.
+    pub fn mesmo_texto(&self, texto: &str, bom: bool) -> bool {
+        self.bom == bom && normalizar_quebras(&self.raw) == normalizar_quebras(texto)
+    }
+
+    /// Versão nova do disco: base e rascunho iguais a ela.
+    pub fn aplicar_disco(&mut self, texto: String, bom: bool, read_only: bool) {
+        *self = Buffer::do_disco(&self.doc_id, &self.path, texto, bom, read_only);
+    }
+
+    /// `enviado` foi gravado com `bom` e vira a base.
+    pub fn gravado(&mut self, enviado: String, bom: bool) {
+        self.raw = enviado;
+        self.bom = bom;
+        self.recalcular();
+    }
+
+    /// Aceita o fim de linha e o somente leitura do disco, que tem o mesmo texto. O rascunho fica, e o que o formatador
+    /// escolheu e ainda não foi salvo continua valendo.
+    pub fn adotar_disco(&mut self, texto: String, read_only: bool) {
         self.raw = texto;
+        self.read_only = read_only;
+        self.recalcular();
+    }
+
+    /// Texto novo do editor. Igual ao disco, a escolha do formatador cai.
+    pub fn editado(&mut self, texto: String) {
+        self.draft = texto;
+        self.recalcular();
+    }
+
+    /// O formatador pediu este fim de linha.
+    pub fn escolher_quebra(&mut self, q: FimDeLinha) {
+        self.quebra_formatador = (q != quebra_de(&self.raw)).then_some(q);
+    }
+
+    /// Recalcula a sujeira e descarta a escolha já satisfeita pela base.
+    fn recalcular(&mut self) {
+        self.sujo = difere_do_disco(&self.raw, &self.draft);
+        if !self.sujo || self.quebra_formatador == Some(quebra_de(&self.raw)) {
+            self.quebra_formatador = None;
+        }
     }
 }
 
@@ -378,21 +441,8 @@ pub fn decodificar_recuperacao(texto: &str, projeto: &str) -> (Recuperacao, Vec<
 }
 
 fn ler_sujeira(v: &Value) -> Option<Sujeira> {
-    let o = v.as_object()?;
-    let raw = o.get("raw")?.as_str()?;
-    let draft = o.get("draft")?.as_str()?;
-    let bom = o.get("bom")?.as_bool()?;
-    let read_only = o.get("readOnly")?.as_bool()?;
-    if tamanho_js(raw) > MAX_RASCUNHO || tamanho_js(draft) > MAX_RASCUNHO {
-        return None;
-    }
-    let newline = match o.get("newline")?.as_str()? {
-        "\n" => FimDeLinha::Lf,
-        "\r\n" => FimDeLinha::CrLf,
-        "\r" => FimDeLinha::Cr,
-        _ => return None,
-    };
-    Some(Sujeira { raw: raw.into(), bom, newline, draft: draft.into(), read_only })
+    v.as_object()?.get("newline")?.as_str()?;
+    Sujeira::deserialize(v).ok().filter(|s| tamanho_js(&s.raw) <= MAX_RASCUNHO && tamanho_js(&s.draft) <= MAX_RASCUNHO)
 }
 
 fn ler_cursor(v: &Value) -> Option<crate::caminhos::Cursor> {
@@ -474,7 +524,9 @@ mod testes {
     use super::*;
 
     fn buf(raw: &str, draft: &str) -> Buffer {
-        Buffer { doc_id: "doc-1".into(), path: "src/a.ts".into(), raw: raw.into(), bom: false, newline: FimDeLinha::Lf, draft: draft.into(), read_only: false }
+        let mut b = Buffer::do_disco("doc-1", "src/a.ts", raw.into(), false, false);
+        b.editado(draft.into());
+        b
     }
 
     #[test]
@@ -502,10 +554,48 @@ mod testes {
 
     #[test]
     fn salvamento_atrasado() {
-        let b = buf("a\nb", "a\nb\nc");
-        let depois = Buffer { raw: para_disco("a\nb", b.newline), ..b };
-        assert!(depois.sujo());
-        assert!(!Buffer { draft: "a\nb".into(), raw: "a\nb".into(), ..depois }.sujo());
+        let mut b = buf("a\nb", "a\nb\nc");
+        b.gravado(para_disco("a\nb", b.sujeira().newline), false);
+        assert!(b.sujo());
+        b.editado("a\nb".into());
+        assert!(!b.sujo());
+    }
+
+    #[test]
+    fn escolha_do_formatador() {
+        let mut b = buf("a\r\nb", "a\nc");
+        let quebra = |b: &Buffer| b.sujeira().newline;
+        assert_eq!(quebra(&b), FimDeLinha::CrLf);
+        b.escolher_quebra(FimDeLinha::Lf);
+        assert_eq!(quebra(&b), FimDeLinha::Lf);
+        b.adotar_disco("a\rb".into(), false);
+        assert_eq!(quebra(&b), FimDeLinha::Lf, "a adoção mantém a escolha");
+        b.gravado("a\nc".into(), false);
+        assert!(!b.sujo());
+        assert_eq!(quebra(&b), FimDeLinha::Lf);
+        b.escolher_quebra(FimDeLinha::CrLf);
+        b.editado("a\nc".into());
+        assert_eq!(quebra(&b), FimDeLinha::Lf, "texto igual ao disco apaga a escolha");
+    }
+
+    #[test]
+    fn recuperacao_compativel_no_fim_de_linha() {
+        let ida_e_volta = |b: &Buffer| {
+            let r = Recuperacao { buffers: vec![br("d1", "a.ts", Some(b.sujeira()))], ..Default::default() };
+            let (t, _) = codificar_recuperacao("/p", &r);
+            let s = decodificar_recuperacao(&t, "/p").0.buffers.remove(0).dirty.unwrap();
+            (t, Buffer::recuperado(&b.doc_id, &b.path, s))
+        };
+        let mut b = buf("a\r\nb", "a\nc");
+        let (t, volta) = ida_e_volta(&b);
+        assert!(t.contains(r#""newline":"\r\n""#), "{t}");
+        assert_eq!((volta.sujeira().newline, volta.quebra_formatador), (FimDeLinha::CrLf, None));
+        b.escolher_quebra(FimDeLinha::Lf);
+        let (t, volta) = ida_e_volta(&b);
+        assert!(t.contains(r#""newline":"\n""#), "{t}");
+        assert_eq!(volta, b);
+        let s = Sujeira { raw: "um\r\n".into(), bom: false, newline: FimDeLinha::CrLf, draft: "um\r\ndois\r\n".into(), read_only: false };
+        assert_eq!(Buffer::recuperado("d1", "a.ts", s).draft(), "um\ndois\n", "rascunho da 0.2.12 volta em LF");
     }
 
     fn sujeira_de(raw: &str, draft: &str) -> Option<Sujeira> {
@@ -671,5 +761,26 @@ mod testes {
         a.apagar("k");
         assert_eq!(ArquivoChaves::abrir(Some(arq)).ler("k"), None);
         let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+
+    #[test]
+    fn recuperacao_v1_rejeita_rascunho_posicional() {
+        let texto = json!({"version": 1, "project": "/p", "buffers": [
+            {"docId": "d", "path": "a.ts", "dirty": ["a", false, "\n", "b", false]}
+        ]});
+        let (r, notas) = decodificar_recuperacao(&texto.to_string(), "/p");
+        assert!(r.buffers[0].dirty.is_none());
+        assert_eq!(notas, ["Rascunho de a.ts inválido descartado."]);
+    }
+
+    #[test]
+    fn recuperacao_v1_rejeita_quebra_que_nao_e_string() {
+        let texto = json!({"version": 1, "project": "/p", "buffers": [
+            {"docId": "d", "path": "a.ts", "dirty": {"raw": "a", "bom": false, "newline": {"\n": null}, "draft": "b", "readOnly": false}}
+        ]});
+        let (r, notas) = decodificar_recuperacao(&texto.to_string(), "/p");
+        assert!(r.buffers[0].dirty.is_none());
+        assert_eq!(notas, ["Rascunho de a.ts inválido descartado."]);
     }
 }

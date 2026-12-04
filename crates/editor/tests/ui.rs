@@ -742,3 +742,603 @@ fn selecao_sem_foco_e_cursor_na_coluna_0() {
     let r = caret_beside_gutter(cursor(50.4), cursor(50.), px(50.4), 1.5);
     assert!((f32::from(r.origin.x) - 76. / 1.5).abs() < 1e-4);
 }
+
+// ---- Estado do documento: disco, fim de linha, recuperação e gravação ----
+
+fn desenhar(cx: &mut TestAppContext, j: WindowHandle<Root>) {
+    cx.update_window(j.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.run_until_parked();
+}
+
+fn clicar(cx: &mut TestAppContext, j: WindowHandle<Root>, id: &'static str) {
+    desenhar(cx, j);
+    cx.update_window(j.into(), |_, window, cx| window.click(id, cx)).unwrap();
+    cx.run_until_parked();
+}
+
+fn existe(cx: &mut TestAppContext, j: WindowHandle<Root>, id: &'static str) -> bool {
+    cx.update_window(j.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+/// Teclas no editor `e`, com o foco nele (os atalhos do editor dependem do contexto de teclado).
+fn teclas(cx: &mut TestAppContext, j: WindowHandle<Root>, e: &Entity<gpui_kit::component::input::EditorState>, t: &str) {
+    let e = e.clone();
+    cx.update_window(j.into(), |_, window, cx| {
+        e.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let mut vcx = VisualTestContext::from_window(j.into(), cx);
+    vcx.simulate_keystrokes(t);
+    vcx.run_until_parked();
+}
+
+fn texto(cx: &mut TestAppContext, a: &Entity<AreaEditor>, caminho: &str) -> String {
+    cx.read(|cx| a.read(cx).editor_de(caminho).unwrap().read(cx).text().to_string())
+}
+
+fn ler(tmp: &Tmp, rel: &str) -> String {
+    std::fs::read_to_string(tmp.0.join(rel)).unwrap()
+}
+
+/// `b.ts` sujo e outro programa gravou outra versão: a faixa de comparação aparece.
+fn com_disco_alterado(cx: &mut TestAppContext, nome: &str, disco: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
+    let tmp = Tmp::new(nome);
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// minha\n");
+    std::fs::write(tmp.0.join("src/b.ts"), disco).unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    assert!(existe(cx, j, "usar-disco"), "faixa de comparação");
+    (tmp, j, a)
+}
+
+#[gpui_kit::test]
+fn usar_disco_troca_o_texto_e_some_a_faixa(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "usar-disco", "export const b = 20;\r\n");
+    clicar(cx, j, "usar-disco");
+    clicar(cx, j, "cmp-confirmar");
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 20;\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(!existe(cx, j, "usar-disco"));
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 20;\r\n", "usar não grava");
+}
+
+#[gpui_kit::test]
+fn manter_grava_sobre_a_versao_do_disco(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "manter", "export const b = 20;\n");
+    clicar(cx, j, "manter-edicao");
+    clicar(cx, j, "cmp-confirmar");
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n// minha\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(!existe(cx, j, "usar-disco"));
+}
+
+/// `a.ts` em LF com um Prettier que pede CRLF, formatado (sujo).
+fn formatado_com_crlf(cx: &mut TestAppContext, nome: &str, mem: Armazem) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
+    let tmp = Tmp::new(nome);
+    std::fs::write(tmp.0.join(".prettierrc"), "{\"endOfLine\":\"crlf\"}").unwrap();
+    std::fs::write(tmp.0.join("src/a.ts"), "const  x=1\n").unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), mem);
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "shift-alt-f");
+    assert_eq!(texto(cx, &a, "src/a.ts"), "const x = 1;\n");
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    (tmp, j, a)
+}
+
+#[gpui_kit::test]
+fn prettier_com_crlf_num_arquivo_lf(cx: &mut TestAppContext) {
+    let (tmp, j, a) = formatado_com_crlf(cx, "prettier-crlf", Rc::default());
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;\r\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// A escolha do formatador e o fim de linha do arquivo voltam com o rascunho recuperado.
+#[gpui_kit::test]
+fn recuperacao_leva_o_fim_de_linha(cx: &mut TestAppContext) {
+    let mem: Armazem = Rc::default();
+    let (tmp, j, a) = formatado_com_crlf(cx, "recupera-quebra", mem.clone());
+    std::fs::write(tmp.0.join("src/b.ts"), "um\r\n").unwrap();
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "dois\n");
+    com(cx, j, &a, |a, _, cx| a.gravar_recuperacao(cx));
+    let (_j2, a2) = montar(cx, &tmp.raiz(), mem);
+    cx.run_until_parked();
+    let mut pendentes = cx.read(|cx| a2.read(cx).nao_salvos());
+    pendentes.sort();
+    assert_eq!(pendentes, ["src/a.ts", "src/b.ts"]);
+    com(cx, _j2, &a2, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(ok)));
+    assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;\r\n");
+    assert_eq!(ler(&tmp, "src/b.ts"), "um\r\ndois\r\n");
+}
+
+/// B1: a 0.2.12 guardava o rascunho com `\r\n`. Recuperado, ele grava com o fim de linha do arquivo, sem CRCRLF, e a
+/// aba fica limpa.
+#[gpui_kit::test]
+fn rascunho_recuperado_com_crlf_grava_sem_crcrlf(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("recupera-crlf");
+    std::fs::write(tmp.0.join("src/a.ts"), "um\r\n").unwrap();
+    let mem: Armazem = Rc::default();
+    let (j, a) = montar(cx, &tmp.raiz(), mem.clone());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "dois\n");
+    com(cx, j, &a, |a, _, cx| a.gravar_recuperacao(cx));
+    {
+        let mut m = mem.borrow_mut();
+        let (chave, t) = m.0.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&t).unwrap();
+        v["buffers"][0]["dirty"]["draft"] = "um\r\ndois\r\n".into();
+        m.0.insert(chave, v.to_string());
+    }
+    let (j2, a2) = montar(cx, &tmp.raiz(), mem);
+    cx.run_until_parked();
+    assert_eq!(texto(cx, &a2, "src/a.ts"), "um\ndois\n");
+    com(cx, j2, &a2, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.ts"), "um\r\ndois\r\n");
+    assert!(cx.read(|cx| a2.read(cx).nao_salvos()).is_empty());
+}
+
+/// B4: formatador de linha de comando (rustfmt aqui) não escolhe fim de linha; o arquivo CRLF continua CRLF.
+#[gpui_kit::test]
+fn formatador_cli_mantem_o_crlf(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("cli-crlf");
+    std::fs::write(tmp.0.join("src/a.rs"), "fn main(){}\r\n").unwrap();
+    let info = orquestrador_core::ide::format::info(&tmp.0.join("src").join("a.rs"));
+    if !matches!(info, Ok(orquestrador_core::ide::format::Info::Cli { .. })) {
+        eprintln!("rustfmt indisponível: teste pulado");
+        return;
+    }
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.rs", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "shift-alt-f");
+    assert_eq!(texto(cx, &a, "src/a.rs"), "fn main() {}\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.rs"), "fn main() {}\r\n");
+}
+
+/// O formatador escolheu CRLF; desfeito até o texto do disco, a escolha cai e o arquivo segue em LF.
+#[gpui_kit::test]
+fn texto_limpo_apaga_a_escolha_do_formatador(cx: &mut TestAppContext) {
+    let (tmp, j, a) = formatado_com_crlf(cx, "limpo-apaga", Rc::default());
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-z");
+    assert_eq!(texto(cx, &a, "src/a.ts"), "const  x=1\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    digitar(cx, j, &e, "// y\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.ts"), "const  x=1\n// y\n");
+}
+
+/// Outro programa troca só o fim de linha do arquivo: a base acompanha o disco e a escolha do formatador continua.
+#[gpui_kit::test]
+fn adotar_o_fim_de_linha_mantem_a_escolha_do_formatador(cx: &mut TestAppContext) {
+    let (tmp, j, a) = formatado_com_crlf(cx, "adota-mantem", Rc::default());
+    std::fs::write(tmp.0.join("src/a.ts"), "const  x=1\r").unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;\r\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// B2: desfeita a edição até o texto do disco, a faixa "O arquivo mudou no disco" some na hora.
+#[gpui_kit::test]
+fn desfazer_ate_limpo_tira_a_faixa_do_disco(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_disco_alterado(cx, "desfazer-faixa", "export const b = 20;\n");
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-z");
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(!existe(cx, j, "usar-disco"));
+    // A consulta seguinte, já com a aba limpa, traz a versão do disco.
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 20;\n");
+}
+
+fn esperar(cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+/// R3: a versão do disco que a edição substitui mudou o fim de linha; o Manter grava com o da base, como no HEAD.
+#[gpui_kit::test]
+fn manter_grava_com_o_fim_de_linha_da_base(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "manter-quebra", "export const b = 20;\r\n");
+    clicar(cx, j, "manter-edicao");
+    clicar(cx, j, "cmp-confirmar");
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n// minha\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// Rascunho, conflito e arquivos sujos: o "não salvos" segue a ordem das abas, e quem fica limpo sai dele.
+#[gpui_kit::test]
+fn nao_salvos_mistura_rascunho_conflito_e_arquivo_na_ordem_das_abas(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("sujos-ordem");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    let fixa = Abertura { permanente: true, ..Default::default() };
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", fixa, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// b\n");
+    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "src/c.ts".into() }, fixa, w, cx));
+    com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito("src/c.ts", "<<<<<<< a\n", "resolvido\n", "r1", cx));
+    com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
+    let rascunho = cx.read(|cx| a.read(cx).editor_de("")).expect("editor do rascunho");
+    digitar(cx, j, &rascunho, "novo");
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", fixa, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// a\n");
+    let ordem: Vec<String> = cx.read(|cx| {
+        a.read(cx).workspace().abas().map(|t| t.alvo.caminho().map_or_else(|| "Sem título-1".to_string(), str::to_string)).collect()
+    });
+    assert_eq!(ordem.len(), 4);
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ordem);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    let sem_a: Vec<String> = ordem.iter().filter(|p| *p != "src/a.ts").cloned().collect();
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), sem_a);
+}
+
+
+#[gpui_kit::test]
+fn atualizar_ignora_pre_leitura_antiga_ao_abrir(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("atualizar-pre");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.pre_carregar("src/a.ts", w, cx));
+    std::fs::write(tmp.0.join("src/a.ts"), "versão atual\n").unwrap();
+    com(cx, j, &a, |a, w, cx| {
+        a.abrir_alvo(Alvo::arquivo("doc", "src/a.ts"), Abertura::default(), w, cx);
+        a.atualizar(w, cx);
+    });
+    assert_eq!(texto(cx, &a, "src/a.ts"), "versão atual\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+#[gpui_kit::test]
+fn salvar_sem_quebras_esquece_o_crlf_do_formatador(cx: &mut TestAppContext) {
+    let (tmp, j, a) = formatado_com_crlf(cx, "sem-quebras", Rc::default());
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-end backspace");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;");
+    digitar(cx, j, &e, "\n// nova linha\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;\n// nova linha\n");
+}
+
+#[gpui_kit::test]
+fn manter_obsoleto_tira_a_faixa_quando_o_disco_volta_a_base(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "manter-obsoleto", "export const b = 20;\n");
+    clicar(cx, j, "manter-edicao");
+    std::fs::write(tmp.0.join("src/b.ts"), "export const b = 2;\n").unwrap();
+    clicar(cx, j, "cmp-confirmar");
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n");
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n// minha\n");
+    assert!(!existe(cx, j, "usar-disco"));
+}
+
+#[gpui_kit::test]
+fn falha_ao_salvar_binario_preserva_o_rascunho_sem_oferecer_usar(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "salvar-binario", "export const b = 20;\n");
+    std::fs::write(tmp.0.join("src/b.ts"), [0, 1, 0, 255]).unwrap();
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n// minha\n");
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/b.ts"]);
+    assert!(!existe(cx, j, "usar-disco"));
+}
+
+#[gpui_kit::test]
+fn sujar_de_novo_restaura_a_faixa_do_disco(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_disco_alterado(cx, "sujar-de-novo", "export const b = 20;\n");
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-z");
+    assert!(!existe(cx, j, "usar-disco"));
+    digitar(cx, j, &e, "// outra edição");
+    assert!(existe(cx, j, "usar-disco"));
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn manter_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "manter-editado", "export const b = 20;\n");
+    clicar(cx, j, "manter-edicao");
+    let preso = segurar(&tmp.0.join("src/b.ts"));
+    clicar(cx, j, "cmp-confirmar");
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// depois");
+    drop(preso);
+    esperar(cx, 300);
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 20;\n");
+    assert!(texto(cx, &a, "src/b.ts").ends_with("// depois"));
+}
+
+#[cfg(windows)]
+fn salvar_como_com_destino_ocupado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>, std::fs::File) {
+    let tmp = Tmp::new(nome);
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    let fixa = Abertura { permanente: true, ..Default::default() };
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", fixa, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// antes\n");
+    let destino = tmp.0.join("src/b.ts");
+    let preso = segurar(&destino);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa_como(w, cx));
+    cx.simulate_new_path_selection(move |_| Some(destino));
+    cx.run_until_parked();
+    (tmp, j, a, preso)
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn salvar_como_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
+    let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-editado");
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// depois");
+    drop(preso);
+    esperar(cx, 300);
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert!(texto(cx, &a, "src/a.ts").ends_with("// depois"));
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n");
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn salvar_como_recusado_nao_recria_destino_movido(cx: &mut TestAppContext) {
+    let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-movido");
+    drop(preso);
+    std::fs::rename(tmp.0.join("src/b.ts"), tmp.0.join("src/movido.ts")).unwrap();
+    com(cx, j, &a, |a, _, cx| a.remapear("src/b.ts", "src/movido.ts", cx));
+    esperar(cx, 300);
+    assert!(!tmp.0.join("src/b.ts").exists());
+    assert_eq!(ler(&tmp, "src/movido.ts"), "export const b = 2;\n");
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn salvar_como_recusado_nao_ativa_aba_de_outro_projeto(cx: &mut TestAppContext) {
+    let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-projeto-origem");
+    let outro = Tmp::new("como-outro-projeto");
+    let fixa = Abertura { permanente: true, ..Default::default() };
+    com(cx, j, &a, |a, w, cx| a.definir_projeto(outro.raiz(), w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/c.ts", fixa, w, cx));
+    drop(preso);
+    esperar(cx, 300);
+    assert_eq!(cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().alvo.caminho().unwrap().to_string()), "src/c.ts");
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n");
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn fechar_rascunho_depois_da_recusa_permite_salvar_sem_aviso(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("fechar-rascunho-salvando");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
+    let e = cx.read(|cx| a.read(cx).editor_de("")).unwrap();
+    digitar(cx, j, &e, "rascunho\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    let destino = tmp.0.join("src/b.ts");
+    let preso = segurar(&destino);
+    cx.simulate_new_path_selection({
+        let destino = destino.clone();
+        move |_| Some(destino)
+    });
+    cx.run_until_parked();
+    com(cx, j, &a, |a, w, cx| a.fechar(Escopo::Todas(Grupo::A), w, cx));
+    clicar(cx, j, "save");
+    assert!(cx.did_prompt_for_new_path());
+    drop(preso);
+    cx.simulate_new_path_selection(move |_| Some(destino));
+    cx.run_until_parked();
+    assert_eq!(ler(&tmp, "src/b.ts"), "rascunho\n");
+    assert!(nomes(cx, &a, Grupo::A).is_empty());
+    assert!(cx.read(|cx| a.read(cx).aviso().is_none()));
+}
+
+#[gpui_kit::test]
+fn primeiro_salvamento_promove_vista_dividida_que_ficou_aberta(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("primeiro-salvar-dividido");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
+    let id = cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().id.clone());
+    com(cx, j, &a, |a, w, cx| a.dividir(&id, w, cx));
+    let e = cx.read(|cx| a.read(cx).editor_de("")).unwrap();
+    digitar(cx, j, &e, "rascunho\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    com(cx, j, &a, |a, w, cx| a.fechar(Escopo::Todas(Grupo::A), w, cx));
+    let destino = tmp.0.join("src/novo.ts");
+    cx.simulate_new_path_selection(move |_| Some(destino));
+    cx.run_until_parked();
+    assert_eq!(ler(&tmp, "src/novo.ts"), "rascunho\n");
+    assert_eq!(cx.read(|cx| a.read(cx).caminhos_abertos()), ["src/novo.ts"]);
+    assert!(cx.read(|cx| a.read(cx).workspace().abas().all(|t| matches!(t.alvo, Alvo::File { .. }))));
+}
+
+fn avisos(cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| orquestrador_ui::avisos::visiveis(cx).iter().map(|a| a.titulo.to_string()).collect())
+}
+
+/// "Salvar como" no próprio caminho do arquivo, que está em uso: vai pelo Ctrl+S, que tenta de novo até gravar.
+#[cfg(windows)]
+#[gpui_kit::test]
+fn salvar_como_no_proprio_caminho_tenta_de_novo(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("como-proprio");
+    let arquivo = tmp.0.join("src/a.ts");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// x");
+    let preso = segurar(&arquivo);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa_como(w, cx));
+    let destino = arquivo.clone();
+    cx.simulate_new_path_selection(move |_| Some(destino));
+    cx.run_until_parked();
+    esperar(cx, 300);
+    drop(preso);
+    esperar(cx, 300);
+    assert!(ler(&tmp, "src/a.ts").ends_with("// x"));
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// "Salvar como" no próprio caminho com um Ctrl+S em curso: entra na fila dele, sem "ainda está sendo gravado".
+#[cfg(windows)]
+#[gpui_kit::test]
+fn salvar_como_no_proprio_caminho_espera_a_gravacao_em_curso(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("como-proprio-fila");
+    let arquivo = tmp.0.join("src/a.ts");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// x");
+    let preso = segurar(&arquivo);
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    digitar(cx, j, &e, " // y");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa_como(w, cx));
+    let destino = arquivo.clone();
+    cx.simulate_new_path_selection(move |_| Some(destino));
+    cx.run_until_parked();
+    drop(preso);
+    esperar(cx, 300);
+    assert!(ler(&tmp, "src/a.ts").ends_with("// x // y"));
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(!avisos(cx).iter().any(|t| t.contains("ainda está sendo gravado")));
+}
+
+/// R2: rascunho que começa com U+FEFF salvo como arquivo novo: a base fica como a leitura a verá (BOM e o resto), e o
+/// Ctrl+S seguinte grava em vez de acusar alteração externa.
+#[gpui_kit::test]
+fn salvar_como_texto_com_feff_registra_a_base_como_o_disco(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("como-feff");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
+    let e = cx.read(|cx| a.read(cx).editor_de("")).unwrap();
+    digitar(cx, j, &e, "\u{FEFF}abc");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    let destino = tmp.0.join("src/novo.ts");
+    cx.simulate_new_path_selection(move |_| Some(destino));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(tmp.0.join("src/novo.ts")).unwrap(), "\u{FEFF}abc".as_bytes());
+    digitar(cx, j, &e, "d");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert!(!existe(cx, j, "usar-disco"), "sem acusar alteração externa");
+    assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/novo.ts").map(str::to_string)), None);
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert_eq!(std::fs::read(tmp.0.join("src/novo.ts")).unwrap(), "\u{FEFF}\u{FEFF}abcd".as_bytes(), "o BOM e o texto do editor");
+}
+
+/// R4: renomeado com a leitura a caminho e recriado no caminho antigo: a resposta do caminho antigo é descartada.
+#[gpui_kit::test]
+fn leitura_de_antes_de_renomear_e_descartada(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("ler-renomear");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| {
+        a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx);
+        std::fs::rename(tmp.0.join("src/a.ts"), tmp.0.join("src/d.ts")).unwrap();
+        std::fs::write(tmp.0.join("src/a.ts"), "outro a\n").unwrap();
+        a.remapear("src/a.ts", "src/d.ts", cx);
+    });
+    assert!(cx.read(|cx| a.read(cx).editor_de("src/d.ts")).is_none(), "os bytes de src/a.ts não viram src/d.ts");
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    assert_eq!(texto(cx, &a, "src/d.ts"), "const a = 1;\nconst b = 2;\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// R5: a consulta viu outra versão do disco com o "Usar o disco" aberto: a comparação fecha com aviso, o rascunho fica e
+/// a faixa mostra a versão de agora.
+#[gpui_kit::test]
+fn usar_disco_obsoleto_avisa_e_mantem_o_rascunho(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "usar-obsoleto", "export const b = 20;\n");
+    clicar(cx, j, "usar-disco");
+    std::fs::write(tmp.0.join("src/b.ts"), "export const b = 200;\n").unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    clicar(cx, j, "cmp-confirmar");
+    assert!(!existe(cx, j, "cmp-confirmar"), "a comparação fecha");
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n// minha\n");
+    assert!(existe(cx, j, "usar-disco"), "a faixa da versão nova");
+    assert!(avisos(cx).iter().any(|t| t == "O arquivo mudou no disco e você tem alterações."), "{:?}", avisos(cx));
+    clicar(cx, j, "usar-disco");
+    clicar(cx, j, "cmp-confirmar");
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 200;\n", "a versão nova, comparada de novo");
+}
+
+/// R5: o arquivo sumiu com o "Usar o disco" aberto: a comparação fecha com o motivo da leitura e o rascunho fica.
+#[gpui_kit::test]
+fn usar_disco_de_arquivo_que_sumiu_avisa_e_mantem_o_rascunho(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "usar-sumiu", "export const b = 20;\n");
+    clicar(cx, j, "usar-disco");
+    std::fs::remove_file(tmp.0.join("src/b.ts")).unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    clicar(cx, j, "cmp-confirmar");
+    assert!(!existe(cx, j, "cmp-confirmar"), "a comparação fecha");
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n// minha\n");
+    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/b.ts"]);
+    assert!(avisos(cx).iter().any(|t| t == "Arquivo não encontrado: src/b.ts"), "{:?}", avisos(cx));
+}
+
+/// A1: a pré-leitura de um projeto não abre no outro, mesmo com o mesmo caminho relativo.
+#[gpui_kit::test]
+fn pre_leitura_nao_passa_para_outro_projeto(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("pre-projeto-a");
+    let outro = Tmp::new("pre-projeto-b");
+    std::fs::write(outro.0.join("src/a.ts"), "do outro projeto\n").unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.pre_carregar("src/a.ts", w, cx));
+    com(cx, j, &a, |a, w, cx| a.definir_projeto(outro.raiz(), w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    assert_eq!(texto(cx, &a, "src/a.ts"), "do outro projeto\n");
+}
+
+/// A2: A→B, Ctrl+S, desfeito até A e Ctrl+S de novo com a gravação em curso: o segundo espera e o disco termina em A.
+#[gpui_kit::test]
+fn salvar_limpo_durante_a_gravacao_espera_e_grava_o_texto(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("salvar-limpo-durante");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let e = editor_ativo(cx, &a);
+    let original = "const a = 1;\nconst b = 2;\n";
+    cx.update_window(j.into(), |_, window, cx| {
+        e.update(cx, |s, cx| {
+            let fim = s.text().len();
+            s.set_selected_range(fim..fim, cx);
+            s.insert("// b", window, cx);
+        });
+        a.update(cx, |a, cx| a.salvar_ativa(window, cx));
+        e.update(cx, |s, cx| {
+            s.select_all(window, cx);
+            s.replace(original, window, cx);
+        });
+        a.update(cx, |a, cx| a.salvar_ativa(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(ler(&tmp, "src/a.ts"), original);
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// A3: o byte inválido trocado por fora pelo U+FFFD válido, com o mesmo texto: o arquivo deixa de ser somente leitura e
+/// a edição grava.
+#[gpui_kit::test]
+fn somente_leitura_acompanha_o_disco_com_o_mesmo_texto(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("utf8-de-volta");
+    std::fs::write(tmp.0.join("src/a.ts"), b"a\xFFb\n").unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    assert_eq!(texto(cx, &a, "src/a.ts"), "a\u{FFFD}b\n");
+    std::fs::write(tmp.0.join("src/a.ts"), "a\u{FFFD}b\n").unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    let e = editor_ativo(cx, &a);
+    digitar(cx, j, &e, "// ok\n");
+    com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+    assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/a.ts").map(str::to_string)), None);
+    assert_eq!(ler(&tmp, "src/a.ts"), "a\u{FFFD}b\n// ok\n");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}

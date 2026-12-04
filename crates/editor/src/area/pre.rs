@@ -12,12 +12,12 @@ const PRAZO_PRONTA: Duration = Duration::from_secs(3);
 /// Teto de entradas guardadas (a mais antiga sai primeiro).
 pub(super) const LIMITE_PRE_LEITURAS: usize = 16;
 
-type Espera = (String, String, Option<(u64, u64)>);
+type Espera = (String, Option<(u64, u64)>);
 
 pub(super) struct PreLeitura {
     pedida: Instant,
     pronta: Option<(Instant, Result<files::Content, String>)>,
-    /// Aberturas que chegaram antes do resultado: `doc_id`, caminho e o que revelar.
+    /// Aberturas que chegaram antes do resultado: `doc_id` e o que revelar.
     esperando: Vec<Espera>,
 }
 
@@ -74,7 +74,7 @@ impl AreaEditor {
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = leitura.await;
-            let _ = this.update_in(cx, |a, window, cx| a.pre_leitura_pronta(&k, r, window, cx));
+            let _ = this.update_in(cx, |a, window, cx| a.pre_leitura_pronta(&k, agora, r, window, cx));
         })
         .detach();
     }
@@ -84,8 +84,8 @@ impl AreaEditor {
         self.pre_leituras.get(&chave(caminho)).is_some_and(|e| e.viva(Instant::now()))
     }
 
-    fn pre_leitura_pronta(&mut self, k: &str, r: Result<files::Content, String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.pre_leituras.get_mut(k) else { return };
+    fn pre_leitura_pronta(&mut self, k: &str, pedida: Instant, r: Result<files::Content, String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self.pre_leituras.get_mut(k).filter(|e| e.pedida == pedida) else { return };
         let esperando = std::mem::take(&mut e.esperando);
         if esperando.is_empty() {
             e.pronta = Some((Instant::now(), r));
@@ -93,8 +93,8 @@ impl AreaEditor {
         }
         // Quem abriu durante a leitura recebe o resultado; a entrada foi consumida.
         self.pre_leituras.remove(k);
-        for (doc_id, caminho, revelar) in esperando {
-            self.aplicar_leitura_inicial(&doc_id, &caminho, revelar, r.clone(), window, cx);
+        for (doc_id, revelar) in esperando {
+            self.aplicar_leitura(&doc_id, (k, r.clone()), None, revelar, window, cx);
         }
     }
 
@@ -109,12 +109,19 @@ impl AreaEditor {
             return false;
         };
         if e.pronta.is_none() {
-            e.esperando.push((doc_id.to_string(), caminho.to_string(), revelar));
+            e.esperando.push((doc_id.to_string(), revelar));
             return true;
         }
         let Some(PreLeitura { pronta: Some((_, r)), .. }) = self.pre_leituras.remove(&k) else { return false };
-        self.aplicar_leitura_inicial(doc_id, caminho, revelar, r, window, cx);
+        self.aplicar_leitura(doc_id, (caminho, r), None, revelar, window, cx);
         true
+    }
+
+    /// A releitura explícita substitui a pré-leitura, preservando o pedido de apresentar linha e coluna.
+    pub(super) fn cancelar_pre_leitura(&mut self, doc_id: &str, caminho: &str) -> Option<(u64, u64)> {
+        self.pre_leituras.remove(&chave(caminho))?.esperando.into_iter().rev().find_map(|(id, revelar)| {
+            revelar.filter(|_| id == doc_id)
+        })
     }
 
     // ---- Rascunho das abas de conflito ----

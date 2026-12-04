@@ -831,4 +831,12 @@ mod testes {
         assert_eq!(cor("1"), Some(gpui::rgb(0xff9480).into()));
         assert!(realcar("linguagem-que-nao-existe", "x").is_empty());
     }
+
+    /// 6c739db: o bloco com CRLF tem as mesmas cores, trecho a trecho, que o com LF.
+    #[test]
+    fn realce_ignora_o_cr_do_crlf() {
+        let trechos = |c: &str| realcar("ts", c).into_iter().map(|(r, m)| (c[r].to_string(), m)).collect::<Vec<_>>();
+        assert_eq!(trechos("a\r\nb"), trechos("a\nb"));
+        assert_eq!(trechos("const x = \"s\";\r\nlet y = 1;\r\n"), trechos("const x = \"s\";\nlet y = 1;\n"));
+    }
 }

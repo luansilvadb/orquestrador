@@ -90,6 +90,8 @@ impl Alvo {
 
     /// Chave estável da identidade, sem diferença de caixa nos caminhos.
     pub fn chave(&self) -> String {
+        #[cfg(test)]
+        CALCULOS_CHAVE.set(CALCULOS_CHAVE.get() + 1);
         match self {
             Alvo::File { doc_id, .. } => format!("file:{doc_id}"),
             Alvo::Diff { side, path } => {
@@ -228,14 +230,10 @@ pub fn abrir_rascunho(s: &Workspace, grupo: Grupo, doc_id: &str) -> Workspace {
 pub fn promover_rascunho(s: &Workspace, id: &str, caminho: &str) -> Workspace {
     let Some((_, aba)) = s.localizar(id) else { return s.clone() };
     let Alvo::Draft { doc_id, .. } = &aba.alvo else { return s.clone() };
-    if !caminho_arquivo_seguro(caminho) {
-        return s.clone();
-    }
-    let doc_id = doc_id.clone();
-    mudar_aba(s, id, |t| Aba { alvo: Alvo::arquivo(doc_id.clone(), caminho), ..t.clone() })
+    redirecionar_doc(s, doc_id, caminho)
 }
 
-/// Salvar como em arquivo aberto: só as abas de arquivo deste `doc_id` passam para `caminho`.
+/// Salvar como e primeiro salvamento: todas as vistas deste documento passam para `caminho`.
 pub fn redirecionar_doc(s: &Workspace, doc: &str, caminho: &str) -> Workspace {
     if !caminho_arquivo_seguro(caminho) {
         return s.clone();
@@ -243,10 +241,8 @@ pub fn redirecionar_doc(s: &Workspace, doc: &str, caminho: &str) -> Workspace {
     let mut n = s.clone();
     for g in &mut n.groups {
         for t in &mut g.tabs {
-            if let Alvo::File { doc_id, path } = &mut t.alvo {
-                if doc_id == doc {
-                    *path = caminho.to_string();
-                }
+            if t.alvo.doc_id() == Some(doc) {
+                t.alvo = Alvo::arquivo(doc, caminho);
             }
         }
     }
@@ -1305,4 +1301,9 @@ mod testes {
         assert_eq!(nomes(&s, A), ["Sem título-1", "lib/a.ts"]);
         consistente(&s);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CALCULOS_CHAVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

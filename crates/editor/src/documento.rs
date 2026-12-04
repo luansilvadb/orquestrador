@@ -1,7 +1,7 @@
 //! Um documento aberto: o buffer do disco e o `EditorState` do Kit que guarda o texto, a seleção e o histórico de
 //! desfazer. As vistas do mesmo `doc_id` em grupos diferentes compartilham este estado. Aqui ficam também os comandos de
 //! edição que o Kit não traz, e as cores e medidas do editor (as do Antigravity, Dark Modern).
-use crate::armazem::{difere_do_disco, Buffer};
+use crate::armazem::Buffer;
 use crate::realce;
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Context, Entity, Hsla, KeyBinding, Pixels, SharedString, Window,
@@ -101,16 +101,14 @@ pub struct Documento {
     pub pares: RangeDecorationCollection,
     /// O motor do realce visto daqui e os colchetes sem par em vermelho.
     pub ligacao: std::rc::Rc<realce::Ligacao>,
-    /// `draft` do buffer está atrás do editor (só sincroniza quando alguém lê).
-    sujo_cache: bool,
     _par: gpui::Subscription,
 }
 
 impl Documento {
     pub fn novo(buffer: Buffer, window: &mut Window, cx: &mut App) -> Documento {
-        let texto = buffer.draft.clone();
+        let texto = buffer.draft().to_string();
         let linguagem = linguagem_do_editor(&buffer.path);
-        let somente_leitura = buffer.read_only;
+        let somente_leitura = buffer.read_only();
         let ligacao = std::rc::Rc::new(realce::Ligacao::default());
         let editor = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
@@ -137,7 +135,7 @@ impl Documento {
             )
         });
         let _par = observar_par(&editor, ligacao.clone(), pares.clone(), cx);
-        Documento { sujo_cache: buffer.sujo(), buffer, editor, gutter, regua, trechos, pares, ligacao, _par }
+        Documento { buffer, editor, gutter, regua, trechos, pares, ligacao, _par }
     }
 
     /// Texto atual do editor, com `\n`.
@@ -148,21 +146,18 @@ impl Documento {
     /// Copia o texto do editor para o `draft` do buffer e recalcula a sujeira. Chamado a cada mudança.
     pub fn sincronizar(&mut self, cx: &App) -> bool {
         let t = self.texto(cx);
-        self.sujo_cache = difere_do_disco(&self.buffer.raw, &t);
-        self.buffer.draft = t;
-        if !self.sujo_cache {
-            // Igual ao disco: volta ao fim de linha do arquivo.
-            self.buffer.newline = crate::armazem::quebra_de(&self.buffer.raw);
-        }
-        self.sujo_cache
+        debug_assert!(!t.contains('\r'), "o editor só tem LF");
+        self.buffer.editado(t);
+        self.buffer.sujo()
     }
 
     pub fn sujo(&self) -> bool {
-        self.sujo_cache
+        self.buffer.sujo()
     }
 
-    /// Troca o texto vindo de fora (disco, recuperação) mantendo o que for igual no começo e no fim.
+    /// Troca o texto vindo de fora (disco, recuperação) mantendo o que for igual no começo e no fim. Entra em LF.
     pub fn trocar_texto(&mut self, novo: &str, window: &mut Window, cx: &mut App) {
+        let novo: &str = &crate::armazem::normalizar_quebras(novo);
         let atual = self.texto(cx);
         if atual != novo {
             let (ini, fim_velho, fim_novo) = diferenca(&atual, novo);
@@ -175,19 +170,28 @@ impl Documento {
                 s.set_selected_range(c..c, cx);
             });
         }
-        self.buffer.draft = novo.to_string();
-        self.sujo_cache = self.buffer.sujo();
+        self.buffer.editado(novo.to_string());
     }
 
     /// Descarta o rascunho: volta ao texto do disco.
     pub fn descartar(&mut self, window: &mut Window, cx: &mut App) {
-        let limpo = crate::armazem::normalizar_quebras(&self.buffer.raw);
-        self.trocar_texto(&limpo, window, cx);
+        let raw = self.buffer.raw().to_string();
+        self.trocar_texto(&raw, window, cx);
     }
 
-    pub fn definir_somente_leitura(&mut self, r: bool, cx: &mut App) {
-        self.buffer.read_only = r;
-        self.editor.update(cx, |s, cx| s.set_readonly(r, cx));
+    /// Versão nova do disco: base, rascunho e editor iguais a ela.
+    pub fn aplicar_disco(&mut self, texto: String, bom: bool, read_only: bool, window: &mut Window, cx: &mut App) {
+        self.buffer.aplicar_disco(texto, bom, read_only);
+        self.editor.update(cx, |s, cx| s.set_readonly(read_only, cx));
+        let t = self.buffer.draft().to_string();
+        self.trocar_texto(&t, window, cx);
+    }
+
+    /// O disco tem o mesmo texto com outro fim de linha ou outro somente leitura: a base e o editor acompanham, o rascunho
+    /// fica.
+    pub fn adotar_disco(&mut self, texto: String, read_only: bool, cx: &mut App) {
+        self.buffer.adotar_disco(texto, read_only);
+        self.editor.update(cx, |s, cx| s.set_readonly(read_only, cx));
     }
 
     /// Caminho mudou (renomear, salvar como): troca a linguagem.

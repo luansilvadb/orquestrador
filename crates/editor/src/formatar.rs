@@ -11,7 +11,7 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formatado {
     pub texto: String,
-    /// Fim de linha pedido pela config (`endOfLine`), quando não é `auto`.
+    /// Fim de linha pedido pela config do Prettier (`endOfLine`), quando não é `auto`; os de linha de comando não escolhem.
     pub quebra: Option<FimDeLinha>,
 }
 
@@ -28,8 +28,7 @@ pub fn formatar(caminho: &Path, texto: &str) -> Result<Formatado, Falha> {
         Info::Unavailable { reason } => Err(Falha::Indisponivel(reason)),
         Info::Cli { .. } => {
             let t = format::format_cli(caminho, texto).map_err(Falha::Erro)?;
-            let q = crate::armazem::quebra_de(&t);
-            Ok(Formatado { texto: t, quebra: Some(q) })
+            Ok(Formatado { texto: t, quebra: None })
         }
         Info::Prettier { config, config_kind, options } => {
             let mut opcoes = options;
