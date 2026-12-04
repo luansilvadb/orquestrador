@@ -197,6 +197,35 @@ fn salvar_nao_passa_por_cima_de_conteudo_com_outro_fim_de_linha(cx: &mut TestApp
     .unwrap();
 }
 
+/// Texto copiado no Windows (CRLF ou CR solto) colado com Ctrl+V: grava com o fim de linha do arquivo, sem CRCRLF, e
+/// a aba fica limpa (antes ficava suja para sempre e o fechamento era recusado).
+#[gpui_kit::test]
+fn colar_crlf_grava_com_o_fim_de_linha_do_arquivo(cx: &mut TestAppContext) {
+    for (nome, quebra) in [("colar-crlf", "\r\n"), ("colar-lf", "\n")] {
+        let tmp = Tmp::new(nome);
+        std::fs::write(tmp.0.join("src/a.ts"), format!("um{quebra}")).unwrap();
+        let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+        com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+        let e = editor_ativo(cx, &a);
+        cx.update_window(j.into(), |_, window, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("dois\r\ntrês\rquatro\r\n".into()));
+            e.update(cx, |s, cx| {
+                let fim = s.text().len();
+                s.set_selected_range(fim..fim, cx);
+                s.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let mut vcx = VisualTestContext::from_window(j.into(), cx);
+        vcx.simulate_keystrokes("ctrl-v");
+        vcx.run_until_parked();
+        com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
+        assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), ["um", "dois", "três", "quatro", ""].join(quebra));
+        assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty(), "{nome}: aba limpa depois de salvar");
+    }
+}
+
 /// `a.ts` em conflito com o disco (aberto antes) e `b.ts` sujo e salvável.
 fn com_um_bloqueado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
     let tmp = Tmp::new(nome);

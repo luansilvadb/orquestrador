@@ -3276,6 +3276,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         let Some(mut new_text) = clipboard.text().filter(|text| !text.is_empty()) else {
             return;
         };
+        // Orquestrador: o texto vindo do clipboard do Windows chega com CRLF (ou CR solto); o buffer só usa LF, e o
+        // fim de linha do arquivo é aplicado ao gravar. Sem isto, o CRLF colado vira CRCRLF no disco.
+        if new_text.contains('\r') {
+            new_text = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        }
         // A paste is one atomic edit, never part of a typing run.
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
 

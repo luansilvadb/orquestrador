@@ -32,6 +32,9 @@ Alterações:
   dela.
 - Código inline do texto (`text/inline.rs`, `text/inline_flow.rs`): a margem horizontal do estilo (`margin-inline`) soma
   aos recuos do trecho e o fundo a desconta (`code_margins`).
+- Colar (`insert_clipboard`): CRLF e CR solto do clipboard viram LF antes de entrar no buffer, que só usa LF; o fim de
+  linha do arquivo é aplicado ao gravar. Sem isso, texto copiado no Windows era gravado com CRCRLF e a aba ficava suja
+  para sempre. Coberto por `colar_crlf_grava_com_o_fim_de_linha_do_arquivo` em `crates/editor/tests/ui.rs`.
 
 Os testes do próprio crate não fazem parte do workspace; os do editor (`crates/editor/tests/git_gutter.rs`) cobrem as
 alterações.
