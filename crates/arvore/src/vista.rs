@@ -4,7 +4,7 @@
 //! colar pelo clipboard de arquivos do Windows. A lista se atualiza sozinha (1,5 s com a
 //! janela em foco, 10 s sem foco).
 use crate::modelo::{self, Arvore, Criando, Linha, Mods, TipoLinha};
-use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo, relativo_a, texto_caminho, TipoCopia};
+use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo, relativo_a, resto_sob, texto_caminho, TipoCopia};
 use orquestrador_core::ide::files::{self, DirListing, Entry, Exclusao, Falha, Moved};
 use orquestrador_core::ide::git::GitFile;
 use orquestrador_core::platform;
@@ -663,7 +663,7 @@ impl Explorador {
             .selecao
             .iter()
             .map(|p| modelo::remapear(p, movidos))
-            .filter(|p| !saiu.iter().any(|g| modelo::sob(g, p)))
+            .filter(|p| saiu.iter().all(|g| resto_sob(g, p).is_none()))
             .collect();
         self.reler(dirs, cx);
     }
@@ -927,7 +927,7 @@ impl Explorador {
     fn colisao(&self, alvos: &[String]) -> Option<String> {
         alvos
             .iter()
-            .find(|t| self.abas.iter().any(|p| modelo::sob(t, p)))
+            .find(|t| self.abas.iter().any(|p| resto_sob(t, p).is_some()))
             .map(|t| format!("Feche a aba aberta em “{t}” antes de mover ou colar aqui."))
     }
 
@@ -971,7 +971,7 @@ impl Explorador {
                     cx.emit(EventoArvore::Movidos(movidos.clone()));
                 }
                 let saiu: Vec<String> = movidos.iter().map(|m| m.from.clone()).collect();
-                this.selecao.retain(|p| !saiu.iter().any(|m| modelo::sob(m, p)));
+                this.selecao.retain(|p| saiu.iter().all(|m| resto_sob(m, p).is_none()));
                 for p in &saiu {
                     this.arvore.tirar(p);
                 }

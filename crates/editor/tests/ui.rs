@@ -1235,21 +1235,55 @@ fn salvar_como_texto_com_feff_registra_a_base_como_o_disco(cx: &mut TestAppConte
     assert_eq!(std::fs::read(tmp.0.join("src/novo.ts")).unwrap(), "\u{FEFF}\u{FEFF}abcd".as_bytes(), "o BOM e o texto do editor");
 }
 
-/// R4: renomeado com a leitura a caminho e recriado no caminho antigo: a resposta do caminho antigo é descartada.
+/// R4: renomeado com a leitura a caminho e recriado no caminho antigo: a resposta do caminho antigo é descartada, e o
+/// caminho novo é lido na hora (sem esperar a consulta), com a linha e a coluna pedidas.
 #[gpui_kit::test]
 fn leitura_de_antes_de_renomear_e_descartada(cx: &mut TestAppContext) {
     let tmp = Tmp::new("ler-renomear");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
     com(cx, j, &a, |a, w, cx| {
-        a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx);
+        a.abrir_arquivo("src/a.ts", Abertura { permanente: true, linha: Some(2), coluna: Some(3), ..Default::default() }, w, cx);
         std::fs::rename(tmp.0.join("src/a.ts"), tmp.0.join("src/d.ts")).unwrap();
         std::fs::write(tmp.0.join("src/a.ts"), "outro a\n").unwrap();
         a.remapear("src/a.ts", "src/d.ts", cx);
     });
-    assert!(cx.read(|cx| a.read(cx).editor_de("src/d.ts")).is_none(), "os bytes de src/a.ts não viram src/d.ts");
-    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
-    assert_eq!(texto(cx, &a, "src/d.ts"), "const a = 1;\nconst b = 2;\n");
+    let e = cx.read(|cx| a.read(cx).editor_de("src/d.ts")).expect("src/d.ts lido na hora");
+    assert_eq!(texto(cx, &a, "src/d.ts"), "const a = 1;\nconst b = 2;\n", "os bytes de src/a.ts não viram src/d.ts");
+    let p = cx.read(|cx| e.read(cx).cursor_position());
+    assert_eq!((p.line, p.character), (1, 2), "linha 2, coluna 3");
     assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+}
+
+/// `Ɫ` (3 bytes) e `ɫ` (2 bytes) são o mesmo no NTFS: abas, documento e rascunho de conflito vão para o caminho novo com
+/// o resto do caminho original.
+#[gpui_kit::test]
+fn remapear_sem_caixa_mantem_o_resto_do_caminho(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("remapear-caixa");
+    std::fs::create_dir_all(tmp.0.join("ɫ")).unwrap();
+    std::fs::write(tmp.0.join("ɫ/Ação.ts"), "a\n").unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    let fixa = Abertura { permanente: true, ..Default::default() };
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("ɫ/Ação.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "ɫ/é.ts".into() }, fixa, w, cx));
+    com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito("ɫ/é.ts", "<<<<<<< a\n", "p1", "r1", cx));
+    com(cx, j, &a, |a, _, cx| a.remapear("Ɫ", "novo", cx));
+    assert_eq!(cx.read(|cx| a.read(cx).caminhos_abertos()), ["novo/Ação.ts", "novo/é.ts"]);
+    assert_eq!(texto(cx, &a, "novo/Ação.ts"), "a\n", "o documento acompanha a aba");
+    assert_eq!(cx.read(|cx| a.read(cx).rascunho_conflito("novo/é.ts")).map(|r| r.draft).as_deref(), Some("p1"));
+}
+
+/// A busca por caminho segue a regra de caixa dos caminhos (caractere a caractere, como o Windows): a pasta `ΟΔΟΣ` e
+/// `οδοσ` são a mesma, embora o `to_lowercase` do texto todo troque o `Σ` final por `ς`.
+#[gpui_kit::test]
+fn abrir_com_outra_caixa_usa_o_mesmo_documento(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("abrir-caixa");
+    std::fs::create_dir_all(tmp.0.join("ΟΔΟΣ")).unwrap();
+    std::fs::write(tmp.0.join("ΟΔΟΣ/a.md"), "# a\n").unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    let fixa = Abertura { permanente: true, ..Default::default() };
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("ΟΔΟΣ/a.md", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("οδοσ/a.md", fixa, w, cx));
+    assert_eq!(cx.read(|cx| a.read(cx).caminhos_abertos()), ["ΟΔΟΣ/a.md"]);
 }
 
 /// R5: a consulta viu outra versão do disco com o "Usar o disco" aberto: a comparação fecha com aviso, o rascunho fica e
@@ -1268,6 +1302,37 @@ fn usar_disco_obsoleto_avisa_e_mantem_o_rascunho(cx: &mut TestAppContext) {
     clicar(cx, j, "usar-disco");
     clicar(cx, j, "cmp-confirmar");
     assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 200;\n", "a versão nova, comparada de novo");
+}
+
+/// O disco voltou à base com o "Usar o disco" aberto: confirmar usa a versão do disco (a base), sem aviso; o rascunho sai
+/// e a aba fica limpa com o texto do disco.
+#[gpui_kit::test]
+fn usar_disco_obsoleto_sem_aviso_quando_o_disco_volta_a_base(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_disco_alterado(cx, "usar-volta-base", "export const b = 20;\n");
+    clicar(cx, j, "usar-disco");
+    std::fs::write(tmp.0.join("src/b.ts"), "export const b = 2;\n").unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    clicar(cx, j, "cmp-confirmar");
+    assert!(!existe(cx, j, "cmp-confirmar") && !existe(cx, j, "usar-disco"));
+    assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n", "o texto do disco");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty(), "a aba fica limpa");
+    assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n", "usar não grava");
+    assert!(avisos(cx).is_empty(), "{:?}", avisos(cx));
+}
+
+/// Renomeado com a comparação aberta: ela fecha (os botões não agiriam mais) e o rascunho segue no caminho novo.
+#[gpui_kit::test]
+fn renomear_com_a_comparacao_aberta_fecha_e_mantem_o_rascunho(cx: &mut TestAppContext) {
+    for botao in ["usar-disco", "manter-edicao"] {
+        let (tmp, j, a) = com_disco_alterado(cx, &format!("cmp-renomear-{botao}"), "export const b = 20;\n");
+        clicar(cx, j, botao);
+        assert!(existe(cx, j, "cmp-confirmar"));
+        std::fs::rename(tmp.0.join("src/b.ts"), tmp.0.join("src/d.ts")).unwrap();
+        com(cx, j, &a, |a, _, cx| a.remapear("src/b.ts", "src/d.ts", cx));
+        assert!(!existe(cx, j, "cmp-confirmar"), "{botao}: a comparação fecha");
+        assert_eq!(texto(cx, &a, "src/d.ts"), "export const b = 2;\n// minha\n");
+        assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/d.ts"]);
+    }
 }
 
 /// R5: o arquivo sumiu com o "Usar o disco" aberto: a comparação fecha com o motivo da leitura e o rascunho fica.

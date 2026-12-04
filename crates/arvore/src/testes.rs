@@ -413,6 +413,39 @@ fn ctrl_a_e_delete_excluem_tudo(cx: &mut TestAppContext) {
     }
 }
 
+/// O terminal imprimiu `src/x.md`, o disco tem `Src`, e a aba suja ficou com a caixa do terminal: excluir `Src` avisa que
+/// a alteração se perde (o editor fecha essa aba).
+#[gpui_kit::test]
+fn excluir_pasta_com_aba_suja_em_outra_caixa_avisa(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("excluir-caixa");
+    arquivo(&tmp.0, "Src/x.md", "x");
+    let mut m = montar(cx, &tmp.0);
+    m.ler(|a, _| a.definir_sujos(vec!["src/x.md".into()]));
+    m.direito("Src");
+    m.menu("Excluir...");
+    let (_, aviso) = m.ler(|a, _| a.textos_dialogo()).unwrap();
+    assert!(aviso.is_some_and(|a| a.contains("Há alterações não salvas em um item: Src")));
+    m.clicar_id("arvore-excluir-cancelar");
+    assert!(tmp.0.join("Src/x.md").is_file());
+}
+
+/// Aba aberta em `src/b.txt` e a pasta no disco é `Src`: mover `b.txt` para lá é recusado antes de mexer no disco.
+#[gpui_kit::test]
+fn mover_para_onde_ha_aba_em_outra_caixa_e_recusado(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("colisao-caixa");
+    arquivo(&tmp.0, "b.txt", "b");
+    arquivo(&tmp.0, "Src/a.txt", "a");
+    let mut m = montar(cx, &tmp.0);
+    m.ler(|a, _| a.definir_abas(vec!["src/b.txt".into()]));
+    m.clicar("b.txt");
+    m.janela(|w, cx| w.drag_to(Mesa::id("b.txt"), Mesa::id("Src"), cx));
+    m.esperar();
+    assert!(tmp.0.join("b.txt").is_file() && !tmp.0.join("Src/b.txt").exists(), "nada foi movido");
+    assert!(!m.eventos().iter().any(|e| matches!(e, EventoArvore::Movidos(_))));
+    let ultimo = m.cx.update(|_, cx| orquestrador_ui::avisos::visiveis(cx)).last().map(|a| a.titulo.to_string());
+    assert_eq!(ultimo.as_deref(), Some("Feche a aba aberta em “Src/b.txt” antes de mover ou colar aqui."));
+}
+
 /// O que não coube na Lixeira só é apagado de vez no clique do botão próprio: Enter não basta, e Cancelar deixa como está.
 #[gpui_kit::test]
 fn excluir_de_vez_so_no_segundo_clique(cx: &mut TestAppContext) {

@@ -6,8 +6,8 @@ use crate::armazem::{
     self, chave_conflito, codificar_recuperacao, decodificar_recuperacao, ler_recuperacao, normalizar_quebras, para_disco,
     ArquivoChaves, Buffer, BufferRecuperado, Chaves, RascunhoConflito, Recuperacao, Rolagem,
 };
-use crate::caminhos::{absoluto_no_projeto, dentro_de, Cursor};
-use orquestrador_ui::caminhos::{self, dividir, eh_absoluto, nome_arquivo, relativo_a, TipoCopia};
+use crate::caminhos::{absoluto_no_projeto, Cursor};
+use orquestrador_ui::caminhos::{self, dividir, eh_absoluto, mesmo_caminho, nome_arquivo, relativo_a, resto_sob, TipoCopia};
 use crate::documento::{self, Comando, ComTemaDoEditor, Documento};
 use crate::linguagem::eh_markdown;
 use crate::modelo::{self as m, Alvo, Escopo, Grupo, Vista, Workspace};
@@ -459,8 +459,7 @@ impl AreaEditor {
     }
 
     fn doc_em(&self, caminho: &str) -> Option<&Documento> {
-        let c = caminho.to_lowercase();
-        self.docs.values().filter_map(|e| e.doc.as_ref()).find(|d| d.buffer.path.to_lowercase() == c)
+        self.docs.values().filter_map(|e| e.doc.as_ref()).find(|d| mesmo_caminho(&d.buffer.path, caminho))
     }
 
     fn doc(&self, doc_id: &str) -> Option<&Documento> {
@@ -543,11 +542,10 @@ impl AreaEditor {
         if let Some(d) = self.doc_em(caminho) {
             return d.buffer.doc_id.clone();
         }
-        let c = caminho.to_lowercase();
         self.ws
             .abas()
             .find_map(|t| match &t.alvo {
-                Alvo::File { doc_id, path } if path.to_lowercase() == c => Some(doc_id.clone()),
+                Alvo::File { doc_id, path } if mesmo_caminho(path, caminho) => Some(doc_id.clone()),
                 _ => None,
             })
             .unwrap_or_else(novo_doc_id)
@@ -774,7 +772,7 @@ impl AreaEditor {
         }
     }
 
-    /// Buffers e conteúdos sem aba saem; o rascunho aberto mantém o buffer.
+    /// Buffers, conteúdos e a comparação sem aba (ou de outro caminho) saem; o rascunho aberto mantém o buffer.
     fn podar(&mut self) {
         let vivos = m::docs_vivos(&self.ws);
         let ids: HashSet<String> = self.ws.abas().map(|t| t.id.clone()).collect();
@@ -782,6 +780,9 @@ impl AreaEditor {
         self.podar_docs(|id| vivos.contains(id));
         self.conteudos.retain(|k, _| ids.contains(k));
         self.conflitos.retain(|k, _| conflitos.contains(k));
+        if self.comparacao.as_ref().is_some_and(|c| self.doc(&c.doc_id).is_none_or(|d| d.buffer.path != c.caminho)) {
+            self.comparacao = None;
+        }
     }
 
     /// Tira o estado dos documentos que `fica` recusa; de uma gravação em curso fica só quem espera por ela.
@@ -799,7 +800,7 @@ impl AreaEditor {
 
     /// Por que a última gravação do arquivo aberto em `caminho` foi recusada.
     pub fn erro_gravacao(&self, caminho: &str) -> Option<&str> {
-        let e = self.docs.values().find(|e| e.doc.as_ref().is_some_and(|d| d.buffer.path == caminho))?;
+        let e = self.docs.values().find(|e| e.doc.as_ref().is_some_and(|d| mesmo_caminho(&d.buffer.path, caminho)))?;
         e.erro_gravacao.as_deref()
     }
 
@@ -996,9 +997,8 @@ impl AreaEditor {
 
     /// Outra aba de arquivo aberta em `caminho`: o id dela e o `doc_id`.
     fn outra_aba(&self, caminho: &str, doc_id: &str) -> Option<(String, String)> {
-        let c = caminho.to_lowercase();
         self.ws.abas().find_map(|t| match &t.alvo {
-            Alvo::File { doc_id: x, path } if path.to_lowercase() == c && x != doc_id => Some((t.id.clone(), x.clone())),
+            Alvo::File { doc_id: x, path } if mesmo_caminho(path, caminho) && x != doc_id => Some((t.id.clone(), x.clone())),
             _ => None,
         })
     }
@@ -1034,14 +1034,17 @@ impl AreaEditor {
         cx.spawn_in(window, async move |this, cx| {
             let escolhido = escolha.await.ok().and_then(Result::ok).flatten();
             let _ = this.update_in(cx, |a, window, cx| {
-                if rascunho.is_some() {
-                    a.tirar_espera(&doc_id);
-                }
+                // Quem pediu para salvar com o diálogo do rascunho aberto recebe o mesmo resultado.
+                let espera = if rascunho.is_some() { a.tirar_espera(&doc_id) } else { Vec::new() };
+                let ao_fim = move |a: &mut Self, ok: bool, window: &mut Window, cx: &mut Context<Self>| {
+                    ao_fim(a, ok, window, cx);
+                    espera.into_iter().for_each(|f| f(a, ok, window, cx));
+                };
                 let Some(p) = escolhido.filter(|_| a.projeto == projeto) else { return ao_fim(a, false, window, cx) };
                 let abs = p.to_string_lossy().replace('\\', "/");
                 let novo = relativo_a(&projeto, &abs).unwrap_or(abs);
                 // O próprio caminho é o Ctrl+S: entra na fila de uma gravação em curso e tenta de novo com o arquivo em uso.
-                if a.doc(&doc_id).is_some_and(|d| d.buffer.path.to_lowercase() == novo.to_lowercase()) {
+                if a.doc(&doc_id).is_some_and(|d| mesmo_caminho(&d.buffer.path, &novo)) {
                     return a.salvar_buffer(doc_id, window, cx, ao_fim);
                 }
                 if a.ocupado(&doc_id, cx) {
@@ -1138,8 +1141,12 @@ impl AreaEditor {
         &mut self, doc_id: &str, (lido, r): (&str, Result<files::Content, String>), raw_antes: Option<String>,
         revelar: Option<(u64, u64)>, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        // A aba pode ter fechado ou mudado de caminho durante a leitura: aí a resposta é de outro arquivo.
-        let Some(caminho) = self.caminho_da_aba(doc_id).filter(|c| c.to_lowercase() == lido.to_lowercase()) else { return };
+        // Aba fechada ou com outro caminho: a resposta é de outro arquivo; a aba ainda sem texto lê o caminho de agora.
+        let Some(caminho) = self.caminho_da_aba(doc_id) else { return };
+        if !mesmo_caminho(&caminho, lido) {
+            if self.doc(doc_id).is_none() { self.ler_arquivo(doc_id, &caminho, revelar, window, cx) }
+            return;
+        }
         // Gravação durante a leitura: a resposta pode ser de antes dela.
         let e = self.estado(doc_id);
         if e.gravando.is_some() || e.doc.as_ref().map(|d| d.buffer.raw()) != raw_antes.as_deref() {
@@ -1242,13 +1249,18 @@ impl AreaEditor {
         if c.modo == ModoComparacao::Usar {
             let Some(e) = self.docs.get_mut(&c.doc_id) else { return };
             let Some(d) = e.doc.as_mut().filter(|d| d.buffer.path == c.caminho && d.sujo()) else { return };
-            if e.disco.as_ref() != Some(&c.disco) {
+            let disco = if e.disco.as_ref() == Some(&c.disco) {
+                c.disco
+            } else if e.disco.is_none() && e.situacao.is_none() {
+                // O disco voltou à base: ela é a versão do disco que o usuário escolheu, e o rascunho sai sem aviso.
+                VersaoDisco { texto: d.buffer.raw().to_string(), bom: d.buffer.bom(), somente_leitura: d.buffer.read_only() }
+            } else {
                 // A consulta já viu outra versão, ou que o arquivo sumiu: o rascunho fica, a faixa ou a nota mostram o disco
                 // de agora e o aviso diz por que nada mudou.
                 let motivo = match &e.situacao { Some(Situacao::Erro(m)) => m.clone(), _ => MUDOU_NO_DISCO.into() };
                 return avisos::mostrar(Aviso::info(motivo, 5000), cx);
-            }
-            d.aplicar_disco(c.disco.texto, c.disco.bom, c.disco.somente_leitura, window, cx);
+            };
+            d.aplicar_disco(disco.texto, disco.bom, disco.somente_leitura, window, cx);
             e.alinhado_ao_disco();
             return self.git_carregar(&c.doc_id, cx);
         }
@@ -1393,9 +1405,9 @@ impl AreaEditor {
     /// Depois de renomear ou mover: troca o caminho de abas e documentos, sem remontar buffer.
     pub fn remapear(&mut self, de: &str, para: &str, cx: &mut Context<Self>) {
         let ws = m::remapear(&self.ws, de, para);
-        for d in self.docs.values_mut().filter_map(|e| e.doc.as_mut()) {
-            if !d.buffer.path.is_empty() && dentro_de(&d.buffer.path, de) {
-                let novo = format!("{para}{}", &d.buffer.path[de.len()..]);
+        for d in self.docs.values_mut().filter_map(|e| e.doc.as_mut()).filter(|d| !d.buffer.path.is_empty()) {
+            if let Some(resto) = resto_sob(de, &d.buffer.path) {
+                let novo = format!("{para}{resto}");
                 d.definir_caminho(&novo, cx);
             }
         }
@@ -1403,8 +1415,8 @@ impl AreaEditor {
             self.conflitos = std::mem::take(&mut self.conflitos)
                 .into_values()
                 .map(|mut c| {
-                    if dentro_de(&c.path, de) {
-                        c.path = format!("{para}{}", &c.path[de.len()..]);
+                    if let Some(resto) = resto_sob(de, &c.path) {
+                        c.path = format!("{para}{resto}");
                     }
                     (chave_conflito(&c.path), c)
                 })
@@ -1425,7 +1437,7 @@ impl AreaEditor {
             .ws
             .abas()
             .filter(|t| !matches!(t.alvo, Alvo::Commit { .. } | Alvo::Draft { .. }))
-            .filter(|t| t.alvo.caminho().is_some_and(|p| caminhos.iter().any(|b| dentro_de(p, b))))
+            .filter(|t| t.alvo.caminho().is_some_and(|p| caminhos.iter().any(|b| resto_sob(b, p).is_some())))
             .map(|t| t.id.clone())
             .collect();
         let ws = m::fechar_abas(&self.ws, &ids);
@@ -2831,6 +2843,30 @@ mod testes {
         std::fs::remove_file(arquivo).unwrap();
         assert_eq!(salvo, "editado");
         j.update(cx, |a, _, _| assert!(!a.docs.contains_key(&id))).unwrap();
+    }
+
+    /// Quem entra na espera do documento com o "Salvar como" do rascunho aberto recebe o resultado dele.
+    #[gpui_kit::test]
+    fn espera_do_salvar_como_do_rascunho_recebe_o_resultado(cx: &mut TestAppContext) {
+        let j = montar(cx);
+        let destino = std::env::temp_dir().join(format!("{}.txt", novo_doc_id()));
+        let id = j.update(cx, |a, w, cx| {
+            a.novo_arquivo(w, cx);
+            let id = a.ws.aba_focada().unwrap().alvo.doc_id().unwrap().to_string();
+            a.doc_mut(&id).unwrap().trocar_texto("rascunho", w, cx);
+            a.salvar_ativa(w, cx);
+            id
+        }).unwrap();
+        let fim = Rc::new(std::cell::Cell::new(None));
+        let f = fim.clone();
+        j.update(cx, |a, w, cx| a.salvar_buffer(id, w, cx, move |_, ok, _, _| f.set(Some(ok)))).unwrap();
+        let d = destino.clone();
+        cx.simulate_new_path_selection(move |_| Some(d));
+        cx.run_until_parked();
+        let salvo = std::fs::read_to_string(&destino).unwrap();
+        std::fs::remove_file(&destino).unwrap();
+        assert_eq!(salvo, "rascunho");
+        assert_eq!(fim.get(), Some(true));
     }
 
     #[gpui_kit::test]

@@ -625,6 +625,20 @@ fn limpo(rel: &str) -> String {
     rel.split('/').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
 }
 
+/// Chave sem caixa de um caminho, caractere a caractere como o NTFS (a regra de `orquestrador_ui::caminhos`): cada um vira
+/// a sua minúscula só quando ela volta à mesma maiúscula. Junta `Src` e `src`, `Σ` e `σ`; o sinal Kelvin (U+212A) desce a
+/// `k`, mas `k` sobe a `K`, então os dois ficam separados.
+fn sem_caixa(s: &str) -> String {
+    let chave = |c: char| {
+        let mut m = c.to_lowercase();
+        match (m.next(), m.next()) {
+            (Some(l), None) if l.to_uppercase().eq(c.to_uppercase()) => l,
+            _ => c,
+        }
+    };
+    s.chars().map(chave).collect()
+}
+
 /// Os itens de `rels`, checados antes de qualquer mudança: lista não vazia, sem repetido, sem um item dentro de outro e cada
 /// um passando por `item`. Qualquer recusa aborta o lote inteiro.
 fn selection(project: &Path, rels: &[String]) -> Result<Vec<Item>, String> {
@@ -632,7 +646,7 @@ fn selection(project: &Path, rels: &[String]) -> Result<Vec<Item>, String> {
         return Err("Nenhum item selecionado.".into());
     }
     let items = rels.iter().map(|rel| item(project, rel)).collect::<Result<Vec<Item>, String>>()?;
-    let keys: Vec<String> = items.iter().map(|it| it.rel.to_lowercase()).collect();
+    let keys: Vec<String> = items.iter().map(|it| sem_caixa(&it.rel)).collect();
     // A ordem de recusa é a do item de fora: o primeiro que repete ou contém outro.
     let primeiro = sobreposicoes(&keys, '/').into_iter().min_by_key(|s| match *s {
         Sobreposicao::Repetido { primeiro, outro } => (primeiro, outro),
@@ -763,12 +777,12 @@ pub struct Exclusao {
     pub falhas: Vec<Falha>,
 }
 
-/// Os itens de `rels` sem repetido e sem o que já está dentro de outro da lista: excluir a pasta leva o resto.
+/// Os itens de `rels` sem repetido e sem o que já está dentro de outro (sem caixa, como a seleção): excluir a pasta leva o resto.
 pub fn mais_externos(rels: &[String]) -> Vec<String> {
-    // Compara com caixa, ao contrário da seleção e da colagem.
     let limpos: Vec<String> = rels.iter().map(|r| limpo(r)).collect();
+    let chaves: Vec<String> = limpos.iter().map(|r| sem_caixa(r)).collect();
     let mut sai = vec![false; limpos.len()];
-    for s in sobreposicoes(&limpos, '/') {
+    for s in sobreposicoes(&chaves, '/') {
         match s {
             Sobreposicao::Repetido { outro, .. } => sai[outro] = true,
             Sobreposicao::Dentro { dentro, .. } => sai[dentro] = true,
@@ -1017,7 +1031,7 @@ fn paste_plan(project: &Path, dest: &str, snap: &Snapshot) -> Result<(PathBuf, V
 
 /// Recusa a colagem em que um item aparece de novo ou está dentro de outro item. Compara o caminho do clipboard sem caixa.
 fn check_overlap(paths: &[PathBuf]) -> Result<(), String> {
-    let keys: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_lowercase().replace('/', "\\")).collect();
+    let keys: Vec<String> = paths.iter().map(|p| sem_caixa(&p.to_string_lossy()).replace('/', "\\")).collect();
     let name = |i: usize| paths[i].file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     // A ordem de recusa é a do item de dentro (ou do primeiro repetido).
     let primeiro = sobreposicoes(&keys, '\\').into_iter().min_by_key(|s| match *s {
@@ -2078,6 +2092,17 @@ src/gerado/
         assert_eq!(got, rels(&["a", "ab", "x/y"]));
     }
 
+    /// O Windows ignora a caixa: `src/a` está dentro de `Src`, e excluir `Src` já leva `src/a`. Mas só junta o que o NTFS
+    /// junta: o sinal Kelvin (U+212A) não é `k`, e `k/a` não está dentro dele.
+    #[test]
+    fn mais_externos_compara_sem_caixa() {
+        assert_eq!(mais_externos(&rels(&["Src", "src/a"])), rels(&["Src"]));
+        assert_eq!(mais_externos(&rels(&["src/A.md", "Src", "SRC/a.md"])), rels(&["Src"]));
+        assert_eq!(mais_externos(&rels(&["Ação/x", "AÇÃO", "ação2"])), rels(&["AÇÃO", "ação2"]));
+        assert_eq!(mais_externos(&rels(&["\u{212A}", "k/a"])), rels(&["\u{212A}", "k/a"]));
+        assert_eq!(mais_externos(&rels(&["ΟΔΟΣ", "οδοσ/a"])), rels(&["ΟΔΟΣ"]));
+    }
+
     /// As duas formas de excluir protegem o mesmo: a raiz, o `.git` do projeto e o que só se alcança por um link. O que é
     /// recusado não segura os outros.
     #[test]
@@ -2390,12 +2415,14 @@ src/gerado/
         assert!(got.contains(&Sobreposicao::Repetido { primeiro: 0, outro: 2 }));
         assert!(got.contains(&Sobreposicao::Dentro { dentro: 1, fora: 0 }));
         assert!(got.contains(&Sobreposicao::Dentro { dentro: 1, fora: 2 }));
-        // A exclusão compara com caixa: "A" não contém "a/b".
-        assert_eq!(mais_externos(&rels(&["A", "a/b", "a/b"])), rels(&["A", "a/b"]));
+        // A exclusão também compara sem caixa: "A" contém "a/b".
+        assert_eq!(mais_externos(&rels(&["A", "a/b", "a/b"])), rels(&["A"]));
         // A colagem compara sem caixa e com os dois separadores.
         let erro = check_overlap(&[PathBuf::from("C:\\X\\Pasta"), PathBuf::from("c:/x/pasta/filho.txt")]).unwrap_err();
         assert_eq!(erro, "“filho.txt” está dentro de “Pasta”, que também está na colagem. Escolha só um dos dois. Nada foi colado.");
         let erro = check_overlap(&[PathBuf::from("C:\\X\\a.txt"), PathBuf::from("c:\\x\\A.TXT")]).unwrap_err();
         assert_eq!(erro, "“a.txt” está repetido na colagem. Nada foi colado.");
+        // O sinal Kelvin (U+212A) e `k` são nomes diferentes no NTFS.
+        assert_eq!(check_overlap(&[PathBuf::from("C:\\X\\\u{212A}"), PathBuf::from("c:\\x\\k\\a.txt")]), Ok(()));
     }
 }

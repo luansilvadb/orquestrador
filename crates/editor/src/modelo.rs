@@ -5,8 +5,7 @@
 //! que nunca muda; o caminho só diz onde o arquivo está. Dentro de um grupo uma identidade aparece no máximo uma vez,
 //! fixadas vêm primeiro, há no máximo uma prévia e fixada nunca é prévia. Toda operação devolve um estado novo; operação
 //! inválida devolve o mesmo estado. Fechar é em duas etapas: [`planejar_fechamento`] e [`fechar_abas`].
-use crate::caminhos::dentro_de;
-use orquestrador_ui::caminhos::eh_absoluto;
+use orquestrador_ui::caminhos::{eh_absoluto, resto_sob};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -453,8 +452,8 @@ pub fn remapear(s: &Workspace, de: &str, para: &str) -> Workspace {
             Alvo::File { path, .. } | Alvo::Diff { path, .. } | Alvo::Conflict { path } => path,
             _ => return,
         };
-        if dentro_de(path, de) {
-            *path = format!("{para}{}", &path[de.len()..]);
+        if let Some(resto) = resto_sob(de, path) {
+            *path = format!("{para}{resto}");
         }
     };
     let mut n = s.clone();
@@ -712,7 +711,7 @@ pub fn caminho_seguro(p: &str) -> bool {
         return false;
     }
     p.split('/').all(|seg| {
-        let git = seg.len() >= 4 && seg[..4].eq_ignore_ascii_case(".git") && seg[4..].chars().all(|c| c == '.' || c == ' ');
+        let git = seg.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git");
         !seg.is_empty() && seg != "." && seg != ".." && !git
     })
 }
@@ -1063,6 +1062,17 @@ mod testes {
         assert_eq!(nomes(&s, A), ["src2/a.ts", "novo/b.ts", "srcx/c.ts"]);
     }
 
+    /// `Ɫ` (3 bytes) e `ɫ` (2 bytes) são o mesmo no NTFS: o resto sai do caminho original, sem corte deslocado. O sinal
+    /// Kelvin (U+212A) e `k` não são.
+    #[test]
+    fn remapear_sem_caixa_mantem_o_resto_do_caminho() {
+        let s = abrir_todos(Workspace::default(), A, &[("d1", "ɫ/Ação.ts"), ("d2", "Src/App.tsx"), ("d3", "k/b.ts")]);
+        let s = remapear(&s, "Ɫ", "novo");
+        let s = remapear(&s, "src", "lib");
+        let s = remapear(&s, "\u{212A}", "kelvin");
+        assert_eq!(nomes(&s, A), ["novo/Ação.ts", "lib/App.tsx", "k/b.ts"]);
+    }
+
     #[test]
     fn identidade_historica() {
         assert_ne!(commit("abc1234", "a.ts").chave(), commit("def5678", "a.ts").chave());
@@ -1192,6 +1202,17 @@ mod testes {
             let c = carregar(&t.to_string(), false);
             assert!(tabs(&c.estado, A).is_empty(), "aceitou {ruim}");
             assert!(!c.notas.is_empty());
+        }
+    }
+
+    /// Nome com o 4º byte no meio de um caractere (`Ação`, `Ações`): seguro, sem panic na regra do `.git`.
+    #[test]
+    fn caminho_com_acento_e_seguro() {
+        for bom in ["docs/Ação.md", "Ações.md", "aãé/x.ts", ".gitignore", ".github/x.yml"] {
+            assert!(caminho_seguro(bom) && caminho_arquivo_seguro(bom), "{bom}");
+        }
+        for ruim in [".git", "x/.GIT. .", "a/.Git /b"] {
+            assert!(!caminho_seguro(ruim), "{ruim}");
         }
     }
 

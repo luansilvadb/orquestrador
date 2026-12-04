@@ -2,16 +2,8 @@
 //! avisos. Caminhos relativos ao projeto com "/"; a raiz é "".
 use orquestrador_core::ide::files::{self, Entry, Falha, Moved};
 use orquestrador_core::ide::git::{GitFile, Kind};
-use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo};
+use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo, resto_sob};
 use std::collections::{HashMap, HashSet};
-
-pub fn dentro(dir: &str, caminho: &str) -> bool {
-    caminho.len() > dir.len() + 1 && caminho.starts_with(dir) && caminho.as_bytes()[dir.len()] == b'/'
-}
-
-pub fn sob(base: &str, caminho: &str) -> bool {
-    caminho == base || dentro(base, caminho)
-}
 
 /// Chave de linha provisória ("Lendo a pasta…" e o nome novo): termina em "/", o que nenhum caminho real faz.
 pub fn provisoria(chave: &str) -> bool {
@@ -71,8 +63,8 @@ pub struct Arvore {
 impl Arvore {
     /// Tira uma pasta e tudo o que está dentro dela, aberto ou com lista guardada.
     pub fn tirar(&mut self, caminho: &str) {
-        self.abertas.retain(|p| !sob(caminho, p));
-        self.filhos.retain(|p, _| !sob(caminho, p));
+        self.abertas.retain(|p| resto_sob(caminho, p).is_none());
+        self.filhos.retain(|p, _| resto_sob(caminho, p).is_none());
     }
 
     pub fn aberta(&self, caminho: &str) -> bool {
@@ -87,7 +79,7 @@ impl Arvore {
 
     /// Fecha a pasta e as de dentro; a lista guardada fica para a próxima abertura.
     pub fn fechar(&mut self, caminho: &str) {
-        self.abertas.retain(|p| !sob(caminho, p));
+        self.abertas.retain(|p| resto_sob(caminho, p).is_none());
     }
 
     /// Põe a lista da pasta e a abre (a raiz não entra em `abertas`).
@@ -237,16 +229,13 @@ pub fn selecionar(
 
 /// Leva um caminho para onde o item (ou a pasta dele) foi parar. Caminho que não foi movido fica como está.
 pub fn remapear(caminho: &str, movidos: &[Moved]) -> String {
-    match movidos.iter().find(|m| sob(&m.from, caminho)) {
-        Some(m) => format!("{}{}", m.to, &caminho[m.from.len()..]),
-        None => caminho.to_string(),
-    }
+    movidos.iter().find_map(|m| Some(format!("{}{}", m.to, resto_sob(&m.from, caminho)?))).unwrap_or_else(|| caminho.to_string())
 }
 
 /// Motivo para soltar `caminhos` em `dest`, ou None se pode. Pasta não vai para si nem para dentro dela; item já na
 /// pasta não tem o que mover.
 pub fn problema_soltar(caminhos: &[String], dest: &str) -> Option<String> {
-    if let Some(p) = caminhos.iter().find(|p| sob(p, dest)) {
+    if let Some(p) = caminhos.iter().find(|p| resto_sob(p, dest).is_some()) {
         return Some(format!("Não dá para mover “{}” para dentro dele mesmo.", nome_arquivo(p)));
     }
     if caminhos.iter().all(|p| dividir(p).0 == dest) {
@@ -405,7 +394,7 @@ pub fn aviso_rascunhos(sujos: &[String]) -> Option<String> {
 
 /// Dos caminhos dados, os que têm alteração não salva (`sujos` são arquivos; pasta conta se tem um dentro).
 pub fn sujos_de(caminhos: &[String], sujos: &[String]) -> Vec<String> {
-    caminhos.iter().filter(|c| sujos.iter().any(|s| sob(c, s))).cloned().collect()
+    caminhos.iter().filter(|c| sujos.iter().any(|s| resto_sob(c, s).is_some())).cloned().collect()
 }
 
 pub fn texto_movidos(feitos: usize, dest: &str) -> String {
@@ -650,5 +639,23 @@ mod testes {
         assert_eq!(texto_movidos(2, ""), "2 itens movidos para a raiz do projeto");
         assert_eq!(texto_colados(0, ""), "Itens colados na raiz do projeto");
         assert_eq!(sujos_de(&["docs".into(), "src".into()], &["docs/a.md".into()]), ["docs"]);
+    }
+
+    /// Os caminhos das abas vêm de fora da árvore (o terminal imprime `src/a.md`, o disco tem `Src`): o Windows ignora a
+    /// caixa, e a árvore também.
+    #[test]
+    fn caminhos_sem_diferenca_de_caixa() {
+        assert_eq!(sujos_de(&["Src".into()], &["src/a.md".into()]), ["Src"]);
+        assert_eq!(sujos_de(&["Src".into(), "Src2".into()], &["SRC".into()]), ["Src"]);
+        let m = [Moved { from: "Src".into(), to: "lib/Src".into() }];
+        assert_eq!(remapear("src/Ação.md", &m), "lib/Src/Ação.md", "o resto fica como estava");
+        let m = [Moved { from: "Ɫ".into(), to: "novo".into() }];
+        assert_eq!(remapear("ɫ/Ação.md", &m), "novo/Ação.md", "`Ɫ` e `ɫ` têm tamanhos diferentes em bytes");
+        assert_eq!(problema_soltar(&["Docs".into()], "docs/sub").unwrap(), "Não dá para mover “Docs” para dentro dele mesmo.");
+        let mut a = exemplo();
+        a.abertas = vec!["docs".into(), "src".into()];
+        a.tirar("DOCS");
+        a.fechar("SRC");
+        assert!(a.abertas.is_empty() && !a.filhos.contains_key("docs"));
     }
 }

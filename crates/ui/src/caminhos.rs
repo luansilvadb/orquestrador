@@ -39,30 +39,39 @@ fn eh_barra(c: char) -> bool {
     c == '\\' || c == '/'
 }
 
-/// Mesmo caractere sem diferença de caixa (Unicode, como o Windows) nem de barra.
+/// Mesmo caractere sem diferença de barra nem de caixa, como o NTFS: a mesma minúscula e a mesma maiúscula (`Ç` e `ç`,
+/// `Σ` e `σ`). Só a minúscula juntaria o que o NTFS separa: os sinais Kelvin (U+212A), Ångström (U+212B) e Ohm (U+2126)
+/// com `k`, `å` e `ω`, e `ẞ` com `ß`.
 fn mesmo_char(a: char, b: char) -> bool {
-    a == b || (eh_barra(a) && eh_barra(b)) || a.to_lowercase().eq(b.to_lowercase())
+    a == b || (eh_barra(a) && eh_barra(b)) || (a.to_lowercase().eq(b.to_lowercase()) && a.to_uppercase().eq(b.to_uppercase()))
 }
 
-/// Caminho relativo (`/`) de `abs` dentro de `projeto`, sem diferença de caixa (Unicode) nem de barra (barras nas
-/// pontas do resto saem); `None` fora dele, no próprio projeto ou sem projeto. A comparação é caractere a caractere e o
-/// resto sai do `abs` original, então a caixa que muda o tamanho em bytes (`İ`, `K`) não desloca o corte.
+/// A regra de caixa dos caminhos: `caminho` é `base` (resto vazio) ou está dentro dele (resto a partir da barra), sem
+/// diferença de caixa (Unicode, como o NTFS) nem de barra; `None` fora dele. A comparação é caractere a caractere e o
+/// resto sai do `caminho` original, então a caixa que muda o tamanho em bytes (`Ɫ` e `ɫ`) não desloca o corte.
+pub fn resto_sob<'a>(base: &str, caminho: &'a str) -> Option<&'a str> {
+    let mut chars = caminho.chars();
+    for b in base.chars() {
+        if !mesmo_char(b, chars.next()?) {
+            return None;
+        }
+    }
+    let resto = chars.as_str();
+    (resto.is_empty() || resto.starts_with(eh_barra)).then_some(resto)
+}
+
+/// O mesmo caminho pela regra de [`resto_sob`].
+pub fn mesmo_caminho(a: &str, b: &str) -> bool {
+    resto_sob(a, b) == Some("")
+}
+
+/// Caminho relativo (`/`) de `abs` dentro de `projeto` pela regra de [`resto_sob`] (barras nas pontas do resto saem);
+/// `None` fora dele, no próprio projeto ou sem projeto.
 pub fn relativo_a(projeto: &str, abs: &str) -> Option<String> {
     if projeto.is_empty() {
         return None;
     }
-    let mut chars = abs.char_indices();
-    for r in sem_barras_finais(projeto).chars() {
-        let (_, a) = chars.next()?;
-        if !mesmo_char(r, a) {
-            return None;
-        }
-    }
-    let (i, sep) = chars.next()?;
-    if !eh_barra(sep) {
-        return None;
-    }
-    let resto = abs[i + sep.len_utf8()..].replace('\\', "/");
+    let resto = resto_sob(sem_barras_finais(projeto), abs)?.replace('\\', "/");
     let resto = resto.trim_matches('/');
     (!resto.is_empty()).then(|| resto.to_string())
 }
@@ -82,13 +91,8 @@ pub fn texto_caminho(tipo: TipoCopia, caminho: &str, projeto: &str, cursor: Opti
     let trocar = |s: &str| s.chars().map(|c| if c == '\\' || c == '/' { sep } else { c }).collect::<String>();
     if absoluto {
         let abs = trocar(caminho);
-        let raiz = sem_barras_finais(projeto);
-        let comparavel = barras_unicas(&abs).to_lowercase();
-        let raiz_comparavel = barras_unicas(raiz).to_lowercase();
-        let relativo = (!raiz.is_empty() && comparavel.starts_with(&format!("{raiz_comparavel}/")))
-            .then(|| abs[raiz.len() + 1..].to_string());
         return match tipo {
-            TipoCopia::Relativo => relativo.map(|r| trocar(&r)),
+            TipoCopia::Relativo => relativo_a(projeto, &abs).map(|r| trocar(&r)),
             TipoCopia::Absoluto => Some(abs),
             TipoCopia::Navegacao => cursor.map(|(l, c)| format!("{abs}:{l}:{c}")),
         };
@@ -122,23 +126,6 @@ pub fn texto_caminho(tipo: TipoCopia, caminho: &str, projeto: &str, cursor: Opti
         TipoCopia::Absoluto => Some(abs),
         _ => cursor.map(|(l, c)| format!("{abs}:{l}:{c}")),
     }
-}
-
-fn barras_unicas(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut anterior = false;
-    for c in s.chars() {
-        let barra = c == '\\' || c == '/';
-        if barra {
-            if !anterior {
-                out.push('/');
-            }
-        } else {
-            out.push(c);
-        }
-        anterior = barra;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -209,11 +196,11 @@ mod testes {
         assert_eq!(relativo_a("C:\\İ", "C:\\i\u{307}\\x.rs"), None);
         assert_eq!(relativo_a("C:\\i", "C:\\İ\\x.rs"), None);
         assert_eq!(relativo_a("C:\\aİ", "C:\\aİ"), None);
-        // `K` (Kelvin, 3 bytes) e `k` (1 byte) são o mesmo sem caixa; o resto sai do caminho original.
-        assert_eq!(relativo_a("C:\\\u{212A}", "C:\\k\\é.rs").as_deref(), Some("é.rs"));
-        assert_eq!(relativo_a("C:\\k", "C:\\\u{212A}\\é.rs").as_deref(), Some("é.rs"));
-        assert_eq!(relativo_a("C:\\\u{212A}x", "C:\\K\\x.rs"), None);
-        assert_eq!(relativo_a("C:\\K", "C:\\\u{212A}"), None);
+        // `Ɫ` (3 bytes) e `ɫ` (2 bytes) são o mesmo no NTFS; o resto sai do caminho original.
+        assert_eq!(relativo_a("C:\\Ɫ", "C:\\ɫ\\é.rs").as_deref(), Some("é.rs"));
+        assert_eq!(relativo_a("C:\\ɫ", "C:\\Ɫ\\é.rs").as_deref(), Some("é.rs"));
+        assert_eq!(relativo_a("C:\\Ɫx", "C:\\ɫ\\x.rs"), None);
+        assert_eq!(relativo_a("C:\\ɫ", "C:\\Ɫ"), None);
     }
 
     #[test]
@@ -221,6 +208,55 @@ mod testes {
         assert_eq!(relativo_a("C:\\Ação", "C:\\AÇÃO\\x").as_deref(), Some("x"));
         assert_eq!(relativo_a("C:\\AÇÃO\\", "c:/ação/Src\\Ç.rs").as_deref(), Some("Src/Ç.rs"));
         assert_eq!(relativo_a("C:\\Ação", "C:\\AÇÃOs\\x"), None);
+    }
+
+    #[test]
+    fn resto_sob_sem_diferenca_de_caixa_e_do_caminho_original() {
+        assert_eq!(resto_sob("src", "src"), Some(""));
+        assert_eq!(resto_sob("src", "src/App.tsx"), Some("/App.tsx"));
+        assert_eq!(resto_sob("SRC", "Src/App.tsx"), Some("/App.tsx"));
+        assert_eq!(resto_sob("pasta", "Pasta/Sub/a.ts"), Some("/Sub/a.ts"));
+        assert_eq!(resto_sob("README.md", "readme.md"), Some(""));
+        for fora in ["srcx/App.tsx", "src2/a.ts", "src2", "SRC2/a.ts", "sr", ""] {
+            assert_eq!(resto_sob("src", fora), None, "{fora}");
+        }
+        // A raiz relativa ("") só contém ela mesma.
+        assert_eq!(resto_sob("", ""), Some(""));
+        assert_eq!(resto_sob("", "src"), None);
+        // `Ɫ` (3 bytes) e `ɫ` (2 bytes) são o mesmo no NTFS: o resto sai inteiro do caminho, sem corte deslocado.
+        assert_eq!(resto_sob("Ɫ", "ɫ/Ação.ts"), Some("/Ação.ts"));
+        assert_eq!(resto_sob("ɫ", "Ɫ/é.ts"), Some("/é.ts"));
+        assert_eq!(resto_sob("İ", "İ/é.rs"), Some("/é.rs"));
+        assert_eq!(resto_sob("İ", "i\u{307}/é.rs"), None);
+        assert!(mesmo_caminho("Src/Ação.rs", "src/AÇÃO.rs") && mesmo_caminho("a\\b", "A/B"));
+        assert!(!mesmo_caminho("src/a.rs", "src/a.rs2") && !mesmo_caminho("src", "src/a.rs"));
+    }
+
+    /// O NTFS separa o que só a minúscula juntaria: os sinais Kelvin, Ångström e Ohm não são `k`, `å` e `ω`, nem `ẞ` é
+    /// `ß`. `Σ` e `σ`, `Ç` e `ç` seguem o mesmo, e `İ` não é `i` nem `I`, sem panic.
+    #[test]
+    fn kelvin_e_k_sao_caminhos_diferentes() {
+        for (a, b) in [("\u{212A}", "k"), ("\u{212A}", "K"), ("\u{212B}", "å"), ("\u{2126}", "ω"), ("\u{1E9E}", "ß")] {
+            assert!(!mesmo_caminho(a, b) && !mesmo_caminho(b, a), "{a} x {b}");
+            assert_eq!(resto_sob(a, &format!("{b}/x.rs")), None, "{a} x {b}");
+        }
+        assert_eq!(relativo_a("C:\\\u{212A}", "C:\\k\\x.rs"), None);
+        assert_eq!(texto_caminho(Relativo, "C:\\k\\x.rs", "C:\\\u{212A}", None), None);
+        for (a, b) in [("Σ", "σ"), ("ΟΔΟΣ", "οδοσ"), ("Ç", "ç"), ("Ɫ", "ɫ")] {
+            assert!(mesmo_caminho(a, b) && mesmo_caminho(b, a), "{a} x {b}");
+        }
+        assert!(!mesmo_caminho("İ", "i") && !mesmo_caminho("i", "İ") && !mesmo_caminho("İ", "I"));
+    }
+
+    #[test]
+    fn texto_relativo_do_absoluto_sem_panic_e_com_o_resto_do_original() {
+        // Raiz com `i` + ponto combinante (3 bytes) e arquivo com `İ` (2 bytes): outro caminho, sem panic.
+        assert_eq!(texto_caminho(Relativo, "C:\\İ\\é.rs", "C:\\i\u{307}", None), None);
+        assert_eq!(texto_caminho(Relativo, "C:\\i\u{307}\\x\\a.rs", "C:\\İ", None), None);
+        // `Ɫ` (3 bytes) e `ɫ` (2 bytes) são o mesmo no NTFS: o resto vem inteiro, sem panic no meio do `é`.
+        assert_eq!(texto_caminho(Relativo, "C:\\ɫ\\é.rs", "C:\\Ɫ", None).as_deref(), Some("é.rs"));
+        assert_eq!(texto_caminho(Relativo, "c:/AÇÃO/Src/a.rs", "C:\\Ação\\", None).as_deref(), Some("Src\\a.rs"));
+        assert_eq!(texto_caminho(Relativo, "C:\\İ\\é.rs", "C:\\İ", None).as_deref(), Some("é.rs"));
     }
 
     #[test]

@@ -63,18 +63,18 @@ impl AreaEditor {
             };
             self.pre_leituras.remove(&velha);
         }
-        self.pre_leituras.insert(k.clone(), PreLeitura { pedida: agora, pronta: None, esperando: Vec::new() });
+        self.pre_leituras.insert(k, PreLeitura { pedida: agora, pronta: None, esperando: Vec::new() });
         let (raiz, rel) = (PathBuf::from(&self.projeto), caminho.to_string());
         let leitura = cx.background_spawn(async move {
             // A gramática carrega junto (o `preloadLanguage`): o primeiro realce não espera o `syntect`.
             if let Some(l) = crate::linguagem::linguagem(&rel) {
                 let _ = crate::realce::sintaxe(&l, &rel);
             }
-            ler_conteudo(&raiz, &rel)
+            (ler_conteudo(&raiz, &rel), rel)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let r = leitura.await;
-            let _ = this.update_in(cx, |a, window, cx| a.pre_leitura_pronta(&k, agora, r, window, cx));
+            let (r, lido) = leitura.await;
+            let _ = this.update_in(cx, |a, window, cx| a.pre_leitura_pronta(&lido, agora, r, window, cx));
         })
         .detach();
     }
@@ -84,17 +84,18 @@ impl AreaEditor {
         self.pre_leituras.get(&chave(caminho)).is_some_and(|e| e.viva(Instant::now()))
     }
 
-    fn pre_leitura_pronta(&mut self, k: &str, pedida: Instant, r: Result<files::Content, String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.pre_leituras.get_mut(k).filter(|e| e.pedida == pedida) else { return };
+    fn pre_leitura_pronta(&mut self, lido: &str, pedida: Instant, r: Result<files::Content, String>, window: &mut Window, cx: &mut Context<Self>) {
+        let k = chave(lido);
+        let Some(e) = self.pre_leituras.get_mut(&k).filter(|e| e.pedida == pedida) else { return };
         let esperando = std::mem::take(&mut e.esperando);
         if esperando.is_empty() {
             e.pronta = Some((Instant::now(), r));
             return;
         }
         // Quem abriu durante a leitura recebe o resultado; a entrada foi consumida.
-        self.pre_leituras.remove(k);
+        self.pre_leituras.remove(&k);
         for (doc_id, revelar) in esperando {
-            self.aplicar_leitura(&doc_id, (k, r.clone()), None, revelar, window, cx);
+            self.aplicar_leitura(&doc_id, (lido, r.clone()), None, revelar, window, cx);
         }
     }
 
