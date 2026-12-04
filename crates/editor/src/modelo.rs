@@ -225,13 +225,6 @@ pub fn abrir_rascunho(s: &Workspace, grupo: Grupo, doc_id: &str) -> Workspace {
     abrir_permanente(s, grupo, Alvo::Draft { doc_id: doc_id.into(), num })
 }
 
-/// Salvar como: o rascunho vira aba de arquivo em `caminho`, com o mesmo `doc_id`.
-pub fn promover_rascunho(s: &Workspace, id: &str, caminho: &str) -> Workspace {
-    let Some((_, aba)) = s.localizar(id) else { return s.clone() };
-    let Alvo::Draft { doc_id, .. } = &aba.alvo else { return s.clone() };
-    redirecionar_doc(s, doc_id, caminho)
-}
-
 /// Salvar como e primeiro salvamento: todas as vistas deste documento passam para `caminho`.
 pub fn redirecionar_doc(s: &Workspace, doc: &str, caminho: &str) -> Workspace {
     if !caminho_arquivo_seguro(caminho) {
@@ -1285,15 +1278,14 @@ mod testes {
     }
 
     #[test]
-    fn promover_rascunho_teste() {
+    fn redirecionar_rascunho() {
         let s = abrir_rascunho(&Workspace::default(), A, "x1");
         let t = tabs(&s, A)[0].clone();
-        let s = promover_rascunho(&s, &t.id, "pasta/novo.ts");
-        assert_eq!(tabs(&s, A)[0], Aba { id: t.id.clone(), alvo: file("x1", "pasta/novo.ts"), pinned: false, preview: false, view: None });
+        let s = redirecionar_doc(&s, "x1", "pasta/novo.ts");
+        assert_eq!(tabs(&s, A)[0], Aba { id: t.id, alvo: file("x1", "pasta/novo.ts"), pinned: false, preview: false, view: None });
         consistente(&s);
-        assert_eq!(promover_rascunho(&s, &t.id, "outro.ts"), s);
         let o = abrir_rascunho(&Workspace::default(), A, "x2");
-        assert_eq!(promover_rascunho(&o, &tabs(&o, A)[0].id.clone(), "../fora.ts"), o);
+        assert_eq!(redirecionar_doc(&o, "x2", "../fora.ts"), o);
     }
 
     #[test]
