@@ -121,14 +121,9 @@ fn invalid(path: &Path, why: &str) -> String {
 }
 
 pub fn save(path: &Path, cfg: &Config) -> Result<(), String> {
-    // Publicada por renomeação: uma queda no meio deixa a configuração anterior, não um JSON cortado.
-    let tmp = path.with_extension("json.tmp");
-    let write = || {
-        std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-        std::fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap())?;
-        std::fs::rename(&tmp, path)
-    };
-    write().map_err(|e| format!("Não foi possível gravar a configuração em {}: {e}", path.display()))
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| crate::publicar::publicar(path, serde_json::to_string_pretty(cfg).unwrap().as_bytes()))
+        .map_err(|e| format!("Não foi possível gravar a configuração em {}: {e}", path.display()))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -353,14 +348,35 @@ mod tests {
 
     #[test]
     fn arquivo_sobrepoe_os_padroes_e_volta_igual_depois_de_salvo() {
-        let (_tmp, path) = temp("over");
+        let (tmp, path) = temp("over");
         std::fs::write(&path, r#"{"orchestrator":{"tool":"claude","model":"opus","effort":"high"}}"#).unwrap();
         let cfg = read(&path).unwrap();
         assert_eq!(cfg.orchestrator, Choice::new("claude", "opus", "high"));
         assert_eq!(cfg.executor, Choice::new("claude", "", ""));
         save(&path, &cfg).unwrap();
         assert_eq!(read(&path).unwrap(), cfg);
-        assert!(!path.with_extension("json.tmp").exists(), "o temporário da renomeação não fica");
+        assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn salva_quando_o_arquivo_e_liberado_sem_deixar_temporario() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (tmp, path) = temp("preso");
+        save(&path, &Config::default()).unwrap();
+        let arquivo = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap(); // Só FILE_SHARE_READ.
+        let cfg = Config { orchestrator: Choice::new("codex", "gpt-5.5", "high"), ..Config::default() };
+        let liberar = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(arquivo);
+        });
+
+        let resultado = save(&path, &cfg);
+        liberar.join().unwrap();
+        resultado.unwrap();
+        assert_eq!(read(&path).unwrap(), cfg);
+        assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 1);
     }
 
     /// Uma chave `maxParallel` de versões antigas não dita teto, seja qual for o valor, e some ao salvar.
