@@ -59,6 +59,10 @@ const PROPRIOS: &[(&str, &[u8])] = embutidos![
     "icons/copy.svg",
     "icons/arrow-up.svg",
     "icons/arrow-down.svg",
+    // Alertas do Preview de Markdown.
+    "icons/lightbulb.svg",
+    "icons/message-square-warning.svg",
+    "icons/octagon-alert.svg",
     // Git (crate orquestrador-git).
     "icons/git-branch.svg",
     "icons/minus.svg",

@@ -1,19 +1,23 @@
-//! Markdown: o seletor "Preview | Markdown" na linha do breadcrumb (`markdown-switch.tsx`) e o Preview renderizado
-//! (`markdown-preview.tsx`) no visual do `Markdown` do Lobe UI 5.58: coluna de até 800 px, 32 px de margem lateral,
-//! 24 px em cima, texto de 14 px. O fluxo do texto (parágrafos, títulos, listas, citações, seleção) é o `TextView` do
-//! Kit; blocos de código e tabelas são desenhados em [`blocos`]. Link http(s) abre no navegador; relativo abre no
-//! editor; âncora rola até o título; imagem relativa vem do disco.
+//! Markdown: o seletor "Preview | Markdown" na linha do breadcrumb (`markdown-switch.tsx`) e o Preview renderizado,
+//! feito para ler por muito tempo os artefatos que os agentes geram. O visual parte do `Markdown` do Lobe UI (com
+//! Linear e Fluent como referência): coluna de até 780 px, texto de 15 px abaixo do branco puro, títulos com peso
+//! semibold. O fluxo do texto (parágrafos, títulos, listas, citações, seleção) é o `TextView` do Kit; código, tabelas,
+//! tarefas e imagens são desenhados em [`blocos`]; alertas, notas de rodapé, frontmatter, fórmulas, Mermaid e HTML em
+//! linha em [`extras`]; busca, sumário e "voltar" na vista ([`Previa`]). Link http(s) abre no navegador; relativo abre
+//! no editor; âncora rola até o título; imagem relativa vem do disco.
 mod blocos;
+mod extras;
+mod navegacao;
 mod texto;
+mod vista;
 
-use crate::area::AreaEditor;
+pub use navegacao::{slug, titulo, titulos, Titulo};
+pub use vista::{botoes, registrar_atalhos, Previa};
+
 use crate::caminhos::{normalizar_segmentos, separar};
-use blocos::lobe;
-use gpui::{div, prelude::*, px, AnyElement, App, ImageSource, ScrollHandle, SharedString, WeakEntity, Window};
-use gpui_kit::base::text::{
-    markdown_ast, InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, TextViewState,
-    TextViewStyle,
-};
+use blocos::paleta;
+use gpui::{div, prelude::*, px, App, ImageSource, SharedString, WeakEntity, Window};
+use gpui_kit::base::text::{markdown_ast, InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextViewStyle};
 use gpui_kit::TestSupportExt as _;
 use orquestrador_ui::tema::{self, cor};
 
@@ -78,104 +82,107 @@ fn eh_web(url: &str) -> bool {
     let l = url.to_lowercase();
     l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:")
 }
+
 /// Links relativos clicados no Preview, à espera da área (o clique do `TextView` exige `Send`).
 static PEDIDOS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-/// Âncoras (`#titulo`) clicadas, com o id do Preview.
-static ANCORAS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn pedidos() -> Vec<String> {
     PEDIDOS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
 }
 
-/// O `slug` de markdown-preview.tsx.
-pub fn slug(texto: &str) -> String {
-    let limpo: String = texto.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-').collect();
-    limpo.split_whitespace().collect::<Vec<_>>().join("-")
+/// Para onde um clique dentro do Preview leva.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Destino {
+    /// `#titulo`: o texto ou o slug.
+    Ancora(String),
+    /// A definição da nota de rodapé (clique na referência).
+    Nota(String),
+    /// A primeira referência à nota (clique no número da definição).
+    Referencia(String),
 }
 
-/// Faixa da fonte (bytes) do título ATX cujo texto ou slug é `alvo`, fora de blocos cercados.
-pub fn titulo(fonte: &str, alvo: &str) -> Option<std::ops::Range<usize>> {
-    let mut cerca: Option<&str> = None;
-    let mut pos = 0;
-    for linha in fonte.split_inclusive('\n') {
-        let ini = pos;
-        pos += linha.len();
-        let t = linha.trim_start();
-        if let Some(c) = cerca {
-            if t.starts_with(c) {
-                cerca = None;
-            }
-            continue;
-        }
-        if t.starts_with("```") || t.starts_with("~~~") {
-            cerca = Some(&t[..3]);
-            continue;
-        }
-        let n = t.bytes().take_while(|b| *b == b'#').count();
-        if (1..=6).contains(&n) && t[n..].starts_with([' ', '\t']) {
-            let texto = t[n..].trim().trim_end_matches('#').trim();
-            if texto == alvo || slug(texto) == alvo {
-                return Some(ini..ini + linha.trim_end_matches(['\n', '\r']).len());
-            }
-        }
+/// Destinos pedidos, com o id do Preview, à espera do próximo desenho dele.
+static NAVEGACAO: std::sync::Mutex<Vec<(String, Destino)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn pedir(previa: &str, destino: Destino, window: &mut Window) {
+    if let Ok(mut v) = NAVEGACAO.lock() {
+        v.push((previa.to_string(), destino));
     }
-    None
+    window.refresh();
 }
 
-/// Tamanho do título no `Markdown` do Lobe (`headerMultiple` 1): 2,5/2/1,5/1,25/1 × a fonte.
+/// Os destinos pedidos para este Preview.
+pub(crate) fn tirar(previa: &str) -> Vec<Destino> {
+    NAVEGACAO
+        .lock()
+        .map(|mut v| {
+            let (meus, outros): (Vec<_>, Vec<_>) = std::mem::take(&mut *v).into_iter().partition(|(i, _)| i == previa);
+            *v = outros;
+            meus.into_iter().map(|(_, d)| d).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Tamanho do título: 1,75/1,4/1,2/1,05/1 × a fonte.
 fn tamanho_titulo(nivel: u8) -> f32 {
     blocos::FONTE
         * match nivel {
-            1 => 2.5,
-            2 => 2.,
-            3 => 1.5,
-            4 => 1.25,
+            1 => 1.75,
+            2 => 1.4,
+            3 => 1.2,
+            4 => 1.05,
             _ => 1.,
         }
 }
 
-/// Margem do título: `max(0,8 em, fonte)`, em cima e embaixo.
-fn margem_titulo(nivel: u8) -> f32 {
-    (tamanho_titulo(nivel) * 0.8).max(blocos::FONTE)
+/// Espaço a mais acima do título (o bloco de cima já deixa 1 em): mais nos níveis que abrem seções.
+fn respiro_titulo(nivel: u8) -> f32 {
+    blocos::FONTE
+        * match nivel {
+            1 => 1.,
+            2 => 0.9,
+            3 => 0.6,
+            _ => 0.4,
+        }
 }
 
-fn estilo(cx: &App) -> TextViewStyle {
+pub(crate) fn estilo(cx: &App) -> TextViewStyle {
     TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
-        .with_foreground(lobe::texto())
-        .with_muted_foreground(lobe::texto_secundario())
-        .with_link(lobe::info())
-        .with_border(lobe::borda())
-        // 1 em de 14 px entre os blocos (rem de 16 px).
+        .with_foreground(paleta::texto())
+        .with_muted_foreground(paleta::texto_secundario())
+        .with_link(paleta::info())
+        .with_border(paleta::borda())
+        // 1 em entre os blocos (rem de 16 px).
         .with_paragraph_gap(gpui::rems(blocos::FONTE / 16.))
         .with_heading(|nivel| {
-            let m = margem_titulo(nivel);
-            // O bloco de cima já deixa 1 em; as margens colapsam como no CSS.
-            gpui::StyleRefinement::default()
+            let s = gpui::StyleRefinement::default()
                 .text_size(px(tamanho_titulo(nivel)))
-                .line_height(gpui::relative(1.25))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(lobe::texto())
-                .pt(px(m - blocos::MARGEM))
-                .pb(px(m))
+                .line_height(gpui::relative(1.3))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if nivel >= 5 { paleta::texto_secundario() } else { paleta::titulo() })
+                .pt(px(respiro_titulo(nivel)));
+            // Os níveis 1 e 2 levam um filete embaixo, como no GitHub: as seções ficam fáceis de achar.
+            if nivel <= 2 {
+                s.pb(px(blocos::FONTE * 0.3)).mb(px(blocos::FONTE * 0.6)).border_b_1().border_color(paleta::borda())
+            } else {
+                s.pb(px(blocos::FONTE * 0.35))
+            }
         })
         .with_inline_code_style(
             gpui::StyleRefinement::default()
                 .font_family(tema::FONTE_MONO)
-                // 0,875 em no Lobe, mas o Chromium arredonda o avanço da Cascadia para 8 px: 13,5 px dá a mesma largura.
-                .text_size(px(13.5))
-                .bg(lobe::fill_secundario())
-                .border_1()
-                .border_color(lobe::fill_quaternario())
-                .rounded(px(blocos::FONTE * 0.875 * 0.25))
-                .px(px(blocos::FONTE * 0.875 * 0.4))
-                .py(px(blocos::FONTE * 0.875 * 0.1))
-                // `margin-inline: 0,25em` do Lobe.
-                .mx(px(blocos::FONTE * 0.875 * 0.25)),
+                .text_size(px(blocos::FONTE_CODIGO))
+                .text_color(paleta::codigo_texto())
+                .bg(paleta::codigo_fundo())
+                .rounded(px(4.))
+                .px(px(5.))
+                .py(px(1.))
+                .mx(px(2.)),
         )
         .with_blockquote_style(
-            gpui::StyleRefinement::default().border_l(px(4.)).border_color(lobe::borda()).pl(px(blocos::FONTE)).text_color(lobe::texto_secundario()),
+            gpui::StyleRefinement::default().border_l(px(3.)).border_color(gpui::rgb(0x3a3a3a)).pl(px(blocos::FONTE)).text_color(paleta::texto_secundario()),
         )
-        .with_list_style(gpui::StyleRefinement::default().text_color(lobe::texto().opacity(0.5)))
+        .with_list_style(gpui::StyleRefinement::default().text_color(paleta::texto().opacity(0.5)))
 }
 
 /// Realce dos blocos de código do `TextView` padrão do app com o `syntect`/dark-plus do editor. O Preview desenha os
@@ -210,7 +217,7 @@ pub fn fonte_imagem(projeto: &str, base: &str, url: &str) -> Option<ImageSource>
 
 /// A imagem relativa resolvida só ao carregar (fora do render da área, que não pode ser lida no meio do próprio
 /// render): já aparece no primeiro quadro.
-fn fonte_imagem_viva(ent: WeakEntity<AreaEditor>, base: String, url: String) -> ImageSource {
+fn fonte_imagem_viva(ent: WeakEntity<crate::area::AreaEditor>, base: String, url: String) -> ImageSource {
     let l = url.to_lowercase();
     if eh_web(&url) || l.starts_with("data:") || l.starts_with("blob:") {
         return ImageSource::from(url);
@@ -227,10 +234,7 @@ fn fonte_imagem_viva(ent: WeakEntity<AreaEditor>, base: String, url: String) -> 
 /// Abre um link do Preview: âncora rola até o título, http(s)/mailto no navegador, relativo no editor.
 fn abrir_link(id_previa: &str, base: &str, url: &str, window: &mut Window) {
     if let Some(a) = url.strip_prefix('#') {
-        if let Ok(mut v) = ANCORAS.lock() {
-            v.push((id_previa.to_string(), decodificar(a)));
-        }
-        window.refresh();
+        pedir(id_previa, Destino::Ancora(decodificar(a)), window);
     } else if eh_web(url) {
         if let Err(e) = orquestrador_core::platform::open_url(url) {
             eprintln!("{e}");
@@ -243,8 +247,8 @@ fn abrir_link(id_previa: &str, base: &str, url: &str, window: &mut Window) {
     }
 }
 
-/// Links desenhados pelo Preview: o `TextView` sublinha todo link, e o `a` do Lobe não tem sublinhado
-/// (`colorInfoText`, `colorInfoHover` no hover).
+/// Links desenhados pelo Preview: o `TextView` sublinha todo link; aqui ficam sem sublinhado, na cor de link, mais
+/// claros no hover.
 struct Links {
     id: String,
     base: String,
@@ -270,91 +274,12 @@ impl MarkdownPlugin for Links {
             .id(SharedString::from(format!("md-link-{}-{chave}", self.id)))
             .cursor_pointer()
             .line_height(ctx.line_height())
-            .text_color(lobe::info())
-            .hover(|s| s.text_color(gpui::rgb(0xa7d3ff)))
+            .text_color(paleta::info())
+            .hover(|s| s.text_color(paleta::info_hover()))
             .on_click(move |_, window, _| abrir_link(&id, &base, &url, window))
             .child(texto::TextoRico::new(SharedString::from(format!("md-link-texto-{}-{chave}", self.id)), c.texto, c.marcas, tema::FONTE_MONO));
         Some(InlineElement::new(el))
     }
-}
-
-/// O Preview do texto atual do buffer.
-pub fn previa(id: &str, texto: SharedString, caminho: String, ent: WeakEntity<AreaEditor>, window: &mut Window, cx: &mut App) -> AnyElement {
-    let estado = window.use_keyed_state(SharedString::from(format!("md-estado-{id}")), cx, |_, cx| TextViewState::markdown(&texto, cx));
-    let ultimo = window
-        .use_keyed_state(SharedString::from(format!("md-ultimo-{id}")), cx, |_, _| std::rc::Rc::new(std::cell::RefCell::new(texto.clone())))
-        .read(cx)
-        .clone();
-    if *ultimo.borrow() != texto {
-        *ultimo.borrow_mut() = texto.clone();
-        estado.update(cx, |s, cx| s.set_text(&texto, cx));
-    }
-    let rolagem = window.use_keyed_state(SharedString::from(format!("md-rolagem-{id}")), cx, |_, _| ScrollHandle::new()).read(cx).clone();
-    let pedidas: Vec<String> = ANCORAS
-        .lock()
-        .map(|mut v| {
-            let (minhas, outras): (Vec<_>, Vec<_>) = std::mem::take(&mut *v).into_iter().partition(|(i, _)| i == id);
-            *v = outras;
-            minhas.into_iter().map(|(_, a)| a).collect()
-        })
-        .unwrap_or_default();
-    for alvo in pedidas {
-        if let Some(r) = titulo(&texto, &alvo) {
-            estado.update(cx, |s, cx| {
-                if let Some(r) = s.rendered_text().range_for_source(r) {
-                    let _ = s.reveal_range(r.start..r.start, cx);
-                }
-            });
-        }
-    }
-    let base = caminho.clone();
-    let id_previa = id.to_string();
-    let (ent_img, base_img) = (ent.clone(), caminho.clone());
-    let (ent_bloco, base_bloco) = (ent, caminho.clone());
-    let comeca_com_titulo = texto.trim_start().starts_with('#');
-    let r2 = rolagem.clone();
-    let extensoes = MarkdownExtensions::default()
-        .parser_revision(1)
-        .block_parser(|no, _| blocos::analisar(no))
-        .block_renderer(blocos::NOME_CODIGO, blocos::desenhar_codigo)
-        .block_renderer(blocos::NOME_TABELA, blocos::desenhar_tabela)
-        .block_renderer(blocos::NOME_TAREFAS, blocos::desenhar_tarefas)
-        .block_renderer(blocos::NOME_IMAGENS, move |no, _, _| {
-            blocos::desenhar_imagens(no, &|url| Some(fonte_imagem_viva(ent_bloco.clone(), base_bloco.clone(), url.to_string())))
-        })
-        .plugin(Links { id: id.to_string(), base: caminho });
-    div()
-        .id(SharedString::from(format!("md-{id}")))
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(&rolagem)
-        .bg(cor::panel_black())
-        .child(
-            div()
-                .mx_auto()
-                .max_w(px(800.))
-                .px(px(32.))
-                .py(px(24.))
-                // O `TextView` zera a margem de cima do primeiro bloco; o título do Lobe a mantém.
-                .when(comeca_com_titulo, |d| d.pt(px(24. + blocos::MARGEM)))
-                .text_size(px(blocos::FONTE))
-                .line_height(gpui::relative(1.8))
-                .text_color(lobe::texto())
-                .child(
-                    TextView::new(&estado)
-                        .style(estilo(cx))
-                        .selectable(true)
-                        .markdown_extensions(extensoes)
-                        .image_source(move |uri| fonte_imagem_viva(ent_img.clone(), base_img.clone(), uri.to_string()))
-                        .on_reveal(move |b, _, _| {
-                            let o = r2.offset();
-                            r2.set_offset(gpui::point(o.x, o.y - (b.origin.y - r2.bounds().origin.y)));
-                        })
-                        .on_link_click(move |url: &SharedString, _, window: &mut Window, _: &mut App| abrir_link(&id_previa, &base, url, window)),
-                ),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -397,8 +322,24 @@ texto
         assert_eq!(caminho(fonte_imagem("D:/p", "docs/guia.md", "../assets/logo.png")).as_deref(), Some("D:/p/assets/logo.png"));
         assert_eq!(caminho(fonte_imagem("D:/p", "docs/guia.md", "https://x.dev/a.png")).as_deref(), Some("https://x.dev/a.png"));
         assert!(fonte_imagem("D:/p", "guia.md", "../../fora.png").is_none());
-        assert_eq!(tamanho_titulo(1), 35.);
-        assert_eq!(margem_titulo(1), 28.);
-        assert_eq!(margem_titulo(5), 14.);
+    }
+
+    #[test]
+    fn escala_dos_titulos() {
+        assert_eq!(tamanho_titulo(1), 26.25);
+        assert_eq!(tamanho_titulo(2), 21.);
+        assert_eq!(tamanho_titulo(6), blocos::FONTE);
+        assert!(respiro_titulo(1) > respiro_titulo(3));
+    }
+
+    #[test]
+    fn navegacao_por_previa() {
+        if let Ok(mut v) = NAVEGACAO.lock() {
+            v.push(("a".into(), Destino::Nota("1".into())));
+            v.push(("b".into(), Destino::Ancora("x".into())));
+        }
+        assert_eq!(tirar("a"), [Destino::Nota("1".into())]);
+        assert_eq!(tirar("a"), []);
+        assert_eq!(tirar("b"), [Destino::Ancora("x".into())]);
     }
 }

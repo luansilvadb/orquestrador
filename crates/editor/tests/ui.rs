@@ -385,6 +385,60 @@ fn markdown_alterna_preview(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn preview_sumario_busca_e_voltar(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("vitrine");
+    std::fs::write(tmp.0.join("docs/vitrine.md"), include_str!("dados/vitrine.md")).unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/vitrine.md", Abertura { permanente: true, ..Default::default() }, w, cx));
+    let desenhar = |cx: &mut TestAppContext| {
+        cx.update_window(j.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+    };
+    desenhar(cx);
+    cx.update_window(j.into(), |_, window, cx| window.click("md-preview", cx)).unwrap();
+    cx.run_until_parked();
+    desenhar(cx);
+    desenhar(cx);
+    let p = cx.read(|cx| a.read(cx).previa_ativa()).expect("Preview da aba");
+
+    // Sumário: os títulos ATX, sem os de dentro de blocos cercados e com o texto sem as marcas.
+    let titulos: Vec<String> = cx.read(|cx| p.read(cx).titulos().iter().map(|t| t.texto.clone()).collect());
+    assert_eq!(titulos.first().map(String::as_str), Some("Vitrine do Preview de Markdown"));
+    assert!(titulos.iter().any(|t| t == "Notas de rodapé"));
+    let notas = titulos.iter().position(|t| t == "Notas de rodapé").unwrap();
+
+    // Busca sem caixa nem acento: "tabela" acha "Tabelas", "tabelas" e as três frases "Tabela ...".
+    cx.update_window(j.into(), |_, window, cx| p.update(cx, |p, cx| p.buscar("TABELA", window, cx))).unwrap();
+    desenhar(cx);
+    let (termo, n, atual) = cx.read(|cx| p.read(cx).achados()).expect("busca aberta");
+    assert_eq!((termo.as_str(), n, atual), ("TABELA", 6, Some(0)));
+    cx.update_window(j.into(), |_, window, cx| p.update(cx, |p, cx| p.andar(-1, window, cx))).unwrap();
+    assert_eq!(cx.read(|cx| p.read(cx).achados()).unwrap().2, Some(5), "anterior dá a volta");
+    cx.update_window(j.into(), |_, window, cx| p.update(cx, |p, cx| p.buscar("não existe no texto", window, cx))).unwrap();
+    assert_eq!(cx.read(|cx| p.read(cx).achados()).unwrap().1, 0);
+    cx.update_window(j.into(), |_, window, cx| window.click("md-busca-fechar", cx)).unwrap();
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| p.read(cx).busca_aberta()));
+
+    // Sumário pelo botão da migalha; um título leva até ele e o "voltar" aparece e devolve.
+    desenhar(cx);
+    cx.update_window(j.into(), |_, window, cx| window.click("md-sumario", cx)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| p.read(cx).sumario_aberto()));
+    desenhar(cx);
+    assert!(!cx.read(|cx| p.read(cx).pode_voltar()));
+    cx.update_window(j.into(), |_, window, cx| window.click(gpui_kit::SharedString::from(format!("md-sumario-{notas}")), cx)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| p.read(cx).pode_voltar()));
+    desenhar(cx);
+    cx.update_window(j.into(), |_, window, cx| window.click("md-voltar", cx)).unwrap();
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| p.read(cx).pode_voltar()));
+    cx.update(|cx| p.update(cx, |p, cx| p.alternar_sumario(cx)));
+    assert!(!cx.read(|cx| p.read(cx).sumario_aberto()));
+}
+
+#[gpui_kit::test]
 fn binario_e_grande(cx: &mut TestAppContext) {
     let tmp = Tmp::new("binario");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());

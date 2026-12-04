@@ -25,6 +25,13 @@ pretty_yaml = { version = "*", features = ["config_serde"] }
 serde_yaml = "0.9"
 json5 = "0.4"
 anyhow = "1"
+# Fórmulas do Preview: KaTeX em Rust puro, glifos como contornos no SVG (fontes embutidas).
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = { version = "0.1.16", default-features = false }
+# Diagramas Mermaid do Preview, em Rust puro (o backend que o Zed usa).
+merman = { version = "0.11.0", default-features = false, features = ["svg", "diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er", "diagram-gantt", "diagram-pie", "diagram-mindmap", "diagram-timeline", "diagram-journey", "diagram-git-graph"] }
 
 [dev-dependencies]
 # Para montar `assets/sintaxes.packdump` (teste ignorado `gerar_sintaxes`).

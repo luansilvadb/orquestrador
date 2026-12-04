@@ -1,7 +1,7 @@
 # orquestrador-editor
 
 Coluna central do editor (porte de `src/editor/` e `src/shared/file-tabs.tsx`/`file-tab-actions.ts`): até dois grupos de abas, editor de
-texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview, abrir rápido, formatação e recuperação de rascunhos.
+texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, sumário, fórmulas e Mermaid), abrir rápido, formatação e recuperação de rascunhos.
 
 ## View
 
@@ -61,13 +61,37 @@ outros motores pelo core).
 
 ## Preview de Markdown
 
-`markdown::previa` reproduz o `Markdown` do Lobe UI 5.58 (`fontSize` 14, tema escuro): o `TextView` do Kit (`gpui_kit::base`)
-desenha o fluxo com seleção e cópia; `markdown::blocos` troca blocos de código e tabelas por elementos próprios (`Snippet`
-para código de uma linha até 32 caracteres, `Highlighter` com copiar e linguagem no hover, tabela na largura do conteúdo).
-O realce dos blocos usa `assets/lobe-theme.json`: o `lobe-theme` do `@lobehub/ui` 5.58 com os tokens escuros resolvidos
-(`colorInfo` #60b1ff, `colorSuccess` #c4f042, `colorWarning` #ffb224, `purple10` #d590da, `volcano10` #ff9480, `geekblue10`
-#9abeff), extraído uma vez. Imagens relativas ao `.md` vêm do disco; http(s) pela URL. `markdown::instalar_realce_de_codigo`
-continua colorindo com dark-plus os `TextView` de fora do Preview.
+Feito para ler por muito tempo os artefatos que os agentes geram. O `Markdown` do Lobe UI 5.58 é a referência visual,
+com Linear e Fluent UI como inspiração, e não um contrato: coluna de até 780 px, texto de 15 px em #d4d4d4 sobre
+#0d0d0d (abaixo do branco puro, para cansar menos), títulos semibold com filete nos níveis 1 e 2, código em linha só
+com um véu de fundo. O `TextView` do Kit (`gpui_kit::base`) desenha o fluxo com seleção e cópia; o resto fica em
+`markdown/`:
+
+- `blocos`: código (`Snippet` até 32 caracteres e `Highlighter` com copiar e linguagem no hover, realce com
+  `assets/lobe-theme.json`), diagramas Mermaid, tarefas (só leitura), imagens e tabelas. A tabela fica na largura do
+  conteúdo, uma linha por célula; quando não cabe, mostra a barra horizontal sempre visível e um degradê no lado em que
+  há mais conteúdo. A roda sobre a barra, ou Shift+roda em qualquer ponto, rola para o lado; a roda vertical no corpo
+  continua rolando o documento, e a barra que passa sob o cursor durante a rolagem da página não toma a roda.
+- `extras`: alertas do GitHub (`> [!NOTE]`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`) como superfícies do `TextView`;
+  notas de rodapé com número pela ordem da primeira referência, sobrescrito que leva à nota e número da nota que volta
+  à referência; frontmatter YAML como tabela de propriedades; fórmulas `$...$` e `$$...$$` com o RaTeX (KaTeX em Rust
+  puro, SVG só de contornos com as fontes KaTeX embutidas; `$5 e $10` continua texto, pela regra do Pandoc);
+  diagramas Mermaid com o merman (tema escuro, rótulos em `<text>` pelo `resvg_safe`; o largo encolhe para caber; o
+  que não desenha cai no bloco de código com o motivo). SVGs ficam em cache pela fonte.
+- `navegacao`: funções puras do sumário (títulos ATX e âncoras com o sufixo `-1` dos repetidos, como no GitHub), da
+  busca (sem caixa e sem acento), das notas e da fonte que o Preview desenha: `<kbd>`, `<sup>` e `<sub>` viram código em
+  linha marcado que o plugin desenha como tecla, sobrescrito e subscrito; `<br>` no fim da linha vira quebra forçada;
+  `<details>` na coluna 0 vira um bloco com contorno e o resumo em negrito (sempre aberto). O resto do HTML segue o
+  parser do Kit.
+- `vista`: a entidade `Previa` de cada aba (a `AreaEditor` guarda uma por aba; rolagem, busca e sumário sobrevivem à
+  troca Preview/Markdown). Busca com Ctrl+F (o texto selecionado vira o termo), Enter/F3 e Shift+Enter/Shift+F3, Esc
+  fecha; os achados são pintados também dentro de tabelas, código e tarefas. Sumário com Ctrl+Shift+O, encaixado à
+  direita, aberto ou fechado para a sessão toda. Seguir uma âncora, nota ou item do sumário guarda a posição e mostra
+  "Voltar" (Alt+←). A lupa e o sumário também ficam na linha do breadcrumb, ao lado de "Preview | Markdown".
+
+Links http(s) abrem no navegador; relativos, no editor; âncoras rolam até o título. Imagens relativas ao `.md` vêm do
+disco; http(s) pela URL. `markdown::instalar_realce_de_codigo` continua colorindo com dark-plus os `TextView` de fora
+do Preview. `tests/dados/vitrine.md` reúne todas as construções e é a amostra para conferir o Preview no app.
 
 ## Dados gerados
 

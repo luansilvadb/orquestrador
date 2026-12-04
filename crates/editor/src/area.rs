@@ -166,6 +166,8 @@ pub struct AreaEditor {
     cursores: HashMap<String, Cursor>,
     rolagens: HashMap<String, Rolagem>,
     conteudos: HashMap<String, AnyView>,
+    /// O Preview de cada aba de Markdown (por id da aba): busca, sumário e rolagem sobrevivem à troca de vista.
+    previas: HashMap<String, Entity<crate::markdown::Previa>>,
     fabrica: Option<FabricaConteudo>,
     ao_abrir: Vec<AoAbrirDocumento>,
     git: HashMap<String, crate::gutter_git::EstadoGit>,
@@ -345,6 +347,7 @@ impl AreaEditor {
     ) -> Self {
         documento::registrar_atalhos(cx);
         crate::markdown::instalar_realce_de_codigo(cx);
+        crate::markdown::registrar_atalhos(cx);
         let projeto = projeto.into();
         let consulta = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(CONSULTA).await;
@@ -363,6 +366,7 @@ impl AreaEditor {
             cursores: HashMap::new(),
             rolagens: HashMap::new(),
             conteudos: HashMap::new(),
+            previas: HashMap::new(),
             fabrica: None,
             ao_abrir: Vec::new(),
             git: HashMap::new(),
@@ -2291,6 +2295,18 @@ impl AreaEditor {
         it(m, "Alteração Anterior", "Shift+Alt+F5", Box::new(documento::AlteracaoAnterior), alteracoes)
     }
 
+    /// O Preview da aba `id`, criado na primeira vez.
+    fn previa_de(&mut self, id: &str, cx: &mut Context<Self>) -> Entity<crate::markdown::Previa> {
+        let area = cx.entity().downgrade();
+        self.previas.entry(id.to_string()).or_insert_with(|| cx.new(|cx| crate::markdown::Previa::new(id, area, cx))).clone()
+    }
+
+    /// O Preview da aba focada, se ela estiver no Preview.
+    pub fn previa_ativa(&self) -> Option<Entity<crate::markdown::Previa>> {
+        let aba = self.ws.aba_focada()?;
+        (aba.view == Some(Vista::Preview)).then(|| self.previas.get(&aba.id).cloned()).flatten()
+    }
+
     fn corpo(&mut self, g: Grupo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(grupo) = self.ws.grupo(g).cloned() else { return div().into_any_element() };
         let ent = cx.entity().downgrade();
@@ -2396,7 +2412,9 @@ impl AreaEditor {
         if previa {
             let texto: SharedString = d.buffer.draft.clone().into();
             let caminho = d.buffer.path.clone();
-            return col.child(crate::markdown::previa(&aba.id, texto, caminho, ent.clone(), window, cx)).into_any_element();
+            let p = self.previa_de(&aba.id, cx);
+            p.update(cx, |p, cx| p.definir(texto, caminho, cx));
+            return col.child(p).into_any_element();
         }
         let camada_git = self.git_camada(&doc_id, &editor, cx);
         let id_doc = doc_id.clone();
@@ -2480,13 +2498,20 @@ impl AreaEditor {
                 let caminho = t.alvo.caminho().unwrap_or("").to_string();
                 let extra = eh_markdown(&caminho).then(|| {
                     let (id, ent) = (t.id.clone(), ent.clone());
-                    crate::markdown::seletor(t.view == Some(Vista::Preview), move |previa, _window, cx| {
-                        let _ = ent.update(cx, |a, cx| {
-                            let ws = m::definir_vista(&a.ws, &id, previa.then_some(Vista::Preview));
-                            a.definir_ws(ws, cx);
-                        });
-                    })
-                    .into_any_element()
+                    let previa = t.view == Some(Vista::Preview);
+                    let botoes = previa.then(|| self.previas.get(&t.id).map(|p| crate::markdown::botoes(p, cx))).flatten();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(botoes)
+                        .child(crate::markdown::seletor(previa, move |previa, _window, cx| {
+                            let _ = ent.update(cx, |a, cx| {
+                                let ws = m::definir_vista(&a.ws, &id, previa.then_some(Vista::Preview));
+                                a.definir_ws(ws, cx);
+                            });
+                        }))
+                        .into_any_element()
                 });
                 Some(migalhas::barra(&caminho, g, self.migalha.as_ref(), extra, ent.clone()).into_any_element())
             }
@@ -2748,6 +2773,10 @@ impl Render for AreaEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.avisar_mudancas(cx);
         self.conferir_arrasto_cancelado();
+        if !self.previas.is_empty() {
+            let ws = &self.ws;
+            self.previas.retain(|id, _| ws.groups.iter().any(|g| g.tabs.iter().any(|t| &t.id == id)));
+        }
         let dois = self.ws.groups.len() == 2;
         let mostrar_inicio = self.projeto.is_empty() && self.ws.groups.iter().all(|g| g.tabs.is_empty());
         let grupos: Vec<Grupo> = self.ws.groups.iter().map(|g| g.id).collect();

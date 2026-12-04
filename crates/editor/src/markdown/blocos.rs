@@ -1,8 +1,10 @@
-//! Blocos de código e tabelas do Preview desenhados como no `Markdown` do Lobe UI 5.58: o `Snippet` (código de uma
-//! linha até 32 caracteres) e o `Highlighter` com o botão copiar e o `lobe-theme` do realce; a tabela com a largura do
-//! conteúdo (`width: max-content`), células de no mínimo 120 px e cabeçalho em `colorFillQuaternary`.
+//! Blocos que o Preview desenha por conta própria, inspirados no `Markdown` do Lobe UI: o `Snippet` (código de uma
+//! linha até 32 caracteres) e o `Highlighter` com o botão copiar e o `lobe-theme` do realce; diagramas Mermaid; a
+//! tabela na largura do conteúdo, uma linha por célula, com barra de rolagem horizontal visível quando não cabe.
+use super::navegacao;
 use super::texto::{Marca, TextoRico};
-use gpui::{div, prelude::*, px, AnyElement, App, ClipboardItem, FontWeight, Hsla, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, ClipboardItem, FontWeight, Hsla, ScrollHandle, SharedString, Window};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::{markdown_ast as md, MarkdownNode};
 use orquestrador_ui::tema;
 use std::ops::Range;
@@ -26,20 +28,27 @@ pub const NOME_TAREFAS: &str = "orq-md-tarefas";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tarefas(pub Vec<(bool, Celula)>);
 
-/// Tokens do tema escuro do Lobe UI (`colorText...`, `colorFill...`, `colorBorderSecondary`).
-pub mod lobe {
+/// Cores do Preview para leitura longa sobre o fundo #0d0d0d: o texto fica abaixo do branco puro (menos brilho e
+/// menos cansaço), os títulos um pouco acima; preenchimentos e bordas são os tokens escuros do Lobe UI.
+pub mod paleta {
     use gpui::{rgb, rgba, Hsla};
     pub fn texto() -> Hsla {
-        rgb(0xffffff).into()
+        rgb(0xd4d4d4).into()
+    }
+    pub fn titulo() -> Hsla {
+        rgb(0xf0f0f0).into()
     }
     pub fn texto_secundario() -> Hsla {
-        rgb(0xaaaaaa).into()
+        rgb(0xa3a3a3).into()
     }
     pub fn texto_terciario() -> Hsla {
         rgb(0x6f6f6f).into()
     }
     pub fn info() -> Hsla {
-        rgb(0x60b1ff).into()
+        rgb(0x6cb6ff).into()
+    }
+    pub fn info_hover() -> Hsla {
+        rgb(0xa7d3ff).into()
     }
     pub fn fill_quaternario() -> Hsla {
         rgba(0xffffff05).into()
@@ -51,16 +60,58 @@ pub mod lobe {
         rgba(0xffffff1a).into()
     }
     pub fn borda() -> Hsla {
-        rgb(0x202020).into()
+        rgb(0x262626).into()
     }
     pub fn borda_secundaria() -> Hsla {
-        rgb(0x1a1a1a).into()
+        rgb(0x1f1f1f).into()
+    }
+    /// Fundo do código em linha: só um véu, sem contorno.
+    pub fn codigo_fundo() -> Hsla {
+        rgba(0xffffff12).into()
+    }
+    pub fn codigo_texto() -> Hsla {
+        rgb(0xe2e2e2).into()
+    }
+    /// Fundo do Preview (`panel_black`), para os degradês das bordas da tabela.
+    pub fn fundo() -> Hsla {
+        rgb(0x0d0d0d).into()
+    }
+    /// Achado da busca e o achado atual.
+    pub fn busca() -> Hsla {
+        rgba(0xffb22447).into()
+    }
+    pub fn busca_atual() -> Hsla {
+        rgba(0xff8a00b3).into()
     }
 }
 
-/// Fonte de 14 px do Preview (`fontSize={14}`) e o `--lobe-markdown-margin-multiple` (2) × 0,5 em.
-pub const FONTE: f32 = 14.;
-pub const MARGEM: f32 = FONTE;
+/// Termo da busca do Preview, que os blocos próprios também realçam.
+pub type Termo = Option<std::sync::Arc<str>>;
+
+/// Achados do termo num texto de bloco próprio.
+pub fn achados(texto: &str, termo: &Termo) -> Vec<Range<usize>> {
+    termo.as_deref().map(|t| navegacao::ocorrencias(texto, t)).unwrap_or_default()
+}
+
+/// Quando a página do Preview rolou pela última vez. Enquanto ela rola, a faixa da barra de uma tabela que passa
+/// sob o cursor não toma a roda para si (como o navegador, que prende a rolagem ao alvo do gesto).
+static PAGINA_ROLOU: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub fn marcar_rolagem_pagina() {
+    if let Ok(mut t) = PAGINA_ROLOU.lock() {
+        *t = Some(Instant::now());
+    }
+}
+
+fn pagina_rolando() -> bool {
+    PAGINA_ROLOU.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+}
+
+/// Fonte de 15 px do Preview e a altura de linha (× fonte).
+pub const FONTE: f32 = 15.;
+pub const LINHA: f32 = 1.7;
+/// Código dos blocos: 13 px.
+pub const FONTE_CODIGO: f32 = 13.;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Codigo {
@@ -178,14 +229,19 @@ fn inline(nos: &[md::Node], m: Marca, c: &mut Celula) {
     for n in nos {
         match n {
             md::Node::Text(t) => push(c, &t.value, m),
-            md::Node::InlineCode(t) => push(c, &t.value, Marca { mono: true, fundo: Some(lobe::fill_secundario()), ..m }),
+            md::Node::InlineCode(t) => match navegacao::html_marcado(&t.value) {
+                Some(("kbd", tecla)) => push(c, tecla, Marca { mono: true, fundo: Some(paleta::fill_secundario()), ..m }),
+                Some((_, texto)) => push(c, texto, m),
+                None => push(c, &t.value, Marca { mono: true, fundo: Some(paleta::codigo_fundo()), cor: Some(paleta::codigo_texto()), ..m }),
+            },
+            md::Node::InlineMath(t) => push(c, &t.value, Marca { mono: true, ..m }),
             md::Node::Html(t) => push(c, &t.value, m),
             md::Node::Break(_) => push(c, " ", m),
             md::Node::Image(i) => push(c, &i.alt, m),
             md::Node::Strong(s) => inline(&s.children, Marca { negrito: true, ..m }, c),
             md::Node::Emphasis(s) => inline(&s.children, Marca { italico: true, ..m }, c),
-            md::Node::Delete(s) => inline(&s.children, Marca { tachado: true, cor: Some(lobe::texto_terciario()), ..m }, c),
-            md::Node::Link(l) => inline(&l.children, Marca { cor: Some(lobe::info()), ..m }, c),
+            md::Node::Delete(s) => inline(&s.children, Marca { tachado: true, cor: Some(paleta::texto_terciario()), ..m }, c),
+            md::Node::Link(l) => inline(&l.children, Marca { cor: Some(paleta::info()), ..m }, c),
             outro => {
                 if let Some(filhos) = outro.children() {
                     inline(filhos, m, c);
@@ -348,14 +404,14 @@ fn botao_copiar(id: SharedString, conteudo: String, bloco: f32, icone: f32, wind
         .size(px(bloco))
         .rounded(px((bloco / 6.).floor()))
         .cursor_pointer()
-        .text_color(if copiado { lobe::texto() } else { lobe::texto_terciario() })
-        .when(copiado, |d| d.bg(lobe::fill_secundario()))
-        .hover(|s| s.text_color(lobe::texto_secundario()).bg(lobe::fill_terciario()))
+        .text_color(if copiado { paleta::texto() } else { paleta::texto_terciario() })
+        .when(copiado, |d| d.bg(paleta::fill_secundario()))
+        .hover(|s| s.text_color(paleta::texto_secundario()).bg(paleta::fill_terciario()))
         .child(
             gpui::svg()
                 .path(if copiado { "icons/check.svg" } else { "icons/copy.svg" })
                 .size(px(icone))
-                .text_color(if copiado { lobe::texto() } else { lobe::texto_terciario() }),
+                .text_color(if copiado { paleta::texto() } else { paleta::texto_terciario() }),
         )
         .on_click(move |_, window, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(conteudo.clone()));
@@ -382,24 +438,82 @@ fn nome_linguagem(lang: &str) -> String {
         .unwrap_or_else(|| "Plaintext".into())
 }
 
-pub fn desenhar_codigo(no: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
+/// Rótulo da linguagem e botão copiar que aparecem no hover dos blocos.
+fn acoes_no_hover(id: &SharedString, grupo: &SharedString, rotulo: String, conteudo: String, window: &mut Window, cx: &mut App) -> [AnyElement; 2] {
+    let mono: SharedString = tema::FONTE_MONO.into();
+    [
+        div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .opacity(0.)
+            .group_hover(grupo.clone(), |s| s.opacity(1.))
+            .rounded(px(4.))
+            .bg(paleta::fill_terciario())
+            .child(botao_copiar(SharedString::from(format!("{id}-copiar")), conteudo, 28., 16., window, cx))
+            .into_any_element(),
+        div()
+            .absolute()
+            .bottom(px(8.))
+            .right(px(8.))
+            .opacity(0.)
+            .group_hover(grupo.clone(), |s| s.opacity(1.))
+            .h(px(22.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(paleta::fill_quaternario())
+            .font_family(mono)
+            .text_size(px(12.))
+            .text_color(paleta::texto_secundario())
+            .child(rotulo)
+            .into_any_element(),
+    ]
+}
+
+pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
     let Some(c) = no.data::<Codigo>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
-    let id = SharedString::from(format!("md-codigo-{chave}"));
+    let id = SharedString::from(format!("md-codigo-{previa}-{chave}"));
     let mono: SharedString = tema::FONTE_MONO.into();
     let texto = c.codigo.trim().to_string();
+    let grupo = SharedString::from(format!("{id}-grupo"));
+    let mut erro_diagrama = None;
+    if c.lang.eq_ignore_ascii_case("mermaid") {
+        match super::extras::mermaid(&texto) {
+            Ok(svg) => {
+                let [copiar, rotulo] = acoes_no_hover(&id, &grupo, "Mermaid".into(), texto, window, cx);
+                return div()
+                    .id(id.clone())
+                    .group(grupo.clone())
+                    .relative()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(paleta::fill_quaternario())
+                    .overflow_hidden()
+                    // Como o `max-width: 100%` do GitHub: o diagrama largo encolhe para caber, sem cortar.
+                    .child(div().w_full().flex().justify_center().p(px(16.)).child(super::extras::imagem_ajustada(&svg)))
+                    .child(copiar)
+                    .child(rotulo)
+                    .into_any_element();
+            }
+            Err(e) => erro_diagrama = Some(e),
+        }
+    }
     let marcas = realcar(&c.lang, &texto);
-    if c.linha_unica() {
+    let realces = achados(&texto, termo);
+    if c.linha_unica() && erro_diagrama.is_none() {
         // `Snippet`: 38 px de altura, 12/8 px nas laterais, copiar sempre visível.
         return div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(38.))
+            .h(px(40.))
             .pl(px(12.))
             .pr(px(8.))
             .rounded(px(8.))
-            .bg(lobe::fill_terciario())
+            .bg(paleta::fill_terciario())
             .overflow_hidden()
             .child(
                 div()
@@ -407,68 +521,51 @@ pub fn desenhar_codigo(no: &MarkdownNode, window: &mut Window, cx: &mut App) -> 
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .whitespace_nowrap()
                     .font_family(mono.clone())
-                    // 0,85 em no Lobe, a Cascadia sai com 12,6 px.
-                    .text_size(px(12.6))
-                    .text_color(lobe::texto())
-                    .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto.clone(), marcas, mono)),
+                    .text_size(px(FONTE_CODIGO))
+                    .text_color(paleta::texto())
+                    .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto.clone(), marcas, mono).realces(realces)),
             )
             .child(botao_copiar(SharedString::from(format!("{id}-copiar")), texto, 24., 14., window, cx))
             .into_any_element();
     }
-    // `Highlighter` preenchido: 16 px de respiro, 12 px de texto e 4 px entre as linhas; ações e linguagem no hover.
-    let grupo = SharedString::from(format!("{id}-grupo"));
+    // `Highlighter` preenchido: 16 px de respiro; ações e linguagem no hover.
+    let [copiar, rotulo] = acoes_no_hover(&id, &grupo, nome_linguagem(&c.lang), texto.clone(), window, cx);
     div()
-        .id(id.clone())
-        .group(grupo.clone())
-        .relative()
-        .w_full()
-        .rounded(px(8.))
-        .bg(lobe::fill_quaternario())
-        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
         .child(
             div()
-                .id(SharedString::from(format!("{id}-rolagem")))
+                .id(id.clone())
+                .group(grupo.clone())
+                .relative()
                 .w_full()
-                .overflow_x_scroll()
-                .p(px(16.))
-                .whitespace_nowrap()
-                .font_family(mono.clone())
-                .text_size(px(12.))
-                .line_height(px(12. * 1.8 + 4.))
-                .text_color(lobe::texto())
-                .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto.clone(), marcas, mono.clone())),
+                .rounded(px(8.))
+                .bg(paleta::fill_quaternario())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-rolagem")))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .p(px(16.))
+                        .whitespace_nowrap()
+                        .font_family(mono.clone())
+                        .text_size(px(FONTE_CODIGO))
+                        .line_height(px(FONTE_CODIGO * 1.65))
+                        .text_color(paleta::texto())
+                        .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto, marcas, mono).realces(realces)),
+                )
+                .child(copiar)
+                .child(rotulo),
         )
-        .child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
-                .opacity(0.)
-                .group_hover(grupo.clone(), |s| s.opacity(1.))
-                .rounded(px(4.))
-                .bg(lobe::fill_terciario())
-                .child(botao_copiar(SharedString::from(format!("{id}-copiar")), texto, 28., 16., window, cx)),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom(px(8.))
-                .right(px(8.))
-                .opacity(0.)
-                .group_hover(grupo, |s| s.opacity(1.))
-                .h(px(22.))
-                .px(px(7.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(lobe::fill_quaternario())
-                .font_family(mono)
-                .text_size(px(12.))
-                .text_color(lobe::texto_secundario())
-                .child(nome_linguagem(&c.lang)),
-        )
+        .children(erro_diagrama.map(|e| {
+            div().text_size(px(12.)).line_height(px(18.)).text_color(paleta::texto_terciario()).child(format!("Diagrama não desenhado: {e}"))
+        }))
         .into_any_element()
 }
 
@@ -477,7 +574,7 @@ pub fn desenhar_codigo(no: &MarkdownNode, window: &mut Window, cx: &mut App) -> 
 pub fn desenhar_imagens(no: &MarkdownNode, fonte: &dyn Fn(&str) -> Option<gpui::ImageSource>) -> AnyElement {
     let Some(Imagens(itens)) = no.data::<Imagens>() else { return div().into_any_element() };
     // Caixa de 32 px com o contorno de `box-shadow` (1 px por fora): 34 px visíveis.
-    let caixa = || div().size(px(34.)).my(px(1.)).rounded(px(9.)).border_1().border_color(lobe::fill_secundario()).into_any_element();
+    let caixa = || div().size(px(34.)).my(px(1.)).rounded(px(9.)).border_1().border_color(paleta::fill_secundario()).into_any_element();
     div()
         .w_full()
         .flex()
@@ -490,13 +587,13 @@ pub fn desenhar_imagens(no: &MarkdownNode, fonte: &dyn Fn(&str) -> Option<gpui::
         .into_any_element()
 }
 
-/// Lista de tarefas do Lobe: texto a 2 em da margem (`ul` e `li` com 1 em), itens a `0,33 em × 2` um do outro e o
-/// checkbox desabilitado do Chromium escuro (13 px, cinza; marcado em #757575 com o visto em #3b3b3b).
-pub fn desenhar_tarefas(no: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> AnyElement {
+/// Lista de tarefas: texto a 2 em da margem, itens a 0,66 em um do outro e a caixa desabilitada (13 px, cinza;
+/// marcada em #757575 com o visto em #3b3b3b). O Preview é só leitura: a caixa não muda.
+pub fn desenhar_tarefas(previa: &str, termo: &Termo, no: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> AnyElement {
     let Some(Tarefas(itens)) = no.data::<Tarefas>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
     let mono: SharedString = tema::FONTE_MONO.into();
-    let linha = FONTE * 1.8;
+    let linha = FONTE * LINHA;
     div()
         .flex()
         .flex_col()
@@ -517,57 +614,134 @@ pub fn desenhar_tarefas(no: &MarkdownNode, _window: &mut Window, _cx: &mut App) 
             div()
                 .relative()
                 .pl(px(26.))
+                .when(*marcado, |d| d.text_color(paleta::texto_secundario()))
                 .child(caixa)
-                .child(TextoRico::new(SharedString::from(format!("md-tarefa-{chave}-{i}")), c.texto.clone(), c.marcas.clone(), mono.clone()))
+                .child(
+                    TextoRico::new(SharedString::from(format!("md-tarefa-{previa}-{chave}-{i}")), c.texto.clone(), c.marcas.clone(), mono.clone())
+                        .realces(achados(&c.texto, termo)),
+                )
         }))
         .into_any_element()
 }
 
-pub fn desenhar_tabela(no: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> AnyElement {
+/// Tabela na largura do conteúdo, uma linha por célula. Quando não cabe na coluna: barra de rolagem horizontal sempre
+/// visível, degradê na borda do lado em que há mais conteúdo, roda do mouse sobre a barra (ou Shift+roda em qualquer
+/// ponto) rolando para o lado. A roda vertical no corpo da tabela continua rolando o documento.
+pub fn desenhar_tabela(previa: &str, termo: &Termo, no: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
     let Some(t) = no.data::<Tabela>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
     let colunas = t.linhas.iter().map(Vec::len).max().unwrap_or(0);
     let mono: SharedString = tema::FONTE_MONO.into();
-    // Células sem quebra: a altura de cada linha é a mesma em todas as colunas (0,75 em × 2 + 1,8 em).
-    let altura = FONTE * 0.75 * 2. + FONTE * 1.8;
+    let id = format!("md-tabela-{previa}-{chave}");
+    let rolagem = window.use_keyed_state(SharedString::from(format!("{id}-rolagem")), cx, |_, _| ScrollHandle::new()).read(cx).clone();
+    // Medidas do quadro anterior; o GPUI desenha de novo a cada rolagem.
+    let max = rolagem.max_offset().x;
+    let x = -rolagem.offset().x;
+    let transborda = max > px(0.5);
+    let barra = 12.;
+    let altura = 9. * 2. + FONTE * LINHA;
     let coluna = |j: usize| {
         let alinha = t.alinhamentos.get(j).copied().unwrap_or(Alinhamento::Inicio);
-        div().flex().flex_col().flex_none().min_w(px(120.)).children(t.linhas.iter().enumerate().map(|(i, l)| {
+        div().flex().flex_col().flex_none().min_w(px(72.)).children(t.linhas.iter().enumerate().map(|(i, l)| {
             let c = l.get(j).cloned().unwrap_or_default();
+            let realces = achados(&c.texto, termo);
             div()
                 .flex()
                 .items_center()
                 .h(px(altura))
-                .px(px(FONTE))
+                .px(px(14.))
                 .when(alinha == Alinhamento::Centro, |d| d.justify_center())
                 .when(alinha == Alinhamento::Fim, |d| d.justify_end())
-                .when(i == 0, |d| d.bg(lobe::fill_quaternario()).font_weight(FontWeight::BOLD))
+                .when(i == 0, |d| d.bg(paleta::fill_terciario()).font_weight(FontWeight::SEMIBOLD).text_color(paleta::titulo()))
                 .relative()
-                // O `box-shadow: 0 1px 0` do `tr`: uma linha de 1 px logo abaixo, sem ocupar espaço.
-                .child(div().absolute().left_0().right_0().bottom(px(-1.)).h(px(1.)).bg(lobe::borda_secundaria()))
-                .child(TextoRico::new(SharedString::from(format!("md-tabela-{chave}-{i}-{j}")), c.texto, c.marcas, mono.clone()))
+                // Linha de 1 px entre as linhas da tabela, sem ocupar espaço.
+                .when(i + 1 < t.linhas.len(), |d| d.child(div().absolute().left_0().right_0().bottom(px(-1.)).h(px(1.)).bg(paleta::borda())))
+                .child(TextoRico::new(SharedString::from(format!("{id}-{i}-{j}")), c.texto, c.marcas, mono.clone()).realces(realces))
         }))
     };
-    // O contorno fica fora da caixa: 1 px a mais acima e abaixo, e a primeira linha 1 px mais baixa.
-    div()
-        .flex()
-        .my(px(1.))
+    let degrade = |direita: bool| {
+        let (de, para) = (paleta::fundo().opacity(0.), paleta::fundo().opacity(0.85));
+        let d = div().absolute().top_0().bottom(px(barra)).w(px(36.));
+        if direita {
+            d.right_0().bg(gpui::linear_gradient(90., gpui::linear_color_stop(de, 0.), gpui::linear_color_stop(para, 1.)))
+        } else {
+            d.left_0().bg(gpui::linear_gradient(270., gpui::linear_color_stop(de, 0.), gpui::linear_color_stop(para, 1.)))
+        }
+    };
+    let r_roda = rolagem.clone();
+    let r_shift = rolagem.clone();
+    let quadro = div()
+        .id(SharedString::from(id.clone()))
+        .relative()
+        // Shift+roda em qualquer ponto da tabela rola para o lado (o GPUI não troca o eixo sozinho no Windows).
+        .when(transborda, |d| {
+            d.on_scroll(move |ev: &gpui::ScrollEvent, window, cx| {
+                if !ev.modifiers.shift {
+                    return;
+                }
+                let d = ev.delta.pixel_delta(px(FONTE * LINHA));
+                let passo = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+                let o = r_shift.offset();
+                let max = r_shift.max_offset().x;
+                let novo = (o.x + passo).clamp(-max, px(0.));
+                if novo != o.x {
+                    r_shift.set_offset(gpui::point(novo, o.y));
+                    window.refresh();
+                }
+                cx.stop_propagation();
+            })
+        })
+        .flex_none()
+        .max_w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(paleta::borda())
+        .overflow_hidden()
         .child(
             div()
-                .id(SharedString::from(format!("md-tabela-{chave}")))
-                .pt(px(1.))
+                .id(SharedString::from(format!("{id}-conteudo")))
                 .flex()
-                .flex_none()
-                .max_w_full()
                 .overflow_x_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(lobe::borda_secundaria())
+                .restrict_scroll_to_axis()
+                .track_scroll(&rolagem)
                 .whitespace_nowrap()
-                .line_height(px(FONTE * 1.8))
+                .text_size(px(FONTE - 1.))
+                .line_height(px(FONTE * LINHA))
+                .when(transborda, |d| d.pb(px(barra)))
                 .children((0..colunas).map(coluna)),
         )
-        .into_any_element()
+        .when(transborda && x < max - px(1.), |d| d.child(degrade(true)))
+        .when(transborda && x > px(1.), |d| d.child(degrade(false)))
+        .when(transborda, |d| {
+            d.child(
+                // A faixa da barra: a roda vertical vira rolagem horizontal só aqui.
+                div()
+                    .id(SharedString::from(format!("{id}-faixa")))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(barra))
+                    .bg(paleta::fill_quaternario())
+                    .on_scroll(move |ev: &gpui::ScrollEvent, window, cx| {
+                        if pagina_rolando() {
+                            return;
+                        }
+                        let d = ev.delta.pixel_delta(px(FONTE * LINHA));
+                        let passo = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+                        let o = r_roda.offset();
+                        let max = r_roda.max_offset().x;
+                        let novo = (o.x + passo).clamp(-max, px(0.));
+                        if novo != o.x {
+                            r_roda.set_offset(gpui::point(novo, o.y));
+                            window.refresh();
+                        }
+                        cx.stop_propagation();
+                    }),
+            )
+            .child(Scrollbar::horizontal(&rolagem).id(SharedString::from(format!("{id}-barra"))).mode(ScrollbarMode::Always))
+        });
+    div().flex().my(px(1.)).child(quadro).into_any_element()
 }
 
 #[cfg(test)]
@@ -609,7 +783,7 @@ mod testes {
         assert!(t.linhas[0][1].marcas[0].1.negrito);
         assert!(t.linhas[1][0].marcas[0].1.mono);
         assert_eq!(t.linhas[1][1].texto, "d e");
-        assert_eq!(t.linhas[1][1].marcas[0].1.cor, Some(lobe::info()));
+        assert_eq!(t.linhas[1][1].marcas[0].1.cor, Some(paleta::info()));
         assert!(t.linhas[1][1].marcas[1].1.tachado);
         assert_eq!(no.as_text(), "A\tB\nc\td e");
     }

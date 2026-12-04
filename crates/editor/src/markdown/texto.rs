@@ -23,13 +23,21 @@ pub struct TextoRico {
     texto: SharedString,
     marcas: Vec<(Range<usize>, Marca)>,
     mono: SharedString,
+    /// Achados da busca do Preview (faixas de `texto`), pintados sob o texto.
+    realces: Vec<Range<usize>>,
     texto_el: Option<StyledText>,
 }
 
 impl TextoRico {
     /// `marcas` em ordem e sem sobreposição; `mono` é a fonte dos trechos com `Marca::mono`.
     pub fn new(id: impl Into<ElementId>, texto: impl Into<SharedString>, marcas: Vec<(Range<usize>, Marca)>, mono: impl Into<SharedString>) -> Self {
-        TextoRico { id: id.into(), texto: texto.into(), marcas, mono: mono.into(), texto_el: None }
+        TextoRico { id: id.into(), texto: texto.into(), marcas, mono: mono.into(), realces: Vec::new(), texto_el: None }
+    }
+
+    /// Pinta os achados da busca do Preview.
+    pub fn realces(mut self, realces: Vec<Range<usize>>) -> Self {
+        self.realces = realces;
+        self
     }
 }
 
@@ -129,6 +137,9 @@ impl Element for TextoRico {
         let Some(el) = self.texto_el.as_mut() else { return };
         let layout = el.layout().clone();
         let projecao = handle.update_runs(&[TextSelectionRun::new(self.texto.clone(), layout.clone(), bounds)], cx);
+        for r in &self.realces {
+            pintar_selecao(&layout, r.clone(), super::blocos::paleta::busca(), window);
+        }
         let cor = gpui_kit::base::Theme::global(cx).tokens.colors.selection;
         for r in projecao.ranges().iter().flatten() {
             pintar_selecao(&layout, r.clone(), cor, window);
