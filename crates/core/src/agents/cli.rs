@@ -178,6 +178,12 @@ pub fn executor_prompt(task: &str) -> String {
 /// Medido no Claude Code 2.1.296: o diálogo de confiança na pasta aparece mesmo em bypassPermissions e só some
 /// com CLAUDE_CODE_SANDBOXED, que o app passa aos dois papéis Claude (não documentada, pode mudar entre versões; não
 /// há flag nem chave de settings); o hook Stop traz `last_assistant_message`.
+///
+/// Medido no Claude Code 2.1.336: o renderizador padrão é o de tela cheia, que liga a tela alternativa e a captura do
+/// mouse (`?1049h`, `?1000h`...) e rola o próprio histórico pelos eventos do mouse. O terminal do executor é só leitura
+/// e não relata o mouse, e a tela alternativa não tem histórico no terminal: a roda não rolava nada.
+/// `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` volta ao renderizador clássico, na tela principal, como o `--no-alt-screen`
+/// do Codex. O orquestrador fica no de tela cheia: lá a roda chega ao Claude.
 pub fn executor(exes: &Exes, choice: &Choice, project: &str, node_dir: &Path, prompt: &str) -> (Spawn, Option<String>) {
     let hook_dir = node_dir.join("hook").to_string_lossy().to_string();
     let mut spawn = Spawn { program: String::new(), args: vec![], cwd: project.to_string(), env: vec![] };
@@ -194,6 +200,7 @@ pub fn executor(exes: &Exes, choice: &Choice, project: &str, node_dir: &Path, pr
         spawn.args = strs(&CLAUDE_BYPASS);
         spawn.args.extend(["--settings".to_string(), node_dir.join("settings.json").to_string_lossy().to_string()]);
         spawn.env.extend(claude_env());
+        spawn.env.push(("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".into(), "1".into()));
         Some(claude_settings(&exes.app, json!({ "hooks": { "Stop": [app_hook(&exes.app, &["--hook", &hook_dir])] } })))
     };
     spawn.args.extend(choice.cli_args());
@@ -334,7 +341,10 @@ mod tests {
             got.args,
             ["--permission-mode", "bypassPermissions", "--settings", r"C:\tmp\s\exec\exec-1\settings.json", "--model", "sonnet", "--effort", "low", "PROMPT\nlinha 2"]
         );
-        assert_eq!(got.env, [("CLAUDE_CODE_SANDBOXED".to_string(), "1".to_string())]);
+        assert_eq!(
+            got.env,
+            [("CLAUDE_CODE_SANDBOXED".to_string(), "1".to_string()), ("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".to_string(), "1".to_string())]
+        );
         let v: serde_json::Value = serde_json::from_str(&settings.unwrap()).unwrap();
         assert_eq!(v["skipDangerousModePermissionPrompt"], true);
         assert!(v.get("permissions").is_none() && v["hooks"].get("PreToolUse").is_none(), "nenhum comando barrado pelo app");
