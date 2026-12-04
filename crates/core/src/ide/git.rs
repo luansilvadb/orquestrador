@@ -469,8 +469,7 @@ fn spec(rel: &str) -> Result<&str, String> {
     if rel.is_empty() {
         return Err("Caminho vazio.".into());
     }
-    files::valid_rel(rel)?;
-    Ok(rel)
+    files::valid_rel(rel).map(|()| rel)
 }
 
 fn specs(paths: &[String]) -> Result<Vec<&str>, String> {
@@ -1088,7 +1087,7 @@ fn read_capped(file: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
     };
     // Lê no máximo um byte além do limite: o tamanho é conferido sem ler o arquivo inteiro.
     let bytes = files::ler_ate(handle, MAX_CONFLITO).map_err(|e| format!("Não foi possível ler {rel}: {e}"))?;
-    if matches!(files::classificar(&bytes, MAX_CONFLITO), files::Texto::Grande) {
+    if bytes.len() as u64 > MAX_CONFLITO {
         return Err(grande(rel));
     }
     Ok(Some(bytes))
@@ -3075,14 +3074,16 @@ mod tests {
     #[test]
     fn spec_aceita_so_caminhos_normais_com_a_mensagem_certa() {
         let fora = |rel: &str| Err(format!("Caminho fora do projeto: {rel}"));
+        // Unidade só é unidade no Windows: fora dele, `C:` é um nome normal.
+        let unidade = |rel| if cfg!(windows) { fora(rel) } else { Ok(rel) };
         let casos: [(&str, Result<&str, String>); 9] = [
             ("", Err("Caminho vazio.".to_string())),
             ("..", fora("..")),
             ("../a", fora("../a")),
             ("a/../b", fora("a/../b")),
             ("/a", fora("/a")),
-            ("C:/a", fora("C:/a")),
-            ("C:x", fora("C:x")),
+            ("C:/a", unidade("C:/a")),
+            ("C:x", unidade("C:x")),
             ("a.txt", Ok("a.txt")),
             ("pasta/sub/a.txt", Ok("pasta/sub/a.txt")),
         ];

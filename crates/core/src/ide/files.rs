@@ -24,8 +24,7 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
 /// cresceu depois de um `metadata`).
 pub(crate) fn ler_ate(r: impl Read, max: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    r.take(max + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    r.take(max + 1).read_to_end(&mut bytes).map(|_| bytes)
 }
 
 /// O que uns bytes lidos como texto são. Cada chamador decide o que fazer com o UTF-8 inválido.
@@ -2337,13 +2336,17 @@ src/gerado/
         let bom_nul = bom(b"a\0b");
         let bom_invalido = bom(b"a\xFFb");
         let bom_texto = bom("olá".as_bytes());
-        let casos: [(&[u8], Texto); 6] = [
+        // O NUL é procurado nos bytes com o BOM: no fim do texto sem BOM, ele já fica fora dos primeiros `BINARY_SNIFF`.
+        let mut bom_nul_tarde = bom(&vec![b'a'; BINARY_SNIFF - 1]);
+        bom_nul_tarde.push(0);
+        let casos: [(&[u8], Texto); 7] = [
             (&bom_nul, Texto::Binario),
             (&exato, Texto::Lido { corpo: &exato, bom: false, utf8: Some(std::str::from_utf8(&exato).unwrap()) }),
             (&grande, Texto::Grande),
             (&bom_invalido, Texto::Lido { corpo: b"a\xFFb", bom: true, utf8: None }),
             (&nul_tarde, Texto::Lido { corpo: &nul_tarde, bom: false, utf8: Some(std::str::from_utf8(&nul_tarde).unwrap()) }),
             (&bom_texto, Texto::Lido { corpo: "olá".as_bytes(), bom: true, utf8: Some("olá") }),
+            (&bom_nul_tarde, Texto::Lido { corpo: &bom_nul_tarde[3..], bom: true, utf8: Some(std::str::from_utf8(&bom_nul_tarde[3..]).unwrap()) }),
         ];
         for (i, (bytes, esperado)) in casos.into_iter().enumerate() {
             assert_eq!(classificar(bytes, MAX), esperado, "caso {i}");

@@ -467,13 +467,10 @@ fn load(dir: &Path, path: &str) -> Result<Doc, SkipReason> {
 }
 
 /// Lê o texto da busca de `r` com o teto de `files::ler_ate`: corta o que o arquivo crescer depois do `metadata`.
+/// UTF-8 inválido fica de fora.
 fn ler(r: impl std::io::Read) -> Result<Doc, SkipReason> {
-    doc(&files::ler_ate(r, files::MAX_FILE).map_err(|_| SkipReason::Unreadable)?)
-}
-
-/// Os bytes lidos (com `files::ler_ate`) como texto da busca. UTF-8 inválido fica de fora.
-fn doc(bytes: &[u8]) -> Result<Doc, SkipReason> {
-    let (text, bom) = match files::classificar(bytes, files::MAX_FILE) {
+    let bytes = files::ler_ate(r, files::MAX_FILE).map_err(|_| SkipReason::Unreadable)?;
+    let (text, bom) = match files::classificar(&bytes, files::MAX_FILE) {
         files::Texto::Grande => return Err(SkipReason::TooLarge),
         files::Texto::Binario => return Err(SkipReason::Binary),
         files::Texto::Lido { utf8: None, .. } => return Err(SkipReason::NotUtf8),
@@ -482,7 +479,7 @@ fn doc(bytes: &[u8]) -> Result<Doc, SkipReason> {
     if text.replace("\r\n", "").contains('\r') {
         return Err(SkipReason::LooseCr);
     }
-    Ok(Doc { bom, revision: files::fingerprint(bytes), text })
+    Ok(Doc { bom, revision: files::fingerprint(&bytes), text })
 }
 
 /// As linhas do texto como a busca as vê: número a partir de 1, sem CR no fim.
@@ -1053,11 +1050,26 @@ mod tests {
         assert!(load(&t.0, "limite.txt").is_ok(), "exatamente no teto ainda entra");
     }
 
-    /// O arquivo que cresce depois do `metadata`: um leitor sem fim só termina pelo teto da leitura, e dá grande.
+    /// Um arquivo grande travado por outro programa sem compartilhamento dá grande, não ilegível: o tamanho vem do
+    /// `metadata`, antes de abrir o arquivo.
+    #[cfg(windows)]
+    #[test]
+    fn arquivo_grande_e_travado_da_grande() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = repo_tmp("grande-travado");
+        write(&t.0, "grande.txt", vec![b'a'; (files::MAX_FILE + 1) as usize]);
+        let preso = fs::OpenOptions::new().read(true).share_mode(0).open(t.0.join("grande.txt")).unwrap();
+        assert!(fs::File::open(t.0.join("grande.txt")).is_err(), "o arquivo está travado");
+        assert_eq!(load(&t.0, "grande.txt").err(), Some(SkipReason::TooLarge));
+        drop(preso);
+    }
+
+    /// O arquivo que cresce depois do `metadata`: um leitor que passa muito do teto só termina pelo teto da leitura, e
+    /// dá grande. O leitor tem fim para o teste falhar, e não prender, se o teto quebrar.
     #[test]
     fn leitura_para_no_teto_quando_o_arquivo_cresce() {
         use std::io::Read;
-        assert_eq!(ler(std::io::repeat(b'a')).err(), Some(SkipReason::TooLarge));
+        assert_eq!(ler(std::io::repeat(b'a').take(files::MAX_FILE * 4)).err(), Some(SkipReason::TooLarge));
         assert_eq!(ler(std::io::repeat(b'a').take(files::MAX_FILE + 1)).err(), Some(SkipReason::TooLarge));
         let doc = ler(std::io::repeat(b'a').take(files::MAX_FILE)).unwrap();
         assert_eq!(doc.text.len() as u64, files::MAX_FILE, "exatamente no teto ainda entra");
