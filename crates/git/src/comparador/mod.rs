@@ -12,7 +12,8 @@ use gpui_kit::{
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
     SharedString, Style, TextAlign, TextRun, Window,
 };
-use modelo::{Celula, Modelo, Tipo};
+use crate::comparar::{self, Intervalo, Linha, Tipo};
+use modelo::{Celula, Modelo};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -144,7 +145,7 @@ impl Exibido {
 
 /// `totalLines` do `DiffHunksRenderer`: o fim do último bloco em cada lado e as linhas de cada lado no patch.
 fn total_linhas(patch: &str, modelo: &Modelo) -> usize {
-    let fim = crate::comparar::intervalos(patch).last().map_or(0, |b| (b.novo + b.novo_n).max(b.antigo + b.antigo_n));
+    let fim = comparar::intervalos(patch).last().map_or(0, |b| (b.novo + b.novo_n).max(b.antigo + b.antigo_n));
     let novas = modelo.linhas.iter().filter(|l| l.tipo != Tipo::Removida).count();
     let antigas = modelo.linhas.iter().filter(|l| l.tipo != Tipo::Incluida).count();
     fim.max(novas).max(antigas)
@@ -332,8 +333,6 @@ enum Arraste {
 pub struct Comparador {
     pub modelo: Rc<Modelo>,
     exibidos: Vec<Exibido>,
-    /// Unidade de cada linha do patch.
-    unidade_de: Vec<Option<usize>>,
     pub unidades: Vec<FaixaUnidade>,
     pub lado: bool,
     pub pct: f32,
@@ -354,14 +353,13 @@ pub struct Comparador {
 }
 
 impl Comparador {
-    /// `unidades` é a unidade de cada linha `+`/`-`/` ` do patch, na ordem (a de `comparar::comparar`).
-    pub fn new(patch: &str, unidades: &[Option<usize>], total: usize) -> Comparador {
-        let modelo = modelo::montar(patch);
+    /// O comparador de um patch; `blocos` são os do Git (-U3), que definem as unidades (ver `comparar::ler`).
+    pub fn new(patch: &str, blocos: Option<&[Intervalo]>) -> Comparador {
+        let modelo = modelo::montar(comparar::ler(patch, blocos));
         let exibidos = modelo.linhas.iter().map(|l| Exibido::de(&l.texto)).collect();
-        let unidade_de: Vec<Option<usize>> = (0..modelo.linhas.len()).map(|i| unidades.get(i).copied().flatten()).collect();
-        let mut faixas = vec![FaixaUnidade { lado: None, unificado: None }; total];
-        for (i, u) in unidade_de.iter().enumerate() {
-            let Some(u) = *u else { continue };
+        let mut faixas = vec![FaixaUnidade { lado: None, unificado: None }; modelo.unidades.len()];
+        for (i, l) in modelo.linhas.iter().enumerate() {
+            let Some(u) = l.unidade else { continue };
             let Some(f) = faixas.get_mut(u) else { continue };
             let (l, un) = (modelo.fileira_lado[i], modelo.fileira_unificado[i]);
             f.lado = Some(f.lado.map_or((l, l), |(a, b)| (a.min(l), b.max(l))));
@@ -372,7 +370,6 @@ impl Comparador {
         Comparador {
             modelo: Rc::new(modelo),
             exibidos,
-            unidade_de,
             unidades: faixas,
             lado,
             pct: 50.,
@@ -392,9 +389,9 @@ impl Comparador {
     }
 
     /// Os dois textos completos (original e modificado) para o realce em segundo plano.
-    pub fn textos(&self) -> (String, String) {
+    pub fn textos(linhas: &[Linha]) -> (String, String) {
         let (mut a, mut b) = (String::new(), String::new());
-        for l in &self.modelo.linhas {
+        for l in linhas {
             if l.tipo != Tipo::Incluida {
                 a.push_str(&l.texto);
                 a.push('\n');
@@ -407,14 +404,14 @@ impl Comparador {
         (a, b)
     }
 
-    /// Realce de sintaxe dos dois lados (`realce::realcar` sobre `textos()`), por linha.
-    pub fn realcar(caminho: &str, modelo: &Modelo, antigo: &str, novo: &str) -> (Realce, Realce) {
+    /// Realce de sintaxe dos dois lados (`realce::realcar` sobre `textos`), por linha.
+    pub fn realcar(caminho: &str, linhas: &[Linha], antigo: &str, novo: &str) -> (Realce, Realce) {
         let por_linha = |texto: &str, lado: Tipo| -> Realce {
             let faixas = realce::realcar(caminho, texto);
-            let mut v: Realce = vec![Vec::new(); modelo.linhas.len()];
+            let mut v: Realce = vec![Vec::new(); linhas.len()];
             let mut k = 0;
             let mut base = 0;
-            for (i, l) in modelo.linhas.iter().enumerate() {
+            for (i, l) in linhas.iter().enumerate() {
                 if l.tipo == lado {
                     continue;
                 }
@@ -716,7 +713,7 @@ impl Comparador {
     pub fn unidade_em(&self, f: usize, b: bool) -> Option<usize> {
         let fileira = self.modelo.fileiras(self.lado).get(f)?;
         match if b { fileira.b } else { fileira.a } {
-            Celula::Linha(i) if self.modelo.linhas[i].tipo != Tipo::Contexto => self.unidade_de[i],
+            Celula::Linha(i) if self.modelo.linhas[i].tipo != Tipo::Contexto => self.modelo.linhas[i].unidade,
             _ => None,
         }
     }
@@ -1206,13 +1203,23 @@ mod testes {
     #[test]
     fn unidades_por_fileira() {
         let patch = "--- a/x\n+++ b/x\n@@ -1,6 +1,7 @@\n a\n-b\n+B\n+B2\n c\n d\n-e\n f\n";
-        let c = crate::comparar::comparar(patch, None);
-        let u: Vec<_> = c.unificado.iter().map(|l| l.unidade).collect();
-        let cmp = Comparador::new(patch, &u, c.unidades.len());
+        let cmp = Comparador::new(patch, None);
         assert_eq!(cmp.unidades[0], FaixaUnidade { lado: Some((1, 2)), unificado: Some((1, 3)) });
         assert_eq!(cmp.unidades[1], FaixaUnidade { lado: Some((5, 5)), unificado: Some((6, 6)) });
         assert_eq!(cmp.unidade_em(1, true), Some(0));
         assert_eq!(cmp.unidade_em(0, false), None);
+    }
+
+    #[test]
+    fn troca_sem_quebra_e_uma_unidade() {
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n";
+        let mut cmp = Comparador::new(patch, None);
+        assert_eq!(cmp.modelo.unidades, [comparar::Unidade { linha: 1, tipo: comparar::TipoUnidade::Troca }]);
+        // No unificado, -a e +b ficam nas fileiras 0 e 2 (cada uma seguida do aviso); a unidade cobre as duas.
+        assert_eq!(cmp.unidades, [FaixaUnidade { lado: Some((0, 0)), unificado: Some((0, 2)) }]);
+        assert_eq!(cmp.unidade_em(0, true), Some(0));
+        cmp.definir_lado(false);
+        assert_eq!(cmp.unidade_em(2, false), Some(0));
     }
 
     /// Fonte monoespaçada de 8 px e quebra por contagem de caracteres.
@@ -1222,12 +1229,6 @@ mod testes {
         c.caixa = Bounds::new(point(px(0.), px(0.)), size(px(largura), px(alto)));
         let mut quebrar = |t: &str, util: f32| quebrar_linha(t, util, &mut |_| 8.);
         c.calcular(largura, m, &larguras, &mut quebrar)
-    }
-
-    fn comparador(patch: &str, blocos: Option<&[crate::comparar::Intervalo]>) -> Comparador {
-        let cmp = crate::comparar::comparar(patch, blocos);
-        let u: Vec<_> = cmp.unificado.iter().map(|l| l.unidade).collect();
-        Comparador::new(patch, &u, cmp.unidades.len())
     }
 
     const LONGO: &str = "--- a/x
@@ -1243,7 +1244,7 @@ mod testes {
 
     #[test]
     fn geometria_do_lado_a_lado() {
-        let mut c = comparador(LONGO, None);
+        let mut c = Comparador::new(LONGO, None);
         let g = medir(&mut c, 500., 300.);
         // Calha: 2ch + 1ch (6 linhas no total: um dígito) + 4 + sinal + 4 + borda 2 = 42 (43 no lado novo); o resto
         // dividido 50/50 depois do vão de 40.
@@ -1266,7 +1267,7 @@ mod testes {
     #[test]
     fn numero_tem_os_digitos_do_total_de_linhas() {
         // Bloco até a linha 120: três dígitos de mínimo, mesmo nas linhas de um dígito.
-        let mut c = comparador("--- a/x
+        let mut c = Comparador::new("--- a/x
 +++ b/x
 @@ -118,2 +118,2 @@
  a
@@ -1286,13 +1287,13 @@ mod testes {
             p.push_str(" x
 ");
         }
-        let mut c = comparador(&p, None);
+        let mut c = Comparador::new(&p, None);
         assert_eq!(medir(&mut c, 500., 300.).colunas.num_a.1, 16. + 16. + 4. + 8. + 4. + 2.);
     }
 
     #[test]
     fn geometria_do_unificado_sem_margem() {
-        let mut c = comparador(LONGO, None);
+        let mut c = Comparador::new(LONGO, None);
         c.definir_lado(false);
         let g = medir(&mut c, 500., 300.);
         // Calha do unificado: padding-right de 1ch.
@@ -1318,7 +1319,7 @@ mod testes {
 "));
             }
         }
-        let mut c = comparador(&linhas, None);
+        let mut c = Comparador::new(&linhas, None);
         medir(&mut c, 500., 300.);
         c.escolher(Some(0));
         c.aplicar_pulo();
@@ -1338,7 +1339,7 @@ mod testes {
 
     #[test]
     fn selecao_copia_o_original() {
-        let mut c = comparador("--- a/x
+        let mut c = Comparador::new("--- a/x
 +++ b/x
 @@ -1,2 +1,2 @@
 -	a

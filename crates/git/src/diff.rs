@@ -3,7 +3,7 @@
 //! por palavra. No diff do índice, as ações por bloco (preparar, tirar do preparo, descartar) e descartar o arquivo; no
 //! commit, só leitura.
 use crate::comparador::{limitar_pct, Comparador, Corpo, Realce};
-use crate::comparar::{self, BlocoPatch, Comparacao, Intervalo, TipoUnidade};
+use crate::comparar::{self, BlocoPatch, Intervalo, TipoUnidade};
 use crate::comum::{self, acao, botao, Alvo};
 use crate::fonte::{Diff, Fonte, HunkRef, ReviewDiff};
 use crate::guarda::GuardaGit;
@@ -61,10 +61,9 @@ pub enum EventoDiff {
     AbrirLinha { caminho: String, linha: usize },
 }
 
-/// A comparação desenhada: o modelo das unidades e o estado do comparador.
+/// A comparação desenhada: o patch e o estado do comparador (o modelo traz as unidades).
 struct Mostrado {
     patch: String,
-    comparacao: Comparacao,
     estado: Rc<RefCell<Comparador>>,
     _realce: Task<()>,
 }
@@ -219,7 +218,7 @@ impl VisaoDiff {
     fn total(&self) -> usize {
         match &self.leitura {
             Some(Lido::Indice(_)) => self.blocos,
-            Some(_) => self.mostrado.as_ref().map_or(0, |m| m.comparacao.unidades.len()),
+            Some(_) => self.mostrado.as_ref().map_or(0, |m| m.estado.borrow().modelo.unidades.len()),
             None => 0,
         }
     }
@@ -480,7 +479,7 @@ impl VisaoDiff {
         };
         let n = self.total();
         let cur = self.atual();
-        let novo = self.mostrado.as_ref().is_some_and(|m| comparar::arquivo_novo(&m.patch));
+        let novo = self.mostrado.as_ref().is_some_and(|m| m.estado.borrow().modelo.arquivo_novo);
         let nao_rastreado = matches!(&self.leitura, Some(Lido::Indice(r)) if r.untracked);
         let bloqueado = self.travado || self.ocupado;
         let unidade = if commit.is_some() { "Mudança" } else { "Bloco" };
@@ -534,7 +533,7 @@ impl VisaoDiff {
         let tem_bloco = commit.is_none() && !nao_rastreado && n > 0;
         let barra = barra.when(tem_bloco, |d| {
             let c = cur.unwrap_or(0);
-            let linha = self.mostrado.as_ref().and_then(|m| m.comparacao.unidades.get(c)).map_or(1, |u| u.linha);
+            let linha = self.mostrado.as_ref().and_then(|m| m.estado.borrow().modelo.unidades.get(c).map(|u| u.linha)).unwrap_or(1);
             let caminho2 = caminho.clone();
             let d = d.child(
                 acao("abrir-bloco", "icons/file-text.svg", true)
@@ -683,7 +682,7 @@ impl VisaoDiff {
         let cur = self.atual();
         let unidade = if matches!(self.alvo, Alvo::Commit { .. }) { "Mudança" } else { "Bloco" };
         let alto_regua = f32::from(e.caixa.size.height);
-        for (i, u) in m.comparacao.unidades.iter().enumerate() {
+        for (i, u) in e.modelo.unidades.iter().enumerate() {
             let Some((topo, base)) = e.faixa(i) else { continue };
             let y = topo / altura * alto_regua;
             let h = ((base - topo) / altura * alto_regua).max(3.);
@@ -734,9 +733,8 @@ fn ler(fonte: &Fonte, alvo: &Alvo) -> Leitura {
         Alvo::Conflito { .. } => Err("conflito não tem diff".into()),
     };
     let realce = lido.as_ref().ok().and_then(|l| {
-        let (patch, blocos) = mostrar(l);
-        let patch = patch?;
-        let (antigo, novo) = realcar(&patch, blocos.as_deref(), alvo.caminho())?;
+        let patch = mostrar(l).0?;
+        let (antigo, novo) = realcar(&patch, alvo.caminho())?;
         Some((patch, antigo, novo))
     });
     Leitura { lido, realce }
@@ -754,15 +752,14 @@ fn mostrar(l: &Lido) -> (Option<String>, Option<Vec<Intervalo>>) {
     }
 }
 
-fn realcar(patch: &str, blocos: Option<&[Intervalo]>, caminho: &str) -> Option<(Realce, Realce)> {
-    if comparar::intervalos(patch).is_empty() {
+/// O realce precisa só das linhas: nem unidades, nem fileiras, nem o comparador.
+fn realcar(patch: &str, caminho: &str) -> Option<(Realce, Realce)> {
+    let linhas = comparar::ler(patch, None).linhas;
+    if linhas.is_empty() {
         return None;
     }
-    let cmp = comparar::comparar(patch, blocos);
-    let unidades: Vec<_> = cmp.unificado.iter().map(|l| l.unidade).collect();
-    let c = Comparador::new(patch, &unidades, cmp.unidades.len());
-    let (antigo, novo) = c.textos();
-    Some(Comparador::realcar(caminho, &c.modelo, &antigo, &novo))
+    let (antigo, novo) = Comparador::textos(&linhas);
+    Some(Comparador::realcar(caminho, &linhas, &antigo, &novo))
 }
 
 /// O comparador para um patch. `None` se o patch não tem blocos nem cabeçalho de arquivo
@@ -775,9 +772,7 @@ fn montar(
     if !interpretavel(patch) {
         return None;
     }
-    let comparacao = comparar::comparar(patch, blocos);
-    let unidades: Vec<_> = comparacao.unificado.iter().map(|l| l.unidade).collect();
-    let mut c = Comparador::new(patch, &unidades, comparacao.unidades.len());
+    let mut c = Comparador::new(patch, blocos);
     if let Some(a) = anterior {
         let a = a.estado.borrow();
         c.pct = a.pct;
@@ -791,21 +786,21 @@ fn montar(
     if let Some((a, n)) = realce {
         c.definir_realce(a, n);
         let estado = Rc::new(RefCell::new(c));
-        return Some(Mostrado { patch: patch.to_string(), comparacao, estado, _realce: Task::ready(()) });
+        return Some(Mostrado { patch: patch.to_string(), estado, _realce: Task::ready(()) });
     }
-    let (antigo, novo) = c.textos();
-    let modelo = (*c.modelo).clone();
+    let linhas = c.modelo.linhas.clone();
+    let (antigo, novo) = Comparador::textos(&linhas);
     let estado = Rc::new(RefCell::new(c));
     let cam = caminho.to_string();
     // O realce chega depois: o diff aparece sem cores e ganha as cores em seguida.
-    let tarefa = cx.background_spawn(async move { Comparador::realcar(&cam, &modelo, &antigo, &novo) });
+    let tarefa = cx.background_spawn(async move { Comparador::realcar(&cam, &linhas, &antigo, &novo) });
     let e2 = estado.clone();
     let realce = cx.spawn(async move |this, cx| {
         let (a, n) = tarefa.await;
         e2.borrow_mut().definir_realce(a, n);
         let _ = this.update(cx, |_, cx| cx.notify());
     });
-    Some(Mostrado { patch: patch.to_string(), comparacao, estado, _realce: realce })
+    Some(Mostrado { patch: patch.to_string(), estado, _realce: realce })
 }
 
 pub(crate) fn interpretavel(patch: &str) -> bool {
@@ -908,8 +903,9 @@ impl Render for VisaoDiff {
         let estado = m.estado.clone();
         // O estado do comparador segue a vista: unidade atual e modo.
         {
-            let mut e = estado.borrow_mut();
+            // `atual()` lê as unidades do próprio estado: antes do empréstimo mutável.
             let a = self.atual();
+            let mut e = estado.borrow_mut();
             if e.atual != a {
                 e.escolher(a);
             }
@@ -957,7 +953,7 @@ impl Render for VisaoDiff {
 #[cfg(test)]
 mod testes_patch {
     use super::interpretavel;
-    use crate::comparador::modelo;
+    use crate::comparar::{ler, Tipo};
     use orquestrador_core::ide::git;
     use std::path::Path;
     use std::process::Command;
@@ -1005,7 +1001,7 @@ mod testes_patch {
         let d = diff_de("ren", |d| escrever(d, "a.ts", TEXTO), |d| g(d, &["mv", "a.ts", "b.ts"]), "b.ts");
         assert!(d.patch.contains("rename from a.ts"), "{}", d.patch);
         assert!(interpretavel(&d.patch));
-        assert!(modelo::montar(&d.patch).linhas.is_empty());
+        assert!(ler(&d.patch, None).linhas.is_empty());
     }
 
     #[test]
@@ -1021,7 +1017,7 @@ mod testes_patch {
         );
         assert!(d.patch.contains("rename from a.ts"), "{}", d.patch);
         assert!(interpretavel(&d.patch));
-        assert_eq!(modelo::montar(&d.patch).linhas.iter().filter(|l| l.tipo == modelo::Tipo::Incluida).count(), 1);
+        assert_eq!(ler(&d.patch, None).linhas.iter().filter(|l| l.tipo == Tipo::Incluida).count(), 1);
     }
 
     #[test]
@@ -1029,8 +1025,8 @@ mod testes_patch {
         // `diff-tree -M` não detecta cópia: o arquivo copiado chega como novo, com as linhas.
         let d = diff_de("copia", |d| escrever(d, "a.ts", TEXTO), |d| escrever(d, "c.ts", TEXTO), "c.ts");
         assert!(interpretavel(&d.patch));
-        assert_eq!(modelo::montar(&d.patch).linhas.len(), 8);
-        assert!(modelo::montar(&d.patch).arquivo_novo);
+        assert_eq!(ler(&d.patch, None).linhas.len(), 8);
+        assert!(ler(&d.patch, None).arquivo_novo);
     }
 
     #[test]
@@ -1043,7 +1039,7 @@ mod testes_patch {
         );
         assert!(d.patch.contains("new mode 100755"), "{}", d.patch);
         assert!(interpretavel(&d.patch));
-        assert!(modelo::montar(&d.patch).linhas.is_empty());
+        assert!(ler(&d.patch, None).linhas.is_empty());
     }
 
     #[test]
@@ -1073,7 +1069,7 @@ mod testes_patch {
         let _ = std::fs::remove_dir_all(&sub);
         assert!(d.patch.contains("Subproject commit"), "{}", d.patch);
         assert!(interpretavel(&d.patch));
-        assert_eq!(modelo::montar(&d.patch).linhas.len(), 2);
+        assert_eq!(ler(&d.patch, None).linhas.len(), 2);
     }
 
     #[test]
@@ -1081,7 +1077,7 @@ mod testes_patch {
         let d = diff_de("vazio", |_| {}, |d| escrever(d, "v.txt", b""), "v.txt");
         assert!(d.patch.contains("new file mode"), "{}", d.patch);
         assert!(interpretavel(&d.patch));
-        let m = modelo::montar(&d.patch);
+        let m = ler(&d.patch, None);
         assert!(m.linhas.is_empty() && m.arquivo_novo);
     }
 

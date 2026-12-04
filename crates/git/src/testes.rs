@@ -450,9 +450,7 @@ fn comparador_aguenta_milhares_de_linhas() {
         }
     }
     let inicio = std::time::Instant::now();
-    let c = crate::comparar::comparar(&p, None);
-    let u: Vec<_> = c.unificado.iter().map(|l| l.unidade).collect();
-    let cmp = Comparador::new(&p, &u, c.unidades.len());
+    let cmp = Comparador::new(&p, None);
     assert_eq!(cmp.unidades.len(), 400);
     assert_eq!(cmp.modelo.lado.len(), 20_000);
     assert!(inicio.elapsed() < Duration::from_secs(5), "modelo em {:?}", inicio.elapsed());

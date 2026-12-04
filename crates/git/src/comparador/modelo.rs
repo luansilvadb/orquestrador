@@ -3,26 +3,8 @@
 //! (hachurado); o aviso "No newline at end of file" vira uma fileira própria; as linhas inalteradas fora dos blocos do
 //! patch ficam recolhidas, e o separador delas não aparece (o `unsafeCSS` do app esconde `[data-separator]`).
 use super::palavras;
-use crate::comparar::cabecalho;
+use crate::comparar::{Linha, Patch, Tipo, Unidade};
 use std::ops::Range;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tipo {
-    Contexto,
-    Removida,
-    Incluida,
-}
-
-/// Uma linha do patch, com o texto (sem o sinal) e se o arquivo acaba nela sem quebra de linha.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Linha {
-    pub tipo: Tipo,
-    pub antiga: Option<usize>,
-    pub nova: Option<usize>,
-    pub texto: String,
-    pub sem_quebra: bool,
-    pub bloco: usize,
-}
 
 /// O conteúdo de uma célula de texto.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +29,7 @@ pub struct Fileira {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Modelo {
     pub linhas: Vec<Linha>,
+    pub unidades: Vec<Unidade>,
     pub lado: Vec<Fileira>,
     pub unificado: Vec<Fileira>,
     /// Fileira de cada linha do patch em cada modo.
@@ -58,57 +41,15 @@ pub struct Modelo {
     pub arquivo_removido: bool,
 }
 
-/// Lê as linhas do patch (as do cabeçalho do arquivo ficam de fora).
-pub fn linhas(patch: &str) -> Vec<Linha> {
-    let mut v: Vec<Linha> = Vec::new();
-    let (mut o, mut n) = (0, 0);
-    let mut bloco = None::<usize>;
-    for bruta in patch.split('\n') {
-        if let Some(h) = cabecalho(bruta) {
-            o = h.antigo;
-            n = h.novo;
-            bloco = Some(bloco.map_or(0, |b| b + 1));
-            continue;
-        }
-        let Some(b) = bloco else { continue };
-        let Some(sinal) = bruta.chars().next() else { continue };
-        let texto = bruta[1..].strip_suffix('\r').unwrap_or(&bruta[1..]).to_string();
-        let linha = |tipo, antiga, nova| Linha { tipo, antiga, nova, texto, sem_quebra: false, bloco: b };
-        match sinal {
-            ' ' => {
-                v.push(linha(Tipo::Contexto, Some(o), Some(n)));
-                o += 1;
-                n += 1;
-            }
-            '-' => {
-                v.push(linha(Tipo::Removida, Some(o), None));
-                o += 1;
-            }
-            '+' => {
-                v.push(linha(Tipo::Incluida, None, Some(n)));
-                n += 1;
-            }
-            '\\' => {
-                if let Some(u) = v.last_mut() {
-                    u.sem_quebra = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    v
-}
-
-pub fn montar(patch: &str) -> Modelo {
-    let cab = crate::comparar::cabecalho_arquivo(patch);
-    let arquivo_novo = cab.lines().any(|l| l.starts_with("new file mode "));
-    let arquivo_removido = cab.lines().any(|l| l.starts_with("deleted file mode "));
-    let linhas = linhas(patch);
+/// As fileiras dos dois modos sobre o patch lido (`comparar::ler`).
+pub fn montar(patch: Patch) -> Modelo {
+    let Patch { linhas, unidades, arquivo_novo, arquivo_removido } = patch;
     let n = linhas.len();
     let mut m = Modelo {
         fileira_lado: vec![0; n],
         fileira_unificado: vec![0; n],
         enfase: vec![Vec::new(); n],
+        unidades,
         arquivo_novo,
         arquivo_removido,
         ..Default::default()
@@ -221,6 +162,11 @@ impl Modelo {
 #[cfg(test)]
 mod testes {
     use super::*;
+    use crate::comparar::ler;
+
+    fn montar(patch: &str) -> Modelo {
+        super::montar(ler(patch, None))
+    }
 
     const PATCH: &str = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,6 +1,7 @@\n a\n-b\n+B\n+B2\n c\n d\n-e\n f\n";
 
