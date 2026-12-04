@@ -10,7 +10,7 @@ Cada versão publicada tem aqui seu arquivo de notas, `vX.Y.Z.md`, fonte única 
 
 ## Modelo do arquivo de notas
 
-Copie para `docs/releases/vX.Y.Z.md`. O título e as sete seções são obrigatórios, nesta ordem, com texto em cada uma:
+Copie para `releases/vX.Y.Z.md`. O título e as sete seções são obrigatórios, nesta ordem, com texto em cada uma:
 
 ```markdown
 # Orquestrador vX.Y.Z
@@ -46,10 +46,20 @@ Tabela: área, versão anterior, versão nova. Cite a versão anterior pelo nome
 ## Checklist de uma versão
 
 1. Suba a versão em `Cargo.toml` (`[workspace.package]`) e no `Cargo.lock` (`orquestrador-core` e `orquestrador-app`).
-2. Escreva `docs/releases/vX.Y.Z.md` a partir do modelo.
+2. Escreva `releases/vX.Y.Z.md` a partir do modelo.
 3. Confira localmente: `cargo xtask release check-versions X.Y.Z`, `cargo xtask release check-notes X.Y.Z <versão anterior>`, `cargo test -p xtask` e `cargo test --workspace`.
 4. Faça o commit, crie a tag `vX.Y.Z` e envie a tag. Commit e tag são do mantenedor; o workflow `.github/workflows/release.yml` faz o resto.
 5. Confira a última release publicada pela API: `gh api repos/luansilvadb/orquestrador/releases/latest --jq .tag_name`. Não use o `isLatest` de `gh release view`.
+
+## Chave de assinatura
+
+- Chave privada: `%USERPROFILE%\.tauri\orquestrador-updater.key`, fora do repositório, com acesso só para o usuário e sem senha.
+- Guarde um backup. Sem ela não há como publicar atualizações que os apps instalados aceitem; trocar a chave exige nova instalação manual em todos.
+- Secret do workflow, uma vez (o conteúdo vai pela entrada padrão e não aparece no terminal):
+
+```powershell
+Get-Content -Raw "$env:USERPROFILE\.tauri\orquestrador-updater.key" | gh secret set TAURI_SIGNING_PRIVATE_KEY -R luansilvadb/orquestrador
+```
 
 ## Correção editorial do corpo publicado
 
@@ -58,7 +68,7 @@ Corpo de release publicada errado ou fora do formato pode ser corrigido sem vers
 ```powershell
 cargo xtask release release-body X.Y.Z <pasta-temporária>\corpo.md
 gh release edit vX.Y.Z --repo luansilvadb/orquestrador --notes-file <pasta-temporária>\corpo.md
-cargo xtask release verify-body <pasta-temporária>\corpo.md docs/releases/vX.Y.Z.md
+cargo xtask release verify-body <pasta-temporária>\corpo.md releases/vX.Y.Z.md
 ```
 
 Não mexa em tag, instalador, `.sig`, `latest.json`, versão nem nos flags de publicação. Se o conteúdo estiver errado, corrija antes a fonte. Depois confira pela API que nome, tag e assets continuam os mesmos.
@@ -67,4 +77,4 @@ Não mexa em tag, instalador, `.sig`, `latest.json`, versão nem nos flags de pu
 
 - **Antes da publicação** (checks, build, conferência do rascunho ou CI não verde): a release fica em rascunho ou nem é criada, e o app não a vê. Corrija a causa e rode o job de novo. Se o código mudou, o mantenedor pode mover a tag enquanto não houver release publicada.
 - **Durante a publicação** (`gh release edit --draft=false --latest`): a release pode já estar publicada mesmo com o job falho. Não rode o job de novo nem mova a tag; confira `releases/latest` na API e o `latest.json` público. Se apontam para a tag, ela está publicada e a correção vira versão nova.
-- **Chave de assinatura ausente**: o build do instalador falha. O secret e o backup estão em [atualização e release](../atualizacao.md). Não escreva a chave em arquivo versionado.
+- **Chave de assinatura ausente**: o build do instalador falha. O secret e o backup estão em [Chave de assinatura](#chave-de-assinatura). Não escreva a chave em arquivo versionado.

@@ -1,5 +1,5 @@
 //! Regras do fluxo de release: versões iguais nos manifestos, notas completas, o `latest.json` que o app lê e a
-//! conferência do instalador. Uso: `cargo xtask release <comando> ...` (detalhes em docs/releases/README.md).
+//! conferência do instalador. Uso: `cargo xtask release <comando> ...` (detalhes em releases/README.md).
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -463,7 +463,7 @@ pub fn verify_manifest(text: &str, version: &str, sig_text: &str, notes: Option<
     }
     if let Some(n) = notes {
         if canonical_text(m["notes"].as_str().unwrap_or("")) != canonical_text(n) {
-            problems.push("notes do latest.json não são o texto completo de docs/releases".into());
+            problems.push("notes do latest.json não são o texto completo de releases".into());
         }
     }
     if problems.is_empty() {
@@ -493,7 +493,7 @@ pub fn release_body(notes: &str) -> String {
 
 pub fn verify_body(body: &str, notes: &str) -> R<String> {
     if canonical_text(body) != release_body(notes) {
-        return Err("o corpo da release não é o texto completo de docs/releases, sem o título.".into());
+        return Err("o corpo da release não é o texto completo de releases, sem o título.".into());
     }
     Ok("corpo da release igual às notas, sem o título.".into())
 }
@@ -529,7 +529,7 @@ pub fn run(root: &Path, args: &[String]) -> R<String> {
         Some("check-notes") => {
             precisa(1)?;
             let version = &args[1];
-            let path = root.join(format!("docs/releases/v{version}.md"));
+            let path = root.join(format!("releases/v{version}.md"));
             let text = std::fs::read_to_string(&path)
                 .map_err(|_| format!("Notas ausentes: {} não existe. A release não sai sem elas.", path.display()))?;
             check_notes(&text, version, arg(2))?;
@@ -543,7 +543,7 @@ pub fn run(root: &Path, args: &[String]) -> R<String> {
         Some("release-body") => {
             precisa(2)?;
             check_semver(&args[1])?;
-            let notas = std::fs::read_to_string(root.join(format!("docs/releases/v{}.md", args[1]))).map_err(|e| e.to_string())?;
+            let notas = std::fs::read_to_string(root.join(format!("releases/v{}.md", args[1]))).map_err(|e| e.to_string())?;
             std::fs::write(&args[2], release_body(&notas)).map_err(|e| e.to_string())?;
             Ok(format!("Corpo da release {} gravado em {}, sem o título.", args[1], args[2]))
         }

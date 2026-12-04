@@ -66,7 +66,7 @@ jobs:
           }
 
           cargo xtask release check-notes $version $previous
-          if ($LASTEXITCODE -ne 0) { throw "As notas de docs/releases/v$version.md não servem para publicar." }
+          if ($LASTEXITCODE -ne 0) { throw "As notas de releases/v$version.md não servem para publicar." }
 
       # Cache do target, aquecido em main por aquecer-release.yml (cache criado numa tag não é lido por outras tags).
       # Cada workspace tem target próprio: a limpeza do rust-cache apaga do target o que não é dependência do seu workspace.
@@ -119,7 +119,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:TAG.Substring(1)
           $saida = Join-Path $env:RUNNER_TEMP 'pacote'
-          & pwsh crates/app/empacotamento/empacotar.ps1 -Versao $version -Notas "docs/releases/v$version.md" -Saida $saida
+          & pwsh crates/app/empacotamento/empacotar.ps1 -Versao $version -Notas "releases/v$version.md" -Saida $saida
           $exe = Join-Path $saida "Orquestrador_${version}_x64-setup.exe"
           $body = Join-Path $saida 'body.md'
           cargo xtask release release-body $version $body
@@ -156,7 +156,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'release-check'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           & gh release download $env:TAG --repo $env:REPO --pattern latest.json --pattern "$exe.sig" --pattern $exe --dir $dir --clobber
-          cargo xtask release verify-manifest $version (Join-Path $dir 'latest.json') (Join-Path $dir "$exe.sig") "docs/releases/v$version.md"
+          cargo xtask release verify-manifest $version (Join-Path $dir 'latest.json') (Join-Path $dir "$exe.sig") "releases/v$version.md"
 
           # Assinatura Minisign do instalador baixado, com a chave pública embutida no app (a do updater do 0.1.48).
           $fonte = Get-Content -Raw crates/app/src/atualizacao/mod.rs
@@ -168,7 +168,7 @@ jobs:
           # O corpo da release tem de ser o texto das notas sem o título (começa em ## Resumo; só CRLF/LF e espaço final podem diferir).
           $bodyFile = Join-Path $dir 'body.md'
           [System.IO.File]::WriteAllText($bodyFile, [string]$release.body)
-          cargo xtask release verify-body $bodyFile "docs/releases/v$version.md"
+          cargo xtask release verify-body $bodyFile "releases/v$version.md"
 
       # Último passo: exige CI verde de push em main para o SHA da tag (espera até 30 min) e a release vira a latest estável, que é o endereço que os apps consultam. Só chega aqui se a conferência passou.
       - name: Publicar como a última release estável

@@ -1,4 +1,4 @@
-//! Medição de desempenho do exe GPUI (`orquestrador`), sem intervenção. Ver docs/desempenho-gpui.md.
+//! Medição de desempenho do exe GPUI (`orquestrador`), sem intervenção.
 //! Cenário isolado: LOCALAPPDATA, TEMP e repositório em pasta descartável; build de desenvolvimento otimizado
 //! (`debug_assertions` ligado: sem instância única e sem atualização de CLIs). O app grava os marcos pelo gancho
 //! `crates/app/src/medir.rs` (`ORQ_MEDIR_DIR`) e a latência por `ORQ_MEDIR` (`orq-latencia.txt` no TEMP do filho).

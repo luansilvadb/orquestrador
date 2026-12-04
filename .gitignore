@@ -1,5 +1,5 @@
 /target/
-# Chave privada de assinatura do updater: fica fora do repositório (ver docs/atualizacao.md).
+# Chave privada de assinatura do updater: fica fora do repositório (ver releases/README.md).
 *.key
 # Capturas e logs do Playwright MCP, da conferência local da interface.
 .playwright-mcp/

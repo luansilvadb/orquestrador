@@ -190,7 +190,7 @@ pub struct Registro {
     escritor: Mutex<std::sync::mpsc::Sender<(Chave, String)>>,
 }
 
-/// Medido (docs/desempenho-gpui.md): o PowerShell só ecoa a tecla no tique seguinte do timer do Windows, de 15,6 ms por
+/// Medido: o PowerShell só ecoa a tecla no tique seguinte do timer do Windows, de 15,6 ms por
 /// padrão, o que põe 0 a 25 ms em cada eco; com 1 ms o eco fica em ~12 ms constantes. Vale para o processo todo.
 #[cfg(windows)]
 fn timer_de_1ms() {
