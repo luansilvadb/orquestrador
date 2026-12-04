@@ -267,7 +267,7 @@ impl Bench {
     fn entregues(&self) {
         let dir = self.core.session_dir().unwrap();
         until("os lotes entregues", || {
-            delegate::requests(&dir).iter().all(|id| dir.join("results").join(format!("{id}.delivered")).exists())
+            delegate::requests(&dir).iter().all(|id| delegate::marker(&dir, id).exists())
         });
     }
 

@@ -27,6 +27,13 @@ impl Drop for Tmp {
     }
 }
 
+/// Os nomes do que está na pasta, em ordem.
+pub fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
 /// O Git pelo mesmo caminho do app (`proc::git_saida`). Falha o teste se o Git falhar.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     git_saida(dir, args).unwrap()

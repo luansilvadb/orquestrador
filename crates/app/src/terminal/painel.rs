@@ -160,6 +160,8 @@ pub struct Terminais {
     pub abertura: Entity<super::portao::Abertura>,
     /// A janela, guardada na primeira ação com ela: o que chega do core (sem janela) abre o formulário e avisa erros por ela.
     janela: Option<gpui_kit::AnyWindowHandle>,
+    /// Giro dos executores rodando: o painel redesenha a cada passo, e o laço só existe enquanto há algum.
+    giro: Option<Task<()>>,
     _tarefas: Vec<Task<()>>,
 }
 
@@ -209,13 +211,6 @@ impl Terminais {
             cx.notify();
         })
         .detach();
-        // Giro dos executores rodando: o painel redesenha a cada passo, e só enquanto há algum.
-        let giro = ui::laco_giro(cx, |this, cx| {
-            if this.projetos.values().any(|p| p.executores.iter().any(|e| e.estado == "running")) {
-                cx.notify();
-            }
-            true
-        });
         Terminais {
             janela: None,
             abertura,
@@ -230,8 +225,28 @@ impl Terminais {
             largura_cabecalho: Rc::new(Cell::new(f32::MAX)),
             seq_shell: 0,
             ultimo_programa: String::new(),
-            _tarefas: vec![tarefa, giro],
+            giro: None,
+            _tarefas: vec![tarefa],
         }
+    }
+
+    fn algum_rodando(&self) -> bool {
+        self.projetos.values().any(|p| p.executores.iter().any(|e| e.estado == "running"))
+    }
+
+    /// Liga o giro quando algum executor passa a rodar; o laço se desliga quando nenhum roda mais.
+    fn girar(&mut self, cx: &mut Context<Self>) {
+        if self.giro.is_some() || !self.algum_rodando() {
+            return;
+        }
+        self.giro = Some(ui::laco_giro(cx, |this, cx| {
+            cx.notify();
+            let segue = this.algum_rodando();
+            if !segue {
+                this.giro = None;
+            }
+            segue
+        }));
     }
 
     pub fn projeto(&mut self, p: &Option<String>) -> &mut Projeto {
@@ -295,6 +310,7 @@ impl Terminais {
                     }
                     v.ligar(cx);
                 });
+                self.girar(cx);
                 cx.notify();
             }
             "node-state" => {
@@ -314,6 +330,7 @@ impl Terminais {
                         if let Some(v) = self.vistas.get(&k) {
                             v.update(cx, |v, cx| v.ligar(cx));
                         }
+                        self.girar(cx);
                     }
                 }
                 cx.notify();

@@ -5,7 +5,8 @@
 //! que nunca muda; o caminho só diz onde o arquivo está. Dentro de um grupo uma identidade aparece no máximo uma vez,
 //! fixadas vêm primeiro, há no máximo uma prévia e fixada nunca é prévia. Toda operação devolve um estado novo; operação
 //! inválida devolve o mesmo estado. Fechar é em duas etapas: [`planejar_fechamento`] e [`fechar_abas`].
-use orquestrador_ui::caminhos::{eh_absoluto, resto_sob};
+use orquestrador_core::ide::files;
+use orquestrador_ui::caminhos::{eh_absoluto, trocar_base};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -206,15 +207,6 @@ pub struct PlanoFechamento {
     pub nao_salvas: Vec<String>,
 }
 
-/// Sujo: buffer de arquivo ou rascunho (`doc_id`) ou rascunho de conflito (`conflict:<caminho>` em minúsculas).
-pub fn esta_sujo(alvo: &Alvo, sujos: &HashSet<String>) -> bool {
-    match alvo {
-        Alvo::File { doc_id, .. } | Alvo::Draft { doc_id, .. } => sujos.contains(doc_id),
-        Alvo::Conflict { path } => sujos.contains(&format!("conflict:{}", path.to_lowercase())),
-        _ => false,
-    }
-}
-
 /// Abre um rascunho novo, permanente e ativo, com o menor número livre.
 pub fn abrir_rascunho(s: &Workspace, grupo: Grupo, doc_id: &str) -> Workspace {
     let usados: HashSet<u64> = s.abas().filter_map(|t| if let Alvo::Draft { num, .. } = t.alvo { Some(num) } else { None }).collect();
@@ -246,14 +238,15 @@ pub fn docs_vivos(s: &Workspace) -> HashSet<String> {
     s.abas().filter_map(|t| t.alvo.doc_id().map(str::to_string)).collect()
 }
 
-/// Abre (ou ativa) uma prévia. Prévia limpa é substituída; suja vira permanente e a nova entra depois.
-pub fn abrir_previa(s: &Workspace, grupo: Grupo, alvo: Alvo, sujos: &HashSet<String>) -> Workspace {
-    abrir_em(s, grupo, alvo, true, sujos, None)
+/// Abre (ou ativa) uma prévia. Prévia limpa é substituída; suja (`sujo`, a regra de quem guarda os buffers) vira
+/// permanente e a nova entra depois.
+pub fn abrir_previa(s: &Workspace, grupo: Grupo, alvo: Alvo, sujo: &dyn Fn(&Alvo) -> bool) -> Workspace {
+    abrir_em(s, grupo, alvo, true, sujo, None)
 }
 
 /// Abre de vez; se a identidade já é prévia no grupo, ela vira permanente.
 pub fn abrir_permanente(s: &Workspace, grupo: Grupo, alvo: Alvo) -> Workspace {
-    abrir_em(s, grupo, alvo, false, &HashSet::new(), None)
+    abrir_em(s, grupo, alvo, false, &|_| false, None)
 }
 
 /// Ativa a aba no grupo dela e leva o foco para lá.
@@ -283,8 +276,8 @@ pub fn alternar_fixa(s: &Workspace, id: &str) -> Workspace {
     mudar_aba(s, id, |t| Aba { pinned: !t.pinned, preview: false, ..t.clone() })
 }
 
-/// O que o fechamento tiraria, sem fechar nada.
-pub fn planejar_fechamento(s: &Workspace, escopo: &Escopo, sujos: &HashSet<String>) -> PlanoFechamento {
+/// O que o fechamento tiraria, sem fechar nada. `sujo` diz se a aba tem alteração não salva.
+pub fn planejar_fechamento(s: &Workspace, escopo: &Escopo, sujo: &dyn Fn(&Alvo) -> bool) -> PlanoFechamento {
     let (grupo, ref_id) = match escopo {
         Escopo::Uma(id) | Escopo::Outras(id) | Escopo::Direita(id) => (s.localizar(id).map(|(g, _)| g), Some(id.as_str())),
         Escopo::Salvas(g) | Escopo::Todas(g) => (s.grupo(*g), None),
@@ -299,14 +292,14 @@ pub fn planejar_fechamento(s: &Workspace, escopo: &Escopo, sujos: &HashSet<Strin
             Escopo::Uma(id) => &t.id == id,
             Escopo::Outras(_) => Some(i) != at && !t.pinned,
             Escopo::Direita(_) => at.is_some_and(|a| i > a) && !t.pinned,
-            Escopo::Salvas(_) => !t.pinned && !esta_sujo(&t.alvo, sujos),
+            Escopo::Salvas(_) => !t.pinned && !sujo(&t.alvo),
             Escopo::Todas(_) => !t.pinned,
         })
         .map(|(_, t)| t)
         .collect();
     PlanoFechamento {
         abas: escolhidas.iter().map(|t| t.id.clone()).collect(),
-        nao_salvas: escolhidas.iter().filter(|t| esta_sujo(&t.alvo, sujos)).map(|t| t.id.clone()).collect(),
+        nao_salvas: escolhidas.iter().filter(|t| sujo(&t.alvo)).map(|t| t.id.clone()).collect(),
     }
 }
 
@@ -333,7 +326,7 @@ pub fn reabrir_fechada(s: &Workspace, resolver: impl Fn(&Alvo) -> Alvo) -> Works
     let mut resto = s.clone();
     resto.closed.pop();
     let grupo = resto.grupo(ultima.group).map(|g| g.id).unwrap_or(resto.groups[0].id);
-    abrir_em(&resto, grupo, resolver(&ultima.alvo), false, &HashSet::new(), ultima.view)
+    abrir_em(&resto, grupo, resolver(&ultima.alvo), false, &|_| false, ultima.view)
 }
 
 /// Anterior (-1) ou próxima (1) aba do grupo focado, dando a volta.
@@ -409,7 +402,7 @@ pub fn dividir_aba(s: &Workspace, id: &str) -> Workspace {
     if base.grupo(outro).is_none() {
         base.groups.push(GrupoAbas { id: outro, tabs: vec![], active: None });
     }
-    abrir_em(&base, outro, alvo, false, &HashSet::new(), vista)
+    abrir_em(&base, outro, alvo, false, &|_| false, vista)
 }
 
 /// Une o segundo grupo ao primeiro; identidade repetida fica uma vez (fixada ou permanente vence).
@@ -445,8 +438,8 @@ pub fn remapear(s: &Workspace, de: &str, para: &str) -> Workspace {
             Alvo::File { path, .. } | Alvo::Diff { path, .. } | Alvo::Conflict { path } => path,
             _ => return,
         };
-        if let Some(resto) = resto_sob(de, path) {
-            *path = format!("{para}{resto}");
+        if let Some(novo) = trocar_base(de, para, path) {
+            *path = novo;
         }
     };
     let mut n = s.clone();
@@ -572,7 +565,7 @@ fn alvo_seguro(v: &Value, aceitar_rascunhos: bool) -> Option<Alvo> {
     }
 }
 
-fn abrir_em(s: &Workspace, gid: Grupo, alvo: Alvo, previa: bool, sujos: &HashSet<String>, vista: Option<Vista>) -> Workspace {
+fn abrir_em(s: &Workspace, gid: Grupo, alvo: Alvo, previa: bool, sujo: &dyn Fn(&Alvo) -> bool, vista: Option<Vista>) -> Workspace {
     let Some(grupo) = s.grupo(gid) else { return s.clone() };
     let chave = alvo.chave();
     if let Some(mesma) = grupo.tabs.iter().find(|t| t.alvo.chave() == chave) {
@@ -584,7 +577,7 @@ fn abrir_em(s: &Workspace, gid: Grupo, alvo: Alvo, previa: bool, sujos: &HashSet
     let g = n.groups.iter_mut().find(|g| g.id == gid).expect("grupo existe");
     let previa_atual = g.tabs.iter().position(|t| t.preview);
     match previa_atual {
-        Some(i) if previa && !esta_sujo(&g.tabs[i].alvo, sujos) => g.tabs[i] = aba,
+        Some(i) if previa && !sujo(&g.tabs[i].alvo) => g.tabs[i] = aba,
         _ => {
             // Prévia suja (ou abertura permanente): a prévia atual, se suja, fica permanente e a nova vem depois.
             if previa {
@@ -703,10 +696,7 @@ pub fn caminho_seguro(p: &str) -> bool {
     if p.chars().any(|c| (c as u32) < 0x20 || c == '\\' || c == ':') {
         return false;
     }
-    p.split('/').all(|seg| {
-        let git = seg.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git");
-        !seg.is_empty() && seg != "." && seg != ".." && !git
-    })
+    p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !files::eh_git(seg))
 }
 
 /// Caminho do projeto ou absoluto escolhido pelo usuário.
@@ -726,11 +716,13 @@ mod testes {
     use super::*;
     use serde_json::json;
 
-    fn nenhum() -> HashSet<String> {
-        HashSet::new()
+    /// Nenhuma aba suja.
+    fn nenhum(_: &Alvo) -> bool {
+        false
     }
-    fn sujos(v: &[&str]) -> HashSet<String> {
-        v.iter().map(|s| s.to_string()).collect()
+    /// Sujas: as abas com estes `doc_id`.
+    fn sujos<'a>(ids: &'a [&'a str]) -> impl Fn(&Alvo) -> bool + 'a {
+        move |a| a.doc_id().is_some_and(|d| ids.contains(&d))
     }
     fn file(d: &str, p: &str) -> Alvo {
         Alvo::arquivo(d, p)
@@ -796,7 +788,7 @@ mod testes {
 
     #[test]
     fn previa_suja_preservada() {
-        let s = abrir_previa(&Workspace::default(), A, file("d1", "a.ts"), &nenhum());
+        let s = abrir_previa(&Workspace::default(), A, file("d1", "a.ts"), &nenhum);
         let s = abrir_previa(&s, A, file("d2", "b.ts"), &sujos(&["d1"]));
         assert_eq!(nomes(&s, A), ["a.ts", "b.ts"]);
         assert!(!tabs(&s, A)[0].preview);
@@ -807,8 +799,8 @@ mod testes {
     #[test]
     fn previa_limpa_substituida() {
         let s = abrir_permanente(&Workspace::default(), A, file("d0", "z.ts"));
-        let s = abrir_previa(&s, A, file("d1", "a.ts"), &nenhum());
-        let s = abrir_previa(&s, A, file("d2", "b.ts"), &nenhum());
+        let s = abrir_previa(&s, A, file("d1", "a.ts"), &nenhum);
+        let s = abrir_previa(&s, A, file("d2", "b.ts"), &nenhum);
         assert_eq!(nomes(&s, A), ["z.ts", "b.ts"]);
         assert!(tabs(&s, A)[1].preview);
         consistente(&s);
@@ -816,15 +808,15 @@ mod testes {
 
     #[test]
     fn previa_mesma_identidade_editar_fixar() {
-        let s = abrir_previa(&Workspace::default(), A, file("d1", "a.ts"), &nenhum());
-        let s = abrir_previa(&s, A, file("d1", "a.ts"), &nenhum());
+        let s = abrir_previa(&Workspace::default(), A, file("d1", "a.ts"), &nenhum);
+        let s = abrir_previa(&s, A, file("d1", "a.ts"), &nenhum);
         assert_eq!(tabs(&s, A).len(), 1);
         let s = marcar_editada(&s, &tabs(&s, A)[0].id.clone());
         assert!(!tabs(&s, A)[0].preview);
-        let s = abrir_previa(&s, A, file("d2", "b.ts"), &nenhum());
+        let s = abrir_previa(&s, A, file("d2", "b.ts"), &nenhum);
         let s = abrir_permanente(&s, A, file("d2", "b.ts"));
         assert!(!tabs(&s, A)[1].preview);
-        let s = abrir_previa(&s, A, file("d3", "c.ts"), &nenhum());
+        let s = abrir_previa(&s, A, file("d3", "c.ts"), &nenhum);
         let s = alternar_fixa(&s, &id(&s, A, "c.ts"));
         assert!(!tabs(&s, A)[0].preview && tabs(&s, A)[0].pinned);
         consistente(&s);
@@ -921,10 +913,10 @@ mod testes {
         let s = abrir_todos(Workspace::default(), A, &[("da", "a.ts"), ("db", "b.ts"), ("dc", "c.ts"), ("dd", "d.ts")]);
         let s = alternar_fixa(&s, &id(&s, A, "d.ts"));
         let b = id(&s, A, "b.ts");
-        assert_eq!(planejar_fechamento(&s, &Escopo::Outras(b.clone()), &nenhum()).abas, [id(&s, A, "a.ts"), id(&s, A, "c.ts")]);
-        assert_eq!(planejar_fechamento(&s, &Escopo::Direita(b), &nenhum()).abas, [id(&s, A, "c.ts")]);
+        assert_eq!(planejar_fechamento(&s, &Escopo::Outras(b.clone()), &nenhum).abas, [id(&s, A, "a.ts"), id(&s, A, "c.ts")]);
+        assert_eq!(planejar_fechamento(&s, &Escopo::Direita(b), &nenhum).abas, [id(&s, A, "c.ts")]);
         let d = id(&s, A, "d.ts");
-        assert_eq!(planejar_fechamento(&s, &Escopo::Uma(d.clone()), &nenhum()).abas, [d]);
+        assert_eq!(planejar_fechamento(&s, &Escopo::Uma(d.clone()), &nenhum).abas, [d]);
     }
 
     #[test]
@@ -1078,7 +1070,7 @@ mod testes {
         let s = abrir_todos(Workspace::default(), A, &[("da", "a.ts"), ("db", "b.ts")]);
         let s = alternar_fixa(&s, &id(&s, A, "a.ts"));
         let s = dividir_aba(&s, &id(&s, A, "b.ts"));
-        let s = abrir_previa(&s, B, diff(true, "c.ts"), &nenhum());
+        let s = abrir_previa(&s, B, diff(true, "c.ts"), &nenhum);
         let s = fechar_abas(&s, &[id(&s, A, "b.ts")]);
         let c = carregar(&serde_json::to_string(&s).unwrap(), false);
         assert!(c.notas.is_empty());
@@ -1183,8 +1175,8 @@ mod testes {
     #[test]
     fn conflito_sujo_no_fechamento() {
         let s = abrir_permanente(&Workspace::default(), A, conflito("src/a.ts"));
-        assert_eq!(planejar_fechamento(&s, &Escopo::Todas(A), &sujos(&["conflict:src/a.ts"])).nao_salvas.len(), 1);
-        assert_eq!(planejar_fechamento(&s, &Escopo::Todas(A), &nenhum()).nao_salvas.len(), 0);
+        assert_eq!(planejar_fechamento(&s, &Escopo::Todas(A), &|a: &Alvo| matches!(a, Alvo::Conflict { .. })).nao_salvas.len(), 1);
+        assert_eq!(planejar_fechamento(&s, &Escopo::Todas(A), &nenhum).nao_salvas.len(), 0);
     }
 
     #[test]
@@ -1241,9 +1233,9 @@ mod testes {
         let s = abrir_permanente(&s, A, diff(true, "a.ts"));
         let s = abrir_rascunho(&s, A, "x1");
         let s = abrir_permanente(&s, A, conflito("b.ts"));
-        assert_eq!(docs_vivos(&s), sujos(&["d1", "x1"]));
+        assert_eq!(docs_vivos(&s), HashSet::from(["d1".to_string(), "x1".to_string()]));
         let f = fechar_abas(&s, &[tabs(&s, A)[0].id.clone()]);
-        assert_eq!(docs_vivos(&f), sujos(&["x1"]));
+        assert_eq!(docs_vivos(&f), HashSet::from(["x1".to_string()]));
         consistente(&f);
     }
 
@@ -1261,10 +1253,8 @@ mod testes {
     fn rascunho_sujo() {
         let s = abrir_rascunho(&Workspace::default(), A, "x1");
         let t = tabs(&s, A)[0].clone();
-        assert!(esta_sujo(&t.alvo, &sujos(&["x1"])));
-        assert!(!esta_sujo(&t.alvo, &nenhum()));
         assert_eq!(planejar_fechamento(&s, &Escopo::Uma(t.id.clone()), &sujos(&["x1"])).nao_salvas, std::slice::from_ref(&t.id));
-        assert!(planejar_fechamento(&s, &Escopo::Uma(t.id), &nenhum()).nao_salvas.is_empty());
+        assert!(planejar_fechamento(&s, &Escopo::Uma(t.id), &nenhum).nao_salvas.is_empty());
     }
 
     #[test]

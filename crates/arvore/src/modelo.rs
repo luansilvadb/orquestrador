@@ -2,7 +2,7 @@
 //! avisos. Caminhos relativos ao projeto com "/"; a raiz é "".
 use orquestrador_core::ide::files::{self, Entry, Falha, Moved};
 use orquestrador_core::ide::git::{GitFile, Kind};
-use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo, resto_sob};
+use orquestrador_ui::caminhos::{dividir, juntar, mesmo_caminho, nome_arquivo, resto_sob, trocar_base};
 use std::collections::{HashMap, HashSet};
 
 /// Chave de linha provisória ("Lendo a pasta…" e o nome novo): termina em "/", o que nenhum caminho real faz.
@@ -229,7 +229,7 @@ pub fn selecionar(
 
 /// Leva um caminho para onde o item (ou a pasta dele) foi parar. Caminho que não foi movido fica como está.
 pub fn remapear(caminho: &str, movidos: &[Moved]) -> String {
-    movidos.iter().find_map(|m| Some(format!("{}{}", m.to, resto_sob(&m.from, caminho)?))).unwrap_or_else(|| caminho.to_string())
+    movidos.iter().find_map(|m| trocar_base(&m.from, &m.to, caminho)).unwrap_or_else(|| caminho.to_string())
 }
 
 /// Motivo para soltar `caminhos` em `dest`, ou None se pode. Pasta não vai para si nem para dentro dela; item já na
@@ -257,7 +257,7 @@ pub fn problema_renomear(arvore: &Arvore, caminho: &str, nome: &str) -> Option<S
     let colide = arvore
         .filhos
         .get(dir)
-        .is_some_and(|l| l.iter().any(|e| e.name != atual && e.name.to_lowercase() == nome.to_lowercase()));
+        .is_some_and(|l| l.iter().any(|e| e.name != atual && mesmo_caminho(&e.name, nome)));
     colide.then(|| format!("Um arquivo ou pasta {nome} já existe nesta localização. Escolha um nome diferente."))
 }
 

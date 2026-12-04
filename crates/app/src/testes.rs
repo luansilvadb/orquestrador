@@ -1,5 +1,5 @@
 //! Testes da moldura numa janela sem tela: navegação, painel Terminal e abas de projeto com o core em pastas temporárias.
-use crate::apoio_testes::{self as apoio, bancada_sem_janela, exes_padrao, montar, Tmp};
+use crate::apoio_testes::{self as apoio, bancada_sem_janela, montar, Tmp};
 use crate::estado::{Estado, Paineis, Projetos};
 use crate::bancada::{Bancada, Rota};
 use gpui_kit::base::Root;
@@ -9,7 +9,7 @@ use gpui_kit::{px, size, AppContext, Entity, TestAppContext, WindowHandle};
 #[gpui_kit::test]
 fn activity_bar_troca_a_tela(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "nav");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("tela-arquivos").is_none(), "sem projeto a faixa nasce fechada");
@@ -35,7 +35,7 @@ fn activity_bar_troca_a_tela(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn botao_terminal_abre_e_fecha_o_painel(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "terminal");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("painel-terminal").is_none());
@@ -53,7 +53,7 @@ fn abre_e_fecha_aba_de_projeto(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "projeto");
     let pasta = tmp.0.join("exemplo");
     std::fs::create_dir_all(&pasta).expect("pasta do projeto");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
 
     cx.update(|cx| bancada.update(cx, |b, cx| b.abrir(pasta.clone(), cx)));
     cx.run_until_parked();
@@ -109,7 +109,7 @@ fn nomes(cx: &mut TestAppContext, bancada: &Entity<Bancada>) -> Vec<String> {
 #[gpui_kit::test]
 fn fechar_aba_de_projeto_ativa_a_vizinha_da_esquerda(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "vizinha");
-    let (_janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (_janela, bancada) = montar(cx, &tmp);
     abrir_pastas(cx, &bancada, &tmp, &["a", "b", "c", "d"]);
     let ids: Vec<String> = cx.update(|cx| bancada.read(cx).abas.iter().map(|a| a.id.clone()).collect());
     let ativa = |cx: &mut TestAppContext| cx.update(|cx| bancada.read(cx).ativa.clone());
@@ -132,7 +132,7 @@ fn fechar_aba_de_projeto_ativa_a_vizinha_da_esquerda(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn reordena_abas_e_grava_a_ordem(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "reordenar");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     abrir_pastas(cx, &bancada, &tmp, &["a", "b", "c"]);
     assert_eq!(nomes(cx, &bancada), ["a", "b", "c"]);
 
@@ -266,7 +266,7 @@ fn com_projeto(cx: &mut TestAppContext, tmp: &Tmp, nome: &str) -> (WindowHandle<
     std::fs::create_dir_all(pasta.join("src")).expect("pasta do projeto");
     std::fs::write(pasta.join("README.md"), "# Orquestrador\n\nlinha dois\n").expect("README");
     std::fs::write(pasta.join("src").join("a.rs"), "fn main() {}\n").expect("a.rs");
-    let (janela, bancada) = montar(cx, tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, tmp);
     cx.update(|cx| bancada.update(cx, |b, cx| b.abrir(pasta, cx)));
     cx.run_until_parked();
     desenhar(cx, janela);
@@ -553,7 +553,7 @@ fn fechar_janela_lista_arquivos_do_projeto_inativo_com_prefixo(cx: &mut TestAppC
 #[gpui_kit::test]
 fn dica_do_fechar_alinha_a_direita(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "dica");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
         bancada.update(cx, |b, cx| {
@@ -572,7 +572,7 @@ fn dica_do_fechar_alinha_a_direita(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn dica_da_janela_some_com_menu_ou_modal(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "dica-menu");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     cx.update_window(janela.into(), |_, window, cx| {
         bancada.update(cx, |b, cx| {
             b.dica_janela = Some(("Fechar", 0));
@@ -772,7 +772,7 @@ fn rascunho_do_conflito_suja_a_aba_e_descartar_rele(cx: &mut TestAppContext) {
     let pasta = tmp.0.join("p");
     std::fs::create_dir_all(&pasta).expect("pasta");
     repo_em_conflito(&pasta);
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     cx.update(|cx| bancada.update(cx, |b, cx| b.abrir(pasta.clone(), cx)));
     cx.run_until_parked();
     desenhar(cx, janela);
@@ -822,7 +822,7 @@ fn subpasta_de_repositorio_avisa_que_abriu_a_raiz(cx: &mut TestAppContext) {
     std::fs::create_dir_all(raiz.join("src")).expect("pasta");
     let ok = std::process::Command::new("git").args(["init", "-q"]).current_dir(&raiz).status().expect("git").success();
     assert!(ok, "git init");
-    let (_janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (_janela, bancada) = montar(cx, &tmp);
     cx.update(|cx| bancada.update(cx, |b, cx| b.abrir(raiz.join("src"), cx)));
     cx.run_until_parked();
     let avisos = cx.update(|cx| orquestrador_ui::avisos::visiveis(cx));
@@ -838,7 +838,7 @@ fn subpasta_de_repositorio_avisa_que_abriu_a_raiz(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn controles_da_janela_colados_a_direita(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "controles");
-    let (janela, _) = montar(cx, &tmp, exes_padrao());
+    let (janela, _) = montar(cx, &tmp);
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
         let largura = window.viewport_size().width;
@@ -917,13 +917,13 @@ fn fechar_a_ultima_aba_fecha_a_lateral(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn reabrir_restaura_ordem_e_aba_ativa(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "reabrir");
-    let (_, bancada) = montar(cx, &tmp, exes_padrao());
+    let (_, bancada) = montar(cx, &tmp);
     abrir_pastas(cx, &bancada, &tmp, &["a", "b", "c"]);
     let b_id = cx.update(|cx| bancada.read(cx).abas[1].id.clone());
     cx.update(|cx| bancada.update(cx, |b, cx| b.selecionar(&b_id, cx)));
     cx.update(|cx| bancada.update(cx, |b, _| b.mover_aba(0, 2)));
     assert_eq!(nomes(cx, &bancada), ["b", "c", "a"]);
-    let (_, outra) = montar(cx, &tmp, exes_padrao());
+    let (_, outra) = montar(cx, &tmp);
     cx.run_until_parked();
     assert_eq!(nomes(cx, &outra), ["b", "c", "a"]);
     assert_eq!(cx.update(|cx| crate::backend::nome_da_pasta(&outra.read(cx).aba_ativa().expect("ativa").caminho)), "b");
@@ -951,7 +951,7 @@ fn maximizar_alterna_dica_e_icone() {
 #[gpui_kit::test]
 fn janela_normal_mostra_maximizar(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "maximizar");
-    let (janela, _) = montar(cx, &tmp, exes_padrao());
+    let (janela, _) = montar(cx, &tmp);
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(!window.is_maximized());
@@ -963,7 +963,7 @@ fn janela_normal_mostra_maximizar(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn sem_projeto_tela_limpa_e_convites(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "sem-projeto");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     cx.run_until_parked();
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -1034,7 +1034,7 @@ fn fechar_projeto_com_orquestrador_pede_confirmacao(cx: &mut TestAppContext) {
     use crate::fechamento::{texto_do_trabalho, Escopo, Resposta};
     use orquestrador_core::core::projects::ProjectSnapshot;
     let tmp = Tmp::new("gpui-teste", "fechar-orq");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     abrir_pastas(cx, &bancada, &tmp, &["a", "b"]);
     let b_id = cx.update(|cx| bancada.read(cx).ativa.clone()).expect("ativa");
     let trabalho = ProjectSnapshot { orchestrator_open: true, executors_running: 0, executors_queued: 0 };
@@ -1061,7 +1061,7 @@ fn sincronizar_fica_no_projeto_de_origem(cx: &mut TestAppContext) {
     use orquestrador_git::simulado::{ModoSimulado, Simulado};
     use std::sync::Arc;
     let tmp = Tmp::new("gpui-teste", "sincronizar");
-    let (janela, bancada) = montar(cx, &tmp, exes_padrao());
+    let (janela, bancada) = montar(cx, &tmp);
     abrir_pastas(cx, &bancada, &tmp, &["a", "b"]);
     desenhar(cx, janela);
     let (a, b) = cx.update(|cx| (bancada.read(cx).abas[0].id.clone(), bancada.read(cx).abas[1].id.clone()));

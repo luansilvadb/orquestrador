@@ -360,7 +360,7 @@ impl Bancada {
                         .border_1()
                         .border_color(cor::hairline())
                         .text_color(cor::text_primary())
-                        .hover(|s| s.border_color(rgba(0xffffff4d)))
+                        .hover(|s| s.border_color(cor::borda_botao_hover()))
                 })
                 .when(tipo == Tom::Perigo, |d| {
                     d.bg(cor::pitch_black())

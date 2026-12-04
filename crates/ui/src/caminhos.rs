@@ -65,6 +65,12 @@ pub fn mesmo_caminho(a: &str, b: &str) -> bool {
     resto_sob(a, b) == Some("")
 }
 
+/// Onde `caminho` foi parar quando `de` virou `para`: ele mesmo ou algo dentro dele, pela regra de [`resto_sob`];
+/// `None` fora de `de`.
+pub fn trocar_base(de: &str, para: &str, caminho: &str) -> Option<String> {
+    resto_sob(de, caminho).map(|resto| format!("{para}{resto}"))
+}
+
 /// Caminho relativo (`/`) de `abs` dentro de `projeto` pela regra de [`resto_sob`] (barras nas pontas do resto saem);
 /// `None` fora dele, no próprio projeto ou sem projeto.
 pub fn relativo_a(projeto: &str, abs: &str) -> Option<String> {
@@ -88,7 +94,7 @@ pub enum TipoCopia {
 pub fn texto_caminho(tipo: TipoCopia, caminho: &str, projeto: &str, cursor: Option<(u64, u64)>) -> Option<String> {
     let absoluto = eh_absoluto(caminho);
     let sep = if projeto.contains('\\') || (absoluto && caminho.contains('\\')) { '\\' } else { '/' };
-    let trocar = |s: &str| s.chars().map(|c| if c == '\\' || c == '/' { sep } else { c }).collect::<String>();
+    let trocar = |s: &str| s.chars().map(|c| if eh_barra(c) { sep } else { c }).collect::<String>();
     if absoluto {
         let abs = trocar(caminho);
         return match tipo {
@@ -106,7 +112,7 @@ pub fn texto_caminho(tipo: TipoCopia, caminho: &str, projeto: &str, cursor: Opti
                 let raiz_unidade = b.len() >= 3
                     && b[0].is_ascii_alphabetic()
                     && b[1] == b':'
-                    && projeto[2..].chars().all(|c| c == '\\' || c == '/');
+                    && projeto[2..].chars().all(eh_barra);
                 if raiz_unidade {
                     Some(projeto.to_string())
                 } else {
@@ -117,7 +123,7 @@ pub fn texto_caminho(tipo: TipoCopia, caminho: &str, projeto: &str, cursor: Opti
             TipoCopia::Navegacao => None,
         };
     }
-    let relativo = caminho.split('/').collect::<Vec<_>>().join(&sep.to_string());
+    let relativo = caminho.replace('/', &sep.to_string());
     if tipo == TipoCopia::Relativo {
         return Some(relativo);
     }
@@ -230,6 +236,13 @@ mod testes {
         assert_eq!(resto_sob("İ", "i\u{307}/é.rs"), None);
         assert!(mesmo_caminho("Src/Ação.rs", "src/AÇÃO.rs") && mesmo_caminho("a\\b", "A/B"));
         assert!(!mesmo_caminho("src/a.rs", "src/a.rs2") && !mesmo_caminho("src", "src/a.rs"));
+    }
+
+    #[test]
+    fn trocar_base_leva_o_item_e_o_que_esta_dentro_dele() {
+        assert_eq!(trocar_base("src/A.ts", "lib/b.ts", "SRC/a.ts").as_deref(), Some("lib/b.ts"));
+        assert_eq!(trocar_base("src", "lib", "Src/Sub/a.ts").as_deref(), Some("lib/Sub/a.ts"));
+        assert_eq!(trocar_base("src", "lib", "srcx/a.ts"), None);
     }
 
     /// O NTFS separa o que só a minúscula juntaria: os sinais Kelvin, Ångström e Ohm não são `k`, `å` e `ω`, nem `ẞ` é

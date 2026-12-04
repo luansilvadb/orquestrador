@@ -50,13 +50,7 @@ fn renomear(de: &Path, para: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::Tmp;
-
-    fn nomes(dir: &Path) -> Vec<String> {
-        let mut nomes: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        nomes.sort();
-        nomes
-    }
+    use crate::testutil::{names, Tmp};
 
     #[test]
     fn grava_e_regrava_sem_deixar_temporario() {
@@ -65,7 +59,7 @@ mod tests {
         publicar(&destino, "ação".as_bytes()).unwrap();
         publicar(&destino, b"segunda").unwrap();
         assert_eq!(std::fs::read_to_string(&destino).unwrap(), "segunda");
-        assert_eq!(nomes(dir), ["a.txt"]);
+        assert_eq!(names(dir), ["a.txt"]);
     }
 
     /// A falha não deixa temporário e não toca o destino: aqui o destino é uma pasta, que a renomeação não substitui.
@@ -76,10 +70,10 @@ mod tests {
         std::fs::create_dir(&destino).unwrap();
         assert!(publicar(&destino, b"x").is_err());
         assert!(destino.is_dir());
-        assert_eq!(nomes(dir), ["b.txt"]);
+        assert_eq!(names(dir), ["b.txt"]);
         // Pasta que não existe: nem o temporário chega a ser criado.
         assert!(publicar(&dir.join("sumida").join("c.txt"), b"x").is_err());
-        assert_eq!(nomes(dir), ["b.txt"]);
+        assert_eq!(names(dir), ["b.txt"]);
     }
 
     /// Um antivírus ou o indexador com o destino aberto (sem compartilhar exclusão) faz a renomeação falhar por um
@@ -100,12 +94,12 @@ mod tests {
         publicar(&destino, b"novo").unwrap();
         solta.join().unwrap();
         assert_eq!(std::fs::read_to_string(&destino).unwrap(), "novo");
-        assert_eq!(nomes(dir), ["a.json"]);
+        assert_eq!(names(dir), ["a.json"]);
 
         let held = preso();
         assert!(publicar(&destino, b"outro").is_err(), "preso o tempo todo, a publicação desiste");
         drop(held);
         assert_eq!(std::fs::read_to_string(&destino).unwrap(), "novo", "o destino fica como estava");
-        assert_eq!(nomes(dir), ["a.json"], "sem temporário para trás");
+        assert_eq!(names(dir), ["a.json"], "sem temporário para trás");
     }
 }

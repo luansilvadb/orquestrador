@@ -77,6 +77,11 @@ pub fn request_file(session: &Path, id: &str) -> PathBuf {
     session.join("requests").join(format!("{id}.json"))
 }
 
+/// O resultado do lote `id`, que só o app grava.
+pub fn result_file(session: &Path, id: &str) -> PathBuf {
+    session.join("results").join(format!("{id}.txt"))
+}
+
 /// Os lotes publicados na sessão, em ordem (o nome é cronológico). O temporário de uma publicação não termina em `.json`.
 pub fn requests(session: &Path) -> Vec<String> {
     let mut ids: Vec<String> = std::fs::read_dir(session.join("requests"))
@@ -126,7 +131,8 @@ pub fn read_manifest(file: &Path) -> Result<Vec<String>, String> {
     Ok(tasks)
 }
 
-fn marker(session: &Path, id: &str) -> PathBuf {
+/// A marca de entregue do lote `id`, gravada depois que a resposta sai.
+pub fn marker(session: &Path, id: &str) -> PathBuf {
     session.join("results").join(format!("{id}.delivered"))
 }
 
@@ -144,7 +150,7 @@ pub fn pending(session: &Path, claims: &Claims) -> Result<Vec<String>, String> {
 /// passo em que é visto pronto; quem recebe `Result` e não responde o solta. Lote reservado por outra chamada é
 /// pulado, e o que ela entregou sai do conjunto. A sessão que morre encerra a espera com erro.
 pub fn wait(session: &Path, ids: &[String], window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
-    let result = |id: &str| session.join("results").join(format!("{id}.txt"));
+    let result = |id: &str| result_file(session, id);
     let started = Instant::now();
     loop {
         let left: Vec<&String> = ids.iter().filter(|id| !claims.delivered(session, id)).collect();
@@ -173,15 +179,9 @@ pub fn wait(session: &Path, ids: &[String], window: Duration, stop: &dyn Fn() ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::session;
+    use crate::testutil::{names, session};
 
     const NEVER: &dyn Fn() -> bool = &|| false;
-
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        names
-    }
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -245,7 +245,7 @@ mod tests {
             std::fs::write(request_file(dir, id), "[\"x\"]").unwrap();
         }
         for id in [a, b] {
-            std::fs::write(dir.join("results").join(format!("{id}.txt")), format!("{id}\n--- FIM ---\n")).unwrap();
+            std::fs::write(result_file(dir, id), format!("{id}\n--- FIM ---\n")).unwrap();
         }
         let claims = Claims::default();
         let next = || match wait(dir, &pending(dir, &claims).unwrap(), Duration::from_millis(300), NEVER, &claims).unwrap() {
@@ -268,7 +268,7 @@ mod tests {
         for id in [a, b] {
             std::fs::write(request_file(dir, id), "[\"x\"]").unwrap();
         }
-        let result = dir.join("results").join(format!("{a}.txt"));
+        let result = result_file(dir, a);
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             std::fs::write(result, "A pronto\n--- FIM ---\n").unwrap();
@@ -286,7 +286,7 @@ mod tests {
     fn lote_entregue_por_outra_chamada_sai_da_espera() {
         let dir = &session("orq-delegar", "outra", true).0;
         std::fs::write(marker(dir, "x"), "").unwrap();
-        std::fs::write(dir.join("results").join("x.txt"), "--- FIM ---\n").unwrap();
+        std::fs::write(result_file(dir, "x"), "--- FIM ---\n").unwrap();
         assert!(matches!(wait(dir, &ids(&["x"]), WINDOW, NEVER, &Claims::default()), Ok(Waited::Taken)));
     }
 
@@ -296,7 +296,7 @@ mod tests {
     fn lote_reservado_por_outra_chamada_e_pulado_ate_ser_solto() {
         let dir = &session("orq-delegar", "reservado", true).0;
         for id in ["a", "b"] {
-            std::fs::write(dir.join("results").join(format!("{id}.txt")), format!("{id}\n--- FIM ---\n")).unwrap();
+            std::fs::write(result_file(dir, id), format!("{id}\n--- FIM ---\n")).unwrap();
         }
         let claims = Claims::default();
         let got = |list: &[&str]| match wait(dir, &ids(list), Duration::from_millis(300), NEVER, &claims).unwrap() {
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn espera_devolve_o_resultado_inteiro() {
         let dir = &session("orq-delegar", "espera", true).0;
-        std::fs::write(dir.join("results").join("x.txt"), "--- EXECUTOR 1/1 ---\nok\n").unwrap();
+        std::fs::write(result_file(dir, "x"), "--- EXECUTOR 1/1 ---\nok\n").unwrap();
         let Waited::Result { id, text } = wait(dir, &ids(&["x"]), WINDOW, NEVER, &Claims::default()).unwrap() else { panic!("o resultado devia sair") };
         assert_eq!((id.as_str(), text.as_str()), ("x", "--- EXECUTOR 1/1 ---\nok\n"));
     }
@@ -324,7 +324,7 @@ mod tests {
     fn lote_entregue_sem_marca_nao_volta_a_ser_esperado() {
         let dir = &session("orq-delegar", "sem-marca", true).0;
         std::fs::write(request_file(dir, "x"), "[\"x\"]").unwrap();
-        std::fs::write(dir.join("results").join("x.txt"), "--- FIM ---\n").unwrap();
+        std::fs::write(result_file(dir, "x"), "--- FIM ---\n").unwrap();
         let claims = Claims::default();
         let Waited::Result { id, .. } = wait(dir, &pending(dir, &claims).unwrap(), WINDOW, NEVER, &claims).unwrap() else { panic!("o resultado devia sair") };
         // A marca vai para uma pasta que não existe: a gravação falha.

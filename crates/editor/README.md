@@ -27,7 +27,7 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 | `caminhos_abertos()`, `texto_selecionado(cx)`, `atualizar(w, cx)`, `gravar_recuperacao(cx)` | `openPaths`, `selectedText`, `refresh`, `flushRecovery`. |
 | `definir_projeto`, `definir_ativo`, `definir_layout` | Projeto ativo, tela visível (liga a consulta ao disco de 2,5 s), layout opaco da bancada. |
 | `definir_fabrica_conteudo(FabricaConteudo)` | Vista das abas de diff, commit, conflito e mídia (`Fn(&Alvo, &mut Window, &mut App) -> Option<AnyView>`). |
-| `decoracoes(caminho)`, `editor_de(caminho)` | Decorações extras: `InfoDocumento` traz `doc_id`, caminho e as coleções `gutter`, `regua`, `trechos` e `pares` do Kit (o git gutter usa `trechos`; `pares` são as caixas do par de colchetes sob o cursor, `par.rs`). |
+| `editor_de(caminho)`, `pares_sob_cursor(caminho, cx)` | Estado do editor do documento aberto e as caixas do par de colchetes sob o cursor (`par.rs`). |
 | `colchetes_sem_par(caminho)` | Colchetes sob o cursor sem par, pintados de vermelho. |
 | `definir_fonte_git(Arc<dyn FonteGutter>, cx)` | De onde vêm a base do Git e a gravação do índice do git gutter (padrão: a fonte interna do crate, `pub(crate)`, que roda os comandos do core no projeto). A bancada passa a sua para serializar com a `GuardaGit`. |
 | `alteracoes_git(doc_id)`, `alteracao_aberta(doc_id)` | Blocos do Git do documento e o aberto. |

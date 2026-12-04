@@ -7,7 +7,7 @@ use crate::armazem::{
     ArquivoChaves, Buffer, BufferRecuperado, Chaves, RascunhoConflito, Recuperacao, Rolagem,
 };
 use crate::caminhos::{absoluto_no_projeto, Cursor};
-use orquestrador_ui::caminhos::{self, dividir, eh_absoluto, mesmo_caminho, nome_arquivo, relativo_a, resto_sob, TipoCopia};
+use orquestrador_ui::caminhos::{self, dividir, eh_absoluto, mesmo_caminho, nome_arquivo, relativo_a, resto_sob, trocar_base, TipoCopia};
 use crate::documento::{self, Comando, ComTemaDoEditor, Documento};
 use crate::linguagem::eh_markdown;
 use crate::modelo::{self as m, Alvo, Escopo, Grupo, Vista, Workspace};
@@ -81,19 +81,6 @@ pub type FabricaConteudo = Rc<dyn Fn(&Alvo, &mut Window, &mut App) -> Option<Any
 /// Chamado quando o editor descarta o rascunho de um conflito (descartar no "fechar com não salvos" ou tudo): a vista
 /// do conflito relê o arquivo (`VisaoConflito::carregar(true, ..)`).
 pub type AoDescartarConflito = Rc<dyn Fn(&str, &mut Window, &mut App)>;
-
-#[derive(Clone)]
-pub struct InfoDocumento {
-    pub doc_id: String,
-    /// Relativo ao projeto, absoluto (arquivo solto) ou vazio (rascunho).
-    pub caminho: String,
-    /// Decorações do gutter (16 px à esquerda dos números), da régua de visão geral e de trechos.
-    pub gutter: gpui_kit::component::input::GutterDecorationCollection,
-    pub regua: gpui_kit::component::input::OverviewRulerDecorationCollection,
-    pub trechos: gpui_kit::component::input::RangeDecorationCollection,
-    /// As caixas do par de colchetes sob o cursor.
-    pub pares: gpui_kit::component::input::RangeDecorationCollection,
-}
 
 type AoSalvar = Box<dyn FnOnce(&mut AreaEditor, bool, &mut Window, &mut Context<AreaEditor>)>;
 
@@ -448,9 +435,9 @@ impl AreaEditor {
         self.doc_em(caminho).map(|d| d.editor.clone())
     }
 
-    /// Decorações do documento aberto em `caminho`.
-    pub fn decoracoes(&self, caminho: &str) -> Option<InfoDocumento> {
-        self.doc_em(caminho).map(info_de)
+    /// As caixas do par de colchetes sob o cursor no documento aberto em `caminho`.
+    pub fn pares_sob_cursor(&self, caminho: &str, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.doc_em(caminho).map(|d| d.pares.get_ranges(cx)).unwrap_or_default()
     }
 
     /// Colchetes sob o cursor sem par (em vermelho) no documento aberto em `caminho`.
@@ -458,8 +445,13 @@ impl AreaEditor {
         self.doc_em(caminho).map(|d| d.ligacao.sem_par.borrow().clone()).unwrap_or_default()
     }
 
+    /// O estado do documento aberto em `caminho` (relativo ou absoluto).
+    fn estado_em(&self, caminho: &str) -> Option<&EstadoDoc> {
+        self.docs.values().find(|e| e.doc.as_ref().is_some_and(|d| mesmo_caminho(&d.buffer.path, caminho)))
+    }
+
     fn doc_em(&self, caminho: &str) -> Option<&Documento> {
-        self.docs.values().filter_map(|e| e.doc.as_ref()).find(|d| mesmo_caminho(&d.buffer.path, caminho))
+        self.estado_em(caminho)?.doc.as_ref()
     }
 
     fn doc(&self, doc_id: &str) -> Option<&Documento> {
@@ -498,12 +490,6 @@ impl AreaEditor {
     fn abas_sujas(&self) -> Vec<Alvo> {
         let mut vistos = HashSet::new();
         self.ws.abas().filter(|t| self.sujo(&t.alvo) && vistos.insert(t.alvo.chave())).map(|t| t.alvo.clone()).collect()
-    }
-
-    /// As chaves das abas sujas, para as regras do modelo.
-    fn sujos(&self) -> HashSet<String> {
-        let chave = |a: &Alvo| a.doc_id().map_or_else(|| chave_conflito(a.caminho().unwrap_or_default()), str::to_string);
-        self.ws.abas().filter(|t| self.sujo(&t.alvo)).map(|t| chave(&t.alvo)).collect()
     }
 
     fn com_grupo(&self, g: Grupo) -> Workspace {
@@ -585,7 +571,7 @@ impl AreaEditor {
     pub fn abrir_alvo(&mut self, alvo: Alvo, op: Abertura, window: &mut Window, cx: &mut Context<Self>) {
         let g = op.lado.unwrap_or(self.ws.focus);
         let base = self.com_grupo(g);
-        let novo = if op.permanente { m::abrir_permanente(&base, g, alvo) } else { m::abrir_previa(&base, g, alvo, &self.sujos()) };
+        let novo = if op.permanente { m::abrir_permanente(&base, g, alvo) } else { m::abrir_previa(&base, g, alvo, &|a| self.sujo(a)) };
         self.definir_ws(novo, cx);
         self.criar_conteudos(window, cx);
         self.focar_ativo(window, cx);
@@ -691,7 +677,7 @@ impl AreaEditor {
 
     /// Fecha com a decisão de rascunho antes (Salvar, Descartar, Cancelar).
     pub fn fechar(&mut self, escopo: Escopo, _window: &mut Window, cx: &mut Context<Self>) {
-        let plano = m::planejar_fechamento(&self.ws, &escopo, &self.sujos());
+        let plano = m::planejar_fechamento(&self.ws, &escopo, &|a| self.sujo(a));
         if plano.abas.is_empty() {
             return;
         }
@@ -735,7 +721,7 @@ impl AreaEditor {
     }
 
     fn concluir_fechamento(&mut self, escopo: Escopo, descartadas: HashSet<String>, cx: &mut Context<Self>) {
-        let de_novo = m::planejar_fechamento(&self.ws, &escopo, &self.sujos());
+        let de_novo = m::planejar_fechamento(&self.ws, &escopo, &|a| self.sujo(a));
         let pendentes: Vec<String> = de_novo
             .abas
             .iter()
@@ -800,8 +786,7 @@ impl AreaEditor {
 
     /// Por que a última gravação do arquivo aberto em `caminho` foi recusada.
     pub fn erro_gravacao(&self, caminho: &str) -> Option<&str> {
-        let e = self.docs.values().find(|e| e.doc.as_ref().is_some_and(|d| mesmo_caminho(&d.buffer.path, caminho)))?;
-        e.erro_gravacao.as_deref()
+        self.estado_em(caminho)?.erro_gravacao.as_deref()
     }
 
     /// O aviso no alto da área.
@@ -1069,9 +1054,8 @@ impl AreaEditor {
         }
         let d = self.doc_mut(doc_id).ok_or("Documento fechado.")?;
         d.sincronizar(cx);
-        let b = &d.buffer;
-        let enviado = para_disco(b.draft(), b.quebra_sobre(b.raw()));
-        let bom = gravar_novo(Path::new(&self.projeto), caminho, &enviado)?;
+        let enviado = d.buffer.para_gravar(d.buffer.raw());
+        let (enviado, bom) = gravar_novo(Path::new(&self.projeto), caminho, enviado)?;
         // A base é o que a leitura verá: num arquivo sem BOM, o U+FEFF do começo é o BOM.
         let base = match enviado.strip_prefix('\u{FEFF}') {
             Some(resto) if !bom => (resto.to_string(), true),
@@ -1405,18 +1389,21 @@ impl AreaEditor {
     /// Depois de renomear ou mover: troca o caminho de abas e documentos, sem remontar buffer.
     pub fn remapear(&mut self, de: &str, para: &str, cx: &mut Context<Self>) {
         let ws = m::remapear(&self.ws, de, para);
-        for d in self.docs.values_mut().filter_map(|e| e.doc.as_mut()).filter(|d| !d.buffer.path.is_empty()) {
-            if let Some(resto) = resto_sob(de, &d.buffer.path) {
-                let novo = format!("{para}{resto}");
+        // Só quem mudou de caminho tem outra base no Git.
+        let mut movidos = Vec::new();
+        for (doc_id, e) in &mut self.docs {
+            let Some(d) = e.doc.as_mut().filter(|d| !d.buffer.path.is_empty()) else { continue };
+            if let Some(novo) = trocar_base(de, para, &d.buffer.path) {
                 d.definir_caminho(&novo, cx);
+                movidos.push(doc_id.clone());
             }
         }
         if m::caminho_arquivo_seguro(de) && m::caminho_arquivo_seguro(para) {
             self.conflitos = std::mem::take(&mut self.conflitos)
                 .into_values()
                 .map(|mut c| {
-                    if let Some(resto) = resto_sob(de, &c.path) {
-                        c.path = format!("{para}{resto}");
+                    if let Some(novo) = trocar_base(de, para, &c.path) {
+                        c.path = novo;
                     }
                     (chave_conflito(&c.path), c)
                 })
@@ -1426,7 +1413,7 @@ impl AreaEditor {
             e.situacao = None;
         }
         self.definir_ws(ws, cx);
-        for d in self.docs.keys().cloned().collect::<Vec<_>>() {
+        for d in movidos {
             self.git_carregar(&d, cx);
         }
     }
@@ -1775,17 +1762,6 @@ impl AreaEditor {
     }
 }
 
-fn info_de(d: &Documento) -> InfoDocumento {
-    InfoDocumento {
-        doc_id: d.buffer.doc_id.clone(),
-        caminho: d.buffer.path.clone(),
-        gutter: d.gutter.clone(),
-        regua: d.regua.clone(),
-        trechos: d.trechos.clone(),
-        pares: d.pares.clone(),
-    }
-}
-
 /// Só o fim de linha do arquivo mudou e ele segue gravável: a base pode acompanhar o disco.
 fn adotavel(b: &Buffer, f: &files::Content) -> bool {
     !f.binary && !f.too_large && !f.read_only && b.raw() != f.text && b.mesmo_texto(&f.text, f.bom)
@@ -1810,8 +1786,7 @@ fn gravar_verificado(raiz: &Path, caminho: &str, texto: String, base: &str, bom:
 }
 
 fn gravar_buffer(raiz: &Path, b: &Buffer) -> Result<(String, bool), String> {
-    let texto = para_disco(b.draft(), b.quebra_sobre(b.raw()));
-    gravar_verificado(raiz, &b.path, texto, b.raw(), b.bom())
+    gravar_verificado(raiz, &b.path, b.para_gravar(b.raw()), b.raw(), b.bom())
 }
 
 fn reler_se_falhou(raiz: &Path, b: &Buffer, r: &mut Result<(String, bool), String>) -> Option<Result<files::Content, String>> {
@@ -1822,8 +1797,7 @@ fn reler_se_falhou(raiz: &Path, b: &Buffer, r: &mut Result<(String, bool), Strin
     // Se só mudou o fim de linha no disco, grava seguindo a versão nova.
     if let Ok(f) = &releitura {
         if adotavel(b, f) {
-            let texto = para_disco(b.draft(), b.quebra_sobre(&f.text));
-            *r = gravar_verificado(raiz, &b.path, texto, &f.text, f.bom);
+            *r = gravar_verificado(raiz, &b.path, b.para_gravar(&f.text), &f.text, f.bom);
             return r.is_err().then(|| ler_conteudo(raiz, &b.path));
         }
     }
@@ -1831,30 +1805,24 @@ fn reler_se_falhou(raiz: &Path, b: &Buffer, r: &mut Result<(String, bool), Strin
 }
 
 /// `writeNewFile`: cria o arquivo (ou, se já existe e o diálogo confirmou a sobrescrita, grava sobre a versão atual).
-/// Devolve o BOM gravado.
-fn gravar_novo(raiz: &Path, caminho: &str, texto: &str) -> Result<bool, String> {
-    let nao_texto = |c: &files::Content| (c.binary || c.too_large).then(|| format!("{} não é texto: não dá para salvar por cima dele.", nome_arquivo(caminho)));
-    if eh_absoluto(caminho) {
-        let (base, bom) = match files::read_at(Path::new(caminho)) {
-            Ok(c) => {
-                if let Some(e) = nao_texto(&c) {
-                    return Err(e);
-                }
-                (c.text, c.bom)
-            }
-            Err(_) => (String::new(), false),
-        };
-        return files::write_checked_at(Path::new(caminho), texto, &base, bom).map(|()| bom);
-    }
-    let c = match files::create_written(raiz, caminho, texto) {
-        Ok(()) => return Ok(false),
-        Err(files::FalhaNovo::Criar(e)) if e.starts_with("Já existe um item") => files::read(raiz, caminho)?,
-        Err(files::FalhaNovo::Criar(e) | files::FalhaNovo::Gravar(e)) => return Err(e),
+/// Devolve o texto e o BOM gravados.
+fn gravar_novo(raiz: &Path, caminho: &str, texto: String) -> Result<(String, bool), String> {
+    // O que já existe no caminho vira a base da gravação; o absoluto que não existe é gravado sobre o vazio.
+    let existente = if eh_absoluto(caminho) {
+        files::read_at(Path::new(caminho)).ok()
+    } else {
+        match files::create_written(raiz, caminho, &texto) {
+            Ok(()) => return Ok((texto, false)),
+            Err(files::FalhaNovo::Existe(_)) => Some(files::read(raiz, caminho)?),
+            Err(files::FalhaNovo::Criar(e) | files::FalhaNovo::Gravar(e)) => return Err(e),
+        }
     };
-    if let Some(e) = nao_texto(&c) {
-        return Err(e);
-    }
-    files::write_checked(raiz, caminho, texto, &c.text, c.bom).map(|()| c.bom)
+    let (base, bom) = match existente {
+        Some(c) if c.binary || c.too_large => return Err(format!("{} não é texto: não dá para salvar por cima dele.", nome_arquivo(caminho))),
+        Some(c) => (c.text, c.bom),
+        None => (String::new(), false),
+    };
+    gravar_verificado(raiz, caminho, texto, &base, bom)
 }
 
 // ---- Desenho ----

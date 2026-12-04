@@ -77,12 +77,10 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
                 Err(why) => (why, true, None),
             };
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }], "isError": is_error } });
-            // O cancelamento e a resposta decidem sob o mesmo lock: cancelada antes, a chamada não responde; respondida,
-            // o cancelamento que chegar depois não muda nada.
-            let written = {
-                let mut in_flight = in_flight.lock().unwrap();
-                in_flight.remove(&key) != Some(true) && write(&out, &reply)
-            };
+            // O cancelamento e a resposta decidem sob o mesmo lock: cancelada antes, a chamada não responde; fora do mapa,
+            // o cancelamento que chegar depois não a encontra. A escrita fica fora do lock, que o laço de leitura usa.
+            let responde = in_flight.lock().unwrap().remove(&key) != Some(true);
+            let written = responde && write(&out, &reply);
             // A marca só entra depois que a resposta saiu inteira; sem resposta, o lote volta para a próxima espera.
             match batch {
                 Some(batch) if written => claims.deliver(&session, &batch),
@@ -402,25 +400,25 @@ mod tests {
         assert_eq!(text, RUNNING);
         assert!(text.ends_with("--- EM ANDAMENTO ---\n") && text.contains("cancelar esta chamada não os interrompe; chame aguardar"));
         let id = delegate::requests(s).pop().unwrap();
-        assert!(!s.join("results").join(format!("{id}.delivered")).exists(), "em andamento não entrega nada");
+        assert!(!delegate::marker(s, &id).exists(), "em andamento não entrega nada");
         // O app grava o resultado; `aguardar` o pega, e só então o lote fica entregue.
-        std::fs::write(s.join("results").join(format!("{id}.txt")), "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\nexecutor_exit: 0\n--- FIM ---\n").unwrap();
+        std::fs::write(delegate::result_file(s, &id), "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\nexecutor_exit: 0\n--- FIM ---\n").unwrap();
         let got = talk(&call(17, "aguardar", json!({})), s);
         let (text, is_error) = text_of(&got[0]);
         assert!(!is_error);
         assert_eq!(text, "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\nexecutor_exit: 0\n--- FIM ---\n");
-        assert!(s.join("results").join(format!("{id}.delivered")).exists(), "a resposta saiu, então a marca entra");
+        assert!(delegate::marker(s, &id).exists(), "a resposta saiu, então a marca entra");
     }
 
     #[test]
     fn marca_de_entregue_so_entra_depois_que_a_resposta_sai() {
         let s = &session("orq-mcp", "marca", true).0;
         std::fs::write(delegate::request_file(s, "B1"), "[\"x\"]").unwrap();
-        std::fs::write(s.join("results").join("B1.txt"), "--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n").unwrap();
+        std::fs::write(delegate::result_file(s, "B1"), "--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n").unwrap();
         // Devolver o resultado não grava a marca: quem grava é o laço, depois da resposta.
         let claims = Claims::default();
         let Ok(Waited::Result { id, .. }) = dispatch(s, "aguardar", &json!({}), SHORT, &|| false, &claims) else { panic!("o resultado devia sair") };
-        let marker = s.join("results").join("B1.delivered");
+        let marker = delegate::marker(s, "B1");
         assert!(!marker.exists(), "devolver o resultado não grava a marca");
         claims.release(&id);
         // Pelo laço, a marca entra depois da resposta escrita.
@@ -437,9 +435,9 @@ mod tests {
         let got = talk(&[call(40, "delegar", json!({ "tarefas": ["Tarefa A"] })), cancel.to_string()].join("\n"), s);
         assert!(got.iter().all(|r| r["id"] != 40), "a chamada cancelada não responde: {got:?}");
         let id = delegate::requests(s).pop().expect("o lote foi publicado");
-        let marker = s.join("results").join(format!("{id}.delivered"));
+        let marker = delegate::marker(s, &id);
         assert!(!marker.exists(), "cancelada, a chamada não entrega o lote");
-        std::fs::write(s.join("results").join(format!("{id}.txt")), "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\n--- FIM ---\n").unwrap();
+        std::fs::write(delegate::result_file(s, &id), "--- EXECUTOR 1/1 ---\nTarefa A\nfeito\n--- FIM ---\n").unwrap();
         let got = talk(&call(41, "aguardar", json!({})), s);
         assert_eq!(text_of(&got[0]), ("--- EXECUTOR 1/1 ---\nTarefa A\nfeito\n--- FIM ---\n".into(), false));
         assert!(marker.exists(), "o aguardar entregou, então a marca entra");
@@ -456,12 +454,12 @@ mod tests {
         for id in ["L1", "L2"] {
             std::fs::write(delegate::request_file(s, id), "[\"x\"]").unwrap();
         }
-        std::fs::write(s.join("results").join("L1.txt"), "--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n").unwrap();
+        std::fs::write(delegate::result_file(s, "L1"), "--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n").unwrap();
         let got = talk(&[call(50, "aguardar", json!({})), call(51, "aguardar", json!({}))].join("\n"), s);
         let mut texts: Vec<(String, bool)> = got.iter().map(text_of).collect();
         texts.sort();
         assert_eq!(texts, [("--- EXECUTOR 1/1 ---\nok\n--- FIM ---\n".into(), false), (RUNNING.into(), false)], "{got:?}");
-        assert!(s.join("results").join("L1.delivered").exists());
+        assert!(delegate::marker(s, "L1").exists());
 
         // `delegar` e `aguardar` juntos: o `aguardar` leva o lote, e o `delegar` não o devolve de novo.
         let out = Output::default();
@@ -480,7 +478,7 @@ mod tests {
         };
         tx.send(call(53, "aguardar", json!({}))).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        std::fs::write(s.join("results").join(format!("{id}.txt")), "D\n--- FIM ---\n").unwrap();
+        std::fs::write(delegate::result_file(s, &id), "D\n--- FIM ---\n").unwrap();
         drop(tx);
         for handle in server.join().unwrap() {
             handle.join().unwrap();

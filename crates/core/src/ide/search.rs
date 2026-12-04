@@ -476,7 +476,7 @@ fn ler(r: impl std::io::Read) -> Result<Doc, SkipReason> {
         files::Texto::Lido { utf8: None, .. } => return Err(SkipReason::NotUtf8),
         files::Texto::Lido { utf8: Some(text), bom, .. } => (text.to_string(), bom),
     };
-    if text.replace("\r\n", "").contains('\r') {
+    if text.match_indices('\r').any(|(i, _)| text.as_bytes().get(i + 1) != Some(&b'\n')) {
         return Err(SkipReason::LooseCr);
     }
     Ok(Doc { bom, revision: files::fingerprint(&bytes), text })

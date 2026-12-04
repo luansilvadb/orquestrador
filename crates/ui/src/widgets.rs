@@ -79,13 +79,18 @@ pub fn laco_giro<T: 'static>(cx: &mut Context<T>, mut passo: impl FnMut(&mut T, 
     })
 }
 
-/// Ícone do estado do executor; o de "executando" gira em passos, pelo relógio comum (quem redesenha é o painel, a 20 Hz).
+/// Ícone do estado do executor; o de "executando" gira ([`girando`]).
 pub fn icone_estado(estado: &str, caminho: &'static str, tamanho: f32, cor: Hsla) -> Svg {
-    static INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let svg = icone(caminho, tamanho, cor);
     if estado != "running" {
         return svg;
     }
+    girando(svg)
+}
+
+/// O ícone girando em passos, pelo relógio comum: quem o desenha só redesenha a cada [`PASSO_GIRO`] ([`laco_giro`]).
+pub fn girando(svg: Svg) -> Svg {
+    static INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let passo = (INICIO.get_or_init(std::time::Instant::now).elapsed().as_millis() / PASSO_GIRO.as_millis()) % 30;
     svg.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(passo as f32 / 30.)))
 }

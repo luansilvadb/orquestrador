@@ -81,6 +81,13 @@ fn com<R>(cx: &mut TestAppContext, j: WindowHandle<Root>, a: &Entity<AreaEditor>
     r
 }
 
+/// Abertura de aba permanente, não prévia.
+const FIXA: Abertura = Abertura { permanente: true, linha: None, coluna: None, lado: None };
+
+fn nao_salvos(cx: &mut TestAppContext, a: &Entity<AreaEditor>) -> Vec<String> {
+    cx.read(|cx| a.read(cx).nao_salvos())
+}
+
 fn nomes(cx: &mut TestAppContext, a: &Entity<AreaEditor>, g: Grupo) -> Vec<(String, bool)> {
     cx.read(|cx| {
         a.read(cx)
@@ -120,26 +127,26 @@ fn previa_e_permanente(cx: &mut TestAppContext) {
     com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura::default(), w, cx));
     com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura::default(), w, cx));
     assert_eq!(nomes(cx, &a, Grupo::A), [("src/b.ts".into(), true)], "um clique substitui a prévia");
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
     com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/c.ts", Abertura::default(), w, cx));
     assert_eq!(nomes(cx, &a, Grupo::A), [("src/b.ts".into(), false), ("src/c.ts".into(), true)]);
     // Editar torna a prévia permanente e suja.
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// x");
     assert_eq!(nomes(cx, &a, Grupo::A)[1], ("src/c.ts".into(), false));
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/c.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/c.ts"]);
 }
 
 #[gpui_kit::test]
 fn salvar_grava_no_disco(cx: &mut TestAppContext) {
     let tmp = Tmp::new("salvar");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "const c = 3;\n");
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), "const a = 1;\nconst b = 2;\nconst c = 3;\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// Outro programa regrava `a.ts` só com outro fim de linha, com o rascunho sujo.
@@ -148,7 +155,7 @@ fn com_quebra_trocada(cx: &mut TestAppContext, nome: &str, de: &str, para: &str)
     let arquivo = tmp.0.join("src/a.ts");
     std::fs::write(&arquivo, format!("um{de}dois{de}")).unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "três\n");
     std::fs::write(&arquivo, format!("um{para}dois{para}")).unwrap();
@@ -166,7 +173,7 @@ fn salvar_aceita_o_fim_de_linha_do_disco(cx: &mut TestAppContext) {
             }
             com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
             assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), format!("um{para}dois{para}três{para}"));
-            assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+            assert!(nao_salvos(cx, &a).is_empty());
         }
     }
 }
@@ -174,11 +181,11 @@ fn salvar_aceita_o_fim_de_linha_do_disco(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn salvar_tudo_nao_para_no_fim_de_linha_trocado(cx: &mut TestAppContext) {
     let (tmp, j, a) = com_quebra_trocada(cx, "quebra-tudo", "\n", "\r\n");
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// x\n");
     com(cx, j, &a, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(ok)));
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap().ends_with("três\r\n"));
     assert!(std::fs::read_to_string(tmp.0.join("src/b.ts")).unwrap().ends_with("// x\n"));
 }
@@ -189,7 +196,7 @@ fn salvar_nao_passa_por_cima_de_conteudo_com_outro_fim_de_linha(cx: &mut TestApp
     std::fs::write(tmp.0.join("src/a.ts"), "outro\r\ndois\r\n").unwrap();
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), "outro\r\ndois\r\n");
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/a.ts"]);
     cx.update_window(j.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("manter-edicao").is_some(), "faixa de comparação");
@@ -205,7 +212,7 @@ fn colar_crlf_grava_com_o_fim_de_linha_do_arquivo(cx: &mut TestAppContext) {
         let tmp = Tmp::new(nome);
         std::fs::write(tmp.0.join("src/a.ts"), format!("um{quebra}")).unwrap();
         let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-        com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+        com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
         let e = editor_ativo(cx, &a);
         cx.update_window(j.into(), |_, window, cx| {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("dois\r\ntrês\rquatro\r\n".into()));
@@ -222,7 +229,7 @@ fn colar_crlf_grava_com_o_fim_de_linha_do_arquivo(cx: &mut TestAppContext) {
         vcx.run_until_parked();
         com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
         assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), ["um", "dois", "três", "quatro", ""].join(quebra));
-        assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty(), "{nome}: aba limpa depois de salvar");
+        assert!(nao_salvos(cx, &a).is_empty(), "{nome}: aba limpa depois de salvar");
     }
 }
 
@@ -231,7 +238,7 @@ fn com_um_bloqueado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<R
     let tmp = Tmp::new(nome);
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
     for f in ["src/a.ts", "src/b.ts"] {
-        com(cx, j, &a, |a, w, cx| a.abrir_arquivo(f, Abertura { permanente: true, ..Default::default() }, w, cx));
+        com(cx, j, &a, |a, w, cx| a.abrir_arquivo(f, FIXA, w, cx));
         let e = editor_ativo(cx, &a);
         digitar(cx, j, &e, "// x");
     }
@@ -243,7 +250,7 @@ fn com_um_bloqueado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<R
 fn salvar_tudo_salva_os_que_der_e_lista_os_outros(cx: &mut TestAppContext) {
     let (tmp, j, a) = com_um_bloqueado(cx, "tudo-parcial");
     com(cx, j, &a, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(!ok)));
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/a.ts"]);
     assert_eq!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap(), "outro");
     assert!(std::fs::read_to_string(tmp.0.join("src/b.ts")).unwrap().ends_with("// x"));
     let aviso = cx.read(|cx| a.read(cx).aviso().map(str::to_string));
@@ -274,7 +281,7 @@ fn fechar_salvando_com_um_bloqueado_nao_fecha_nada(cx: &mut TestAppContext) {
 fn segundo_salvar_espera_e_grava_o_que_mudou(cx: &mut TestAppContext) {
     let tmp = Tmp::new("salvar-dois");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// um");
     let fins: Rc<RefCell<Vec<bool>>> = Rc::default();
@@ -294,7 +301,7 @@ fn segundo_salvar_espera_e_grava_o_que_mudou(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     assert!(std::fs::read_to_string(tmp.0.join("src/a.ts")).unwrap().ends_with("// um dois"));
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     // O primeiro terminou com o " dois" ainda por salvar.
     assert_eq!(*fins.borrow(), [false, true]);
 }
@@ -312,20 +319,20 @@ fn salvar_arquivo_em_uso_tenta_de_novo(cx: &mut TestAppContext) {
     let tmp = Tmp::new("em-uso");
     let arquivo = tmp.0.join("src/a.ts");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// x");
     let preso = segurar(&arquivo);
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     cx.executor().advance_clock(std::time::Duration::from_millis(300));
     cx.run_until_parked();
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/a.ts"]);
     assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/a.ts").map(str::to_string)), None, "ainda tentando");
     drop(preso);
     cx.executor().advance_clock(std::time::Duration::from_millis(300));
     cx.run_until_parked();
     assert!(std::fs::read_to_string(&arquivo).unwrap().ends_with("// x"));
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 #[cfg(windows)]
@@ -334,7 +341,7 @@ fn erro_de_gravacao_fica_ate_salvar(cx: &mut TestAppContext) {
     let tmp = Tmp::new("erro-fixo");
     let arquivo = tmp.0.join("src/a.ts");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// x");
     let preso = segurar(&arquivo);
@@ -357,7 +364,7 @@ fn erro_de_gravacao_fica_ate_salvar(cx: &mut TestAppContext) {
 fn fechar_sujo_pergunta_e_descartar_fecha(cx: &mut TestAppContext) {
     let tmp = Tmp::new("fechar");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "x");
     let id = cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().id.clone());
@@ -377,14 +384,14 @@ fn fechar_sujo_pergunta_e_descartar_fecha(cx: &mut TestAppContext) {
 fn dividir_mover_e_unir(cx: &mut TestAppContext) {
     let tmp = Tmp::new("dividir");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let id = cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().id.clone());
     com(cx, j, &a, |a, w, cx| a.dividir(&id, w, cx));
     assert_eq!(cx.read(|cx| a.read(cx).workspace().groups.len()), 2);
     // O mesmo documento nos dois grupos compartilha o editor.
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// y");
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/a.ts"]);
     com(cx, j, &a, |a, _, cx| a.unir_grupos(cx));
     assert_eq!(cx.read(|cx| a.read(cx).workspace().groups.len()), 1);
     com(cx, j, &a, |a, w, cx| a.abrir_ao_lado("src/b.ts", Abertura::default(), w, cx));
@@ -395,7 +402,7 @@ fn dividir_mover_e_unir(cx: &mut TestAppContext) {
 fn markdown_alterna_preview(cx: &mut TestAppContext) {
     let tmp = Tmp::new("markdown");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/guia.md", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/guia.md", FIXA, w, cx));
     cx.update_window(j.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("md-preview", cx);
@@ -418,7 +425,7 @@ fn preview_sumario_busca_e_voltar(cx: &mut TestAppContext) {
     let tmp = Tmp::new("vitrine");
     std::fs::write(tmp.0.join("docs/vitrine.md"), include_str!("dados/vitrine.md")).unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/vitrine.md", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/vitrine.md", FIXA, w, cx));
     let desenhar = |cx: &mut TestAppContext| {
         cx.update_window(j.into(), |_, window, cx| window.render_frame(cx)).unwrap();
         cx.run_until_parked();
@@ -471,9 +478,9 @@ fn preview_sumario_busca_e_voltar(cx: &mut TestAppContext) {
 fn binario_e_grande(cx: &mut TestAppContext) {
     let tmp = Tmp::new("binario");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("grande.json", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("grande.json", FIXA, w, cx));
     assert!(cx.read(|cx| a.read(cx).editor_de("grande.json")).is_none(), "grande demais não abre editor");
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("bin.dat", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("bin.dat", FIXA, w, cx));
     assert!(cx.read(|cx| a.read(cx).editor_de("bin.dat")).is_none());
 }
 
@@ -491,7 +498,7 @@ fn recuperacao_devolve_rascunho(cx: &mut TestAppContext) {
     let (j2, a2) = montar(cx, &tmp.raiz(), mem.clone());
     cx.run_until_parked();
     let _ = j2;
-    assert_eq!(cx.read(|cx| a2.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a2), ["src/a.ts"]);
     let texto = cx.read(|cx| a2.read(cx).editor_de("src/a.ts").unwrap().read(cx).text().to_string());
     assert!(texto.ends_with("// rascunho"));
 }
@@ -500,7 +507,7 @@ fn recuperacao_devolve_rascunho(cx: &mut TestAppContext) {
 fn disco_alterado(cx: &mut TestAppContext) {
     let tmp = Tmp::new("disco");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
     // Limpo: relê do disco.
     std::fs::write(tmp.0.join("src/b.ts"), "export const b = 20;\n").unwrap();
     com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
@@ -527,7 +534,7 @@ fn rascunho_novo_e_reabrir_fechada(cx: &mut TestAppContext) {
     com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
     let alvo = cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().alvo.clone());
     assert!(matches!(alvo, Alvo::Draft { num: 1, .. }));
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let id = cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().id.clone());
     com(cx, j, &a, |a, w, cx| a.fechar(Escopo::Uma(id), w, cx));
     com(cx, j, &a, |a, w, cx| a.reabrir_fechada(w, cx));
@@ -568,8 +575,8 @@ fn esc_no_arrasto_entre_grupos_nao_move(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton};
     let tmp = Tmp::new("arrasto-esc");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_ao_lado("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_ao_lado("src/b.ts", FIXA, w, cx));
     let id = cx.read(|cx| a.read(cx).workspace().grupo(Grupo::A).unwrap().tabs[0].id.clone());
     let mut vcx = VisualTestContext::from_window(j.into(), cx);
     // A faixa cancela o arrasto com a janela inativa.
@@ -611,7 +618,7 @@ fn pre_carregar_le_antes_de_abrir(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| a.read(cx).pre_carregado("src/a.ts")));
     // Abrir logo depois usa o que já foi lido, mesmo que o disco mude no meio.
     std::fs::write(tmp.0.join("src/a.ts"), "mudou\n").unwrap();
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     assert_eq!(cx.read(|cx| e.read(cx).text().to_string()), "const a = 1;\nconst b = 2;\n");
     assert!(!cx.read(|cx| a.read(cx).pre_carregado("src/a.ts")), "a entrada é consumida ao abrir");
@@ -630,9 +637,9 @@ fn rascunho_de_conflito_marca_sujo_recupera_e_descarta(cx: &mut TestAppContext) 
     let tmp = Tmp::new("conflito");
     let mem: Armazem = Rc::default();
     let (j, a) = montar(cx, &tmp.raiz(), mem.clone());
-    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "src/c.ts".into() }, Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "src/c.ts".into() }, FIXA, w, cx));
     com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito("src/c.ts", "<<<<<<< a\n", "resolvido\n", "r1", cx));
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/c.ts"], "aba de conflito suja entra no fechar com não salvos");
+    assert_eq!(nao_salvos(cx, &a), ["src/c.ts"], "aba de conflito suja entra no fechar com não salvos");
     assert_eq!(cx.read(|cx| a.read(cx).rascunho_conflito("src/c.ts")).map(|r| r.draft), Some("resolvido\n".into()));
     com(cx, j, &a, |a, _, cx| a.gravar_recuperacao(cx));
     assert!(mem.borrow().0.values().any(|v| v.contains("resolvido")), "o rascunho entra na recuperação");
@@ -642,7 +649,7 @@ fn rascunho_de_conflito_marca_sujo_recupera_e_descarta(cx: &mut TestAppContext) 
         a.ao_descartar_conflito(Rc::new(move |c: &str, _: &mut gpui_kit::Window, _: &mut gpui_kit::App| r.borrow_mut().push(c.to_string())));
         a.descartar_tudo(w, cx);
     });
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert_eq!(*relidos.borrow(), ["src/c.ts"], "a vista do conflito é avisada para reler");
 }
 
@@ -651,11 +658,11 @@ fn remapear_leva_rascunho_de_conflito(cx: &mut TestAppContext) {
     let tmp = Tmp::new("remapear-conflito");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
     for (p, texto) in [("src/c.ts", "p1"), ("src2/x.ts", "p2"), ("SRC/y.ts", "p3")] {
-        com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: p.into() }, Abertura { permanente: true, ..Default::default() }, w, cx));
+        com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: p.into() }, FIXA, w, cx));
         com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito(p, "<<<<<<< a\n", texto, "r1", cx));
     }
     let pendentes = |cx: &mut TestAppContext| {
-        let mut v = cx.read(|cx| a.read(cx).nao_salvos());
+        let mut v = nao_salvos(cx, &a);
         v.sort();
         v
     };
@@ -684,7 +691,7 @@ fn par_no_cursor(cx: &mut TestAppContext, j: WindowHandle<Root>, a: &Entity<Area
     .expect("janela");
     cx.run_until_parked();
     cx.update_window(j.into(), |_, window, cx| window.render_frame(cx)).expect("janela");
-    let mut pares = cx.read(|cx| a.read(cx).decoracoes(caminho).expect("doc").pares.get_ranges(cx));
+    let mut pares = cx.read(|cx| a.read(cx).pares_sob_cursor(caminho, cx));
     let mut sem = cx.read(|cx| a.read(cx).colchetes_sem_par(caminho));
     pares.sort_by_key(|r| r.start);
     sem.sort_by_key(|r| r.start);
@@ -696,7 +703,7 @@ fn caixa_no_par_sob_o_cursor_e_vermelho_sem_par(cx: &mut TestAppContext) {
     let tmp = Tmp::new("par-cursor");
     std::fs::write(tmp.0.join("src/par.ts"), "f(a[1]);\ng(\"(\", 1);\nx = (]\n").unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/par.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/par.ts", FIXA, w, cx));
     cx.update_window(j.into(), |_, window, cx| window.render_frame(cx)).expect("janela");
     cx.run_until_parked();
     // `f|(a[1]);`: a abertura depois do cursor casa com o `)`.
@@ -789,7 +796,7 @@ fn ler(tmp: &Tmp, rel: &str) -> String {
 fn com_disco_alterado(cx: &mut TestAppContext, nome: &str, disco: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
     let tmp = Tmp::new(nome);
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// minha\n");
     std::fs::write(tmp.0.join("src/b.ts"), disco).unwrap();
@@ -804,7 +811,7 @@ fn usar_disco_troca_o_texto_e_some_a_faixa(cx: &mut TestAppContext) {
     clicar(cx, j, "usar-disco");
     clicar(cx, j, "cmp-confirmar");
     assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 20;\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert!(!existe(cx, j, "usar-disco"));
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 20;\r\n", "usar não grava");
 }
@@ -815,7 +822,7 @@ fn manter_grava_sobre_a_versao_do_disco(cx: &mut TestAppContext) {
     clicar(cx, j, "manter-edicao");
     clicar(cx, j, "cmp-confirmar");
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n// minha\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert!(!existe(cx, j, "usar-disco"));
 }
 
@@ -825,11 +832,11 @@ fn formatado_com_crlf(cx: &mut TestAppContext, nome: &str, mem: Armazem) -> (Tmp
     std::fs::write(tmp.0.join(".prettierrc"), "{\"endOfLine\":\"crlf\"}").unwrap();
     std::fs::write(tmp.0.join("src/a.ts"), "const  x=1\n").unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), mem);
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     teclas(cx, j, &e, "shift-alt-f");
     assert_eq!(texto(cx, &a, "src/a.ts"), "const x = 1;\n");
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/a.ts"]);
     (tmp, j, a)
 }
 
@@ -838,7 +845,7 @@ fn prettier_com_crlf_num_arquivo_lf(cx: &mut TestAppContext) {
     let (tmp, j, a) = formatado_com_crlf(cx, "prettier-crlf", Rc::default());
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;\r\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// A escolha do formatador e o fim de linha do arquivo voltam com o rascunho recuperado.
@@ -847,13 +854,13 @@ fn recuperacao_leva_o_fim_de_linha(cx: &mut TestAppContext) {
     let mem: Armazem = Rc::default();
     let (tmp, j, a) = formatado_com_crlf(cx, "recupera-quebra", mem.clone());
     std::fs::write(tmp.0.join("src/b.ts"), "um\r\n").unwrap();
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "dois\n");
     com(cx, j, &a, |a, _, cx| a.gravar_recuperacao(cx));
     let (_j2, a2) = montar(cx, &tmp.raiz(), mem);
     cx.run_until_parked();
-    let mut pendentes = cx.read(|cx| a2.read(cx).nao_salvos());
+    let mut pendentes = nao_salvos(cx, &a2);
     pendentes.sort();
     assert_eq!(pendentes, ["src/a.ts", "src/b.ts"]);
     com(cx, _j2, &a2, |a, w, cx| a.salvar_tudo(w, cx, |_, ok, _, _| assert!(ok)));
@@ -869,7 +876,7 @@ fn rascunho_recuperado_com_crlf_grava_sem_crcrlf(cx: &mut TestAppContext) {
     std::fs::write(tmp.0.join("src/a.ts"), "um\r\n").unwrap();
     let mem: Armazem = Rc::default();
     let (j, a) = montar(cx, &tmp.raiz(), mem.clone());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "dois\n");
     com(cx, j, &a, |a, _, cx| a.gravar_recuperacao(cx));
@@ -885,7 +892,7 @@ fn rascunho_recuperado_com_crlf_grava_sem_crcrlf(cx: &mut TestAppContext) {
     assert_eq!(texto(cx, &a2, "src/a.ts"), "um\ndois\n");
     com(cx, j2, &a2, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(ler(&tmp, "src/a.ts"), "um\r\ndois\r\n");
-    assert!(cx.read(|cx| a2.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a2).is_empty());
 }
 
 /// B4: formatador de linha de comando (rustfmt aqui) não escolhe fim de linha; o arquivo CRLF continua CRLF.
@@ -899,7 +906,7 @@ fn formatador_cli_mantem_o_crlf(cx: &mut TestAppContext) {
         return;
     }
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.rs", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.rs", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     teclas(cx, j, &e, "shift-alt-f");
     assert_eq!(texto(cx, &a, "src/a.rs"), "fn main() {}\n");
@@ -914,7 +921,7 @@ fn texto_limpo_apaga_a_escolha_do_formatador(cx: &mut TestAppContext) {
     let e = editor_ativo(cx, &a);
     teclas(cx, j, &e, "ctrl-z");
     assert_eq!(texto(cx, &a, "src/a.ts"), "const  x=1\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     digitar(cx, j, &e, "// y\n");
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(ler(&tmp, "src/a.ts"), "const  x=1\n// y\n");
@@ -928,7 +935,7 @@ fn adotar_o_fim_de_linha_mantem_a_escolha_do_formatador(cx: &mut TestAppContext)
     com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(ler(&tmp, "src/a.ts"), "const x = 1;\r\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// B2: desfeita a edição até o texto do disco, a faixa "O arquivo mudou no disco" some na hora.
@@ -938,7 +945,7 @@ fn desfazer_ate_limpo_tira_a_faixa_do_disco(cx: &mut TestAppContext) {
     let e = editor_ativo(cx, &a);
     teclas(cx, j, &e, "ctrl-z");
     assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert!(!existe(cx, j, "usar-disco"));
     // A consulta seguinte, já com a aba limpa, traz a versão do disco.
     com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
@@ -957,7 +964,7 @@ fn manter_grava_com_o_fim_de_linha_da_base(cx: &mut TestAppContext) {
     clicar(cx, j, "manter-edicao");
     clicar(cx, j, "cmp-confirmar");
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n// minha\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// Rascunho, conflito e arquivos sujos: o "não salvos" segue a ordem das abas, e quem fica limpo sai dele.
@@ -965,26 +972,25 @@ fn manter_grava_com_o_fim_de_linha_da_base(cx: &mut TestAppContext) {
 fn nao_salvos_mistura_rascunho_conflito_e_arquivo_na_ordem_das_abas(cx: &mut TestAppContext) {
     let tmp = Tmp::new("sujos-ordem");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    let fixa = Abertura { permanente: true, ..Default::default() };
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// b\n");
-    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "src/c.ts".into() }, fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "src/c.ts".into() }, FIXA, w, cx));
     com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito("src/c.ts", "<<<<<<< a\n", "resolvido\n", "r1", cx));
     com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
     let rascunho = cx.read(|cx| a.read(cx).editor_de("")).expect("editor do rascunho");
     digitar(cx, j, &rascunho, "novo");
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// a\n");
     let ordem: Vec<String> = cx.read(|cx| {
         a.read(cx).workspace().abas().map(|t| t.alvo.caminho().map_or_else(|| "Sem título-1".to_string(), str::to_string)).collect()
     });
     assert_eq!(ordem.len(), 4);
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ordem);
+    assert_eq!(nao_salvos(cx, &a), ordem);
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     let sem_a: Vec<String> = ordem.iter().filter(|p| *p != "src/a.ts").cloned().collect();
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), sem_a);
+    assert_eq!(nao_salvos(cx, &a), sem_a);
 }
 
 
@@ -999,7 +1005,7 @@ fn atualizar_ignora_pre_leitura_antiga_ao_abrir(cx: &mut TestAppContext) {
         a.atualizar(w, cx);
     });
     assert_eq!(texto(cx, &a, "src/a.ts"), "versão atual\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 #[gpui_kit::test]
@@ -1031,7 +1037,7 @@ fn falha_ao_salvar_binario_preserva_o_rascunho_sem_oferecer_usar(cx: &mut TestAp
     std::fs::write(tmp.0.join("src/b.ts"), [0, 1, 0, 255]).unwrap();
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n// minha\n");
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/b.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/b.ts"]);
     assert!(!existe(cx, j, "usar-disco"));
 }
 
@@ -1064,9 +1070,8 @@ fn manter_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
 fn salvar_como_com_destino_ocupado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>, std::fs::File) {
     let tmp = Tmp::new(nome);
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    let fixa = Abertura { permanente: true, ..Default::default() };
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", fixa, w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// antes\n");
     let destino = tmp.0.join("src/b.ts");
@@ -1085,7 +1090,7 @@ fn salvar_como_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
     digitar(cx, j, &e, "// depois");
     drop(preso);
     esperar(cx, 300);
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/a.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/a.ts"]);
     assert!(texto(cx, &a, "src/a.ts").ends_with("// depois"));
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n");
 }
@@ -1107,10 +1112,9 @@ fn salvar_como_recusado_nao_recria_destino_movido(cx: &mut TestAppContext) {
 fn salvar_como_recusado_nao_ativa_aba_de_outro_projeto(cx: &mut TestAppContext) {
     let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-projeto-origem");
     let outro = Tmp::new("como-outro-projeto");
-    let fixa = Abertura { permanente: true, ..Default::default() };
     com(cx, j, &a, |a, w, cx| a.definir_projeto(outro.raiz(), w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", fixa, w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/c.ts", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/b.ts", FIXA, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/c.ts", FIXA, w, cx));
     drop(preso);
     esperar(cx, 300);
     assert_eq!(cx.read(|cx| a.read(cx).workspace().aba_focada().unwrap().alvo.caminho().unwrap().to_string()), "src/c.ts");
@@ -1174,7 +1178,7 @@ fn salvar_como_no_proprio_caminho_tenta_de_novo(cx: &mut TestAppContext) {
     let tmp = Tmp::new("como-proprio");
     let arquivo = tmp.0.join("src/a.ts");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// x");
     let preso = segurar(&arquivo);
@@ -1186,7 +1190,7 @@ fn salvar_como_no_proprio_caminho_tenta_de_novo(cx: &mut TestAppContext) {
     drop(preso);
     esperar(cx, 300);
     assert!(ler(&tmp, "src/a.ts").ends_with("// x"));
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// "Salvar como" no próprio caminho com um Ctrl+S em curso: entra na fila dele, sem "ainda está sendo gravado".
@@ -1196,7 +1200,7 @@ fn salvar_como_no_proprio_caminho_espera_a_gravacao_em_curso(cx: &mut TestAppCon
     let tmp = Tmp::new("como-proprio-fila");
     let arquivo = tmp.0.join("src/a.ts");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     digitar(cx, j, &e, "// x");
     let preso = segurar(&arquivo);
@@ -1209,7 +1213,7 @@ fn salvar_como_no_proprio_caminho_espera_a_gravacao_em_curso(cx: &mut TestAppCon
     drop(preso);
     esperar(cx, 300);
     assert!(ler(&tmp, "src/a.ts").ends_with("// x // y"));
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert!(!avisos(cx).iter().any(|t| t.contains("ainda está sendo gravado")));
 }
 
@@ -1231,7 +1235,7 @@ fn salvar_como_texto_com_feff_registra_a_base_como_o_disco(cx: &mut TestAppConte
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert!(!existe(cx, j, "usar-disco"), "sem acusar alteração externa");
     assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/novo.ts").map(str::to_string)), None);
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
     assert_eq!(std::fs::read(tmp.0.join("src/novo.ts")).unwrap(), "\u{FEFF}\u{FEFF}abcd".as_bytes(), "o BOM e o texto do editor");
 }
 
@@ -1251,7 +1255,7 @@ fn leitura_de_antes_de_renomear_e_descartada(cx: &mut TestAppContext) {
     assert_eq!(texto(cx, &a, "src/d.ts"), "const a = 1;\nconst b = 2;\n", "os bytes de src/a.ts não viram src/d.ts");
     let p = cx.read(|cx| e.read(cx).cursor_position());
     assert_eq!((p.line, p.character), (1, 2), "linha 2, coluna 3");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// `Ɫ` (3 bytes) e `ɫ` (2 bytes) são o mesmo no NTFS: abas, documento e rascunho de conflito vão para o caminho novo com
@@ -1262,9 +1266,8 @@ fn remapear_sem_caixa_mantem_o_resto_do_caminho(cx: &mut TestAppContext) {
     std::fs::create_dir_all(tmp.0.join("ɫ")).unwrap();
     std::fs::write(tmp.0.join("ɫ/Ação.ts"), "a\n").unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    let fixa = Abertura { permanente: true, ..Default::default() };
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("ɫ/Ação.ts", fixa, w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "ɫ/é.ts".into() }, fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("ɫ/Ação.ts", FIXA, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "ɫ/é.ts".into() }, FIXA, w, cx));
     com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito("ɫ/é.ts", "<<<<<<< a\n", "p1", "r1", cx));
     com(cx, j, &a, |a, _, cx| a.remapear("Ɫ", "novo", cx));
     assert_eq!(cx.read(|cx| a.read(cx).caminhos_abertos()), ["novo/Ação.ts", "novo/é.ts"]);
@@ -1280,9 +1283,8 @@ fn abrir_com_outra_caixa_usa_o_mesmo_documento(cx: &mut TestAppContext) {
     std::fs::create_dir_all(tmp.0.join("ΟΔΟΣ")).unwrap();
     std::fs::write(tmp.0.join("ΟΔΟΣ/a.md"), "# a\n").unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    let fixa = Abertura { permanente: true, ..Default::default() };
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("ΟΔΟΣ/a.md", fixa, w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("οδοσ/a.md", fixa, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("ΟΔΟΣ/a.md", FIXA, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("οδοσ/a.md", FIXA, w, cx));
     assert_eq!(cx.read(|cx| a.read(cx).caminhos_abertos()), ["ΟΔΟΣ/a.md"]);
 }
 
@@ -1315,7 +1317,7 @@ fn usar_disco_obsoleto_sem_aviso_quando_o_disco_volta_a_base(cx: &mut TestAppCon
     clicar(cx, j, "cmp-confirmar");
     assert!(!existe(cx, j, "cmp-confirmar") && !existe(cx, j, "usar-disco"));
     assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n", "o texto do disco");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty(), "a aba fica limpa");
+    assert!(nao_salvos(cx, &a).is_empty(), "a aba fica limpa");
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n", "usar não grava");
     assert!(avisos(cx).is_empty(), "{:?}", avisos(cx));
 }
@@ -1331,7 +1333,7 @@ fn renomear_com_a_comparacao_aberta_fecha_e_mantem_o_rascunho(cx: &mut TestAppCo
         com(cx, j, &a, |a, _, cx| a.remapear("src/b.ts", "src/d.ts", cx));
         assert!(!existe(cx, j, "cmp-confirmar"), "{botao}: a comparação fecha");
         assert_eq!(texto(cx, &a, "src/d.ts"), "export const b = 2;\n// minha\n");
-        assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/d.ts"]);
+        assert_eq!(nao_salvos(cx, &a), ["src/d.ts"]);
     }
 }
 
@@ -1345,7 +1347,7 @@ fn usar_disco_de_arquivo_que_sumiu_avisa_e_mantem_o_rascunho(cx: &mut TestAppCon
     clicar(cx, j, "cmp-confirmar");
     assert!(!existe(cx, j, "cmp-confirmar"), "a comparação fecha");
     assert_eq!(texto(cx, &a, "src/b.ts"), "export const b = 2;\n// minha\n");
-    assert_eq!(cx.read(|cx| a.read(cx).nao_salvos()), ["src/b.ts"]);
+    assert_eq!(nao_salvos(cx, &a), ["src/b.ts"]);
     assert!(avisos(cx).iter().any(|t| t == "Arquivo não encontrado: src/b.ts"), "{:?}", avisos(cx));
 }
 
@@ -1358,7 +1360,7 @@ fn pre_leitura_nao_passa_para_outro_projeto(cx: &mut TestAppContext) {
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
     com(cx, j, &a, |a, w, cx| a.pre_carregar("src/a.ts", w, cx));
     com(cx, j, &a, |a, w, cx| a.definir_projeto(outro.raiz(), w, cx));
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     assert_eq!(texto(cx, &a, "src/a.ts"), "do outro projeto\n");
 }
 
@@ -1367,7 +1369,7 @@ fn pre_leitura_nao_passa_para_outro_projeto(cx: &mut TestAppContext) {
 fn salvar_limpo_durante_a_gravacao_espera_e_grava_o_texto(cx: &mut TestAppContext) {
     let tmp = Tmp::new("salvar-limpo-durante");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     let e = editor_ativo(cx, &a);
     let original = "const a = 1;\nconst b = 2;\n";
     cx.update_window(j.into(), |_, window, cx| {
@@ -1386,7 +1388,7 @@ fn salvar_limpo_durante_a_gravacao_espera_e_grava_o_texto(cx: &mut TestAppContex
     .unwrap();
     cx.run_until_parked();
     assert_eq!(ler(&tmp, "src/a.ts"), original);
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }
 
 /// A3: o byte inválido trocado por fora pelo U+FFFD válido, com o mesmo texto: o arquivo deixa de ser somente leitura e
@@ -1396,7 +1398,7 @@ fn somente_leitura_acompanha_o_disco_com_o_mesmo_texto(cx: &mut TestAppContext) 
     let tmp = Tmp::new("utf8-de-volta");
     std::fs::write(tmp.0.join("src/a.ts"), b"a\xFFb\n").unwrap();
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
-    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", Abertura { permanente: true, ..Default::default() }, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
     assert_eq!(texto(cx, &a, "src/a.ts"), "a\u{FFFD}b\n");
     std::fs::write(tmp.0.join("src/a.ts"), "a\u{FFFD}b\n").unwrap();
     com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
@@ -1405,5 +1407,5 @@ fn somente_leitura_acompanha_o_disco_com_o_mesmo_texto(cx: &mut TestAppContext) 
     com(cx, j, &a, |a, w, cx| a.salvar_ativa(w, cx));
     assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/a.ts").map(str::to_string)), None);
     assert_eq!(ler(&tmp, "src/a.ts"), "a\u{FFFD}b\n// ok\n");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()).is_empty());
+    assert!(nao_salvos(cx, &a).is_empty());
 }

@@ -488,7 +488,7 @@ fn separador_ok(rel: &str) -> Result<(), String> {
 }
 
 /// Diz se uma parte de caminho é a pasta `.git`: em qualquer caixa e com ponto ou espaço no fim, que o Windows descarta.
-pub(crate) fn eh_git(parte: &str) -> bool {
+pub fn eh_git(parte: &str) -> bool {
     parte.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
 }
 
@@ -919,7 +919,9 @@ pub fn create_file(project: &Path, dir: &str, name: &str) -> Result<String, Stri
 /// Por que `create_written` não gravou.
 #[derive(Debug)]
 pub enum FalhaNovo {
-    /// Nada foi criado: o nome já existe, foi recusado ou o texto é grande demais.
+    /// Nada foi criado: já existe um item com esse nome.
+    Existe(String),
+    /// Nada foi criado: o nome foi recusado ou o texto é grande demais.
     Criar(String),
     /// O arquivo foi criado, mas a gravação falhou; o vazio que nasceu foi apagado de novo.
     Gravar(String),
@@ -934,7 +936,7 @@ pub fn create_written(project: &Path, rel: &str, text: &str) -> Result<(), Falha
 /// `create_written` com a gravação trocável, para o teste simular a falha depois de criar.
 fn create_written_with(project: &Path, rel: &str, text: &str, write: impl FnOnce(&Path, &str, &str) -> Result<(), String>) -> Result<(), FalhaNovo> {
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    create(project, dir, name, false, text).map_err(FalhaNovo::Criar)?;
+    create(project, dir, name, false, text).map_err(|why| if why == exists(name) { FalhaNovo::Existe(why) } else { FalhaNovo::Criar(why) })?;
     write(project, rel, text).map_err(|why| {
         let file = project.join(rel);
         if std::fs::metadata(&file).is_ok_and(|m| m.len() == 0) {
@@ -1561,8 +1563,8 @@ src/gerado/
         let root = &fixture("criar-existe").0;
         std::fs::write(root.join("b.txt"), "original").unwrap();
         match create_written(root, "b.txt", "novo") {
-            Err(FalhaNovo::Criar(why)) => assert!(why.contains("Já existe"), "{why}"),
-            r => panic!("esperava Criar, veio {r:?}"),
+            Err(FalhaNovo::Existe(why)) => assert!(why.contains("Já existe"), "{why}"),
+            r => panic!("esperava Existe, veio {r:?}"),
         }
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "original");
         create_written(root, "sub/novo.txt", "novo").unwrap();

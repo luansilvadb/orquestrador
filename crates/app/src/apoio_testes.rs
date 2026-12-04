@@ -26,7 +26,7 @@ impl Drop for Tmp {
     }
 }
 
-pub fn exes_padrao() -> cli::Exes {
+fn exes_padrao() -> cli::Exes {
     cli::Exes::new("claude.exe", "codex.exe", "orquestrador.exe")
 }
 
@@ -43,8 +43,13 @@ fn backend(cx: &mut TestAppContext, tmp: &Tmp, exes: cli::Exes) -> (Rc<Backend>,
     (Rc::new(backend), eventos)
 }
 
-/// A bancada numa janela sem tela do tamanho inicial do app.
-pub fn montar(cx: &mut TestAppContext, tmp: &Tmp, exes: cli::Exes) -> (WindowHandle<Root>, Entity<Bancada>) {
+/// A bancada numa janela sem tela do tamanho inicial do app, com os CLIs padrão.
+pub fn montar(cx: &mut TestAppContext, tmp: &Tmp) -> (WindowHandle<Root>, Entity<Bancada>) {
+    montar_com(cx, tmp, exes_padrao())
+}
+
+/// O `montar` com outros executáveis.
+pub fn montar_com(cx: &mut TestAppContext, tmp: &Tmp, exes: cli::Exes) -> (WindowHandle<Root>, Entity<Bancada>) {
     let (backend, eventos) = backend(cx, tmp, exes);
     cx.update(|cx| {
         gpui_kit::init(cx);

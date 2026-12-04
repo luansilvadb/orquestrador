@@ -4,7 +4,7 @@
 use crate::ide::files;
 use crate::proc;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Diff com mais texto que isto não é montado: a tela mostra só o aviso.
@@ -1129,20 +1129,18 @@ fn sem_bom_bytes(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&files::BOM).unwrap_or(bytes)
 }
 
-/// O texto da pasta para a tela: sem BOM e com `\n`. Quem chama já confirmou que é UTF-8.
-fn texto_da_tela(bytes: &[u8]) -> String {
-    sem_bom(&String::from_utf8_lossy(sem_bom_bytes(bytes))).replace("\r\n", "\n")
-}
-
 /// Os lados de um conflito e o texto atual da pasta. Sem o estágio, o lado é `None`. Binário, ou texto que não é UTF-8,
 /// vem com `binary` e sem `worktree`: a tela não o edita. Lado que não é UTF-8, ou grande demais, recusa o conflito inteiro.
 pub fn conflict(dir: &Path, rel: &str) -> Result<Conflict, String> {
     let rel = spec(rel)?;
     let snap = Snap::read(dir, rel)?;
     let [_, ours, theirs] = snap.sides(dir, rel)?;
-    // UTF-8 inválido conta como binário: a tela não o edita.
-    let binary = snap.worktree.as_deref().is_some_and(|b| !matches!(files::classificar(b, MAX_CONFLITO), files::Texto::Lido { utf8: Some(_), .. }));
-    let worktree = snap.worktree.as_deref().filter(|_| !binary).map(texto_da_tela);
+    // O texto da pasta para a tela: sem BOM e com `\n`. UTF-8 inválido conta como binário: a tela não o edita.
+    let worktree = match snap.worktree.as_deref().map(|b| files::classificar(b, MAX_CONFLITO)) {
+        Some(files::Texto::Lido { utf8: Some(t), .. }) => Some(sem_bom(t).replace("\r\n", "\n")),
+        _ => None,
+    };
+    let binary = snap.worktree.is_some() && worktree.is_none();
     let sem = |t: Option<String>| t.map(|s| sem_bom(&s).replace("\r\n", "\n"));
     Ok(Conflict { ours: sem(ours), theirs: sem(theirs), worktree, binary, revision: snap.revision() })
 }
@@ -1204,10 +1202,8 @@ pub fn write_resolution(dir: &Path, rel: &str, content: &str, revision: &str, ma
             let text = if bom { format!("\u{feff}{body}") } else { body };
             match files::create_written(dir, rel, &text) {
                 Ok(()) => {}
-                Err(files::FalhaNovo::Criar(why)) => {
-                    return Err(if fs::symlink_metadata(dir.join(rel)).is_ok() { stale(rel) } else { why });
-                }
-                Err(files::FalhaNovo::Gravar(why)) => return Err(why),
+                Err(files::FalhaNovo::Existe(_)) => return Err(stale(rel)),
+                Err(files::FalhaNovo::Criar(why) | files::FalhaNovo::Gravar(why)) => return Err(why),
             }
         }
     }

@@ -180,7 +180,7 @@ pub fn turn_end(payload: &str, prompt: &str) -> Option<String> {
     let v: Value = serde_json::from_str(payload).ok()?;
     let text = |key: &str| v[key].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("(o executor terminou sem texto de resposta)").to_string();
     if v["hook_event_name"] == "Stop" {
-        let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+        let list = |key: &str| v[key].as_array().map_or(&[][..], Vec::as_slice);
         if !list("background_tasks").is_empty() {
             return None;
         }
@@ -891,7 +891,7 @@ impl Core {
     /// dobrando de `RETRY_FIRST` a `RETRY_MAX`, até dar certo ou a sessão acabar.
     fn publish(&self, inner: &Inner, id: String, text: impl FnOnce() -> String + Send + 'static) {
         let Some(session) = &inner.session else { return };
-        let file = session.dir.join("results").join(format!("{id}.txt"));
+        let file = delegate::result_file(&session.dir, &id);
         let (core, epoch) = (Arc::downgrade(&self.inner), inner.epoch);
         // Uma sessão nova (outra época) não recebe o resultado da anterior. O lock é só para comparar.
         let current = move || core.upgrade().is_some_and(|inner| inner.lock().is_ok_and(|inner| inner.epoch == epoch));
@@ -951,7 +951,7 @@ fn decide(dir: &Path, prompt: &str, exited: Option<Option<u32>>) -> Option<(Node
 mod tests {
     use super::*;
     use crate::ide::git;
-    use crate::testutil::{commit_all, git, identity, write, Tmp};
+    use crate::testutil::{commit_all, git, identity, names, write, Tmp};
 
     fn ok(text: &str) -> Outcome {
         Outcome { text: text.into(), exit: "0".into(), ok: true }
@@ -1215,9 +1215,7 @@ mod tests {
         assert!(hook.join("x.json").is_dir());
         assert_eq!(std::fs::read(hook.join("y.json")).unwrap(), "inválido".as_bytes());
         assert_eq!(std::fs::read(hook.join("z.json")).unwrap(), [0xff, 0xfe, 0x00]);
-        let mut names: Vec<String> = std::fs::read_dir(&hook).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        assert_eq!(names, ["w.json", "x.json", "y.json", "z.json"], "nada renomeado nem apagado");
+        assert_eq!(names(&hook), ["w.json", "x.json", "y.json", "z.json"], "nada renomeado nem apagado");
         std::fs::write(hook.join("w.json"), fim).unwrap();
         assert_eq!(signal(&root.0, "x").as_deref(), Some("PRONTO"));
     }
@@ -1600,7 +1598,7 @@ mod tests {
             assert!(inner.batches.is_empty(), "o lote já sai com a falha");
             assert!(inner.seen.contains(id), "o lote não é tentado de novo");
         }
-        let result = dir.join("results").join(format!("{id}.txt"));
+        let result = delegate::result_file(&dir, id);
         assert!(espera(|| result.is_file()), "a falha é publicada");
         let text = std::fs::read_to_string(&result).unwrap();
         assert!(text.contains("nada foi executado") && text.ends_with("--- FIM ---\n"), "{text}");
@@ -1622,7 +1620,7 @@ mod tests {
         volta(&core);
         assert!(core.inner.lock().unwrap().nodes.is_empty(), "nenhuma tarefa de um lote inválido roda");
         for n in 0..5 {
-            assert!(espera(|| dir.join("results").join(format!("invalido-{n}.txt")).is_file()), "resultado do lote {n}");
+            assert!(espera(|| delegate::result_file(&dir, &format!("invalido-{n}")).is_file()), "resultado do lote {n}");
         }
     }
 
@@ -1738,7 +1736,7 @@ mod tests {
         let core = core_vazio(&root.0, Arc::new(|_: &str, _: Value| {}));
         let dir = sessao(&core, &root.0);
         std::fs::create_dir_all(delegate::request_file(&dir, "L")).unwrap();
-        let result = dir.join("results").join("L.txt");
+        let result = delegate::result_file(&dir, "L");
         std::fs::create_dir(&result).unwrap();
         let started = Instant::now();
         volta(&core);
@@ -1805,14 +1803,14 @@ mod tests {
         {
             let inner = core.inner.lock().unwrap();
             assert!(inner.nodes.is_empty() && inner.batches.is_empty(), "B concluiu com o Git do lote A ainda rodando");
-            assert!(!session.join("results").join("A.txt").exists());
+            assert!(!delegate::result_file(&session, "A").exists());
         }
         std::fs::write(&gate, "").unwrap();
         assert!(
-            espera(|| session.join("results").join("A.txt").is_file() && session.join("results").join("B.txt").is_file()),
+            espera(|| delegate::result_file(&session, "A").is_file() && delegate::result_file(&session, "B").is_file()),
             "os dois resultados saem quando o Git responde"
         );
-        let a = std::fs::read_to_string(session.join("results").join("A.txt")).unwrap();
+        let a = std::fs::read_to_string(delegate::result_file(&session, "A")).unwrap();
         assert!(a.contains("--- GIT ---\ngit status (") && a.ends_with("--- FIM ---\n"), "{a}");
     }
 
@@ -1828,7 +1826,7 @@ mod tests {
         write(&root.0.join("exec-1"), "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"A"}"#);
         let started = Instant::now();
         volta(&core);
-        let result = session.join("results").join("A.txt");
+        let result = delegate::result_file(&session, "A");
         assert!(espera(|| result.is_file()), "o resultado sai no prazo do Git");
         assert!(started.elapsed() >= GIT_PRAZO, "saiu em {:?}", started.elapsed());
         let text = std::fs::read_to_string(&result).unwrap();

@@ -181,7 +181,6 @@ pub struct TelaPesquisa {
     tarefa_previa: Option<Task<()>>,
     aplicacao: Option<Task<()>>,
     giro: Option<Task<()>>,
-    passo_giro: u32,
 }
 
 impl EventEmitter<EventoPesquisa> for TelaPesquisa {}
@@ -264,7 +263,6 @@ impl TelaPesquisa {
             tarefa_previa: None,
             aplicacao: None,
             giro: None,
-            passo_giro: 0,
         }
     }
 
@@ -589,7 +587,6 @@ impl TelaPesquisa {
             return;
         }
         self.giro = Some(widgets::laco_giro(cx, |this, cx| {
-            this.passo_giro = (this.passo_giro + 1) % 30;
             cx.notify();
             if !this.pendente {
                 this.giro = None;
@@ -973,13 +970,15 @@ impl TelaPesquisa {
 
     // ---------- desenho ----------
 
-    /// Ação do cabeçalho: ícone de 16 px com dica; quem chama liga o clique só quando habilitada.
-    fn acao_cabecalho(&self, id: &'static str, caminho: &'static str, dica: &'static str, habilitada: bool, girar: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let mut ic = icone(caminho, 16., cor::text_secondary());
-        if girar {
-            ic = ic.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(self.passo_giro as f32 / 30.)));
-        }
-        widgets::botao_icone(id, ic, Medida::Secao, habilitada).tooltip_texto(dica)
+    /// Ação do cabeçalho: ícone de 16 px com dica; o clique só vale habilitada.
+    fn acao_cabecalho(
+        id: &'static str, caminho: &'static str, dica: &'static str, habilitada: bool, girar: bool,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static, cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let ic = icone(caminho, 16., cor::text_secondary());
+        widgets::botao_icone(id, if girar { widgets::girando(ic) } else { ic }, Medida::Secao, habilitada)
+            .tooltip_texto(dica)
+            .when(habilitada, |d| d.on_click(cx.listener(move |this, _, w, cx| f(this, w, cx))))
     }
 
     /// Clique numa pasta ou num arquivo: foca a linha e abre ou fecha.
@@ -1681,35 +1680,34 @@ impl Render for TelaPesquisa {
                     .text_color(cor::text_secondary())
                     .child("Pesquisar"),
             )
-            .child(
-                self.acao_cabecalho("cab-atualizar", icones::ATUALIZAR, "Atualizar", tem, girar)
-                    .when(tem, |d| d.on_click(cx.listener(|t, _, _, cx| t.agora(cx)))),
-            )
-            .child(
-                self.acao_cabecalho("cab-limpar", icones::LIMPAR, "Limpar os Resultados da Pesquisa", pode_limpar, false)
-                    .when(pode_limpar, |d| d.on_click(cx.listener(|t, _, w, cx| t.limpar(w, cx)))),
-            )
-            .child(
-                self.acao_cabecalho(
-                    "cab-visao",
-                    if lista { icones::ARVORE } else { icones::LISTA },
-                    if lista { "Exibir como Árvore" } else { "Exibir como Lista" },
-                    true,
-                    false,
-                )
-                .on_click(cx.listener(|t, _, _, cx| t.alternar_visao(cx))),
-            )
-            .child({
-                let ha_arquivos = !self.arquivos.is_empty();
-                self.acao_cabecalho(
-                    "cab-recolher",
-                    if aberto { icones::RECOLHER } else { icones::EXPANDIR },
-                    if aberto { "Recolher Tudo" } else { "Expandir Tudo" },
-                    ha_arquivos,
-                    false,
-                )
-                .when(ha_arquivos, |d| d.on_click(cx.listener(|t, _, _, cx| t.alternar_tudo(cx))))
-            });
+            .child(Self::acao_cabecalho("cab-atualizar", icones::ATUALIZAR, "Atualizar", tem, girar, |t, _, cx| t.agora(cx), cx))
+            .child(Self::acao_cabecalho(
+                "cab-limpar",
+                icones::LIMPAR,
+                "Limpar os Resultados da Pesquisa",
+                pode_limpar,
+                false,
+                |t, w, cx| t.limpar(w, cx),
+                cx,
+            ))
+            .child(Self::acao_cabecalho(
+                "cab-visao",
+                if lista { icones::ARVORE } else { icones::LISTA },
+                if lista { "Exibir como Árvore" } else { "Exibir como Lista" },
+                true,
+                false,
+                |t, _, cx| t.alternar_visao(cx),
+                cx,
+            ))
+            .child(Self::acao_cabecalho(
+                "cab-recolher",
+                if aberto { icones::RECOLHER } else { icones::EXPANDIR },
+                if aberto { "Recolher Tudo" } else { "Expandir Tudo" },
+                !self.arquivos.is_empty(),
+                false,
+                |t, _, cx| t.alternar_tudo(cx),
+                cx,
+            ));
         let linhas = self.linhas.clone();
         let eu = cx.weak_entity();
         let resultados = div()

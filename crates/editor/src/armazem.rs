@@ -139,9 +139,14 @@ impl Buffer {
         self.quebra_formatador.unwrap_or_else(|| quebra_de(base))
     }
 
+    /// O texto que vai ao disco numa gravação do rascunho sobre `base`.
+    pub fn para_gravar(&self, base: &str) -> String {
+        para_disco(&self.draft, self.quebra_sobre(base))
+    }
+
     /// `texto` do disco é a base deste buffer, talvez com outro fim de linha.
     pub fn mesmo_texto(&self, texto: &str, bom: bool) -> bool {
-        self.bom == bom && normalizar_quebras(&self.raw) == normalizar_quebras(texto)
+        self.bom == bom && (self.raw == texto || normalizar_quebras(&self.raw) == normalizar_quebras(texto))
     }
 
     /// Versão nova do disco: base e rascunho iguais a ela.
@@ -178,7 +183,7 @@ impl Buffer {
     /// Recalcula a sujeira e descarta a escolha já satisfeita pela base.
     fn recalcular(&mut self) {
         self.sujo = difere_do_disco(&self.raw, &self.draft);
-        if !self.sujo || self.quebra_formatador == Some(quebra_de(&self.raw)) {
+        if !self.sujo || self.quebra_formatador.is_some_and(|q| q == quebra_de(&self.raw)) {
             self.quebra_formatador = None;
         }
     }

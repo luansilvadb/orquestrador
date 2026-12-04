@@ -388,8 +388,8 @@ impl Comparador {
         }
     }
 
-    /// Os dois textos completos (original e modificado) para o realce em segundo plano.
-    pub fn textos(linhas: &[Linha]) -> (String, String) {
+    /// Os dois textos completos (original e modificado) que o realce lê.
+    fn textos(linhas: &[Linha]) -> (String, String) {
         let (mut a, mut b) = (String::new(), String::new());
         for l in linhas {
             if l.tipo != Tipo::Incluida {
@@ -404,8 +404,9 @@ impl Comparador {
         (a, b)
     }
 
-    /// Realce de sintaxe dos dois lados (`realce::realcar` sobre `textos`), por linha.
-    pub fn realcar(caminho: &str, linhas: &[Linha], antigo: &str, novo: &str) -> (Realce, Realce) {
+    /// Realce de sintaxe dos dois lados (`realce::realcar` sobre `textos`), por linha. Bloqueia: roda em segundo plano.
+    pub fn realcar(caminho: &str, linhas: &[Linha]) -> (Realce, Realce) {
+        let (antigo, novo) = Self::textos(linhas);
         let por_linha = |texto: &str, lado: Tipo| -> Realce {
             let faixas = realce::realcar(caminho, texto);
             let mut v: Realce = vec![Vec::new(); linhas.len()];
@@ -429,7 +430,7 @@ impl Comparador {
             }
             v
         };
-        (por_linha(antigo, Tipo::Incluida), por_linha(novo, Tipo::Removida))
+        (por_linha(&antigo, Tipo::Incluida), por_linha(&novo, Tipo::Removida))
     }
 
     pub fn definir_realce(&mut self, antigo: Realce, novo: Realce) {

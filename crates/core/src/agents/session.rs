@@ -128,11 +128,11 @@ pub fn owner_of(dir: &Path) -> Declared {
         Err(_) => return Declared::Unreadable,
     };
     let parts: Vec<&str> = owner.trim().split(' ').collect();
-    let parsed = match parts[..] {
-        [pid, started, session] => pid.parse().ok().zip(started.parse().ok()).map(|(pid, started)| (pid, started, session)),
-        _ => None,
-    };
-    parsed.map_or(Declared::Unreadable, |(pid, started, session)| Declared::Owner(pid, started, session.to_string()))
+    let [pid, started, session] = parts[..] else { return Declared::Unreadable };
+    match (pid.parse(), started.parse()) {
+        (Ok(pid), Ok(started)) => Declared::Owner(pid, started, session.to_string()),
+        _ => Declared::Unreadable,
+    }
 }
 
 /// A sessão desta pasta acabou: a pasta (ou o `owner` dela) sumiu, ou o dono está comprovadamente morto. O que não

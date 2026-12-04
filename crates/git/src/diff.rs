@@ -18,6 +18,7 @@ use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::TooltipTexto as _;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 actions!(visao_diff, [ProximaMudanca, MudancaAnterior, Copiar, RolarAcima, RolarAbaixo, PaginaAcima, PaginaAbaixo, Inicio, Fim]);
@@ -63,7 +64,8 @@ pub enum EventoDiff {
 
 /// A comparação desenhada: o patch e o estado do comparador (o modelo traz as unidades).
 struct Mostrado {
-    patch: String,
+    /// Compartilhado com a releitura em segundo plano, que não realça de novo o patch já mostrado.
+    patch: Arc<str>,
     estado: Rc<RefCell<Comparador>>,
     _realce: Task<()>,
 }
@@ -262,7 +264,8 @@ impl VisaoDiff {
     /// Uma leitura nova do alvo, no executor de fundo.
     fn ler(&self, cx: &mut Context<Self>) -> Task<Leitura> {
         let (fonte, alvo) = (self.fonte.clone(), self.alvo.clone());
-        cx.background_spawn(async move { ler(&fonte, &alvo) })
+        let mostrado = self.mostrado.as_ref().map(|m| m.patch.clone());
+        cx.background_spawn(async move { ler(&fonte, &alvo, mostrado.as_deref()) })
     }
 
     fn aplicar(&mut self, l: Leitura, cx: &mut Context<Self>) {
@@ -302,7 +305,7 @@ impl VisaoDiff {
             self.mostrado = None;
             return;
         };
-        if self.mostrado.as_ref().is_some_and(|m| m.patch == patch) {
+        if self.mostrado.as_ref().is_some_and(|m| *m.patch == *patch) {
             return;
         }
         let anterior = self.mostrado.take();
@@ -725,15 +728,16 @@ struct Leitura {
     realce: Option<(String, Realce, Realce)>,
 }
 
-/// Lê o alvo e calcula o realce do que a aba vai mostrar. Bloqueia: roda no executor de fundo.
-fn ler(fonte: &Fonte, alvo: &Alvo) -> Leitura {
+/// Lê o alvo e calcula o realce do que a aba vai mostrar. O patch igual ao `mostrado` não é realçado de novo: a
+/// releitura periódica quase sempre traz o mesmo, e `receber` o ignora. Bloqueia: roda no executor de fundo.
+fn ler(fonte: &Fonte, alvo: &Alvo, mostrado: Option<&str>) -> Leitura {
     let lido = match alvo {
         Alvo::Diff { lado, caminho } => fonte.review_diff(caminho, lado.staged()).map(Lido::Indice),
         Alvo::Commit { hash, caminho } => fonte.commit_diff(hash, caminho).map(Lido::Commit),
         Alvo::Conflito { .. } => Err("conflito não tem diff".into()),
     };
     let realce = lido.as_ref().ok().and_then(|l| {
-        let patch = mostrar(l).0?;
+        let patch = mostrar(l).0.filter(|p| mostrado != Some(p.as_str()))?;
         let (antigo, novo) = realcar(&patch, alvo.caminho())?;
         Some((patch, antigo, novo))
     });
@@ -758,8 +762,7 @@ fn realcar(patch: &str, caminho: &str) -> Option<(Realce, Realce)> {
     if linhas.is_empty() {
         return None;
     }
-    let (antigo, novo) = Comparador::textos(&linhas);
-    Some(Comparador::realcar(caminho, &linhas, &antigo, &novo))
+    Some(Comparador::realcar(caminho, &linhas))
 }
 
 /// O comparador para um patch. `None` se o patch não tem blocos nem cabeçalho de arquivo
@@ -786,21 +789,20 @@ fn montar(
     if let Some((a, n)) = realce {
         c.definir_realce(a, n);
         let estado = Rc::new(RefCell::new(c));
-        return Some(Mostrado { patch: patch.to_string(), estado, _realce: Task::ready(()) });
+        return Some(Mostrado { patch: patch.into(), estado, _realce: Task::ready(()) });
     }
     let linhas = c.modelo.linhas.clone();
-    let (antigo, novo) = Comparador::textos(&linhas);
     let estado = Rc::new(RefCell::new(c));
     let cam = caminho.to_string();
     // O realce chega depois: o diff aparece sem cores e ganha as cores em seguida.
-    let tarefa = cx.background_spawn(async move { Comparador::realcar(&cam, &linhas, &antigo, &novo) });
+    let tarefa = cx.background_spawn(async move { Comparador::realcar(&cam, &linhas) });
     let e2 = estado.clone();
     let realce = cx.spawn(async move |this, cx| {
         let (a, n) = tarefa.await;
         e2.borrow_mut().definir_realce(a, n);
         let _ = this.update(cx, |_, cx| cx.notify());
     });
-    Some(Mostrado { patch: patch.to_string(), estado, _realce: realce })
+    Some(Mostrado { patch: patch.into(), estado, _realce: realce })
 }
 
 pub(crate) fn interpretavel(patch: &str) -> bool {

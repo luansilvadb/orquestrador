@@ -7,7 +7,7 @@ use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Context, Entity, Hsla, KeyBinding, Pixels, SharedString, Window,
 };
 use gpui_kit::component::input::{
-    EditorState, GutterDecorationCollection, OverviewRulerDecorationCollection, RangeDecorationCollection, Rope, RopeExt, WrappingIndent,
+    EditorState, RangeDecorationCollection, Rope, RopeExt, WrappingIndent,
 };
 use gpui_kit::component::{ActiveTheme as _, Theme};
 use std::ops::Range;
@@ -93,9 +93,7 @@ pub mod cor {
 pub struct Documento {
     pub buffer: Buffer,
     pub editor: Entity<EditorState>,
-    /// Decorações do gutter (marcadores do Git), da régua de visão geral e de trechos, para a fase do Git ligar.
-    pub gutter: GutterDecorationCollection,
-    pub regua: OverviewRulerDecorationCollection,
+    /// Fundo das linhas novas do Git (`area/git.rs`).
     pub trechos: RangeDecorationCollection,
     /// Caixas do par de colchetes sob o cursor (par.rs).
     pub pares: RangeDecorationCollection,
@@ -126,16 +124,11 @@ impl Documento {
             s.set_readonly(somente_leitura, cx);
             s
         });
-        let (gutter, regua, trechos, pares) = editor.update(cx, |s, cx| {
-            (
-                s.create_gutter_decorations_collection(Vec::new(), cx),
-                s.create_overview_ruler_decorations_collection(Vec::new(), cx),
-                s.create_range_decorations_collection(Vec::new(), cx),
-                s.create_range_decorations_collection(Vec::new(), cx),
-            )
+        let (trechos, pares) = editor.update(cx, |s, cx| {
+            (s.create_range_decorations_collection(Vec::new(), cx), s.create_range_decorations_collection(Vec::new(), cx))
         });
         let _par = observar_par(&editor, ligacao.clone(), pares.clone(), cx);
-        Documento { buffer, editor, gutter, regua, trechos, pares, ligacao, _par }
+        Documento { buffer, editor, trechos, pares, ligacao, _par }
     }
 
     /// Texto atual do editor, com `\n`.
