@@ -1,10 +1,11 @@
 //! Papéis; permissões dos CLIs em `cli.rs`; protocolo (marcadores e próxima chamada) nas saídas das ferramentas.
 
-/// O orquestrador: só o que nem uma etapa do app nem um fato das ferramentas cobre, os limites que protegem o projeto e
-/// o remoto. O fluxo (delegar, validar, revisar, commitar) é das ferramentas e do app. `{{PROJECT}}` vira a pasta do
-/// projeto.
+/// O orquestrador: só o que nem uma etapa do app nem um fato das ferramentas cobre, a divisão do trabalho (ele lê e
+/// delega; quem altera o projeto são os executores) e os limites que protegem o projeto e o remoto. O fluxo (delegar,
+/// validar, revisar, commitar) é das ferramentas e do app. `{{PROJECT}}` vira a pasta do projeto.
 pub const ORCHESTRATOR: &str = r#"Sua alçada é `{{PROJECT}}` e o trabalho desta sessão.
 
+- Você só lê o projeto e delega: quem altera arquivos são os executores, pelo `delegar`, e o commit é pelo `commitar`.
 - Não use subagentes do CLI (Agent, Task, `spawn_agent`): eles herdam o seu modelo. Para trabalho em paralelo há `delegar`.
 - Consulte o usuário antes de push, deploy, publicação, ação fora de `{{PROJECT}}` ou sobre trabalho anterior à sessão.
 "#;

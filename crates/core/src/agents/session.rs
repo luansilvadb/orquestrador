@@ -274,6 +274,7 @@ pub mod tests {
         assert!(agents.contains(r"C:\proj") && !agents.contains("{{"));
         // O papel só delimita; o que cada ferramenta faz vem da descrição dela no servidor MCP.
         assert!(agents.contains("`delegar`") && agents.contains("Consulte o usuário antes de push"), "{agents}");
+        assert!(agents.contains("Você só lê o projeto e delega"), "{agents}");
         assert!(!agents.contains("cada apóstrofo é dobrado") && !agents.contains("Não use here-string"));
         let owner = std::fs::read_to_string(s.dir.join("owner")).unwrap();
         assert_eq!(owner, format!("{} {} {name}", std::process::id(), start_time(std::process::id()).unwrap()));
