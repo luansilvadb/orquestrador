@@ -1,6 +1,7 @@
 //! O estado do app: o orquestrador, os lotes delegados, a fila e os executores. Não conhece a
 //! interface: os eventos saem por `Emit`, que os testes trocam por um canal.
 pub mod capacity;
+pub mod commit;
 pub mod foto;
 pub mod projects;
 pub mod pty;
@@ -8,6 +9,7 @@ pub mod validacao;
 
 use crate::agents::cli::{self, Exes};
 use crate::agents::roles;
+use crate::agents::commit as pedido_commit;
 use crate::agents::delegate;
 use crate::agents::session::{self, Places, Session};
 use crate::config::{self, Choice, Config};
@@ -299,6 +301,8 @@ struct Inner {
     nodes: Vec<Node>,
     batches: Vec<Batch>,
     seen: HashSet<String>,
+    /// Os pedidos de commit (`agents/commit.rs`) já tratados nesta sessão.
+    commits_vistos: HashSet<String>,
     counter: u64,
     epoch: u64,
     /// Uma operação do Git (`git_idle`) roda sem o lock: enquanto esta marca estiver ligada, nenhum lote novo é aceito.
@@ -365,6 +369,7 @@ impl Core {
             nodes: Vec::new(),
             batches: Vec::new(),
             seen: HashSet::new(),
+            commits_vistos: HashSet::new(),
             counter: 0,
             epoch: 0,
             git_exclusive: false,
@@ -681,6 +686,7 @@ impl Core {
         inner.nodes.clear();
         inner.batches.clear();
         inner.seen.clear();
+        inner.commits_vistos.clear();
         inner.choice = None;
         inner.foto_sessao = sem_foto();
         inner.ultima_foto = sem_foto();
@@ -755,7 +761,7 @@ impl Core {
     /// Uma volta do laço. A E/S de disco e o Git (os lotes novos, os sinais de fim e a foto do começo do próximo lote)
     /// rodam sem o lock, para os terminais não os esperarem; com ele, só as transições. Devolve se a sessão segue.
     fn step(&self, epoch: u64) -> bool {
-        let (requests, running, vez) = {
+        let (requests, running, vez, commits) = {
             let Ok(inner) = self.lock() else { return false };
             let Some(session) = inner.session.as_ref().filter(|_| inner.epoch == epoch) else { return false };
             let now = Instant::now();
@@ -773,8 +779,11 @@ impl Core {
             let vez = self.livre(&inner).then(|| {
                 (inner.project.clone().unwrap_or_default(), inner.ultima_foto.clone(), inner.batches.first().map(|b| b.id.clone()))
             });
-            (requests, running, vez)
+            let commits = (session.dir.clone(), inner.commits_vistos.clone());
+            (requests, running, vez, commits)
         };
+        let (dir_sessao, vistos) = commits;
+        let commits: Vec<String> = pedido_commit::pedidos(&dir_sessao).into_iter().filter(|id| !vistos.contains(id)).collect();
         let batches: Vec<_> = requests.map_or_else(Vec::new, |(session, seen)| {
             delegate::requests(&session).into_iter()
                 .filter(|id| !seen.contains(id))
@@ -796,7 +805,42 @@ impl Core {
             return false;
         }
         self.apply(&mut inner, batches, ended, foto);
+        for id in commits {
+            if inner.commits_vistos.insert(id.clone()) {
+                self.tratar_commit(&inner, dir_sessao.clone(), id);
+            }
+        }
         true
+    }
+
+    /// Faz o commit pedido pelo `commitar`, numa thread: pelo `git_idle`, que recusa com lote em andamento e segura os
+    /// lotes novos enquanto o Git roda. A resposta é o único arquivo que esta thread grava; o pedido nunca é apagado.
+    fn tratar_commit(&self, inner: &Inner, sessao: PathBuf, id: String) {
+        let (core, epoch, foto_sessao) = (self.clone(), inner.epoch, inner.foto_sessao.clone());
+        std::thread::spawn(move || {
+            let lido = std::fs::read(pedido_commit::pedido_file(&sessao, &id))
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<pedido_commit::Pedido>(&b).map_err(|e| e.to_string()))
+                .map_err(|e| format!("O pedido de commit não pôde ser lido: {e}"));
+            let msg = pedido_commit::pasta(&sessao).join(format!("{id}.msg"));
+            let feito = lido.and_then(|p| core.git_idle(|dir| commit::commitar(dir, &foto_sessao, &p.mensagem, &msg)));
+            let resposta = match feito {
+                Ok((texto, depois)) => {
+                    // O que entrou no commit não pode voltar como fora de lote no lote seguinte.
+                    if let Ok(mut inner) = core.lock() {
+                        if inner.epoch == epoch {
+                            inner.ultima_foto = Arc::new(depois);
+                        }
+                    }
+                    pedido_commit::Resposta { ok: true, texto }
+                }
+                Err(texto) => pedido_commit::Resposta { ok: false, texto },
+            };
+            let file = pedido_commit::resposta_file(&sessao, &id);
+            if let Err(e) = publicar(&file, &serde_json::to_vec(&resposta).unwrap_or_default()) {
+                eprintln!("Aviso: a resposta do commit não pôde ser gravada em {}: {e}", file.display());
+            }
+        });
     }
 
     /// Nenhum lote roda nem fecha, e nenhuma operação do Git está em curso: o próximo lote pode começar.
@@ -1357,7 +1401,7 @@ mod tests {
     /// Põe no Core uma sessão de teste com as pastas que a delegação usa, e devolve a pasta dela.
     fn sessao(core: &Core, root: &Path) -> PathBuf {
         let dir = root.join("sessao");
-        for sub in ["requests", "results", "exec"] {
+        for sub in ["requests", "results", "exec", "commits"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         core.inner.lock().unwrap().session = Some(Session { dir: dir.clone() });
@@ -1959,6 +2003,51 @@ mod tests {
     fn prompt_do_revisor_nao_troca_marcador_dentro_das_tarefas() {
         let p = roles::revisor(&["diga {{RESULTADO}}".into(), "B".into()], "RES {{TAREFAS}}");
         assert!(p.contains("--- TAREFA 1/2 ---\ndiga {{RESULTADO}}\n--- TAREFA 2/2 ---\nB\n\nRESULTADO DO LOTE:\nRES {{TAREFAS}}"), "{p}");
+    }
+
+    /// Roda `pedir` (que publica um pedido de commit e espera a resposta) numa thread, com o laço da sessão girando até
+    /// ela acabar, e devolve o que ela devolveu.
+    fn pedir_commit(core: &Core, session: &Path, mensagem: &str) -> Result<String, String> {
+        let (s, m) = (session.to_path_buf(), mensagem.to_string());
+        let pedido = std::thread::spawn(move || pedido_commit::commitar(&s, &m, Duration::from_secs(20), &|| false));
+        while !pedido.is_finished() {
+            volta(core);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pedido.join().unwrap()
+    }
+
+    /// O `commitar` leva só o que é desta sessão, recusa com lote em andamento e avança a base do fora de lote: o que foi
+    /// commitado não volta como mudança fora de lote no lote seguinte.
+    #[test]
+    fn commitar_leva_o_que_e_da_sessao_e_recusa_com_lote_em_andamento() {
+        let (core, root) = git_core("commitar");
+        let session = sessao(&core, &root.0);
+        // O lado do MCP só espera numa sessão com dono vivo.
+        let me = std::process::id();
+        std::fs::write(session.join("owner"), format!("{me} {} strategist-teste", crate::platform::start_time(me).unwrap())).unwrap();
+        let repo = core.repo().unwrap();
+        write(&repo, "a.txt", "pendente antes da sessão");
+        let foto = Arc::new(foto::fotografar(&repo, GIT_PRAZO));
+        {
+            let mut inner = core.inner.lock().unwrap();
+            inner.foto_sessao = foto.clone();
+            inner.ultima_foto = foto;
+        }
+        write(&repo, "novo.txt", "do orquestrador");
+        lote_rodando(&core, "L", 1, root.0.join("exec-1"));
+        let recusa = pedir_commit(&core, &session, "Não deve sair").unwrap_err();
+        assert_eq!(recusa, "Há executores trabalhando. Espere o lote terminar.");
+        core.inner.lock().unwrap().nodes.clear();
+        core.inner.lock().unwrap().batches.clear();
+
+        let texto = pedir_commit(&core, &session, "Adiciona o novo").unwrap();
+        assert!(texto.starts_with("Commit ") && texto.ends_with("com 1 arquivo(s):\n?? novo.txt\n"), "{texto}");
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s"]).trim(), "Adiciona o novo");
+        assert_eq!(git(&repo, &["status", "--porcelain"]), " M a.txt\n", "o pendente de antes fica");
+        let ultima = core.inner.lock().unwrap().ultima_foto.clone();
+        assert!(matches!(&*ultima, Git::Repo(f) if !f.sujos.contains_key("novo.txt")), "a base do fora de lote avançou");
+        assert!(pedir_commit(&core, &session, "De novo").unwrap_err().starts_with("Nada desta sessão para commitar."));
     }
 
     /// O lote só começa com o Git livre: com uma operação exclusiva em curso, nem a foto sai.

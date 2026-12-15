@@ -72,7 +72,7 @@ impl Session {
     fn fill(&self, name: &str, app: &str, project: &str, cfg: &Config) -> std::io::Result<()> {
         let d = &self.dir;
         std::fs::create_dir(d)?;
-        for sub in ["requests", "results", "exec"] {
+        for sub in ["requests", "results", "exec", "commits"] {
             std::fs::create_dir(d.join(sub))?;
         }
         let pid = std::process::id();
