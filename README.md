@@ -24,7 +24,7 @@ Requisitos:
 3. Quando ele delega, cada executor ganha uma aba. Os lotes rodam um de cada vez. Quando o lote termina, o app diz o que ele mudou no Git. Se o lote alterou arquivos, o app roda a validação que o manifesto do projeto sugere, abre um executor corretor quando ela falha (até duas tentativas) e, por fim, um executor revisor. Tudo isso volta sozinho ao orquestrador.
 4. O orquestrador faz o commit pela ferramenta `commitar`, que leva só o que mudou nesta sessão.
 
-> **Atenção:** os executores têm permissão total na pasta do projeto (Claude em `bypassPermissions`, Codex sem sandbox), e o orquestrador faz stage e commit dentro da alçada dele e consulta você antes de push. Abra só pastas em que você confia.
+> **Atenção:** os executores têm permissão total na pasta do projeto (Claude em `bypassPermissions`, Codex sem sandbox). O orquestrador faz o commit pela ferramenta `commitar` e é instruído a só ler, delegar e consultar você antes de push. No Claude, ele não edita arquivos com as ferramentas do CLI (`Edit`, `Write` e `NotebookEdit` são removidas), mas o shell e os MCPs seus ainda podem gravar. No Codex não há bloqueio: ele roda sem sandbox, e só o papel o impede de editar. Abra só pastas em que você confia.
 
 ## Desenvolvimento
 

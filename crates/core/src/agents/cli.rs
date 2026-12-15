@@ -1,6 +1,6 @@
 //! As linhas de comando dos dois CLIs nos dois papéis, e o único lugar das permissões deles: flags, settings e env.
-//! Nenhum agente tem comando barrado pelo app (sem sandbox, lista de ferramentas, `deny` ou hook `PreToolUse`); o
-//! que cada papel faz vem só dos textos de `roles.rs`.
+//! O único bloqueio do app são as ferramentas de edição do orquestrador Claude (`CLAUDE_SEM_EDICAO`). No resto não há
+//! sandbox, `deny` nem hook `PreToolUse`: o que cada papel faz vem dos textos de `roles.rs`.
 use crate::agents::roles::{self, EXECUTOR};
 use crate::agents::session::Session;
 use crate::config::Choice;
@@ -79,8 +79,16 @@ fn codex_base(dir: &str) -> Vec<String> {
     args
 }
 
-/// O Claude nos dois papéis: todas as ferramentas, sem pedir permissão.
+/// O Claude nos dois papéis: sem pedir permissão.
 const CLAUDE_BYPASS: [&str; 2] = ["--permission-mode", "bypassPermissions"];
+
+/// As ferramentas de edição de arquivo do Claude Code, que só o orquestrador perde. O shell (Bash e PowerShell)
+/// continua liberado e ainda grava, assim como um MCP do usuário: isso só o papel cobre ("você só lê o projeto e
+/// delega"). Medido no Claude Code 2.1.347: mesmo em bypassPermissions e com o hook `PermissionRequest` que aceita,
+/// as três saem da lista que o modelo recebe (a `NotebookEdit`, da lista adiada), também nos subagentes, e a chamada
+/// direta é recusada ("No such tool available"). Essa versão não tem `MultiEdit`. A flag é variádica e engole o
+/// argumento solto que vier depois: os nomes vão num argumento só, e o que a segue tem de ser outra flag.
+const CLAUDE_SEM_EDICAO: [&str; 2] = ["--disallowedTools", "Edit,Write,NotebookEdit"];
 
 /// O env do Claude nos dois papéis, que tira o diálogo de confiança na pasta (detalhe medido no doc de `executor()`).
 fn claude_env() -> Vec<(String, String)> {
@@ -132,10 +140,19 @@ fn codex_mcp(app: &str, dir: &str) -> Vec<String> {
     .collect()
 }
 
-/// O orquestrador: o CLI interativo com a mesma permissão dos executores, mais o servidor MCP do próprio app
-/// (`delegar`, `aguardar` e `commitar`). Em qualquer CLI, inicia na pasta do projeto, como os executores, e carrega o contexto
-/// dele pelo próprio CLI (instruções, skills, settings, MCPs e hooks); a pasta da sessão guarda só o funcionamento
-/// interno, e o papel vai pela linha de comando.
+/// O orquestrador: o CLI interativo, mais o servidor MCP do próprio app (`delegar`, `aguardar` e `commitar`). Em
+/// qualquer CLI, inicia na pasta do projeto, como os executores, e carrega o contexto dele pelo próprio CLI
+/// (instruções, skills, settings, MCPs e hooks); a pasta da sessão guarda só o funcionamento interno, e o papel vai
+/// pela linha de comando.
+///
+/// O Claude roda sem pedir permissão, como os executores, mas sem as ferramentas de edição (`CLAUDE_SEM_EDICAO`).
+///
+/// O Codex tem a mesma permissão dos executores, sem bloqueio: só o papel o impede de editar. Medido no Codex 0.177.4
+/// (`codex exec`): `--sandbox read-only` com `approval_policy="never"` recusa a gravação por shell e por `apply_patch`
+/// e deixa passar o MCP do app, mas nega a chamada a um MCP do usuário sem `approve` ("requires approval, but approval
+/// policy is never"). Os comandos de leitura também caem: sem `windows.sandbox` no config, até `git status` é
+/// recusado ("blocked by policy"), e com `elevated`, na máquina medida, nenhum comando abriu (erro 740). Só com
+/// `windows.sandbox="unelevated"` eles rodaram.
 pub fn orchestrator(exes: &Exes, choice: &Choice, project: &str, session: &Session) -> Spawn {
     let dir = session.dir.to_string_lossy().to_string();
     let (program, mut args, env) = if choice.tool == "codex" {
@@ -153,6 +170,7 @@ pub fn orchestrator(exes: &Exes, choice: &Choice, project: &str, session: &Sessi
         args.push("--settings".to_string());
         args.push(session.dir.join("claude-settings.json").to_string_lossy().to_string());
         args.extend(strs(&CLAUDE_BYPASS));
+        args.extend(strs(&CLAUDE_SEM_EDICAO));
         args.push("--append-system-prompt-file".to_string());
         args.push(session.dir.join("AGENTS.md").to_string_lossy().to_string());
         (exes.claude(), args, claude_env())
@@ -296,10 +314,14 @@ mod tests {
                 "--mcp-config", &s.dir.join("mcp.json").to_string_lossy(),
                 "--settings", &s.dir.join("claude-settings.json").to_string_lossy(),
                 "--permission-mode", "bypassPermissions",
+                "--disallowedTools", "Edit,Write,NotebookEdit",
                 "--append-system-prompt-file", &s.dir.join("AGENTS.md").to_string_lossy(),
                 "--model", "opus",
             ]
         );
+        let i = got.args.iter().position(|a| a == "--disallowedTools").expect("o orquestrador perde as ferramentas de edição");
+        assert_eq!(got.args[i + 1].split(',').collect::<Vec<_>>(), ["Edit", "Write", "NotebookEdit"], "o shell fica liberado");
+        assert!(got.args[i + 2].starts_with("--"), "a flag é variádica: sem outra flag em seguida, engole o argumento");
         assert!(!got.args.iter().any(|a| a == "--plugin-dir" || a == "--add-dir"), "as skills vêm do carregamento nativo");
     }
 
@@ -346,6 +368,7 @@ mod tests {
             got.env,
             [("CLAUDE_CODE_SANDBOXED".to_string(), "1".to_string()), ("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".to_string(), "1".to_string())]
         );
+        assert!(!got.args.iter().any(|a| a == "--disallowedTools"), "o executor edita arquivos");
         let v: serde_json::Value = serde_json::from_str(&settings.unwrap()).unwrap();
         assert_eq!(v["skipDangerousModePermissionPrompt"], true);
         assert!(v.get("permissions").is_none() && v["hooks"].get("PreToolUse").is_none(), "nenhum comando barrado pelo app");
