@@ -86,11 +86,8 @@ pub struct Rodada {
 }
 
 /// Roda os `comandos` em `projeto`. A saída de cada comando vai inteira para `logs` (a pasta é criada aqui); na seção, o
-/// que passa é uma linha, e o que falha leva as últimas linhas e o caminho do log. Sem comandos não há seção.
+/// que passa é uma linha, e o que falha leva as últimas linhas e o caminho do log.
 pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) -> Rodada {
-    if comandos.is_empty() {
-        return Rodada { secao: String::new(), falhou: false };
-    }
     let mut out = String::from("--- VALIDAÇÃO ---\n");
     let mut falhou = false;
     let pasta = std::fs::create_dir_all(logs);
@@ -158,13 +155,6 @@ mod tests {
         write(&t.0, "package.json", r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#);
         std::fs::remove_file(t.0.join("Cargo.toml")).unwrap();
         assert!(detectar(&t.0).is_empty(), "o test do npm init não conta");
-    }
-
-    #[test]
-    fn sem_comandos_nao_ha_secao() {
-        let t = Tmp::new("orq-validacao", "vazia");
-        assert_eq!(rodar(&t.0, &[], &t.0.join("logs"), PRAZO), Rodada { secao: String::new(), falhou: false });
-        assert!(!t.0.join("logs").exists());
     }
 
     /// Um comando que passa é uma linha; o que falha traz o código, as últimas 60 linhas e o log; o primeiro que falha

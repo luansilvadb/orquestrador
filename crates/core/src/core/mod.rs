@@ -55,8 +55,6 @@ const RELATO_MAX: usize = 3_000;
 const PRAZO_FUNDO: Duration = Duration::from_secs(20 * 60);
 /// Quantos corretores um lote ganha, no máximo, para consertar a validação que falhou.
 const TENTATIVAS: usize = 2;
-/// O `exit` de quem o usuário interrompeu: o lote com executor ou corretor interrompido não ganha outro corretor.
-const INTERROMPIDO: &str = "interrompido";
 
 /// Se `id` é de um shell do usuário.
 pub fn is_shell(id: &str) -> bool {
@@ -237,12 +235,11 @@ struct Batch {
     /// A foto do começo e o que mudou fora de lote antes dele; `None` enquanto o lote espera a vez.
     inicio: Option<(Arc<Git>, Option<String>)>,
     fase: Fase,
-    /// O executor corretor da tentativa em curso, quando há, e como ele terminou.
-    corretor: Option<String>,
-    correcao: Option<Outcome>,
-    /// O executor revisor do lote, quando há, e como ele terminou.
-    revisor: Option<String>,
-    revisao: Option<Outcome>,
+    /// O executor que o app abriu na fase `Corrigindo` ou `Revisando` (o corretor ou o revisor), e como ele terminou.
+    no_do_app: Option<String>,
+    fim_do_app: Option<Outcome>,
+    /// Se o usuário interrompeu alguém do lote, que então não ganha outro corretor.
+    interrompido: bool,
     /// O que o lote já tem enquanto um corretor ou o revisor trabalha.
     fechamento: Option<Fechamento>,
 }
@@ -272,14 +269,10 @@ struct Fechamento {
     correcao: String,
     /// A seção VALIDAÇÃO da última rodada; vazia sem comandos.
     validacao: String,
-    /// Se a última rodada da validação falhou.
-    falhou: bool,
     /// Os comandos detectados no fim dos executores; valem para todas as rodadas do lote.
     comandos: Vec<String>,
     /// Quantos corretores o lote já teve.
     tentativas: usize,
-    /// Se um corretor ainda pode tentar: ninguém do lote foi interrompido, e o último corretor alterou alguma coisa.
-    pode_corrigir: bool,
     depois: Arc<Git>,
 }
 
@@ -291,10 +284,10 @@ impl Fechamento {
     }
 
     /// Uma rodada da validação, com os logs em `logs\<rodada>`. A foto depois dela passa a ser a mais recente, e o que
-    /// ela alterou é dito na seção.
-    fn validar(&mut self, dir: &Path, logs: &Path) {
+    /// ela alterou é dito na seção. Devolve se algum comando falhou; sem comandos, nada roda.
+    fn validar(&mut self, dir: &Path, logs: &Path) -> bool {
         if self.comandos.is_empty() {
-            return;
+            return false;
         }
         let rodada = validacao::rodar(dir, &self.comandos, &logs.join((self.tentativas + 1).to_string()), validacao::PRAZO);
         let depois = Arc::new(foto::fotografar(dir, GIT_PRAZO));
@@ -302,8 +295,18 @@ impl Fechamento {
         if let Some(nomes) = foto::alterados_entre(&self.depois, &depois) {
             self.validacao += &format!("a validação alterou arquivos: {nomes}\n");
         }
-        self.falhou = rodada.falhou;
         self.depois = depois;
+        rodada.falhou
+    }
+}
+
+/// O relato do executor que o app abriu (`quem`: o corretor ou o revisor); o que não concluiu diz como terminou.
+fn relato(quem: &str, o: &Outcome) -> String {
+    let texto = o.text.trim_end();
+    if o.ok {
+        texto.to_string()
+    } else {
+        format!("(o {quem} não concluiu, executor_exit: {}) {texto}", o.exit)
     }
 }
 
@@ -312,8 +315,8 @@ impl Batch {
         let titles = tasks.iter().map(|t| title(t)).collect();
         let outcomes = vec![None; tasks.len()];
         Batch {
-            id, tasks, titles, outcomes, inicio: None, fase: Fase::Executores, corretor: None, correcao: None, revisor: None,
-            revisao: None, fechamento: None,
+            id, tasks, titles, outcomes, inicio: None, fase: Fase::Executores, no_do_app: None, fim_do_app: None,
+            interrompido: false, fechamento: None,
         }
     }
 }
@@ -661,7 +664,7 @@ impl Core {
     pub fn stop_executor(&self, id: &str) -> Result<(), String> {
         let mut inner = self.lock()?;
         if let Some(i) = inner.nodes.iter().position(|n| n.info.id == id && !n.info.state.is_final()) {
-            let outcome = Outcome { text: "interrompido pelo usuário".into(), exit: INTERROMPIDO.into(), ok: false };
+            let outcome = Outcome { text: "interrompido pelo usuário".into(), exit: "interrompido".into(), ok: false };
             self.finish(&mut inner, i, NodeState::Stopped, outcome);
         }
         Ok(())
@@ -1054,10 +1057,9 @@ impl Core {
         inner.slots.remove(&id);
         self.capacity.cancel(&self.owner, &id);
         if let Some(b) = inner.batches.iter_mut().find(|b| b.id == batch) {
-            if b.revisor.as_deref() == Some(id.as_str()) {
-                b.revisao = Some(outcome);
-            } else if b.corretor.as_deref() == Some(id.as_str()) {
-                b.correcao = Some(outcome);
+            b.interrompido |= state == NodeState::Stopped;
+            if b.no_do_app.as_deref() == Some(id.as_str()) {
+                b.fim_do_app = Some(outcome);
             } else {
                 b.outcomes[index] = Some(outcome);
             }
@@ -1074,11 +1076,11 @@ impl Core {
                 b.fase = Fase::Validando;
                 self.validar(inner, batch);
             }
-            Fase::Corrigindo if b.correcao.is_some() => {
+            Fase::Corrigindo if b.fim_do_app.is_some() => {
                 b.fase = Fase::Validando;
                 self.revalidar(inner, batch);
             }
-            Fase::Revisando if b.revisao.is_some() => {
+            Fase::Revisando if b.fim_do_app.is_some() => {
                 b.fase = Fase::Fechando;
                 self.fechar(inner, batch);
             }
@@ -1097,6 +1099,8 @@ impl Core {
         let Some(b) = inner.batches.iter().find(|b| b.id == batch) else { return };
         let items: Vec<(String, Outcome)> = b.titles.iter().cloned().zip(b.outcomes.iter().flatten().cloned()).collect();
         let tasks = b.tasks.clone();
+        // Quem o usuário interrompeu não é terminado por um corretor.
+        let interrompido = b.interrompido;
         let (inicio, fora) = b.inicio.clone().unwrap_or_else(|| (Arc::new(Git::Sem("(o lote não teve foto do começo)".into())), None));
         let project = inner.project.clone().unwrap_or_default();
         let sessao = inner.foto_sessao.clone();
@@ -1111,26 +1115,23 @@ impl Core {
             let revisar = foto::lote_alterou(&inicio, &fim);
             // Um lote que não alterou nada não quebrou nada: sem validação e sem comandos para ela.
             let comandos = if revisar { detectar(dir) } else { Vec::new() };
-            // Quem o usuário interrompeu não é terminado por um corretor.
-            let interrompido = items.iter().any(|(_, o)| o.exit == INTERROMPIDO);
             let mut fechamento = Fechamento {
-                items, git, correcao: String::new(), validacao: String::new(), falhou: false, comandos, tentativas: 0,
-                pode_corrigir: !interrompido, depois: Arc::new(fim),
+                items, git, correcao: String::new(), validacao: String::new(), comandos, tentativas: 0, depois: Arc::new(fim),
             };
             // A validação roda depois da foto do fim: o que ela gerar não conta como do lote, e o que alterar é dito.
-            fechamento.validar(dir, &logs);
-            core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, revisar);
+            let falhou = fechamento.validar(dir, &logs);
+            core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, revisar, falhou && !interrompido);
         });
     }
 
     /// Numa thread, fora do lock: a foto depois do corretor, a tentativa dele na seção CORREÇÃO e, se ele alterou alguma
-    /// coisa, a validação de novo. Então corrige outra vez ou revisa.
+    /// coisa (ou sem as fotos para saber), a validação de novo. Então corrige outra vez ou revisa.
     fn revalidar(&self, inner: &mut Inner, batch: &str) {
         let logs = Self::logs_da_validacao(inner, batch);
         let Some(b) = inner.batches.iter_mut().find(|b| b.id == batch) else { return };
-        let (Some(mut fechamento), Some(correcao)) = (b.fechamento.take(), b.correcao.take()) else { return };
-        b.corretor = None;
+        let (Some(mut fechamento), Some(fim)) = (b.fechamento.take(), b.fim_do_app.take()) else { return };
         let tasks = b.tasks.clone();
+        let interrompido = b.interrompido;
         let project = inner.project.clone().unwrap_or_default();
         let guarda = Guarda { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, id: batch.to_string(), fase: Fase::Validando };
         let core = self.clone();
@@ -1138,33 +1139,29 @@ impl Core {
             let dir = Path::new(&project);
             let depois = Arc::new(foto::fotografar(dir, GIT_PRAZO));
             let alterou = foto::alteracoes(&fechamento.depois, &depois);
-            // Sem Git não dá para saber o que o corretor fez: conta como alterado.
-            let sabe = foto::sabe_dizer(&fechamento.depois, &depois);
-            let relato = if correcao.ok {
-                correcao.text.trim_end().to_string()
-            } else {
-                format!("(o corretor não concluiu, executor_exit: {}) {}", correcao.exit, correcao.text.trim_end())
+            // Sem as fotos não dá para saber o que o corretor fez: conta como alterado.
+            let mexeu = foto::lote_alterou(&fechamento.depois, &depois);
+            let mudou = match &alterou {
+                Some(m) => format!("o corretor alterou: {m}"),
+                None if !mexeu => "o corretor não alterou arquivos".into(),
+                None => "(sem as fotos do Git, não se sabe o que o corretor alterou)".into(),
             };
-            let mudou = match (&alterou, sabe) {
-                (Some(m), _) => format!("o corretor alterou: {m}"),
-                (None, true) => "o corretor não alterou arquivos".into(),
-                (None, false) => "(sem as fotos do Git, não se sabe o que o corretor alterou)".into(),
-            };
+            let relato = relato("corretor", &fim);
             fechamento.correcao += &format!("tentativa {}/{TENTATIVAS}:\n{relato}\n{mudou}\n", fechamento.tentativas);
             fechamento.depois = depois;
-            let mexeu = alterou.is_some() || !sabe;
-            // Um corretor que não mexeu em nada deixa a validação como estava: outra tentativa daria no mesmo.
-            fechamento.pode_corrigir = mexeu && correcao.exit != INTERROMPIDO;
-            if mexeu {
-                fechamento.validar(dir, &logs);
-            }
-            core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, true);
+            // Um corretor que não mexeu em nada deixa a validação como estava.
+            let falhou = mexeu && fechamento.validar(dir, &logs);
+            // Outra tentativa só quando as fotos mostram que este alterou alguma coisa.
+            let corrigir = alterou.is_some() && !interrompido && falhou;
+            core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, true, corrigir);
         });
     }
 
-    /// Com o lock de volta: abre um corretor quando a validação falhou e ainda cabe tentativa, senão o revisor; o lote
-    /// que não alterou arquivos (`revisar` falso) é publicado sem os dois.
-    fn corrigir_revisar_ou_publicar(&self, guarda: Guarda, tasks: &[String], mut fechamento: Fechamento, revisar: bool) {
+    /// Com o lock de volta: abre um corretor quando `corrigir` e ainda cabe tentativa, senão o revisor; o lote que não
+    /// alterou arquivos (`revisar` falso) é publicado sem os dois.
+    fn corrigir_revisar_ou_publicar(
+        &self, guarda: Guarda, tasks: &[String], mut fechamento: Fechamento, revisar: bool, corrigir: bool,
+    ) {
         let Ok(mut inner) = self.lock() else { return };
         if inner.epoch != guarda.epoch {
             return;
@@ -1179,12 +1176,11 @@ impl Core {
         }
         let resultado = format_result(&fechamento.items, &fechamento.secoes());
         let resultado = resultado.trim_end_matches("--- FIM ---\n");
-        let corrigir = fechamento.falhou && fechamento.pode_corrigir && fechamento.tentativas < TENTATIVAS;
-        let (titulo, prompt) = if corrigir {
+        let (titulo, prompt, fase) = if corrigir && fechamento.tentativas < TENTATIVAS {
             fechamento.tentativas += 1;
-            ("Correção do lote", roles::corretor(tasks, resultado))
+            ("Correção do lote", roles::corretor(tasks, resultado), Fase::Corrigindo)
         } else {
-            ("Revisão do lote", roles::revisor(tasks, resultado))
+            ("Revisão do lote", roles::revisor(tasks, resultado), Fase::Revisando)
         };
         let exec = inner.session.as_ref().map(|s| s.dir.join("exec")).unwrap_or_default();
         inner.counter += 1;
@@ -1196,13 +1192,8 @@ impl Core {
         inner.slots.insert(node_id.clone(), Slot::new(0));
         inner.nodes.push(Node { info, dir: exec.join(&node_id), prompt: prompt.into(), exited: None });
         let b = &mut inner.batches[pos];
-        if corrigir {
-            b.fase = Fase::Corrigindo;
-            b.corretor = Some(node_id);
-        } else {
-            b.fase = Fase::Revisando;
-            b.revisor = Some(node_id);
-        }
+        b.fase = fase;
+        b.no_do_app = Some(node_id);
         b.fechamento = Some(fechamento);
         let first = inner.nodes.len() - 1;
         self.schedule_from(&mut inner, first, true);
@@ -1211,17 +1202,13 @@ impl Core {
     /// Numa thread, fora do lock: a foto depois do revisor, que diz se ele alterou alguma coisa, e a publicação.
     fn fechar(&self, inner: &mut Inner, batch: &str) {
         let Some(b) = inner.batches.iter_mut().find(|b| b.id == batch) else { return };
-        let (Some(fechamento), Some(revisao)) = (b.fechamento.take(), b.revisao.clone()) else { return };
+        let (Some(fechamento), Some(fim)) = (b.fechamento.take(), b.fim_do_app.take()) else { return };
         let project = inner.project.clone().unwrap_or_default();
         let guarda = Guarda { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, id: batch.to_string(), fase: Fase::Fechando };
         let core = self.clone();
         std::thread::spawn(move || {
             let depois = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
-            let mut secao = if revisao.ok {
-                format!("--- REVISÃO ---\n{}\n", revisao.text.trim_end())
-            } else {
-                format!("--- REVISÃO ---\n(o revisor não concluiu, executor_exit: {}) {}\n", revisao.exit, revisao.text.trim_end())
-            };
+            let mut secao = format!("--- REVISÃO ---\n{}\n", relato("revisor", &fim));
             if let Some(mudou) = foto::alteracoes(&fechamento.depois, &depois) {
                 secao += &format!("REVISÃO INVÁLIDA: o revisor alterou {mudou}\n");
             }
@@ -2101,7 +2088,6 @@ mod tests {
     }
 
     /// O nó ainda aberto de título `titulo`: o id, a pasta e o prompt.
-    #[cfg(windows)]
     fn no_aberto(core: &Core, titulo: &str) -> Option<(String, PathBuf, Arc<str>)> {
         let inner = core.inner.lock().unwrap();
         inner.nodes.iter().find(|n| n.info.title == titulo && !n.info.state.is_final()).map(|n| (n.info.id.clone(), n.dir.clone(), n.prompt.clone()))
@@ -2114,7 +2100,6 @@ mod tests {
     }
 
     /// O nó aberto de título `titulo` termina a rodada com `mensagem`, como o hook do CLI diria.
-    #[cfg(windows)]
     fn concluir(core: &Core, titulo: &str, mensagem: &str) {
         assert!(espera(|| no_aberto(core, titulo).is_some()), "{titulo} abre");
         let (id, dir, _) = no_aberto(core, titulo).unwrap();
@@ -2222,9 +2207,8 @@ mod tests {
         write(&repo, "x.txt", "do executor");
         let exec = core.inner.lock().unwrap().nodes[0].info.id.clone();
         core.stop_executor(&exec).unwrap();
-        let revisor = || core.inner.lock().unwrap().nodes.iter().find(|n| n.info.title == "Revisão do lote").map(|n| (n.info.id.clone(), n.dir.clone(), n.prompt.clone()));
-        assert!(espera(|| revisor().is_some()), "o revisor abre");
-        let (id, dir, prompt) = revisor().unwrap();
+        assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
+        let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
         assert!(prompt.contains("--- TAREFA 1/1 ---\nCrie o x.txt\ncom detalhes\n"), "{prompt}");
         assert!(prompt.contains("RESULTADO DO LOTE:\n--- EXECUTOR 1/1 ---\nCrie o x.txt\ninterrompido pelo usuário\n"), "{prompt}");
         assert!(prompt.contains("alterados por este lote:\n?? x.txt\n") && !prompt.contains("--- FIM ---"), "{prompt}");
@@ -2232,10 +2216,8 @@ mod tests {
         assert!(core.git_idle(|_| Ok(())).is_err(), "com o revisor rodando, o Git exclusivo espera");
 
         // O revisor conclui, mas mexeu num arquivo.
-        core.inner.lock().unwrap().nodes.iter_mut().find(|n| n.info.id == id).unwrap().info.state = NodeState::Running;
         write(&repo, "a.txt", "do revisor");
-        write(&dir, "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"TAREFA 1: OK\nVEREDITO: OK"}"#);
-        volta(&core);
+        concluir(&core, "Revisão do lote", "TAREFA 1: OK\nVEREDITO: OK");
         let texto = fechar_lote(&core, &session, &a);
         assert!(
             texto.ends_with("--- REVISÃO ---\nTAREFA 1: OK\nVEREDITO: OK\nREVISÃO INVÁLIDA: o revisor alterou a.txt\n--- FIM ---\n"),
@@ -2499,7 +2481,7 @@ mod tests {
         let started = Instant::now();
         volta(&core);
         // Sem as fotos não dá para saber se o lote alterou algo: o revisor abre, depois das duas fotos estourarem.
-        let revisor = || core.inner.lock().unwrap().batches.iter().any(|b| b.revisor.is_some());
+        let revisor = || core.inner.lock().unwrap().batches.iter().any(|b| b.fase == Fase::Revisando);
         assert!(espera(revisor) || espera(revisor), "o revisor abre depois do prazo do Git");
         assert!(started.elapsed() >= GIT_PRAZO, "saiu em {:?}", started.elapsed());
         std::fs::write(&gate, "").unwrap();

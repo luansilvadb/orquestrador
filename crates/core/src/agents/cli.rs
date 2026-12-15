@@ -314,14 +314,12 @@ mod tests {
                 "--mcp-config", &s.dir.join("mcp.json").to_string_lossy(),
                 "--settings", &s.dir.join("claude-settings.json").to_string_lossy(),
                 "--permission-mode", "bypassPermissions",
+                // `--disallowedTools` é variádica: o que vem depois do valor dela tem de ser outra flag.
                 "--disallowedTools", "Edit,Write,NotebookEdit",
                 "--append-system-prompt-file", &s.dir.join("AGENTS.md").to_string_lossy(),
                 "--model", "opus",
             ]
         );
-        let i = got.args.iter().position(|a| a == "--disallowedTools").expect("o orquestrador perde as ferramentas de edição");
-        assert_eq!(got.args[i + 1].split(',').collect::<Vec<_>>(), ["Edit", "Write", "NotebookEdit"], "o shell fica liberado");
-        assert!(got.args[i + 2].starts_with("--"), "a flag é variádica: sem outra flag em seguida, engole o argumento");
         assert!(!got.args.iter().any(|a| a == "--plugin-dir" || a == "--add-dir"), "as skills vêm do carregamento nativo");
     }
 
