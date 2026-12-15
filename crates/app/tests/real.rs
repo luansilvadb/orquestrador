@@ -1,20 +1,28 @@
 //! Medição com os CLIs reais (chama modelo, por isso `#[ignore]`): o orquestrador delega um lote
-//! de duas tarefas e o resultado volta sozinho. Uso, num repositório Git descartável:
+//! de duas tarefas, o app manda revisar e o resultado volta sozinho. Uso, num repositório Git descartável
+//! e novo a cada rodada (sem `e2e-a.txt`):
 //!   $env:ORQ_REAL_REPO = 'C:\caminho\repo'; $env:ORQ_REAL = 'codex,claude'   # orquestrador,executor
 //!   cargo test --test real -- --ignored --nocapture
-use base64::Engine;
 use orquestrador_core::agents::cli::Exes;
+use orquestrador_core::agents::delegate;
 use orquestrador_core::agents::session::Places;
 use orquestrador_core::config::Choice;
 use orquestrador_core::core::{Core, Emit, ORCHESTRATOR};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn screen(core: &Core, id: &str) -> String {
-    let raw = base64::engine::general_purpose::STANDARD.decode(core.term_snapshot(id).unwrap().data).unwrap();
-    String::from_utf8_lossy(&raw).to_string()
+    String::from_utf8_lossy(&core.term_snapshot(id).unwrap().data).into_owned()
+}
+
+/// O resultado do lote da sessão, se já publicado, e se o orquestrador já o recebeu.
+fn resultado(session: &Path) -> Option<(String, bool)> {
+    let id = delegate::requests(session).into_iter().next()?;
+    let text = std::fs::read_to_string(delegate::result_file(session, &id)).ok()?;
+    Some((text, delegate::marker(session, &id).exists()))
 }
 
 #[test]
@@ -33,52 +41,51 @@ fn lote_real() {
     let sink = logs.clone();
     let core = Core::new(exes, Places::real(), std::env::temp_dir().join("orq-real-config.json"), emit)
         .with_term_out(Arc::new(move |id, _, bytes| sink.lock().unwrap().entry(id.to_string()).or_default().extend_from_slice(bytes)));
-    core.set_project(std::path::Path::new(&repo)).unwrap();
+    core.set_project(Path::new(&repo)).unwrap();
     core.start_orchestrator(cheap(orchestrator), 120, 40).unwrap();
     core.apply_executor_choice(cheap(executor)).unwrap();
     let session = core.session_dir().unwrap();
     println!("sessão: {}", session.display());
 
-    // O orquestrador é o único terminal em que alguém digita: o diálogo de confiança na pasta,
-    // quando aparece, é respondido aqui como o usuário responderia.
+    // O orquestrador é o único terminal em que alguém digita; o app já o abre sem o diálogo de confiança na pasta.
     std::thread::sleep(Duration::from_secs(8));
-    if screen(&core, ORCHESTRATOR).contains("trust") {
-        println!("diálogo de confiança no orquestrador: respondido");
-        core.term_write(ORCHESTRATOR, "\x1b[B").unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        core.term_write(ORCHESTRATOR, "\r").unwrap();
-        std::thread::sleep(Duration::from_secs(6));
-    }
     core.term_write(ORCHESTRATOR, "Sem perguntas e sem skills: use a ferramenta delegar agora, numa única chamada, com um lote de duas tarefas: (1) Crie o arquivo e2e-a.txt contendo a palavra maçã. (2) Conte os arquivos versionados do repositório com git ls-files e responda só o número, sem tentar alternativas. Quando a ferramenta voltar, responda so RECEBIDO e o executor_exit de cada uma.").unwrap();
     std::thread::sleep(Duration::from_millis(800));
     core.term_write(ORCHESTRATOR, "\r").unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(420);
-    let (mut done, mut total, mut ids) = (0, 0, Vec::new());
-    while done < 2 {
-        let Ok((event, payload)) = events.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
-        match event.as_str() {
-            "node-added" => {
-                total += 1;
-                ids.push(payload["id"].as_str().unwrap().to_string());
+    // O resultado só é publicado depois das tarefas e da revisão (com comandos de validação, também dela e das correções).
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let (mut lote, mut ids) = (None, Vec::new());
+    while Instant::now() < deadline && !lote.as_ref().is_some_and(|(_, entregue)| *entregue) {
+        std::thread::sleep(Duration::from_millis(500));
+        lote = resultado(&session);
+        for (event, payload) in events.try_iter() {
+            match event.as_str() {
+                "node-added" => ids.push(payload["id"].as_str().unwrap().to_string()),
+                "orchestrator-exit" => panic!("o orquestrador saiu: {payload}"),
+                _ => {}
             }
-            "orchestrator-exit" => panic!("o orquestrador saiu: {payload}"),
-            "node-state" if ["done", "failed", "stopped"].contains(&payload["state"].as_str().unwrap()) => done += 1,
-            _ => {}
+            println!("{event}: {payload}");
         }
-        println!("{event}: {payload}");
     }
-    // Um instante para o orquestrador receber a saída e responder; o que os executores escreverem até lá também entra.
+    // Um instante para o orquestrador responder, para a resposta entrar no log dele.
     std::thread::sleep(Duration::from_secs(25));
     std::fs::write(std::env::temp_dir().join("orq-real-orchestrator.log"), screen(&core, ORCHESTRATOR)).unwrap();
     for id in &ids {
         let log = logs.lock().unwrap().remove(id).unwrap_or_default();
         std::fs::write(std::env::temp_dir().join(format!("orq-real-{id}.log")), log).unwrap();
     }
-    for entry in std::fs::read_dir(session.join("results")).unwrap().flatten() {
-        println!("== {}\n{}", entry.path().display(), std::fs::read_to_string(entry.path()).unwrap_or_default());
-    }
     core.shutdown();
-    assert_eq!((total, done), (2, 2), "o lote não fechou");
     assert!(!session.exists());
+
+    let (text, entregue) = lote.expect("o resultado do lote não foi publicado");
+    println!("{text}");
+    assert!(entregue, "o resultado não chegou ao orquestrador");
+    assert!(text.ends_with("--- FIM ---\n"), "resultado incompleto");
+    let (tarefas, resto) = text.split_once("--- GIT ---\n").expect("sem a seção GIT");
+    assert!(tarefas.contains("--- EXECUTOR 1/2 ---\n") && tarefas.contains("--- EXECUTOR 2/2 ---\n"), "o lote não tem as duas tarefas");
+    assert_eq!(tarefas.matches("\nexecutor_exit: 0\n").count(), 2, "um executor não concluiu");
+    let (git, revisao) = resto.split_once("--- REVISÃO ---\n").expect("sem a seção REVISÃO");
+    assert!(git.contains("e2e-a.txt"), "a seção GIT não mostra o arquivo criado");
+    assert!(!revisao.starts_with("(sem revisão") && !revisao.starts_with("(o revisor não concluiu"), "o lote não foi revisado");
 }
