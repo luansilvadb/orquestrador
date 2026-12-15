@@ -173,6 +173,14 @@ pub fn fora_de_lote(antes: &Git, agora: &Git) -> Option<String> {
     Some(format!("alterados fora de lote, antes de este lote começar (pelo orquestrador ou por você):\n{}", lista(agora, paths.iter())))
 }
 
+/// Os arquivos cujo conteúdo mudou entre as duas fotos, numa linha (`a, b`); `None` sem mudança ou sem uma das fotos.
+pub fn alterados_entre(antes: &Git, depois: &Git) -> Option<String> {
+    let paths = mudados(antes.foto()?, depois.foto()?);
+    let nomes: Vec<&str> = paths.iter().take(MAX_LINHAS).map(String::as_str).collect();
+    let resto = paths.len().saturating_sub(MAX_LINHAS);
+    (!paths.is_empty()).then(|| if resto > 0 { format!("{} (e mais {resto})", nomes.join(", ")) } else { nomes.join(", ") })
+}
+
 fn curto(hash: &str) -> &str {
     if hash.is_empty() { "(sem commit)" } else { &hash[..hash.len().min(7)] }
 }

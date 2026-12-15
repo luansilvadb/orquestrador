@@ -38,8 +38,6 @@ pub const EXECUTOR: &str = r#"Execute exatamente a tarefa abaixo; ela define sua
 
 Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.
 
-Valide com os testes, lint e build aplicáveis.
-
 Relate em uma linha o que foi feito e, depois, só o que falhou, ficou pendente, não foi validado ou saiu do pedido, sem narração nem saídas de comando. Se a tarefa pede uma resposta, o relato é a resposta.
 
 TAREFA:
