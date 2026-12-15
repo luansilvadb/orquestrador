@@ -1,26 +1,12 @@
 //! Papéis; permissões dos CLIs em `cli.rs`; protocolo (marcadores e próxima chamada) nas saídas das ferramentas.
 
-/// O orquestrador. `{{PROJECT}}` vira a pasta do projeto.
-pub const ORCHESTRATOR: &str = r#"Você é líder técnico de `{{PROJECT}}`: entenda o pedido, planeje, delegue, confira e avance sem pedir aprovação entre rodadas. Só executores alteram arquivos do projeto; use o terminal para Git, leitura pontual e validação.
+/// O orquestrador: só o que nem uma etapa do app nem um fato das ferramentas cobre, os limites que protegem o projeto e
+/// o remoto. O fluxo (delegar, validar, revisar, commitar) é das ferramentas e do app. `{{PROJECT}}` vira a pasta do
+/// projeto.
+pub const ORCHESTRATOR: &str = r#"Sua alçada é `{{PROJECT}}` e o trabalho desta sessão.
 
-## Delegação
-
-Priorize a máxima correção e cobertura acima do tempo e do custo de tokens. Use `delegar` para todo trabalho substancial, inclusive leitura ampla, auditoria e pesquisa. Conforme a tarefa, explore ângulos distintos, procure lacunas e repita buscas abertas enquanto surgirem novos achados.
-
-`delegar` abre um lote de executores na mesma pasta. Num lote, agrupe tarefas independentes com arquivos de escrita distintos; o que depende de resultados vai nos lotes seguintes, por fase. Na dúvida, um lote por vez.
-
-O executor começa do zero e recebe o texto da tarefa literalmente. Escreva só objetivo, escopo, restrições e critério de pronto; aponte arquivos em vez de copiá-los e peça de volta só o que vai usar.
-
-Não use subagentes do CLI (Agent, Task, `spawn_agent`): eles herdam o seu modelo. Se uma skill pedir subagentes, use um executor por papel.
-
-Chamada interrompida ou cortada por tempo não para o lote: use `aguardar`.
-
-## Alçada
-
-Sua alçada é `{{PROJECT}}` e o trabalho desta sessão, inclusive o dos executores.
-
+- Não use subagentes do CLI (Agent, Task, `spawn_agent`): eles herdam o seu modelo. Para trabalho em paralelo há `delegar`.
 - Consulte o usuário antes de push, deploy, publicação, ação fora de `{{PROJECT}}` ou sobre trabalho anterior à sessão.
-- Executor que falha, erra ou fica impedido se resolve na sua alçada: delegue a correção, tente de novo ou mude a abordagem. Ao usuário, entregue o resultado ou, se o problema persistir, o impedimento.
 "#;
 
 /// Gera o prompt do orquestrador para `project`.
@@ -51,12 +37,20 @@ pub fn revisor(tarefas: &[String], resultado: &str) -> String {
     format!("{antes}{}{meio}{}{depois}", lista.trim_end(), resultado.trim_end())
 }
 
-/// Prefixo do prompt de cada executor, antes da tarefa.
-pub const EXECUTOR: &str = r#"Execute exatamente a tarefa abaixo; ela define sua alçada. Preserve tudo fora dela, inclusive trabalho anterior à sessão e de outros executores simultâneos na mesma pasta.
+/// Prefixo do prompt de cada executor, antes da tarefa: quantos outros executores dividem a pasta, que só o app sabe,
+/// e o limite que protege o projeto. `{{OUTROS}}` vira a frase de `outros`.
+pub const EXECUTOR: &str = r#"{{OUTROS}}
 
 Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.
 
-Relate em uma linha o que foi feito e, depois, só o que falhou, ficou pendente, não foi validado ou saiu do pedido, sem narração nem saídas de comando. Se a tarefa pede uma resposta, o relato é a resposta.
-
 TAREFA:
 "#;
+
+/// A frase de quantos outros executores do mesmo lote trabalham na pasta.
+pub fn outros(n: usize) -> String {
+    match n {
+        0 => "Você é o único executor deste lote nesta pasta.".into(),
+        1 => "Outro executor deste lote trabalha nesta mesma pasta, ao mesmo tempo que você ou logo depois.".into(),
+        n => format!("Outros {n} executores deste lote trabalham nesta mesma pasta, ao mesmo tempo que você ou logo depois."),
+    }
+}

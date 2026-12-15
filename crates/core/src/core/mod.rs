@@ -48,6 +48,9 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 /// Quanto cada foto do Git (`foto.rs`) espera o Git. Os testes encurtam, para o estouro caber neles.
 const GIT_PRAZO: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// Até quantos caracteres o relato de um executor vai inteiro no resultado; acima disso, vai o começo e o caminho do
+/// relato completo.
+const RELATO_MAX: usize = 3_000;
 /// Quanto o app espera o fim de um executor Claude que terminou a rodada com tarefa em segundo plano (`signal`).
 const PRAZO_FUNDO: Duration = Duration::from_secs(20 * 60);
 
@@ -905,7 +908,8 @@ impl Core {
             let node_id = format!("exec-{}", inner.counter);
             let info = ExecutorNode { id: node_id.clone(), batch: id.clone(), index, title: titles[index].clone(), state: NodeState::AwaitingChoice, choice: None };
             inner.slots.insert(node_id.clone(), Slot::new(0));
-            inner.nodes.push(Node { info, dir: exec.join(&node_id), prompt: cli::executor_prompt(task).into(), exited: None });
+            let prompt = cli::executor_prompt(task, tasks.len() - 1);
+            inner.nodes.push(Node { info, dir: exec.join(&node_id), prompt: prompt.into(), exited: None });
         }
         // Cada nó entra na sessão já no estado em que vai ficar: rodando, na fila ou esperando a escolha.
         let first = inner.nodes.len() - tasks.len();
@@ -1201,11 +1205,25 @@ fn em_segundo_plano(payload: &str) -> Option<(String, Vec<String>)> {
     Some((text.to_string(), linhas))
 }
 
+/// O relato até `RELATO_MAX` caracteres; acima disso, o começo e o caminho de `relato.md`, na pasta do executor, com
+/// ele inteiro: um lote de muitos executores não enche o contexto do orquestrador.
+fn limitar_relato(dir: &Path, text: String) -> String {
+    if text.chars().count() <= RELATO_MAX {
+        return text;
+    }
+    let inicio: String = text.chars().take(RELATO_MAX).collect();
+    let file = dir.join("relato.md");
+    match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&file, text.as_bytes())) {
+        Ok(()) => format!("{inicio}\n(… relato cortado em {RELATO_MAX} caracteres; o completo está em {})", file.display()),
+        Err(e) => format!("{inicio}\n(… relato cortado em {RELATO_MAX} caracteres; o completo não pôde ser gravado em {}: {e})", file.display()),
+    }
+}
+
 /// O estado final do executor de pasta `dir`: com o sinal de fim, concluído; sem ele, mas com o processo saído
 /// (`exited`, já passada a tolerância), falho com o código de saída. `None` enquanto ele segue rodando.
 fn decide(dir: &Path, prompt: &str, exited: Option<Option<u32>>) -> Option<(NodeState, Outcome)> {
     if let Some(text) = signal(dir, prompt, PRAZO_FUNDO) {
-        return Some((NodeState::Done, Outcome { text, exit: "0".into(), ok: true }));
+        return Some((NodeState::Done, Outcome { text: limitar_relato(dir, text), exit: "0".into(), ok: true }));
     }
     let code = exited?.map_or("desconhecido".to_string(), |c| c.to_string());
     let text = format!("O executor terminou sem sinal de fim de rodada (código de saída {code}).");
@@ -1442,6 +1460,19 @@ mod tests {
         assert_eq!(names(&hook), ["w.json", "x.json", "y.json", "z.json"], "nada renomeado nem apagado");
         std::fs::write(hook.join("w.json"), fim).unwrap();
         assert_eq!(signal(&root.0, "x", PRAZO_FUNDO).as_deref(), Some("PRONTO"));
+    }
+
+    #[test]
+    fn relato_longo_vai_cortado_com_o_caminho_do_completo() {
+        let root = Tmp::new("orq-core", "relato-longo");
+        assert_eq!(limitar_relato(&root.0, "curto".into()), "curto");
+        let exato = "é".repeat(RELATO_MAX);
+        assert_eq!(limitar_relato(&root.0, exato.clone()), exato, "no limite vai inteiro");
+        let longo = "ã".repeat(RELATO_MAX) + "FIM";
+        let texto = limitar_relato(&root.0, longo.clone());
+        let file = root.0.join("relato.md");
+        assert_eq!(texto, format!("{}\n(… relato cortado em 3000 caracteres; o completo está em {})", "ã".repeat(RELATO_MAX), file.display()));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), longo);
     }
 
     /// Passado o prazo sem a rodada seguinte, o executor termina com o último relato e a lista do que o app encerrou.
