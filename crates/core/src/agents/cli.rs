@@ -133,7 +133,7 @@ fn codex_mcp(app: &str, dir: &str) -> Vec<String> {
 }
 
 /// O orquestrador: o CLI interativo com a mesma permissão dos executores, mais o servidor MCP do próprio app
-/// (`delegar` e `aguardar`). Em qualquer CLI, inicia na pasta do projeto, como os executores, e carrega o contexto
+/// (`delegar`, `aguardar` e `commitar`). Em qualquer CLI, inicia na pasta do projeto, como os executores, e carrega o contexto
 /// dele pelo próprio CLI (instruções, skills, settings, MCPs e hooks); a pasta da sessão guarda só o funcionamento
 /// interno, e o papel vai pela linha de comando.
 pub fn orchestrator(exes: &Exes, choice: &Choice, project: &str, session: &Session) -> Spawn {

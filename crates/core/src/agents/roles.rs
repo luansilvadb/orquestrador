@@ -19,7 +19,6 @@ Chamada interrompida ou cortada por tempo não para o lote: use `aguardar`.
 
 Sua alçada é `{{PROJECT}}` e o trabalho desta sessão, inclusive o dos executores.
 
-- Se a entrega exigir stage ou commit, decida sem consultar; use `git -C "{{PROJECT}}"` e dê stage só nas mudanças desta sessão.
 - Consulte o usuário antes de push, deploy, publicação, ação fora de `{{PROJECT}}` ou sobre trabalho anterior à sessão.
 - Executor que falha, erra ou fica impedido se resolve na sua alçada: delegue a correção, tente de novo ou mude a abordagem. Ao usuário, entregue o resultado ou, se o problema persistir, o impedimento.
 "#;

@@ -1,6 +1,8 @@
 //! O servidor MCP do orquestrador: `orquestrador.exe --mcp <pasta da sessão>`. O CLI do orquestrador o abre como
 //! servidor stdio e fala com ele em JSON-RPC 2.0, uma mensagem por linha, pela entrada e pela saída padrão. As
-//! ferramentas são `delegar` e `aguardar`, e as duas agem sobre os lotes da sessão (`delegate.rs`).
+//! ferramentas são `delegar` e `aguardar`, que agem sobre os lotes da sessão (`delegate.rs`), e `commitar`, que pede ao
+//! app o commit do que é desta sessão (`commit.rs`).
+use crate::agents::commit;
 use crate::agents::delegate::{self, Claims, Waited};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -74,6 +76,7 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
                 Ok(Waited::Result { id, text }) => (text, false, Some(id)),
                 Ok(Waited::Running) => (RUNNING.into(), false, None),
                 Ok(Waited::Taken) => (TAKEN.into(), false, None),
+                Ok(Waited::Texto(text)) => (text, false, None),
                 Err(why) => (why, true, None),
             };
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }], "isError": is_error } });
@@ -111,7 +114,7 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-/// As duas ferramentas do orquestrador, com o que cada uma recebe.
+/// As ferramentas do orquestrador, com o que cada uma recebe.
 fn tools() -> Value {
     json!([
         {
@@ -132,6 +135,15 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "commitar",
+            "description": "Faz o commit das mudanças desta sessão com a mensagem dada. O app leva exatamente os arquivos que estavam sem alteração quando a sessão abriu e estão alterados, criados ou apagados agora; os que já estavam alterados antes da sessão ficam fora e são listados na resposta. Recusa com lote em andamento ou sem nada da sessão para commitar. Não faz push.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "mensagem": { "type": "string", "description": "A mensagem do commit." } },
+                "required": ["mensagem"],
+            },
+        },
+        {
             "name": "aguardar",
             "description": "Espera os lotes ainda não entregues, sem publicar nada, e devolve o resultado de um deles: o mais antigo já pronto ou, sem nenhum pronto, o primeiro que ficar pronto. Pode não ser o último delegado; chame de novo para os demais.",
             "inputSchema": { "type": "object", "properties": {} },
@@ -142,10 +154,14 @@ fn tools() -> Value {
 /// Roda a ferramenta `name` e espera por até `window`, ou até `stop`: `delegar` espera o lote que publicou, e
 /// `aguardar`, os lotes ainda não entregues.
 fn dispatch(session: &Path, name: &str, args: &Value, window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
-    if !matches!(name, "delegar" | "aguardar") {
+    if !matches!(name, "delegar" | "aguardar" | "commitar") {
         return Err(format!("Ferramenta desconhecida: {name}."));
     }
     delegate::check_session(session)?;
+    if name == "commitar" {
+        let mensagem = args["mensagem"].as_str().ok_or("Falta a `mensagem` do commit.")?;
+        return commit::commitar(session, mensagem, window, stop).map(Waited::Texto);
+    }
     let ids = if name == "delegar" { vec![delegate::publish(session, &tasks(args)?)?] } else { delegate::pending(session, claims)? };
     delegate::wait(session, &ids, window, stop, claims)
 }
@@ -288,12 +304,12 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_traz_as_duas_ferramentas_com_esquema() {
+    fn tools_list_traz_as_ferramentas_com_esquema() {
         let s = &session("orq-mcp", "list", true).0;
         let got = talk("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}\n", s);
         let tools = got[0]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["delegar", "aguardar"]);
+        assert_eq!(names, ["delegar", "commitar", "aguardar"]);
         assert!(tools.iter().all(|t| t["description"].is_string() && t["inputSchema"]["type"] == "object"));
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["tarefas"]));
         assert_eq!(tools[0]["inputSchema"]["properties"]["tarefas"]["minItems"], 1);

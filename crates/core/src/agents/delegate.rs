@@ -22,6 +22,8 @@ pub enum Waited {
     Result { id: String, text: String },
     Running,
     Taken,
+    /// A resposta de uma ferramenta que não entrega lote (`commitar`).
+    Texto(String),
 }
 
 /// As reservas das chamadas deste processo, por lote: `false` até a resposta sair, `true` depois. A marca em disco só

@@ -67,7 +67,7 @@ pub fn junction(link: &Path, target: &Path) -> bool {
 pub fn session(prefix: &str, tag: &str, alive: bool) -> Tmp {
     let tmp = Tmp::new(prefix, tag);
     let dir = &tmp.0;
-    for sub in ["requests", "results", "exec"] {
+    for sub in ["requests", "results", "exec", "commits"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     let me = std::process::id();
