@@ -353,8 +353,7 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     let expected = "--- EXECUTOR 1/3 ---\nTarefa A: ação\nfeito: linha 2 d'água\nexecutor_exit: 0\n\
         --- EXECUTOR 2/3 ---\nDORMIR B\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n\
         --- EXECUTOR 3/3 ---\nFALHAR C\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n\
-        --- GIT ---\ngit status (tudo o que está alterado agora, inclusive o que já estava pendente antes desta delegação):\n\
-        ?? novo.txt\n--- FIM ---\n";
+        --- GIT ---\nalterados por este lote:\n(nada)\npendentes de antes da sessão, intocados: 1 arquivo\nHEAD: inalterado\n--- FIM ---\n";
     assert_eq!(out, expected);
     // O executor concluído já saiu: o slot foi tirado junto com o estado final, e a tela não fica guardada.
     assert_eq!(b.core.term_snapshot(&a).unwrap().seq, 0, "o slot do executor concluído saiu");
@@ -615,18 +614,17 @@ fn reducao_de_memoria_nao_mata_vivos_e_a_retomada_abre_a_fila() {
     b.pronto();
     let mut m = b.mcp();
 
-    let _run = m.start("delegar", json!({ "tarefas": ["DORMIR A", "DORMIR B", "DORMIR C"] }));
-    let nodes = b.added(3);
-    let vivos: Vec<String> = nodes.iter().map(id).collect();
+    // RAM total de 5 GiB: teto 3. Os lotes rodam um de cada vez, então o quarto vem no mesmo lote e fica na fila.
+    b.memoria(5 * GIB, 5 * GIB);
+    let _run = m.start("delegar", json!({ "tarefas": ["DORMIR A", "DORMIR B", "DORMIR C", "DORMIR D"] }));
+    let nodes = b.added(4);
+    let vivos: Vec<String> = nodes[..3].iter().map(id).collect();
+    let d = id(&nodes[3]);
     assert!(nodes.iter().all(|n| n["state"] == "queued"), "os novos entram primeiro na fila global: {nodes:?}");
     for vivo in &vivos { b.state(vivo, "running"); }
 
     // RAM total de 4 GiB: teto 2 com três vivos. O quarto espera e nenhum vivo cai.
     b.memoria(4 * GIB, 4 * GIB);
-    let _run2 = m.start("delegar", json!({ "tarefas": ["DORMIR D"] }));
-    let quarto = b.added(1).remove(0);
-    let d = id(&quarto);
-    assert_eq!(quarto["state"], "queued", "com teto 2 e três vivos, o quarto espera");
     std::thread::sleep(Duration::from_millis(2500));
     b.drain();
     assert!(!b.passou(&d, &["running"]), "com a RAM menor, D espera");

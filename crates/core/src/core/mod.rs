@@ -1,6 +1,7 @@
 //! O estado do app: o orquestrador, os lotes delegados, a fila e os executores. Não conhece a
 //! interface: os eventos saem por `Emit`, que os testes trocam por um canal.
 pub mod capacity;
+pub mod foto;
 pub mod projects;
 pub mod pty;
 
@@ -9,9 +10,9 @@ use crate::agents::delegate;
 use crate::agents::session::{self, Places, Session};
 use crate::config::{self, Choice, Config};
 use crate::core::capacity::{Global, Grant, Resources};
+use crate::core::foto::Git;
 use crate::core::pty::{write_to, Buffer, Shared, Term, WeakWriter};
 use crate::ide::files;
-use crate::ide::git;
 use crate::proc;
 use crate::publicar::publicar;
 use serde::Serialize;
@@ -41,9 +42,10 @@ const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// A espera até a nova tentativa de publicar um resultado que falhou: dobra a cada falha, até `RETRY_MAX`.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// Quanto o resultado de um lote espera o Git (o modo e o `git status`, juntos). Os testes encurtam, para o estouro
-/// caber neles.
+/// Quanto cada foto do Git (`foto.rs`) espera o Git. Os testes encurtam, para o estouro caber neles.
 const GIT_PRAZO: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// Quanto o app espera o fim de um executor Claude que terminou a rodada com tarefa em segundo plano (`signal`).
+const PRAZO_FUNDO: Duration = Duration::from_secs(20 * 60);
 
 /// Se `id` é de um shell do usuário.
 pub fn is_shell(id: &str) -> bool {
@@ -118,51 +120,16 @@ pub fn title(task: &str) -> String {
     task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(80).collect()
 }
 
-/// Quantas linhas do `git status` o resultado do lote mostra; o resto vira uma linha de contagem.
-const MAX_LINHAS_GIT: usize = 200;
-
-/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`). `modo` é como o projeto se liga ao Git;
-/// `status` dá a saída do `git status --porcelain`, ou `None` se ele não respondeu a tempo, e só roda no modo com
-/// repositório.
-pub fn format_result(
-    items: &[(String, Outcome)],
-    modo: Result<git::Modo, String>,
-    status: impl FnOnce() -> Option<Result<String, String>>,
-) -> String {
+/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`): o relato de cada executor e a seção GIT, que
+/// `foto::secao` montou.
+pub fn format_result(items: &[(String, Outcome)], git: &str) -> String {
     let mut out = String::new();
     for (i, (title, outcome)) in items.iter().enumerate() {
         out += &format!("--- EXECUTOR {}/{} ---\n{title}\n{}\n", i + 1, items.len(), outcome.text.trim_end());
         out += &format!("executor_exit: {}{}\n", outcome.exit, if outcome.ok { "" } else { " (FALHOU)" });
     }
-    // O que o Git diz que está alterado agora. Não é o diff do lote: o que já estava pendente
-    // antes aparece junto. Sem Git, a seção diz só o motivo.
-    const CABECALHO: &str = "git status (tudo o que está alterado agora, inclusive o que já estava pendente antes desta delegação):\n";
-    out += "--- GIT ---\n";
-    let section = match modo {
-        Ok(git::Modo::Repo) => match status() {
-            Some(status) => status.map(|status| format!("{CABECALHO}{}", lista(&status))),
-            None => Ok("(o git status não respondeu a tempo)\n".to_string()),
-        },
-        Ok(git::Modo::NoRepo) => Ok("(sem Git: a pasta não é um repositório Git)\n".to_string()),
-        Ok(git::Modo::NoGit) => Ok("(sem Git: o Git não foi encontrado neste computador)\n".to_string()),
-        Ok(git::Modo::RepoAbove(root)) => Ok(format!("(sem Git: a pasta está dentro do repositório {root}, que não é a raiz do projeto)\n")),
-        Err(why) => Err(why),
-    };
-    out += &section.unwrap_or_else(|why| format!("{CABECALHO}(git status falhou: {why})\n"));
+    out += git;
     out += "--- FIM ---\n";
-    out
-}
-
-/// As linhas do `git status` para o resultado: até `MAX_LINHAS_GIT`, depois a contagem do que ficou de fora.
-fn lista(status: &str) -> String {
-    if status.trim().is_empty() {
-        return "(nada)\n".to_string();
-    }
-    let linhas: Vec<&str> = status.trim_end().lines().collect();
-    let mut out: String = linhas.iter().take(MAX_LINHAS_GIT).map(|l| format!("{l}\n")).collect();
-    if linhas.len() > MAX_LINHAS_GIT {
-        out += &format!("(… e mais {} arquivos; rode git status para ver todos)\n", linhas.len() - MAX_LINHAS_GIT);
-    }
     out
 }
 
@@ -247,11 +214,50 @@ fn test_node(index: usize, state: NodeState) -> Node {
     }
 }
 
-/// Um lote aceito, até todas as tarefas terminarem (`deliver`).
+/// Um lote aceito, até todas as tarefas terminarem (`deliver`). Os lotes rodam um de cada vez, na ordem em que
+/// chegaram: as fotos do Git (`foto.rs`) só dizem o que um lote mudou se nenhum outro escreve na pasta junto. Só o
+/// lote que roda tem `inicio`; os outros esperam a vez com as tarefas guardadas.
 struct Batch {
     id: String,
+    tasks: Vec<String>,
     titles: Vec<String>,
     outcomes: Vec<Option<Outcome>>,
+    /// A foto do começo e o que mudou fora de lote antes dele; `None` enquanto o lote espera a vez.
+    inicio: Option<(Arc<Git>, Option<String>)>,
+}
+
+impl Batch {
+    fn new(id: String, tasks: Vec<String>) -> Batch {
+        let titles = tasks.iter().map(|t| title(t)).collect();
+        let outcomes = vec![None; tasks.len()];
+        Batch { id, tasks, titles, outcomes, inicio: None }
+    }
+}
+
+/// O lote que está fechando: ao sair de escopo, solta a vez do seguinte e guarda a foto do fim como base do que mudar
+/// fora de lote. Vale também se montar o resultado entrar em pânico, senão a fila pararia para sempre.
+struct Fechando {
+    inner: std::sync::Weak<Mutex<Inner>>,
+    epoch: u64,
+    fim: Option<Arc<Git>>,
+}
+
+impl Drop for Fechando {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else { return };
+        let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.epoch == self.epoch {
+            inner.fechando = false;
+            if let Some(fim) = self.fim.take() {
+                inner.ultima_foto = fim;
+            }
+        }
+    }
+}
+
+/// A foto de quem ainda não fotografou nada.
+fn sem_foto() -> Arc<Git> {
+    Arc::new(Git::Sem("(sem foto)".into()))
 }
 
 struct Inner {
@@ -269,6 +275,12 @@ struct Inner {
     epoch: u64,
     /// Uma operação do Git (`git_idle`) roda sem o lock: enquanto esta marca estiver ligada, nenhum lote novo é aceito.
     git_exclusive: bool,
+    /// A foto da abertura da sessão, que separa o trabalho anterior a ela.
+    foto_sessao: Arc<Git>,
+    /// A foto do fim do último lote (ou a da sessão): a base do que mudou fora de lote.
+    ultima_foto: Arc<Git>,
+    /// O lote que terminou ainda tira a foto do fim e monta o resultado: o seguinte espera.
+    fechando: bool,
 }
 
 /// Desmarca `git_exclusive` ao sair de escopo. Vale também quando o comando do Git falha ou entra em pânico.
@@ -330,6 +342,9 @@ impl Core {
             counter: 0,
             epoch: 0,
             git_exclusive: false,
+            foto_sessao: sem_foto(),
+            ultima_foto: sem_foto(),
+            fechando: false,
         };
         let term_out: TermOut = Arc::new(|_, _, _| {});
         Core { inner: Arc::new(Mutex::new(inner)), emit, term_out, writers: Writers::default(), capacity, config_lock, owner }
@@ -407,7 +422,7 @@ impl Core {
             let mut inner = self.lock()?;
             // Recusa enquanto algum executor não terminou (esperando escolha, na fila, rodando ou esperando o
             // orquestrador): a branch não muda e os commits não entram no meio de um lote.
-            if inner.nodes.iter().any(|n| !n.info.state.is_final()) {
+            if inner.nodes.iter().any(|n| !n.info.state.is_final()) || inner.fechando || inner.batches.iter().any(|b| b.inicio.is_some()) {
                 return Err("Há executores trabalhando. Espere o lote terminar.".into());
             }
             if inner.git_exclusive {
@@ -425,8 +440,13 @@ impl Core {
         config::check_choice("orchestrator", &choice)?;
         // Sessões antigas de dono morto saem antes do lock: cada pasta pode esperar uns 2 s por arquivo preso, e o lock
         // parado seguraria os terminais deste projeto e o agendador da admissão, que é um só para todos os projetos.
-        let places = self.lock()?.places.clone();
+        let (places, project) = {
+            let inner = self.lock()?;
+            (inner.places.clone(), inner.project.clone().ok_or(SEM_PROJETO)?)
+        };
         session::recover_orphans(&places);
+        // A foto da sessão sai antes do lock, pela mesma razão: o Git pode demorar.
+        let foto = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
         let mut inner = self.lock()?;
         let project = inner.project.clone().ok_or(SEM_PROJETO)?;
         if inner.session.is_some() {
@@ -446,6 +466,8 @@ impl Core {
             return Err(e);
         }
         inner.session = Some(session);
+        inner.foto_sessao = foto.clone();
+        inner.ultima_foto = foto;
         inner.epoch += 1;
         let (core, epoch) = (self.clone(), inner.epoch);
         std::thread::spawn(move || core.pump(epoch));
@@ -571,7 +593,8 @@ impl Core {
             orchestrator_open: inner.session.is_some(),
             executors_running: inner.nodes.iter().filter(|n| n.info.state == NodeState::Running).count(),
             executors_queued: inner.nodes.iter()
-                .filter(|n| matches!(n.info.state, NodeState::AwaitingChoice | NodeState::Queued)).count(),
+                .filter(|n| matches!(n.info.state, NodeState::AwaitingChoice | NodeState::Queued)).count()
+                + inner.batches.iter().filter(|b| b.inicio.is_none()).map(|b| b.tasks.len()).sum::<usize>(),
         })
     }
 
@@ -634,6 +657,9 @@ impl Core {
         inner.batches.clear();
         inner.seen.clear();
         inner.choice = None;
+        inner.fechando = false;
+        inner.foto_sessao = sem_foto();
+        inner.ultima_foto = sem_foto();
         inner.session.take()
     }
 
@@ -702,10 +728,10 @@ impl Core {
         }
     }
 
-    /// Uma volta do laço. A E/S de disco (os lotes novos e os sinais de fim) roda sem o lock, para os terminais não a
-    /// esperarem; com ele, só as transições. Devolve se a sessão segue.
+    /// Uma volta do laço. A E/S de disco e o Git (os lotes novos, os sinais de fim e a foto do começo do próximo lote)
+    /// rodam sem o lock, para os terminais não os esperarem; com ele, só as transições. Devolve se a sessão segue.
     fn step(&self, epoch: u64) -> bool {
-        let (requests, running) = {
+        let (requests, running, vez) = {
             let Ok(inner) = self.lock() else { return false };
             let Some(session) = inner.session.as_ref().filter(|_| inner.epoch == epoch) else { return false };
             let now = Instant::now();
@@ -719,9 +745,13 @@ impl Core {
                     (n.info.id.clone(), n.dir.clone(), n.prompt.clone(), exited)
                 })
                 .collect();
-            (requests, running)
+            // A vez de um lote novo: nenhum rodando nem fechando, e nenhuma operação do Git em curso.
+            let vez = self.livre(&inner).then(|| {
+                (inner.project.clone().unwrap_or_default(), inner.ultima_foto.clone(), inner.batches.first().map(|b| b.id.clone()))
+            });
+            (requests, running, vez)
         };
-        let batches = requests.map_or_else(Vec::new, |(session, seen)| {
+        let batches: Vec<_> = requests.map_or_else(Vec::new, |(session, seen)| {
             delegate::requests(&session).into_iter()
                 .filter(|id| !seen.contains(id))
                 .map(|id| (id.clone(), delegate::read_manifest(&delegate::request_file(&session, &id))))
@@ -730,17 +760,35 @@ impl Core {
         let ended = running.into_iter()
             .filter_map(|(id, dir, prompt, exited)| decide(&dir, &prompt, exited).map(|(state, outcome)| (id, state, outcome)))
             .collect();
+        // O lote da vez é o primeiro que espera ou, sem nenhum, o primeiro válido que acabou de chegar.
+        let foto = vez.and_then(|(project, ultima, esperando)| {
+            let id = esperando.or_else(|| batches.iter().find(|(_, tasks)| tasks.is_ok()).map(|(id, _)| id.clone()))?;
+            let inicio = foto::fotografar(Path::new(&project), GIT_PRAZO);
+            let fora = foto::fora_de_lote(&ultima, &inicio);
+            Some((id, Arc::new(inicio), fora))
+        });
         let Ok(mut inner) = self.lock() else { return false };
         if inner.epoch != epoch {
             return false;
         }
-        self.apply(&mut inner, batches, ended);
+        self.apply(&mut inner, batches, ended, foto);
         true
     }
 
-    /// A volta do `pump` com o lock: aceita os lotes lidos e termina os executores com o estado final já decidido.
-    /// Não toca o disco.
-    fn apply(&self, inner: &mut Inner, batches: Vec<(String, Result<Vec<String>, String>)>, ended: Vec<(String, NodeState, Outcome)>) {
+    /// Nenhum lote roda nem fecha, e nenhuma operação do Git está em curso: o próximo lote pode começar.
+    fn livre(&self, inner: &Inner) -> bool {
+        !inner.git_exclusive && !inner.fechando && inner.batches.iter().all(|b| b.inicio.is_none())
+    }
+
+    /// A volta do `pump` com o lock: aceita os lotes lidos, termina os executores com o estado final já decidido e
+    /// começa o lote da vez com a foto tirada fora do lock. Não toca o disco.
+    fn apply(
+        &self,
+        inner: &mut Inner,
+        batches: Vec<(String, Result<Vec<String>, String>)>,
+        ended: Vec<(String, NodeState, Outcome)>,
+        foto: Option<(String, Arc<Git>, Option<String>)>,
+    ) {
         // A operação do Git pode ter começado depois da leitura: o lote fica para a volta seguinte, sem `seen`.
         if !inner.git_exclusive {
             for (id, tasks) in batches {
@@ -758,21 +806,32 @@ impl Core {
         }
         // O resultado do nó final já está no lote, então ele pode sair da lista.
         inner.nodes.retain(|n| !n.info.state.is_final());
+        // A foto vale para o lote que era o primeiro da fila quando foi tirada, se a vez ainda é dele.
+        if let Some((id, inicio, fora)) = foto {
+            if self.livre(inner) && inner.batches.first().is_some_and(|b| b.id == id) {
+                self.begin(inner, inicio, fora);
+            }
+        }
     }
 
-    /// Um lote lido de `requests`: os executores dele entram na sessão. O que não pôde ser lido não roda nada, e a falha
-    /// vai no lugar do resultado, sem a seção de Git, para o `delegar` que espera não ficar pendurado.
+    /// Um lote lido de `requests` entra na fila e espera a vez. O que não pôde ser lido não roda nada, e a falha vai no
+    /// lugar do resultado, sem a seção de Git, para o `delegar` que espera não ficar pendurado.
     fn accept(&self, inner: &mut Inner, id: String, tasks: Result<Vec<String>, String>) {
-        let tasks = match tasks {
-            Ok(tasks) => tasks,
+        match tasks {
+            Ok(tasks) => inner.batches.push(Batch::new(id, tasks)),
             Err(why) => {
                 let text = format!("O lote não pôde ser lido e nada foi executado: {why}\nDelegue as tarefas de novo.\n--- FIM ---\n");
-                return self.publish(inner, id, move || text);
+                self.publish(inner, id, move || text);
             }
-        };
+        }
+    }
+
+    /// Começa o primeiro lote da fila com a foto do começo: os executores dele entram na sessão.
+    fn begin(&self, inner: &mut Inner, inicio: Arc<Git>, fora: Option<String>) {
         let exec = inner.session.as_ref().map(|s| s.dir.join("exec")).unwrap_or_default();
-        let titles: Vec<String> = tasks.iter().map(|t| title(t)).collect();
-        inner.batches.push(Batch { id: id.clone(), titles: titles.clone(), outcomes: vec![None; tasks.len()] });
+        let batch = &mut inner.batches[0];
+        batch.inicio = Some((inicio, fora));
+        let (id, tasks, titles) = (batch.id.clone(), batch.tasks.clone(), batch.titles.clone());
         for (index, task) in tasks.iter().enumerate() {
             inner.counter += 1;
             let node_id = format!("exec-{}", inner.counter);
@@ -876,14 +935,24 @@ impl Core {
         self.deliver(inner, &batch);
     }
 
-    /// Com todas as tarefas do lote em estado final, escreve o resultado que o comando de delegação
-    /// espera.
+    /// Com todas as tarefas do lote em estado final, escreve o resultado que o `delegar` espera. Até a foto do fim sair,
+    /// o lote seguinte não começa (`fechando`).
     fn deliver(&self, inner: &mut Inner, batch: &str) {
         let Some(pos) = inner.batches.iter().position(|b| b.id == batch && b.outcomes.iter().all(Option::is_some)) else { return };
         let done = inner.batches.remove(pos);
         let items: Vec<(String, Outcome)> = done.titles.into_iter().zip(done.outcomes.into_iter().flatten()).collect();
         let project = inner.project.clone().unwrap_or_default();
-        self.publish(inner, done.id, move || compose(&items, Path::new(&project)));
+        let sessao = inner.foto_sessao.clone();
+        let (inicio, fora) = done.inicio.unwrap_or_else(|| (Arc::new(Git::Sem("(o lote não teve foto do começo)".into())), None));
+        inner.fechando = true;
+        let mut fechando = Fechando { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, fim: None };
+        self.publish(inner, done.id, move || {
+            let fim = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
+            let text = format_result(&items, &foto::secao(&sessao, &inicio, &fim, fora.as_deref()));
+            fechando.fim = Some(fim);
+            drop(fechando);
+            text
+        });
     }
 
     /// Monta o resultado do lote `id` com `text` e o publica em `results\<lote>.txt`, numa thread que é o único escritor
@@ -915,31 +984,46 @@ fn remove_session(ended: Option<Session>) {
     }
 }
 
-/// O resultado de um lote completo, com o `git status` de `dir`. O Git tem um prazo só para o `rev-parse` do modo e o
-/// status: um Git travado (um `core.fsmonitor` preso, por exemplo) deixaria o lote sem resultado e a thread viva depois
-/// da sessão.
-fn compose(items: &[(String, Outcome)], dir: &Path) -> String {
-    let fim = Instant::now() + GIT_PRAZO;
-    let rodar = |args: &[&str]| proc::git_com_prazo(dir, args, fim.saturating_duration_since(Instant::now()));
-    let modo = rodar(git::TOPO).map_or_else(|| Err("o Git não respondeu a tempo".into()), |top| git::modo_de(dir, top));
-    format_result(items, modo, || rodar(&["status", "--porcelain", "--untracked-files=all"]).map(|s| s.map_err(String::from)))
-}
-
 /// O fim de turno do executor na pasta `hook` (`dir` é a pasta dele), conferido contra o `prompt`. Relê todos os
 /// `*.json` a cada volta, sem mover nada: o hook é o único escritor deles. O que não é o fim (a rodada de título do
 /// Codex, o `Stop` do Claude com trabalho em segundo plano, um JSON pela metade ou um formato que o app não reconhece)
 /// fica como prova de por que o executor não terminou.
-fn signal(dir: &Path, prompt: &str) -> Option<String> {
+///
+/// O `Stop` do Claude com tarefa em segundo plano espera a rodada seguinte por até `prazo`, contado da gravação dele.
+/// Passado o prazo sem outro fim, o último relato vale, e o texto diz quais tarefas o app encerrou: um servidor deixado
+/// rodando não segura o executor, o lote e a fila para sempre.
+fn signal(dir: &Path, prompt: &str, prazo: Duration) -> Option<String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("hook")).ok()?.flatten().map(|e| e.path()).collect();
     files.retain(|f| f.extension().is_some_and(|e| e == "json"));
     files.sort();
-    files.iter().find_map(|file| turn_end(&String::from_utf8_lossy(&std::fs::read(file).ok()?), prompt))
+    let lidos: Vec<(PathBuf, String)> =
+        files.into_iter().filter_map(|f| Some((f.clone(), String::from_utf8_lossy(&std::fs::read(&f).ok()?).into_owned()))).collect();
+    if let Some(text) = lidos.iter().find_map(|(_, payload)| turn_end(payload, prompt)) {
+        return Some(text);
+    }
+    let (file, (text, tarefas)) = lidos.iter().rev().find_map(|(f, payload)| Some((f, em_segundo_plano(payload)?)))?;
+    let idade = std::fs::metadata(file).and_then(|m| m.modified()).ok()?.elapsed().unwrap_or_default();
+    (idade >= prazo).then(|| {
+        let minutos = prazo.as_secs() / 60;
+        format!("{text}\n\nTarefas em segundo plano encerradas pelo app após {minutos} min:\n{}", tarefas.join("\n"))
+    })
+}
+
+/// O relato e as tarefas do `Stop` do Claude que terminou a rodada com tarefa em segundo plano (ver `turn_end`): uma
+/// linha por tarefa, com o comando ou, sem ele, a descrição.
+fn em_segundo_plano(payload: &str) -> Option<(String, Vec<String>)> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    let tarefas = v["background_tasks"].as_array().filter(|t| v["hook_event_name"] == "Stop" && !t.is_empty())?;
+    let campo = |t: &Value, k: &str| t[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(200).collect::<String>());
+    let linhas = tarefas.iter().map(|t| format!("- {}", campo(t, "command").or_else(|| campo(t, "description")).unwrap_or_else(|| "(sem descrição)".into()))).collect();
+    let text = v["last_assistant_message"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("(o executor terminou sem texto de resposta)");
+    Some((text.to_string(), linhas))
 }
 
 /// O estado final do executor de pasta `dir`: com o sinal de fim, concluído; sem ele, mas com o processo saído
 /// (`exited`, já passada a tolerância), falho com o código de saída. `None` enquanto ele segue rodando.
 fn decide(dir: &Path, prompt: &str, exited: Option<Option<u32>>) -> Option<(NodeState, Outcome)> {
-    if let Some(text) = signal(dir, prompt) {
+    if let Some(text) = signal(dir, prompt, PRAZO_FUNDO) {
         return Some((NodeState::Done, Outcome { text, exit: "0".into(), ok: true }));
     }
     let code = exited?.map_or("desconhecido".to_string(), |c| c.to_string());
@@ -967,60 +1051,27 @@ mod tests {
     #[test]
     fn resultado_de_um_lote_concluido() {
         let items = [("Tarefa A".to_string(), ok("Fiz A.\ncódigo 0\n")), ("Tarefa B".to_string(), ok("Fiz B."))];
-        let text = format_result(&items, Ok(git::Modo::Repo), || Some(Ok(" M a.txt\n?? b.txt\n".into())));
+        let text = format_result(&items, "--- GIT ---\nHEAD: inalterado\n");
         assert_eq!(
             text,
             "--- EXECUTOR 1/2 ---\nTarefa A\nFiz A.\ncódigo 0\nexecutor_exit: 0\n\
              --- EXECUTOR 2/2 ---\nTarefa B\nFiz B.\nexecutor_exit: 0\n\
-             --- GIT ---\ngit status (tudo o que está alterado agora, inclusive o que já estava pendente antes desta delegação):\n M a.txt\n?? b.txt\n\
+             --- GIT ---\nHEAD: inalterado\n\
              --- FIM ---\n"
         );
     }
 
     #[test]
-    fn resultado_com_interrompido_falha_e_git_vazio_ou_quebrado() {
+    fn resultado_com_interrompido_e_falha() {
         let items = [
             ("A".to_string(), ok("ok")),
             ("B".to_string(), Outcome { text: "interrompido pelo usuário".into(), exit: "interrompido".into(), ok: false }),
             ("C".to_string(), Outcome { text: "O executor terminou sem sinal de fim de rodada (código de saída 3).".into(), exit: "3".into(), ok: false }),
         ];
-        let text = format_result(&items, Ok(git::Modo::Repo), || Some(Ok("\n".into())));
+        let text = format_result(&items, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n");
         assert!(text.contains("--- EXECUTOR 2/3 ---\nB\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n"));
         assert!(text.contains("--- EXECUTOR 3/3 ---\nC\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n"));
-        assert!(text.ends_with("delegação):\n(nada)\n--- FIM ---\n"));
-        let text = format_result(&items[..1], Err("código 128".into()), || unreachable!("sem modo não roda o git status"));
-        assert!(text.ends_with("(git status falhou: código 128)\n--- FIM ---\n"));
-        let text = format_result(&items[..1], Ok(git::Modo::Repo), || None);
-        assert!(text.ends_with("executor_exit: 0\n--- GIT ---\n(o git status não respondeu a tempo)\n--- FIM ---\n"), "{text}");
-    }
-
-    #[test]
-    fn resultado_sem_git_diz_so_o_motivo_em_uma_linha() {
-        let items = [("A".to_string(), ok("feito"))];
-        let casos = [
-            (git::Modo::NoRepo, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n--- FIM ---\n"),
-            (git::Modo::NoGit, "--- GIT ---\n(sem Git: o Git não foi encontrado neste computador)\n--- FIM ---\n"),
-            (
-                git::Modo::RepoAbove("D:\\raiz".into()),
-                "--- GIT ---\n(sem Git: a pasta está dentro do repositório D:\\raiz, que não é a raiz do projeto)\n--- FIM ---\n",
-            ),
-        ];
-        for (modo, secao) in casos {
-            let text = format_result(&items, Ok(modo), || unreachable!("sem Git não roda o git status"));
-            assert!(text.ends_with(secao), "{text}");
-            assert!(!text.contains("git status"), "sem Git não há a linha do git status: {text}");
-        }
-    }
-
-    #[test]
-    fn resultado_corta_o_git_status_em_200_linhas_e_conta_o_resto() {
-        let items = [("A".to_string(), ok("feito"))];
-        let status: String = (1..=203).map(|n| format!(" M arq{n}.txt\n")).collect();
-        let text = format_result(&items, Ok(git::Modo::Repo), || Some(Ok(status)));
-        assert!(text.contains(" M arq200.txt\n(… e mais 3 arquivos; rode git status para ver todos)\n--- FIM ---\n"), "{text}");
-        assert!(!text.contains("arq201.txt"));
-        let text = format_result(&items, Ok(git::Modo::Repo), || Some(Ok((1..=200).map(|n| format!(" M a{n}\n")).collect())));
-        assert!(!text.contains("e mais"), "exatamente 200 linhas não tem contagem: {text}");
+        assert!(text.ends_with("executor_exit: 3 (FALHOU)\n--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n--- FIM ---\n"));
     }
 
     // Os dois JSON abaixo são os que os CLIs reais entregaram na medição (encurtados).
@@ -1058,15 +1109,6 @@ mod tests {
         );
         let ambos = r#"{"hook_event_name":"Stop","last_assistant_message":"OK","background_tasks":[{"id":"b1"}],"session_crons":[{"id":"c1"}]}"#;
         assert_eq!(turn_end(ambos, "x"), None, "com tarefa em segundo plano, a rodada continua");
-    }
-
-    /// O executor que deixa tarefa em segundo plano não sai como concluído no primeiro `Stop` (acima); a regra que o
-    /// manda não deixar nada rodando está no texto do papel.
-    #[test]
-    fn papel_do_executor_proibe_trabalho_em_segundo_plano() {
-        assert!(crate::agents::roles::EXECUTOR.contains(
-            "O fim da sua rodada encerra a sessão: não deixe processo nem tarefa em segundo plano rodando; espere terminar ou encerre."
-        ));
     }
 
     #[test]
@@ -1191,10 +1233,10 @@ mod tests {
         let root = Tmp::new("orq-core", "signal-segundo-plano");
         let primeiro = r#"{"hook_event_name":"Stop","last_assistant_message":"INICIADO","background_tasks":[{"id":"b1","type":"shell","status":"running","command":"sleep 25"}],"session_crons":[]}"#;
         write(&root.0, "hook/1.json", primeiro);
-        assert_eq!(signal(&root.0, "x"), None, "com o sleep rodando, o executor continua");
-        assert_eq!(signal(&root.0, "x"), None, "relido, continua não sendo o fim");
+        assert_eq!(signal(&root.0, "x", PRAZO_FUNDO), None, "com o sleep rodando, o executor continua");
+        assert_eq!(signal(&root.0, "x", PRAZO_FUNDO), None, "relido, continua não sendo o fim");
         write(&root.0, "hook/2.json", r#"{"hook_event_name":"Stop","last_assistant_message":"TERMINOU","background_tasks":[],"session_crons":[]}"#);
-        assert_eq!(signal(&root.0, "x").as_deref(), Some("TERMINOU"));
+        assert_eq!(signal(&root.0, "x", Duration::ZERO).as_deref(), Some("TERMINOU"), "o fim limpo vale sobre o prazo");
         assert_eq!(std::fs::read_to_string(root.0.join("hook/1.json")).unwrap(), primeiro, "quem lê não move nem apaga");
     }
 
@@ -1210,14 +1252,33 @@ mod tests {
         let fim = r#"{"hook_event_name":"Stop","last_assistant_message":"PRONTO"}"#;
         std::fs::write(hook.join("w.json"), &fim[..20]).unwrap();
         for _ in 0..3 {
-            assert_eq!(signal(&root.0, "x"), None);
+            assert_eq!(signal(&root.0, "x", Duration::ZERO), None);
         }
         assert!(hook.join("x.json").is_dir());
         assert_eq!(std::fs::read(hook.join("y.json")).unwrap(), "inválido".as_bytes());
         assert_eq!(std::fs::read(hook.join("z.json")).unwrap(), [0xff, 0xfe, 0x00]);
         assert_eq!(names(&hook), ["w.json", "x.json", "y.json", "z.json"], "nada renomeado nem apagado");
         std::fs::write(hook.join("w.json"), fim).unwrap();
-        assert_eq!(signal(&root.0, "x").as_deref(), Some("PRONTO"));
+        assert_eq!(signal(&root.0, "x", PRAZO_FUNDO).as_deref(), Some("PRONTO"));
+    }
+
+    /// Passado o prazo sem a rodada seguinte, o executor termina com o último relato e a lista do que o app encerrou.
+    #[test]
+    fn segundo_plano_alem_do_prazo_termina_e_diz_o_que_foi_encerrado() {
+        let root = Tmp::new("orq-core", "signal-prazo");
+        let servidor = r#"{"hook_event_name":"Stop","last_assistant_message":"Subi o servidor.","background_tasks":[
+            {"id":"b1","type":"shell","status":"running","command":"npm run dev"},{"id":"b2","description":"vigiar testes"},{"id":"b3"}]}"#;
+        write(&root.0, "hook/1.json", servidor);
+        assert_eq!(signal(&root.0, "x", Duration::from_secs(3600)), None, "dentro do prazo, espera");
+        assert_eq!(
+            signal(&root.0, "x", Duration::from_secs(120)).map(|t| t.is_empty()),
+            None,
+            "o prazo conta da gravação do Stop"
+        );
+        assert_eq!(
+            signal(&root.0, "x", Duration::ZERO).as_deref(),
+            Some("Subi o servidor.\n\nTarefas em segundo plano encerradas pelo app após 0 min:\n- npm run dev\n- vigiar testes\n- (sem descrição)")
+        );
     }
 
     #[test]
@@ -1640,13 +1701,78 @@ mod tests {
         assert_eq!(core.inner.lock().unwrap().nodes.len(), 1, "o lote não entra duas vezes");
     }
 
+    /// O lote que chega com outro rodando espera a vez: só começa depois que o anterior entregou o resultado, com a foto
+    /// do fim já tirada. A seção GIT de cada um diz o que ele mudou, e o que mudou entre os dois sai como fora de lote.
+    #[test]
+    fn lotes_rodam_um_de_cada_vez_e_cada_um_diz_o_que_mudou() {
+        let (core, root) = git_core("serial");
+        let session = sessao(&core, &root.0);
+        let repo = core.repo().unwrap();
+        let a = delegate::publish(&session, &["Tarefa A".to_string()]).unwrap();
+        let b = delegate::publish(&session, &["Tarefa B".to_string(), "Tarefa C".to_string()]).unwrap();
+        volta(&core);
+        {
+            let inner = core.inner.lock().unwrap();
+            assert_eq!(inner.nodes.len(), 1, "só o lote A começa");
+            assert_eq!(inner.nodes[0].info.batch, a);
+            assert_eq!(inner.batches.len(), 2, "B espera na fila");
+        }
+        assert_eq!(core.snapshot().unwrap().executors_queued, 3, "as tarefas de B contam como na fila");
+        assert!(core.git_idle(|_| Ok(())).is_err(), "com um lote rodando, o Git exclusivo espera");
+
+        write(&repo, "novo.txt", "do executor A");
+        let exec_a = core.inner.lock().unwrap().nodes[0].info.id.clone();
+        core.stop_executor(&exec_a).unwrap();
+        let result_a = delegate::result_file(&session, &a);
+        assert!(espera(|| result_a.is_file()), "A entrega");
+        let texto_a = std::fs::read_to_string(&result_a).unwrap();
+        assert!(texto_a.contains("--- GIT ---\nalterados por este lote:\n?? novo.txt\nHEAD: inalterado\n--- FIM ---\n"), "{texto_a}");
+        assert!(espera(|| !core.inner.lock().unwrap().fechando), "A terminou de fechar");
+
+        write(&repo, "a.txt", "do orquestrador");
+        volta(&core);
+        let nodes_b: Vec<String> = core.inner.lock().unwrap().nodes.iter().map(|n| n.info.id.clone()).collect();
+        assert_eq!(nodes_b.len(), 2, "B começa depois de A");
+        write(&repo, "b.txt", "do executor B");
+        for id in &nodes_b {
+            core.stop_executor(id).unwrap();
+        }
+        let result_b = delegate::result_file(&session, &b);
+        assert!(espera(|| result_b.is_file()), "B entrega");
+        let texto_b = std::fs::read_to_string(&result_b).unwrap();
+        assert!(
+            texto_b.contains(
+                "alterados por este lote:\n?? b.txt\nalterados antes deste lote, nesta sessão, intocados: 2 arquivos\n\
+                 alterados fora de lote, antes de este lote começar (pelo orquestrador ou por você):\n M a.txt\nHEAD: inalterado\n"
+            ),
+            "{texto_b}"
+        );
+    }
+
+    /// O lote só começa com o Git livre: com uma operação exclusiva em curso, nem a foto sai.
+    #[test]
+    fn lote_da_vez_espera_a_operacao_do_git_e_o_fechamento_do_anterior() {
+        let (core, root) = git_core("vez");
+        let session = sessao(&core, &root.0);
+        delegate::publish(&session, &["Tarefa".to_string()]).unwrap();
+        core.inner.lock().unwrap().fechando = true;
+        volta(&core);
+        assert!(core.inner.lock().unwrap().nodes.is_empty(), "o anterior ainda fecha");
+        assert_eq!(core.inner.lock().unwrap().batches.len(), 1, "o lote já está na fila");
+        core.inner.lock().unwrap().fechando = false;
+        volta(&core);
+        assert_eq!(core.inner.lock().unwrap().nodes.len(), 1);
+    }
+
     /// Um executor rodando no lote `test` (dois no lote, para o lote não fechar), com a pasta em `dir` e o slot da
     /// geração 5.
     fn rodando(core: &Core, dir: &Path) {
         let mut inner = core.inner.lock().unwrap();
         inner.nodes.push(Node { dir: dir.to_path_buf(), ..test_node(1, NodeState::Running) });
         inner.slots.insert("exec-1".into(), Slot::new(5));
-        inner.batches.push(Batch { id: "test".into(), titles: vec!["a".into(), "b".into()], outcomes: vec![None, None] });
+        let mut batch = Batch::new("test".into(), vec!["a".into(), "b".into()]);
+        batch.inicio = Some((sem_foto(), None));
+        inner.batches.push(batch);
     }
 
     fn estado(core: &Core) -> (NodeState, Option<Outcome>) {
@@ -1768,7 +1894,9 @@ mod tests {
     /// Um lote `id` de uma tarefa, com o executor `exec-<n>` rodando nela na pasta `dir`.
     fn lote_rodando(core: &Core, id: &str, n: usize, dir: PathBuf) {
         let mut inner = core.inner.lock().unwrap();
-        inner.batches.push(Batch { id: id.into(), titles: vec!["t".into()], outcomes: vec![None] });
+        let mut batch = Batch::new(id.into(), vec!["t".into()]);
+        batch.inicio = Some((sem_foto(), None));
+        inner.batches.push(batch);
         let mut node = Node { dir, ..test_node(n, NodeState::Running) };
         node.info.batch = id.into();
         node.info.index = 0;
@@ -1811,7 +1939,7 @@ mod tests {
             "os dois resultados saem quando o Git responde"
         );
         let a = std::fs::read_to_string(delegate::result_file(&session, "A")).unwrap();
-        assert!(a.contains("--- GIT ---\ngit status (") && a.ends_with("--- FIM ---\n"), "{a}");
+        assert!(a.contains("--- GIT ---\ngit status agora (sem a foto do começo do lote: (sem foto)):\n") && a.ends_with("--- FIM ---\n"), "{a}");
     }
 
     /// Um `git status` que não responde estoura o prazo: o Git é encerrado e o resultado sai sem a lista, com a linha
@@ -1830,7 +1958,7 @@ mod tests {
         assert!(espera(|| result.is_file()), "o resultado sai no prazo do Git");
         assert!(started.elapsed() >= GIT_PRAZO, "saiu em {:?}", started.elapsed());
         let text = std::fs::read_to_string(&result).unwrap();
-        assert!(text.ends_with("executor_exit: 0\n--- GIT ---\n(o git status não respondeu a tempo)\n--- FIM ---\n"), "{text}");
+        assert!(text.ends_with("executor_exit: 0\n--- GIT ---\n(o Git não respondeu a tempo)\n--- FIM ---\n"), "{text}");
         std::fs::write(&gate, "").unwrap();
     }
 

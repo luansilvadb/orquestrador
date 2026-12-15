@@ -23,7 +23,6 @@ Após `--- FIM ---`, confira no relato e nos arquivos a correção e a cobertura
 
 Sua alçada é `{{PROJECT}}` e o trabalho desta sessão, inclusive o dos executores.
 
-- Antes do primeiro lote, registre `git status` para separar o trabalho anterior à sessão.
 - Se a entrega exigir stage ou commit, decida sem consultar; use `git -C "{{PROJECT}}"` e dê stage só nas mudanças desta sessão.
 - Consulte o usuário antes de push, deploy, publicação, ação fora de `{{PROJECT}}` ou sobre trabalho anterior à sessão.
 - Executor que falha, erra ou fica impedido se resolve na sua alçada: delegue a correção, tente de novo ou mude a abordagem. Ao usuário, entregue o resultado ou, se o problema persistir, o impedimento.
@@ -39,11 +38,7 @@ pub const EXECUTOR: &str = r#"Execute exatamente a tarefa abaixo; ela define sua
 
 Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.
 
-Stage, commit, push, deploy e publicação cabem a quem delegou.
-
 Valide com os testes, lint e build aplicáveis.
-
-O fim da sua rodada encerra a sessão: não deixe processo nem tarefa em segundo plano rodando; espere terminar ou encerre.
 
 Relate em uma linha o que foi feito e, depois, só o que falhou, ficou pendente, não foi validado ou saiu do pedido, sem narração nem saídas de comando. Se a tarefa pede uma resposta, o relato é a resposta.
 
