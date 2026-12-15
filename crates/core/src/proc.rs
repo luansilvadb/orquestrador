@@ -239,7 +239,12 @@ pub fn git_bytes_ate(dir: &Path, args: &[&str], limite: usize) -> Result<Vec<u8>
 
 /// O Git de `git_falha` com `prazo`: no estouro, a árvore é encerrada e volta `None`.
 pub fn git_com_prazo(dir: &Path, args: &[&str], prazo: Duration) -> Option<Result<String, Falha>> {
-    let saida = match saida_com_prazo(comando(dir, &["--literal-pathspecs"], args), b"", prazo) {
+    git_com_prazo_entrada(dir, args, b"", prazo)
+}
+
+/// O `git_com_prazo` com `entrada` pela entrada padrão, como o `hash-object --stdin-paths` das fotos do lote.
+pub fn git_com_prazo_entrada(dir: &Path, args: &[&str], entrada: &[u8], prazo: Duration) -> Option<Result<String, Falha>> {
+    let saida = match saida_com_prazo(comando(dir, &["--literal-pathspecs"], args), entrada, prazo) {
         Ok(saida) if saida.estourou => return None,
         Ok(saida) => saida,
         Err(FalhaPrazo::Iniciar(e)) => return Some(Err(Falha::Ausente(format!("git não pôde ser executado: {e}")))),
