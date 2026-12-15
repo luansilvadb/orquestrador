@@ -190,8 +190,9 @@ pub fn lote_alterou(inicio: &Git, fim: &Git) -> bool {
     }
 }
 
-/// O que o revisor alterou entre a foto antes dele e a de depois: os arquivos e o HEAD, numa linha. `None` se nada.
-pub fn revisor_alterou(antes: &Git, depois: &Git) -> Option<String> {
+/// O que um executor do app (um corretor ou o revisor) alterou entre a foto antes dele e a de depois: os arquivos e o
+/// HEAD, numa linha. `None` se nada ou sem uma das fotos; `sabe_dizer` separa os dois casos.
+pub fn alteracoes(antes: &Git, depois: &Git) -> Option<String> {
     let mut partes: Vec<String> = alterados_entre(antes, depois).into_iter().collect();
     if let (Some(a), Some(d)) = (antes.foto(), depois.foto()) {
         if a.head != d.head {
@@ -199,6 +200,11 @@ pub fn revisor_alterou(antes: &Git, depois: &Git) -> Option<String> {
         }
     }
     (!partes.is_empty()).then(|| partes.join("; "))
+}
+
+/// Se as duas fotos existem, e então `alteracoes` sabe dizer se algo mudou.
+pub fn sabe_dizer(antes: &Git, depois: &Git) -> bool {
+    antes.foto().is_some() && depois.foto().is_some()
 }
 
 fn curto(hash: &str) -> &str {

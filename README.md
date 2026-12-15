@@ -21,9 +21,8 @@ Requisitos:
 
 1. Escolha a pasta do projeto. Uma pasta fora de repositório também abre, sem os recursos de Git.
 2. No painel do Orquestrador, à direita, clique em `Abrir terminal`, escolha ferramenta, modelo e esforço, e converse com ele até fechar o objetivo.
-3. Quando ele delega, cada executor ganha uma aba. Os lotes rodam um de cada vez. Quando o lote termina, o app diz o que ele mudou no Git, roda a validação do projeto e, se o lote alterou arquivos, abre um executor revisor. Tudo isso volta sozinho ao orquestrador.
-4. Os comandos de validação aparecem no diálogo de `Abrir terminal`, e o botão `Editar comandos` abre o arquivo deles (em `%LOCALAPPDATA%\orquestrador\validacao`, fora do projeto). Na primeira vez, o app preenche o arquivo pelo manifesto do projeto.
-5. O orquestrador faz o commit pela ferramenta `commitar`, que leva só o que mudou nesta sessão.
+3. Quando ele delega, cada executor ganha uma aba. Os lotes rodam um de cada vez. Quando o lote termina, o app diz o que ele mudou no Git. Se o lote alterou arquivos, o app roda a validação que o manifesto do projeto sugere, abre um executor corretor quando ela falha (até duas tentativas) e, por fim, um executor revisor. Tudo isso volta sozinho ao orquestrador.
+4. O orquestrador faz o commit pela ferramenta `commitar`, que leva só o que mudou nesta sessão.
 
 > **Atenção:** os executores têm permissão total na pasta do projeto (Claude em `bypassPermissions`, Codex sem sandbox), e o orquestrador faz stage e commit dentro da alçada dele e consulta você antes de push. Abra só pastas em que você confia.
 

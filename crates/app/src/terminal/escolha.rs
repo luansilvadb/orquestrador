@@ -11,10 +11,6 @@ use orquestrador_core::config::{Choice, Options, ToolOption};
 
 pub const ROTULO_PADRAO: &str = "Padrão do CLI";
 
-/// Os comandos de validação do projeto, que o diálogo do orquestrador mostra: o arquivo onde ficam e a lista, ou o
-/// motivo de não terem sido lidos.
-pub type Validacao = Result<(std::path::PathBuf, Vec<String>), String>;
-
 pub fn nome_da_ferramenta(tool: &str) -> &str {
     match tool {
         "claude" => "Claude",
@@ -94,8 +90,6 @@ pub struct FormEscolha {
     pub ocupado: bool,
     pub erro: Option<String>,
     pub foco: FocusHandle,
-    /// Só no diálogo do orquestrador.
-    pub validacao: Option<Validacao>,
 }
 
 impl EventEmitter<EventoEscolha> for FormEscolha {}
@@ -124,7 +118,6 @@ impl FormEscolha {
             ocupado: false,
             erro: None,
             foco: cx.focus_handle(),
-            validacao: None,
         }
     }
 
@@ -316,48 +309,6 @@ impl FormEscolha {
     }
 }
 
-impl FormEscolha {
-    /// Os comandos que o app roda no fim de cada lote, só para ver, e o botão que abre o arquivo deles no editor padrão
-    /// do sistema: o app relê o arquivo a cada lote.
-    fn bloco_validacao(v: &Validacao) -> impl IntoElement {
-        let texto = |t: SharedString| div().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(t);
-        let (lista, arquivo) = match v {
-            Ok((arquivo, comandos)) if comandos.is_empty() => {
-                (div().child(texto("Nenhum comando: os lotes terminam sem validação.".into())), Some(arquivo.clone()))
-            }
-            Ok((arquivo, comandos)) => (
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .font_family(tema::FONTE_MONO)
-                    .text_size(tema::TEXTO_MONO)
-                    .children(comandos.iter().map(|c| div().child(SharedString::from(c.clone())))),
-                Some(arquivo.clone()),
-            ),
-            Err(e) => (div().child(texto(e.clone().into())), None),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(Self::rotulo("Validação no fim de cada lote"))
-            .child(lista)
-            .when_some(arquivo, |d, arquivo| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(ui::botao("escolha-validacao", "Editar comandos", Variante::Padrao, false).on_click(move |_, _, _| {
-                            let _ = orquestrador_core::platform::open_url(&arquivo.to_string_lossy());
-                        }))
-                        .child(texto("Vale a partir do próximo lote.".into())),
-                )
-            })
-    }
-}
-
 impl Render for FormEscolha {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let janela = window.viewport_size();
@@ -416,7 +367,6 @@ impl Render for FormEscolha {
                     .child(div().flex().flex_col().gap(px(8.)).child(Self::rotulo("Ferramenta")).child(self.segmentado(cx)))
                     .child(div().flex().flex_col().gap(px(8.)).child(Self::rotulo("Modelo")).child(self.select(Campo::Modelo, cx)))
                     .child(div().flex().flex_col().gap(px(8.)).child(Self::rotulo("Esforço")).child(self.select(Campo::Esforco, cx)))
-                    .when_some(self.validacao.as_ref(), |d, v| d.child(Self::bloco_validacao(v)))
                     .when_some(self.erro.clone(), |d, e| d.child(super::portao::quadro("escolha-erro", cor::signal_error(), e)))
                     .child(
                         div()

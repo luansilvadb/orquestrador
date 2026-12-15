@@ -354,7 +354,6 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
         --- EXECUTOR 2/3 ---\nDORMIR B\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n\
         --- EXECUTOR 3/3 ---\nFALHAR C\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n\
         --- GIT ---\nalterados por este lote:\n(nada)\npendentes de antes da sessão, intocados: 1 arquivo\nHEAD: inalterado\n\
-        --- VALIDAÇÃO ---\n(sem validação configurada)\n\
         --- REVISÃO ---\n(sem revisão: o lote não alterou arquivos)\n--- FIM ---\n";
     assert_eq!(out, expected);
     // O executor concluído já saiu: o slot foi tirado junto com o estado final, e a tela não fica guardada.
