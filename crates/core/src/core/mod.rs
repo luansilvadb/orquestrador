@@ -7,6 +7,7 @@ pub mod pty;
 pub mod validacao;
 
 use crate::agents::cli::{self, Exes};
+use crate::agents::roles;
 use crate::agents::delegate;
 use crate::agents::session::{self, Places, Session};
 use crate::config::{self, Choice, Config};
@@ -121,16 +122,15 @@ pub fn title(task: &str) -> String {
     task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(80).collect()
 }
 
-/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`): o relato de cada executor, a seção GIT, que
-/// `foto::secao` montou, e a seção VALIDAÇÃO, de `validacao::rodar`.
-pub fn format_result(items: &[(String, Outcome)], git: &str, validacao: &str) -> String {
+/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`): o relato de cada executor e as `secoes` que o
+/// app montou (GIT, VALIDAÇÃO e REVISÃO).
+pub fn format_result(items: &[(String, Outcome)], secoes: &str) -> String {
     let mut out = String::new();
     for (i, (title, outcome)) in items.iter().enumerate() {
         out += &format!("--- EXECUTOR {}/{} ---\n{title}\n{}\n", i + 1, items.len(), outcome.text.trim_end());
         out += &format!("executor_exit: {}{}\n", outcome.exit, if outcome.ok { "" } else { " (FALHOU)" });
     }
-    out += git;
-    out += validacao;
+    out += secoes;
     out += "--- FIM ---\n";
     out
 }
@@ -216,9 +216,10 @@ fn test_node(index: usize, state: NodeState) -> Node {
     }
 }
 
-/// Um lote aceito, até todas as tarefas terminarem (`deliver`). Os lotes rodam um de cada vez, na ordem em que
-/// chegaram: as fotos do Git (`foto.rs`) só dizem o que um lote mudou se nenhum outro escreve na pasta junto. Só o
-/// lote que roda tem `inicio`; os outros esperam a vez com as tarefas guardadas.
+/// Um lote aceito, até o resultado sair. Os lotes rodam um de cada vez, na ordem em que chegaram: as fotos do Git
+/// (`foto.rs`) só dizem o que um lote mudou se nenhum outro escreve na pasta junto. Só o lote da vez tem `inicio`; os
+/// outros esperam com as tarefas guardadas. O lote da vez só sai da lista quando o resultado é publicado, e até lá o
+/// seguinte espera.
 struct Batch {
     id: String,
     tasks: Vec<String>,
@@ -226,33 +227,58 @@ struct Batch {
     outcomes: Vec<Option<Outcome>>,
     /// A foto do começo e o que mudou fora de lote antes dele; `None` enquanto o lote espera a vez.
     inicio: Option<(Arc<Git>, Option<String>)>,
+    fase: Fase,
+    /// O executor revisor do lote, quando há, e como ele terminou.
+    revisor: Option<String>,
+    revisao: Option<Outcome>,
+    /// As seções já montadas quando o revisor começa.
+    fechamento: Option<Fechamento>,
+}
+
+/// Por onde o lote da vez anda depois que começa.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fase {
+    /// Os executores das tarefas trabalham.
+    Executores,
+    /// Uma thread tira a foto do fim e roda a validação.
+    Validando,
+    /// O executor revisor trabalha.
+    Revisando,
+    /// Uma thread tira a foto depois do revisor e publica.
+    Fechando,
+}
+
+/// O que o lote já tem quando o revisor começa: os relatos, as seções GIT e VALIDAÇÃO, e a foto depois da validação,
+/// que diz se o revisor alterou alguma coisa.
+struct Fechamento {
+    items: Vec<(String, Outcome)>,
+    secoes: String,
+    depois: Arc<Git>,
 }
 
 impl Batch {
     fn new(id: String, tasks: Vec<String>) -> Batch {
         let titles = tasks.iter().map(|t| title(t)).collect();
         let outcomes = vec![None; tasks.len()];
-        Batch { id, tasks, titles, outcomes, inicio: None }
+        Batch { id, tasks, titles, outcomes, inicio: None, fase: Fase::Executores, revisor: None, revisao: None, fechamento: None }
     }
 }
 
-/// O lote que está fechando: ao sair de escopo, solta a vez do seguinte e guarda a foto do fim como base do que mudar
-/// fora de lote. Vale também se montar o resultado entrar em pânico, senão a fila pararia para sempre.
-struct Fechando {
+/// Guarda da thread de uma fase do lote: se ela entrar em pânico com o lote ainda nessa fase, o lote sai da lista e a
+/// fila anda, em vez de parar para sempre. No caminho normal a thread já mudou a fase, e a guarda não faz nada.
+struct Guarda {
     inner: std::sync::Weak<Mutex<Inner>>,
     epoch: u64,
-    fim: Option<Arc<Git>>,
+    id: String,
+    fase: Fase,
 }
 
-impl Drop for Fechando {
+impl Drop for Guarda {
     fn drop(&mut self) {
         let Some(inner) = self.inner.upgrade() else { return };
         let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.epoch == self.epoch {
-            inner.fechando = false;
-            if let Some(fim) = self.fim.take() {
-                inner.ultima_foto = fim;
-            }
+            inner.batches.retain(|b| !(b.id == self.id && b.fase == self.fase));
         }
     }
 }
@@ -281,8 +307,6 @@ struct Inner {
     foto_sessao: Arc<Git>,
     /// A foto do fim do último lote (ou a da sessão): a base do que mudou fora de lote.
     ultima_foto: Arc<Git>,
-    /// O lote que terminou ainda tira a foto do fim e monta o resultado: o seguinte espera.
-    fechando: bool,
 }
 
 /// Desmarca `git_exclusive` ao sair de escopo. Vale também quando o comando do Git falha ou entra em pânico.
@@ -346,7 +370,6 @@ impl Core {
             git_exclusive: false,
             foto_sessao: sem_foto(),
             ultima_foto: sem_foto(),
-            fechando: false,
         };
         let term_out: TermOut = Arc::new(|_, _, _| {});
         Core { inner: Arc::new(Mutex::new(inner)), emit, term_out, writers: Writers::default(), capacity, config_lock, owner }
@@ -424,7 +447,7 @@ impl Core {
             let mut inner = self.lock()?;
             // Recusa enquanto algum executor não terminou (esperando escolha, na fila, rodando ou esperando o
             // orquestrador): a branch não muda e os commits não entram no meio de um lote.
-            if inner.nodes.iter().any(|n| !n.info.state.is_final()) || inner.fechando || inner.batches.iter().any(|b| b.inicio.is_some()) {
+            if inner.nodes.iter().any(|n| !n.info.state.is_final()) || inner.batches.iter().any(|b| b.inicio.is_some()) {
                 return Err("Há executores trabalhando. Espere o lote terminar.".into());
             }
             if inner.git_exclusive {
@@ -659,7 +682,6 @@ impl Core {
         inner.batches.clear();
         inner.seen.clear();
         inner.choice = None;
-        inner.fechando = false;
         inner.foto_sessao = sem_foto();
         inner.ultima_foto = sem_foto();
         inner.session.take()
@@ -779,7 +801,7 @@ impl Core {
 
     /// Nenhum lote roda nem fecha, e nenhuma operação do Git está em curso: o próximo lote pode começar.
     fn livre(&self, inner: &Inner) -> bool {
-        !inner.git_exclusive && !inner.fechando && inner.batches.iter().all(|b| b.inicio.is_none())
+        !inner.git_exclusive && inner.batches.iter().all(|b| b.inicio.is_none())
     }
 
     /// A volta do `pump` com o lock: aceita os lotes lidos, termina os executores com o estado final já decidido e
@@ -932,40 +954,123 @@ impl Core {
         inner.slots.remove(&id);
         self.capacity.cancel(&self.owner, &id);
         if let Some(b) = inner.batches.iter_mut().find(|b| b.id == batch) {
-            b.outcomes[index] = Some(outcome);
+            if b.revisor.as_deref() == Some(id.as_str()) {
+                b.revisao = Some(outcome);
+            } else {
+                b.outcomes[index] = Some(outcome);
+            }
         }
         self.deliver(inner, &batch);
     }
 
-    /// Com todas as tarefas do lote em estado final, escreve o resultado que o `delegar` espera. Até a foto do fim sair,
-    /// o lote seguinte não começa (`fechando`).
+    /// Leva o lote adiante quando a fase dele acabou: com todas as tarefas em estado final, valida; com o revisor em
+    /// estado final, fecha.
     fn deliver(&self, inner: &mut Inner, batch: &str) {
-        let Some(pos) = inner.batches.iter().position(|b| b.id == batch && b.outcomes.iter().all(Option::is_some)) else { return };
-        let done = inner.batches.remove(pos);
-        let items: Vec<(String, Outcome)> = done.titles.into_iter().zip(done.outcomes.into_iter().flatten()).collect();
+        let Some(b) = inner.batches.iter_mut().find(|b| b.id == batch) else { return };
+        match b.fase {
+            Fase::Executores if b.outcomes.iter().all(Option::is_some) => {
+                b.fase = Fase::Validando;
+                self.validar(inner, batch);
+            }
+            Fase::Revisando if b.revisao.is_some() => {
+                b.fase = Fase::Fechando;
+                self.fechar(inner, batch);
+            }
+            _ => {}
+        }
+    }
+
+    /// Numa thread, fora do lock: a foto do fim (a seção GIT), a validação e a foto depois dela. Então, se o lote alterou
+    /// alguma coisa, abre o revisor; senão, publica.
+    fn validar(&self, inner: &Inner, batch: &str) {
+        let Some(b) = inner.batches.iter().find(|b| b.id == batch) else { return };
+        let items: Vec<(String, Outcome)> = b.titles.iter().cloned().zip(b.outcomes.iter().flatten().cloned()).collect();
+        let tasks = b.tasks.clone();
+        let (inicio, fora) = b.inicio.clone().unwrap_or_else(|| (Arc::new(Git::Sem("(o lote não teve foto do começo)".into())), None));
         let project = inner.project.clone().unwrap_or_default();
         let sessao = inner.foto_sessao.clone();
         let arquivo = self.arquivo_de_validacao(inner);
-        let logs = inner.session.as_ref().map(|s| s.dir.join("validacao").join(&done.id)).unwrap_or_default();
-        let (inicio, fora) = done.inicio.unwrap_or_else(|| (Arc::new(Git::Sem("(o lote não teve foto do começo)".into())), None));
-        inner.fechando = true;
-        let mut fechando = Fechando { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, fim: None };
-        self.publish(inner, done.id, move || {
+        let logs = inner.session.as_ref().map(|s| s.dir.join("validacao").join(batch)).unwrap_or_default();
+        let guarda = Guarda { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, id: batch.to_string(), fase: Fase::Validando };
+        let core = self.clone();
+        std::thread::spawn(move || {
             let dir = Path::new(&project);
             let fim = foto::fotografar(dir, GIT_PRAZO);
-            let git = foto::secao(&sessao, &inicio, &fim, fora.as_deref());
+            let mut secoes = foto::secao(&sessao, &inicio, &fim, fora.as_deref());
             // A validação roda depois da foto do fim: o que ela gerar não conta como do lote, e o que alterar é dito.
-            let mut validacao = match arquivo.and_then(|a| validacao::carregar(&a, dir)) {
+            secoes += &match arquivo.and_then(|a| validacao::carregar(&a, dir)) {
                 Ok(comandos) => validacao::rodar(dir, &comandos, &logs, validacao::PRAZO),
                 Err(why) => format!("--- VALIDAÇÃO ---\n({why})\n"),
             };
             let depois = Arc::new(foto::fotografar(dir, GIT_PRAZO));
             if let Some(nomes) = foto::alterados_entre(&fim, &depois) {
-                validacao += &format!("a validação alterou arquivos: {nomes}\n");
+                secoes += &format!("a validação alterou arquivos: {nomes}\n");
             }
-            fechando.fim = Some(depois);
-            drop(fechando);
-            format_result(&items, &git, &validacao)
+            let revisar = foto::lote_alterou(&inicio, &fim);
+            core.revisar_ou_publicar(guarda, &tasks, Fechamento { items, secoes, depois }, revisar);
+        });
+    }
+
+    /// Com o lock de volta: abre o revisor do lote ou, sem revisão, publica o resultado.
+    fn revisar_ou_publicar(&self, guarda: Guarda, tasks: &[String], fechamento: Fechamento, revisar: bool) {
+        let Ok(mut inner) = self.lock() else { return };
+        if inner.epoch != guarda.epoch {
+            return;
+        }
+        let Some(pos) = inner.batches.iter().position(|b| b.id == guarda.id && b.fase == Fase::Validando) else { return };
+        if !revisar {
+            inner.batches.remove(pos);
+            inner.ultima_foto = fechamento.depois.clone();
+            let text = format_result(&fechamento.items, &(fechamento.secoes + "--- REVISÃO ---\n(sem revisão: o lote não alterou arquivos)\n"));
+            self.publish(&inner, guarda.id.clone(), move || text);
+            return;
+        }
+        let resultado = format_result(&fechamento.items, &fechamento.secoes);
+        let prompt = roles::revisor(tasks, resultado.trim_end_matches("--- FIM ---\n"));
+        let exec = inner.session.as_ref().map(|s| s.dir.join("exec")).unwrap_or_default();
+        inner.counter += 1;
+        let node_id = format!("exec-{}", inner.counter);
+        let index = tasks.len();
+        let info = ExecutorNode {
+            id: node_id.clone(), batch: guarda.id.clone(), index, title: "Revisão do lote".into(), state: NodeState::AwaitingChoice, choice: None,
+        };
+        inner.slots.insert(node_id.clone(), Slot::new(0));
+        inner.nodes.push(Node { info, dir: exec.join(&node_id), prompt: prompt.into(), exited: None });
+        let b = &mut inner.batches[pos];
+        b.fase = Fase::Revisando;
+        b.revisor = Some(node_id);
+        b.fechamento = Some(fechamento);
+        let first = inner.nodes.len() - 1;
+        self.schedule_from(&mut inner, first, true);
+    }
+
+    /// Numa thread, fora do lock: a foto depois do revisor, que diz se ele alterou alguma coisa, e a publicação.
+    fn fechar(&self, inner: &mut Inner, batch: &str) {
+        let Some(b) = inner.batches.iter_mut().find(|b| b.id == batch) else { return };
+        let (Some(fechamento), Some(revisao)) = (b.fechamento.take(), b.revisao.clone()) else { return };
+        let project = inner.project.clone().unwrap_or_default();
+        let guarda = Guarda { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, id: batch.to_string(), fase: Fase::Fechando };
+        let core = self.clone();
+        std::thread::spawn(move || {
+            let depois = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
+            let mut secao = if revisao.ok {
+                format!("--- REVISÃO ---\n{}\n", revisao.text.trim_end())
+            } else {
+                format!("--- REVISÃO ---\n(o revisor não concluiu, executor_exit: {}) {}\n", revisao.exit, revisao.text.trim_end())
+            };
+            if let Some(mudou) = foto::revisor_alterou(&fechamento.depois, &depois) {
+                secao += &format!("REVISÃO INVÁLIDA: o revisor alterou {mudou}\n");
+            }
+            let text = format_result(&fechamento.items, &(fechamento.secoes + &secao));
+            let Ok(mut inner) = core.lock() else { return };
+            if inner.epoch != guarda.epoch {
+                return;
+            }
+            inner.batches.retain(|b| b.id != guarda.id);
+            inner.ultima_foto = depois;
+            core.publish(&inner, guarda.id.clone(), move || text);
+            drop(inner);
+            drop(guarda);
         });
     }
 
@@ -1083,7 +1188,7 @@ mod tests {
     #[test]
     fn resultado_de_um_lote_concluido() {
         let items = [("Tarefa A".to_string(), ok("Fiz A.\ncódigo 0\n")), ("Tarefa B".to_string(), ok("Fiz B."))];
-        let text = format_result(&items, "--- GIT ---\nHEAD: inalterado\n", "--- VALIDAÇÃO ---\nok cargo test (3 s)\n");
+        let text = format_result(&items, "--- GIT ---\nHEAD: inalterado\n--- VALIDAÇÃO ---\nok cargo test (3 s)\n");
         assert_eq!(
             text,
             "--- EXECUTOR 1/2 ---\nTarefa A\nFiz A.\ncódigo 0\nexecutor_exit: 0\n\
@@ -1101,7 +1206,7 @@ mod tests {
             ("B".to_string(), Outcome { text: "interrompido pelo usuário".into(), exit: "interrompido".into(), ok: false }),
             ("C".to_string(), Outcome { text: "O executor terminou sem sinal de fim de rodada (código de saída 3).".into(), exit: "3".into(), ok: false }),
         ];
-        let text = format_result(&items, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n", "");
+        let text = format_result(&items, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n");
         assert!(text.contains("--- EXECUTOR 2/3 ---\nB\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n"));
         assert!(text.contains("--- EXECUTOR 3/3 ---\nC\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n"));
         assert!(text.ends_with("executor_exit: 3 (FALHOU)\n--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n--- FIM ---\n"));
@@ -1734,6 +1839,23 @@ mod tests {
         assert_eq!(core.inner.lock().unwrap().nodes.len(), 1, "o lote não entra duas vezes");
     }
 
+    /// Para todos os executores do lote `id`, o revisor inclusive, até o resultado sair e o lote deixar a vez; devolve o
+    /// resultado.
+    fn fechar_lote(core: &Core, session: &Path, id: &str) -> String {
+        let result = delegate::result_file(session, id);
+        assert!(
+            espera(|| {
+                let execs: Vec<String> = core.inner.lock().unwrap().nodes.iter().filter(|n| n.info.batch == id).map(|n| n.info.id.clone()).collect();
+                for e in execs {
+                    core.stop_executor(&e).unwrap();
+                }
+                result.is_file() && core.inner.lock().unwrap().batches.iter().all(|b| b.id != id)
+            }),
+            "o lote {id} entrega"
+        );
+        std::fs::read_to_string(result).unwrap()
+    }
+
     /// O lote que chega com outro rodando espera a vez: só começa depois que o anterior entregou o resultado, com a foto
     /// do fim já tirada. A seção GIT de cada um diz o que ele mudou, e o que mudou entre os dois sai como fora de lote.
     #[test]
@@ -1754,25 +1876,15 @@ mod tests {
         assert!(core.git_idle(|_| Ok(())).is_err(), "com um lote rodando, o Git exclusivo espera");
 
         write(&repo, "novo.txt", "do executor A");
-        let exec_a = core.inner.lock().unwrap().nodes[0].info.id.clone();
-        core.stop_executor(&exec_a).unwrap();
-        let result_a = delegate::result_file(&session, &a);
-        assert!(espera(|| result_a.is_file()), "A entrega");
-        let texto_a = std::fs::read_to_string(&result_a).unwrap();
-        assert!(texto_a.contains("--- GIT ---\nalterados por este lote:\n?? novo.txt\nHEAD: inalterado\n--- VALIDAÇÃO ---\n(sem validação configurada)\n--- FIM ---\n"), "{texto_a}");
-        assert!(espera(|| !core.inner.lock().unwrap().fechando), "A terminou de fechar");
+        let texto_a = fechar_lote(&core, &session, &a);
+        assert!(texto_a.contains("--- GIT ---\nalterados por este lote:\n?? novo.txt\nHEAD: inalterado\n--- VALIDAÇÃO ---\n(sem validação configurada)\n--- REVISÃO ---\n"), "{texto_a}");
 
         write(&repo, "a.txt", "do orquestrador");
         volta(&core);
         let nodes_b: Vec<String> = core.inner.lock().unwrap().nodes.iter().map(|n| n.info.id.clone()).collect();
         assert_eq!(nodes_b.len(), 2, "B começa depois de A");
         write(&repo, "b.txt", "do executor B");
-        for id in &nodes_b {
-            core.stop_executor(id).unwrap();
-        }
-        let result_b = delegate::result_file(&session, &b);
-        assert!(espera(|| result_b.is_file()), "B entrega");
-        let texto_b = std::fs::read_to_string(&result_b).unwrap();
+        let texto_b = fechar_lote(&core, &session, &b);
         assert!(
             texto_b.contains(
                 "alterados por este lote:\n?? b.txt\nalterados antes deste lote, nesta sessão, intocados: 2 arquivos\n\
@@ -1794,22 +1906,13 @@ mod tests {
         assert!(arquivo.starts_with(root.0.join("validacao")), "ao lado da configuração: {}", arquivo.display());
         std::fs::write(&arquivo, "# teste\r\necho gerado> gerado.txt\r\n").unwrap();
 
-        let fechar = |id: &str| {
-            let execs: Vec<String> = core.inner.lock().unwrap().nodes.iter().map(|n| n.info.id.clone()).collect();
-            for e in execs {
-                core.stop_executor(&e).unwrap();
-            }
-            let result = delegate::result_file(&session, id);
-            assert!(espera(|| result.is_file()), "o lote {id} entrega");
-            assert!(espera(|| !core.inner.lock().unwrap().fechando));
-            std::fs::read_to_string(result).unwrap()
-        };
+        let fechar = |id: &str| fechar_lote(&core, &session, id);
         let a = delegate::publish(&session, &["A".to_string()]).unwrap();
         volta(&core);
         let texto = fechar(&a);
         assert!(
             texto.contains("alterados por este lote:\n(nada)\nHEAD: inalterado\n--- VALIDAÇÃO ---\nok echo gerado> gerado.txt (")
-                && texto.ends_with("a validação alterou arquivos: gerado.txt\n--- FIM ---\n"),
+                && texto.ends_with("a validação alterou arquivos: gerado.txt\n--- REVISÃO ---\n(sem revisão: o lote não alterou arquivos)\n--- FIM ---\n"),
             "{texto}"
         );
         let b = delegate::publish(&session, &["B".to_string()]).unwrap();
@@ -1818,17 +1921,60 @@ mod tests {
         assert!(!texto.contains("fora de lote"), "o que a validação gerou não volta como fora de lote: {texto}");
     }
 
+    /// O lote que altera arquivos ganha um revisor: ele recebe as tarefas e o resultado, o veredito dele entra na seção
+    /// REVISÃO, e o que ele alterar a torna inválida, sem que o app desfaça nada.
+    #[test]
+    fn lote_que_altera_arquivos_ganha_revisor_e_o_que_ele_altera_invalida_a_revisao() {
+        let (core, root) = git_core("revisor");
+        let session = sessao(&core, &root.0);
+        let repo = core.repo().unwrap();
+        let a = delegate::publish(&session, &["Crie o x.txt\ncom detalhes".to_string()]).unwrap();
+        volta(&core);
+        write(&repo, "x.txt", "do executor");
+        let exec = core.inner.lock().unwrap().nodes[0].info.id.clone();
+        core.stop_executor(&exec).unwrap();
+        let revisor = || core.inner.lock().unwrap().nodes.iter().find(|n| n.info.title == "Revisão do lote").map(|n| (n.info.id.clone(), n.dir.clone(), n.prompt.clone()));
+        assert!(espera(|| revisor().is_some()), "o revisor abre");
+        let (id, dir, prompt) = revisor().unwrap();
+        assert!(prompt.contains("--- TAREFA 1/1 ---\nCrie o x.txt\ncom detalhes\n"), "{prompt}");
+        assert!(prompt.contains("RESULTADO DO LOTE:\n--- EXECUTOR 1/1 ---\nCrie o x.txt\ninterrompido pelo usuário\n"), "{prompt}");
+        assert!(prompt.contains("alterados por este lote:\n?? x.txt\n") && !prompt.contains("--- FIM ---"), "{prompt}");
+        assert!(!delegate::result_file(&session, &a).exists(), "o resultado espera o revisor");
+        assert!(core.git_idle(|_| Ok(())).is_err(), "com o revisor rodando, o Git exclusivo espera");
+
+        // O revisor conclui, mas mexeu num arquivo.
+        core.inner.lock().unwrap().nodes.iter_mut().find(|n| n.info.id == id).unwrap().info.state = NodeState::Running;
+        write(&repo, "a.txt", "do revisor");
+        write(&dir, "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"TAREFA 1: OK\nVEREDITO: OK"}"#);
+        volta(&core);
+        let texto = fechar_lote(&core, &session, &a);
+        assert!(
+            texto.ends_with("--- REVISÃO ---\nTAREFA 1: OK\nVEREDITO: OK\nREVISÃO INVÁLIDA: o revisor alterou a.txt\n--- FIM ---\n"),
+            "{texto}"
+        );
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "do revisor", "o app não desfaz o que o revisor fez");
+    }
+
+    #[test]
+    fn prompt_do_revisor_nao_troca_marcador_dentro_das_tarefas() {
+        let p = roles::revisor(&["diga {{RESULTADO}}".into(), "B".into()], "RES {{TAREFAS}}");
+        assert!(p.contains("--- TAREFA 1/2 ---\ndiga {{RESULTADO}}\n--- TAREFA 2/2 ---\nB\n\nRESULTADO DO LOTE:\nRES {{TAREFAS}}"), "{p}");
+    }
+
     /// O lote só começa com o Git livre: com uma operação exclusiva em curso, nem a foto sai.
     #[test]
     fn lote_da_vez_espera_a_operacao_do_git_e_o_fechamento_do_anterior() {
         let (core, root) = git_core("vez");
         let session = sessao(&core, &root.0);
         delegate::publish(&session, &["Tarefa".to_string()]).unwrap();
-        core.inner.lock().unwrap().fechando = true;
+        let mut anterior = Batch::new("anterior".into(), vec!["x".into()]);
+        anterior.inicio = Some((sem_foto(), None));
+        anterior.fase = Fase::Validando;
+        core.inner.lock().unwrap().batches.push(anterior);
         volta(&core);
         assert!(core.inner.lock().unwrap().nodes.is_empty(), "o anterior ainda fecha");
-        assert_eq!(core.inner.lock().unwrap().batches.len(), 1, "o lote já está na fila");
-        core.inner.lock().unwrap().fechando = false;
+        assert_eq!(core.inner.lock().unwrap().batches.len(), 2, "o lote já está na fila");
+        core.inner.lock().unwrap().batches.remove(0);
         volta(&core);
         assert_eq!(core.inner.lock().unwrap().nodes.len(), 1);
     }
@@ -1979,40 +2125,35 @@ mod tests {
         git(&core.repo().unwrap(), &["config", "core.fsmonitor", &hook]);
     }
 
-    /// Um `git status` lento não segura a volta do `pump`: outro executor conclui enquanto o resultado do lote
-    /// completo espera o Git, e ele sai depois.
+    /// Um Git lento não segura a volta do `pump` nem o lock: o lote que terminou espera a foto do fim numa thread, e o
+    /// resultado sai quando o Git responde.
     #[test]
     fn git_status_lento_nao_segura_o_pump() {
         let (core, root) = git_core("git-lento");
         let session = sessao(&core, &root.0);
         let gate = root.0.join("solta");
         git_preso(&core, &gate);
-        let dir = root.0.join("exec-2");
         lote_rodando(&core, "A", 1, root.0.join("exec-1"));
-        lote_rodando(&core, "B", 2, dir.clone());
         write(&root.0.join("exec-1"), "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"A"}"#);
-        volta(&core);
-        assert!(core.inner.lock().unwrap().batches.iter().all(|b| b.id != "A"), "A completo sai da lista e espera o Git");
-        write(&dir, "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"B"}"#);
         let started = Instant::now();
         volta(&core);
+        volta(&core);
         assert!(started.elapsed() < Duration::from_secs(1), "a volta esperou o Git: {:?}", started.elapsed());
+        let asked = Instant::now();
+        core.has_running().unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(200), "o lock ficou preso no Git");
         {
             let inner = core.inner.lock().unwrap();
-            assert!(inner.nodes.is_empty() && inner.batches.is_empty(), "B concluiu com o Git do lote A ainda rodando");
-            assert!(!delegate::result_file(&session, "A").exists());
+            assert!(inner.nodes.is_empty(), "o executor de A concluiu");
+            assert!(inner.batches.iter().any(|b| b.id == "A" && b.fase == Fase::Validando), "A espera o Git");
         }
+        assert!(!delegate::result_file(&session, "A").exists());
         std::fs::write(&gate, "").unwrap();
-        assert!(
-            espera(|| delegate::result_file(&session, "A").is_file() && delegate::result_file(&session, "B").is_file()),
-            "os dois resultados saem quando o Git responde"
-        );
-        let a = std::fs::read_to_string(delegate::result_file(&session, "A")).unwrap();
+        let a = fechar_lote(&core, &session, "A");
         assert!(a.contains("--- GIT ---\ngit status agora (sem a foto do começo do lote: (sem foto)):\n") && a.ends_with("--- FIM ---\n"), "{a}");
     }
 
-    /// Um `git status` que não responde estoura o prazo: o Git é encerrado e o resultado sai sem a lista, com a linha
-    /// que diz isso.
+    /// Um Git que não responde estoura o prazo: ele é encerrado e o resultado sai sem a lista, com a linha que diz isso.
     #[test]
     fn git_status_travado_estoura_o_prazo_e_o_resultado_sai_sem_ele() {
         let (core, root) = git_core("git-travado");
@@ -2023,12 +2164,14 @@ mod tests {
         write(&root.0.join("exec-1"), "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"A"}"#);
         let started = Instant::now();
         volta(&core);
-        let result = delegate::result_file(&session, "A");
-        assert!(espera(|| result.is_file()), "o resultado sai no prazo do Git");
+        // Sem as fotos não dá para saber se o lote alterou algo: o revisor abre, depois das duas fotos estourarem.
+        let revisor = || core.inner.lock().unwrap().batches.iter().any(|b| b.revisor.is_some());
+        assert!(espera(revisor) || espera(revisor), "o revisor abre depois do prazo do Git");
         assert!(started.elapsed() >= GIT_PRAZO, "saiu em {:?}", started.elapsed());
-        let text = std::fs::read_to_string(&result).unwrap();
-        assert!(text.ends_with("executor_exit: 0\n--- GIT ---\n(o Git não respondeu a tempo)\n--- VALIDAÇÃO ---\n(sem validação configurada)\n--- FIM ---\n"), "{text}");
         std::fs::write(&gate, "").unwrap();
+        let text = fechar_lote(&core, &session, "A");
+        assert!(text.contains("executor_exit: 0\n--- GIT ---\n(o Git não respondeu a tempo)\n--- VALIDAÇÃO ---\n"), "{text}");
+        assert!(text.contains("--- REVISÃO ---\n(o revisor não concluiu, executor_exit: interrompido) interrompido pelo usuário\n"), "{text}");
     }
 
     /// A publicação que espera o destino preso não segura o lock do projeto: os terminais e a admissão seguem.

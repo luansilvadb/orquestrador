@@ -116,7 +116,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "delegar",
-            "description": "Delega um lote de tarefas aos executores e espera o resultado dele. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote, e a seção VALIDAÇÃO, com os comandos de validação do projeto que o app roda depois que o lote termina. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.",
+            "description": "Delega um lote de tarefas aos executores e espera o resultado dele. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote, e a seção VALIDAÇÃO, com os comandos de validação do projeto que o app roda depois que o lote termina, e a seção REVISÃO: quando o lote altera arquivos, o app abre um executor revisor, que recebe as tarefas e o resultado e tenta refutar o trabalho sem alterar nada. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
