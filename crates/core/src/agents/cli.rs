@@ -166,9 +166,10 @@ pub fn shell(program: &str, project: &str) -> Spawn {
     Spawn { program: program.to_string(), args: strs(&["-NoLogo"]), cwd: project.to_string(), env: vec![] }
 }
 
-/// O prompt inicial de um executor: o texto de `roles::EXECUTOR` seguido da tarefa.
-pub fn executor_prompt(task: &str) -> String {
-    format!("{}\n{}", EXECUTOR.trim_end(), task.trim())
+/// O prompt inicial de um executor: o texto de `roles::EXECUTOR`, com quantos `outros` executores do lote dividem a
+/// pasta, seguido da tarefa.
+pub fn executor_prompt(task: &str, outros: usize) -> String {
+    format!("{}\n{}", EXECUTOR.replace("{{OUTROS}}", &roles::outros(outros)).trim_end(), task.trim())
 }
 
 /// O executor: o CLI interativo com permissão total, sem diálogo de início e com o sinal de fim de rodada
@@ -381,8 +382,9 @@ mod tests {
 
     #[test]
     fn prompt_do_executor_seguido_da_tarefa() {
-        let p = executor_prompt("  Faça X.\nPronto quando: Y.\n");
-        assert!(p.starts_with(EXECUTOR.trim_end()));
-        assert!(p.ends_with("\nFaça X.\nPronto quando: Y."));
+        let p = executor_prompt("  Faça X.\nPronto quando: Y.\n", 3);
+        assert!(p.starts_with("Outros 3 executores deste lote trabalham nesta mesma pasta"), "{p}");
+        assert!(p.contains("\n\nNão execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\nFaça X.\nPronto quando: Y."), "{p}");
+        assert!(executor_prompt("X", 0).starts_with("Você é o único executor deste lote nesta pasta.\n"));
     }
 }

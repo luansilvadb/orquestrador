@@ -119,7 +119,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "delegar",
-            "description": "Delega um lote de tarefas aos executores e espera o resultado dele. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote, e a seção VALIDAÇÃO, com os comandos de validação do projeto que o app roda depois que o lote termina, e a seção REVISÃO: quando o lote altera arquivos, o app abre um executor revisor, que recebe as tarefas e o resultado e tenta refutar o trabalho sem alterar nada. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.",
+            "description": "Delega um lote de tarefas aos executores e espera o resultado dele. Cada tarefa roda num executor novo, sem o contexto desta conversa, que recebe o texto da tarefa literalmente; as tarefas de um lote rodam em paralelo, na mesma pasta, conforme as vagas da fila. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor (inteiro até 3.000 caracteres; acima disso, o começo e o caminho do relato completo) e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote, e a seção VALIDAÇÃO, com os comandos de validação do projeto que o app roda depois que o lote termina, e a seção REVISÃO: quando o lote altera arquivos, o app abre um executor revisor, que recebe as tarefas e o resultado e tenta refutar o trabalho sem alterar nada. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,7 +128,7 @@ fn tools() -> Value {
                         "items": { "type": "string" },
                         "minItems": 1,
                         "maxItems": delegate::MAX_TASKS_PER_BATCH,
-                        "description": "Uma tarefa por item, com o texto completo dela. O lote reúne tarefas independentes para execução paralela conforme as vagas da fila.",
+                        "description": "Uma tarefa por item, com o texto completo dela.",
                     },
                 },
                 "required": ["tarefas"],
