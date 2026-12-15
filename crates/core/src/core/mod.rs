@@ -4,6 +4,7 @@ pub mod capacity;
 pub mod foto;
 pub mod projects;
 pub mod pty;
+pub mod validacao;
 
 use crate::agents::cli::{self, Exes};
 use crate::agents::delegate;
@@ -120,15 +121,16 @@ pub fn title(task: &str) -> String {
     task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(80).collect()
 }
 
-/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`): o relato de cada executor e a seção GIT, que
-/// `foto::secao` montou.
-pub fn format_result(items: &[(String, Outcome)], git: &str) -> String {
+/// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`): o relato de cada executor, a seção GIT, que
+/// `foto::secao` montou, e a seção VALIDAÇÃO, de `validacao::rodar`.
+pub fn format_result(items: &[(String, Outcome)], git: &str, validacao: &str) -> String {
     let mut out = String::new();
     for (i, (title, outcome)) in items.iter().enumerate() {
         out += &format!("--- EXECUTOR {}/{} ---\n{title}\n{}\n", i + 1, items.len(), outcome.text.trim_end());
         out += &format!("executor_exit: {}{}\n", outcome.exit, if outcome.ok { "" } else { " (FALHOU)" });
     }
     out += git;
+    out += validacao;
     out += "--- FIM ---\n";
     out
 }
@@ -943,16 +945,46 @@ impl Core {
         let items: Vec<(String, Outcome)> = done.titles.into_iter().zip(done.outcomes.into_iter().flatten()).collect();
         let project = inner.project.clone().unwrap_or_default();
         let sessao = inner.foto_sessao.clone();
+        let arquivo = self.arquivo_de_validacao(inner);
+        let logs = inner.session.as_ref().map(|s| s.dir.join("validacao").join(&done.id)).unwrap_or_default();
         let (inicio, fora) = done.inicio.unwrap_or_else(|| (Arc::new(Git::Sem("(o lote não teve foto do começo)".into())), None));
         inner.fechando = true;
         let mut fechando = Fechando { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, fim: None };
         self.publish(inner, done.id, move || {
-            let fim = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
-            let text = format_result(&items, &foto::secao(&sessao, &inicio, &fim, fora.as_deref()));
-            fechando.fim = Some(fim);
+            let dir = Path::new(&project);
+            let fim = foto::fotografar(dir, GIT_PRAZO);
+            let git = foto::secao(&sessao, &inicio, &fim, fora.as_deref());
+            // A validação roda depois da foto do fim: o que ela gerar não conta como do lote, e o que alterar é dito.
+            let mut validacao = match arquivo.and_then(|a| validacao::carregar(&a, dir)) {
+                Ok(comandos) => validacao::rodar(dir, &comandos, &logs, validacao::PRAZO),
+                Err(why) => format!("--- VALIDAÇÃO ---\n({why})\n"),
+            };
+            let depois = Arc::new(foto::fotografar(dir, GIT_PRAZO));
+            if let Some(nomes) = foto::alterados_entre(&fim, &depois) {
+                validacao += &format!("a validação alterou arquivos: {nomes}\n");
+            }
+            fechando.fim = Some(depois);
             drop(fechando);
-            text
+            format_result(&items, &git, &validacao)
         });
+    }
+
+    /// O arquivo de validação do projeto aberto, ao lado da configuração.
+    fn arquivo_de_validacao(&self, inner: &Inner) -> Result<PathBuf, String> {
+        let project = inner.project.as_deref().filter(|p| !p.is_empty()).ok_or(SEM_PROJETO)?;
+        let base = inner.cfg_path.parent().ok_or("A pasta da configuração não é conhecida.")?;
+        Ok(validacao::arquivo(base, Path::new(project)))
+    }
+
+    /// O arquivo de validação do projeto e os comandos dele, que o diálogo `Abrir terminal` mostra. Sem o arquivo, ele
+    /// nasce com o que a detecção achar.
+    pub fn validacao(&self) -> Result<(PathBuf, Vec<String>), String> {
+        let (arquivo, project) = {
+            let inner = self.lock()?;
+            (self.arquivo_de_validacao(&inner)?, inner.project.clone().unwrap_or_default())
+        };
+        let comandos = validacao::carregar(&arquivo, Path::new(&project))?;
+        Ok((arquivo, comandos))
     }
 
     /// Monta o resultado do lote `id` com `text` e o publica em `results\<lote>.txt`, numa thread que é o único escritor
@@ -1051,12 +1083,13 @@ mod tests {
     #[test]
     fn resultado_de_um_lote_concluido() {
         let items = [("Tarefa A".to_string(), ok("Fiz A.\ncódigo 0\n")), ("Tarefa B".to_string(), ok("Fiz B."))];
-        let text = format_result(&items, "--- GIT ---\nHEAD: inalterado\n");
+        let text = format_result(&items, "--- GIT ---\nHEAD: inalterado\n", "--- VALIDAÇÃO ---\nok cargo test (3 s)\n");
         assert_eq!(
             text,
             "--- EXECUTOR 1/2 ---\nTarefa A\nFiz A.\ncódigo 0\nexecutor_exit: 0\n\
              --- EXECUTOR 2/2 ---\nTarefa B\nFiz B.\nexecutor_exit: 0\n\
              --- GIT ---\nHEAD: inalterado\n\
+             --- VALIDAÇÃO ---\nok cargo test (3 s)\n\
              --- FIM ---\n"
         );
     }
@@ -1068,7 +1101,7 @@ mod tests {
             ("B".to_string(), Outcome { text: "interrompido pelo usuário".into(), exit: "interrompido".into(), ok: false }),
             ("C".to_string(), Outcome { text: "O executor terminou sem sinal de fim de rodada (código de saída 3).".into(), exit: "3".into(), ok: false }),
         ];
-        let text = format_result(&items, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n");
+        let text = format_result(&items, "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n", "");
         assert!(text.contains("--- EXECUTOR 2/3 ---\nB\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n"));
         assert!(text.contains("--- EXECUTOR 3/3 ---\nC\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n"));
         assert!(text.ends_with("executor_exit: 3 (FALHOU)\n--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n--- FIM ---\n"));
@@ -1726,7 +1759,7 @@ mod tests {
         let result_a = delegate::result_file(&session, &a);
         assert!(espera(|| result_a.is_file()), "A entrega");
         let texto_a = std::fs::read_to_string(&result_a).unwrap();
-        assert!(texto_a.contains("--- GIT ---\nalterados por este lote:\n?? novo.txt\nHEAD: inalterado\n--- FIM ---\n"), "{texto_a}");
+        assert!(texto_a.contains("--- GIT ---\nalterados por este lote:\n?? novo.txt\nHEAD: inalterado\n--- VALIDAÇÃO ---\n(sem validação configurada)\n--- FIM ---\n"), "{texto_a}");
         assert!(espera(|| !core.inner.lock().unwrap().fechando), "A terminou de fechar");
 
         write(&repo, "a.txt", "do orquestrador");
@@ -1747,6 +1780,42 @@ mod tests {
             ),
             "{texto_b}"
         );
+    }
+
+    /// A validação do projeto roda no fechamento do lote, depois da foto do fim: o que ela gera não conta como do lote,
+    /// é dito na seção dela e não volta como fora de lote no lote seguinte.
+    #[cfg(windows)]
+    #[test]
+    fn validacao_roda_no_fim_do_lote_e_o_que_ela_gera_e_dito() {
+        let (core, root) = git_core("validacao");
+        let session = sessao(&core, &root.0);
+        let (arquivo, comandos) = core.validacao().unwrap();
+        assert!(comandos.is_empty(), "o repositório de teste não tem manifesto");
+        assert!(arquivo.starts_with(root.0.join("validacao")), "ao lado da configuração: {}", arquivo.display());
+        std::fs::write(&arquivo, "# teste\r\necho gerado> gerado.txt\r\n").unwrap();
+
+        let fechar = |id: &str| {
+            let execs: Vec<String> = core.inner.lock().unwrap().nodes.iter().map(|n| n.info.id.clone()).collect();
+            for e in execs {
+                core.stop_executor(&e).unwrap();
+            }
+            let result = delegate::result_file(&session, id);
+            assert!(espera(|| result.is_file()), "o lote {id} entrega");
+            assert!(espera(|| !core.inner.lock().unwrap().fechando));
+            std::fs::read_to_string(result).unwrap()
+        };
+        let a = delegate::publish(&session, &["A".to_string()]).unwrap();
+        volta(&core);
+        let texto = fechar(&a);
+        assert!(
+            texto.contains("alterados por este lote:\n(nada)\nHEAD: inalterado\n--- VALIDAÇÃO ---\nok echo gerado> gerado.txt (")
+                && texto.ends_with("a validação alterou arquivos: gerado.txt\n--- FIM ---\n"),
+            "{texto}"
+        );
+        let b = delegate::publish(&session, &["B".to_string()]).unwrap();
+        volta(&core);
+        let texto = fechar(&b);
+        assert!(!texto.contains("fora de lote"), "o que a validação gerou não volta como fora de lote: {texto}");
     }
 
     /// O lote só começa com o Git livre: com uma operação exclusiva em curso, nem a foto sai.
@@ -1958,7 +2027,7 @@ mod tests {
         assert!(espera(|| result.is_file()), "o resultado sai no prazo do Git");
         assert!(started.elapsed() >= GIT_PRAZO, "saiu em {:?}", started.elapsed());
         let text = std::fs::read_to_string(&result).unwrap();
-        assert!(text.ends_with("executor_exit: 0\n--- GIT ---\n(o Git não respondeu a tempo)\n--- FIM ---\n"), "{text}");
+        assert!(text.ends_with("executor_exit: 0\n--- GIT ---\n(o Git não respondeu a tempo)\n--- VALIDAÇÃO ---\n(sem validação configurada)\n--- FIM ---\n"), "{text}");
         std::fs::write(&gate, "").unwrap();
     }
 

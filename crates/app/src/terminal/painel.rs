@@ -122,6 +122,8 @@ pub struct Projeto {
     pub aba: String,
     pub opcoes: Option<Options>,
     pub sem_git: Option<&'static str>,
+    /// Os comandos de validação, lidos ao abrir o diálogo do orquestrador.
+    pub validacao: Option<escolha::Validacao>,
     /// Entre o clique em "Abrir terminal" e o formulário.
     pub carregando: bool,
     pub shells: Vec<Shell>,
@@ -404,13 +406,15 @@ impl Terminais {
         cx.notify();
         let projetos = self.backend.projetos.clone();
         let repo = raiz.clone();
+        let id = projeto.clone();
         let tarefa = cx.background_spawn(async move {
             let opcoes = projetos.options();
             let sem_git = repo.as_deref().and_then(|r| sem_git(std::path::Path::new(r)));
-            (opcoes, sem_git)
+            let validacao = id.as_deref().map(|id| projetos.core(id).and_then(|c| c.validacao()));
+            (opcoes, sem_git, validacao)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (opcoes, sem_git) = tarefa.await;
+            let (opcoes, sem_git, validacao) = tarefa.await;
             let _ = this.update_in(cx, |this, window, cx| match opcoes {
                 Ok(opcoes) => {
                     let p = this.projeto(&projeto);
@@ -418,6 +422,7 @@ impl Terminais {
                     p.opcoes = Some(opcoes.clone());
                     p.aviso.clear();
                     p.sem_git = sem_git;
+                    p.validacao = validacao;
                     p.orquestrador = Some(Orquestrador { escolha: None, sobre: Some(Sobre::Inicio) });
                     p.aba = ORCHESTRATOR.into();
                     // Sessão nova: terminal novo no lugar do anterior.
@@ -473,7 +478,12 @@ impl Terminais {
         if let Some(o) = p.orquestrador.as_mut() {
             o.sobre = Some(sobre);
         }
-        let form = cx.new(|cx| FormEscolha::new(titulo, dicas, opcoes, &inicial, rotulo, cancelavel, cx));
+        let validacao = if matches!(sobre, Sobre::Inicio) { p.validacao.clone() } else { None };
+        let form = cx.new(|cx| {
+            let mut form = FormEscolha::new(titulo, dicas, opcoes, &inicial, rotulo, cancelavel, cx);
+            form.validacao = validacao;
+            form
+        });
         let proj = projeto.clone();
         let assinatura = cx.subscribe_in(&form, window, move |this, form, e: &EventoEscolha, window, cx| match e {
             EventoEscolha::Confirmar(c) => this.confirmar(proj.clone(), sobre, c.clone(), form.clone(), window, cx),
