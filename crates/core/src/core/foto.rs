@@ -181,6 +181,26 @@ pub fn alterados_entre(antes: &Git, depois: &Git) -> Option<String> {
     (!paths.is_empty()).then(|| if resto > 0 { format!("{} (e mais {resto})", nomes.join(", ")) } else { nomes.join(", ") })
 }
 
+/// Se o lote alterou alguma coisa entre as fotos do começo e do fim: um arquivo ou o HEAD. Sem uma das fotos não dá
+/// para saber, e conta como alterado.
+pub fn lote_alterou(inicio: &Git, fim: &Git) -> bool {
+    match (inicio.foto(), fim.foto()) {
+        (Some(antes), Some(depois)) => antes.head != depois.head || !mudados(antes, depois).is_empty(),
+        _ => true,
+    }
+}
+
+/// O que o revisor alterou entre a foto antes dele e a de depois: os arquivos e o HEAD, numa linha. `None` se nada.
+pub fn revisor_alterou(antes: &Git, depois: &Git) -> Option<String> {
+    let mut partes: Vec<String> = alterados_entre(antes, depois).into_iter().collect();
+    if let (Some(a), Some(d)) = (antes.foto(), depois.foto()) {
+        if a.head != d.head {
+            partes.push(format!("o HEAD (de {} para {})", curto(&a.head), curto(&d.head)));
+        }
+    }
+    (!partes.is_empty()).then(|| partes.join("; "))
+}
+
 fn curto(hash: &str) -> &str {
     if hash.is_empty() { "(sem commit)" } else { &hash[..hash.len().min(7)] }
 }
