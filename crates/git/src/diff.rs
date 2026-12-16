@@ -1,5 +1,5 @@
 //! Comparador do editor central: o arquivo inteiro no
-//! comparador próprio (`crate::comparador`), lado a lado por padrão ou unificado, com realce `syntect`/Dark+ e diferença
+//! comparador próprio (`crate::comparador`), lado a lado por padrão ou unificado, com o realce do editor e diferença
 //! por palavra. No diff do índice, as ações por bloco (preparar, tirar do preparo, descartar) e descartar o arquivo; no
 //! commit, só leitura.
 use crate::comparador::{limitar_pct, Comparador, Corpo, Realce};

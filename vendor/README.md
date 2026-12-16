@@ -58,6 +58,23 @@ Alterações:
 - Cursor (`button/button.rs`, `menu/menu_item.rs`): mão em todo `Button` interativo (antes só link e texto) e no item
   de menu habilitado com clique.
 
+## syntect 5.3.0
+
+Origem: o pacote `syntect` 5.3.0 do crates.io (repositório `trishume/syntect`, commit
+`e4670846ecf16d8832db6c43d531bec466214e27`), com os packdumps de `assets/` (o recurso `default-syntaxes` os usa).
+Licença MIT (`syntect/LICENSE.txt`). Trechos alterados levam `Orquestrador:`.
+
+Alterações, para as gramáticas TextMate convertidas do editor, que usam o `\G` (no Oniguruma, o início de cada busca):
+
+- Cache de busca da linha (`parsing/parser.rs`, `search`): padrão com `\G` que ancora (`\G"`, `\G\[`) não entra no
+  cache. O "não achou" guardado impedia a nova tentativa mais adiante na mesma linha: no TOML, as strings de um array ou
+  de uma tabela inline viravam `invalid` e o vermelho seguia pelo resto do arquivo. O `(?!\G)` continua no cache.
+- `(?!\G)` sozinho é compilado como `(?!\G)|\z` (`parsing/regex.rs`): sem isso nunca casa no fim da linha, e o contexto
+  aberto para um comentário comia o primeiro caractere da linha seguinte.
+
+Os testes do próprio crate não fazem parte do workspace; os do editor (`realce.rs` e `tests/shiki`) cobrem as
+alterações.
+
 ## gpui-pre-windows 0.3.12
 
 Origem: o pacote `gpui-pre-windows` 0.3.12 do crates.io (a plataforma Windows do `gpui-pre`). Licença Apache-2.0

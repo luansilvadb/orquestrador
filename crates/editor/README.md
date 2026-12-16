@@ -108,10 +108,11 @@ Ficam versionados.
 
 ## Cores comparadas com o Shiki
 
-`tests/shiki/amostra.<ext>` e `.cores` (cor de cada token do `codeToTokensBase` dark-plus, gerada uma vez) medem a
-fração de caracteres visíveis, fora colchetes, com a cor esperada. Atual (antes da conversão): ts 100 (97,6), tsx 100,
+`tests/shiki/amostra.<ext>` e `.cores` (cor de cada token do `codeToTokensBase` dark-plus, gerada uma vez; em
+`amostra.toml.cores`, da linha 18 em diante, escrita à mão) medem a fração de caracteres visíveis, fora colchetes, com a
+cor esperada. Atual (antes da conversão): ts 100 (97,6), tsx 100,
 js 100 (81,0), jsx 100 (85,1), json 100 (54,7), css 100 (80,9), scss 98,7 (91,9), html 93,5, md 93,4 (82,1), rs 100
-(60,6), py 100 (83,8), go 86,9, java 94,9 (68,4), c 93,9, cpp 72,0, cs 77,0, sh 76,5, ps1 100, yaml 99,3 (97,4), toml
-90,8 (67,2), sql 96,4 (89,4), xml 100 (97,7), php 90,0, rb 94,5 (74,0), kt 84,2 (72,4), swift 74,8 (71,9), lua 98,3
+(60,6), py 100 (83,8), go 86,9, java 94,9 (68,4), c 93,9, cpp 72,0, cs 77,0, sh 76,5, ps1 100, yaml 100 (97,4), toml
+100 (67,6), sql 100 (89,4), xml 100 (97,7), php 90,0, rb 96,9 (74,0), kt 84,2 (72,4), swift 74,8 (71,9), lua 98,3
 (88,6), dart 100 (98,1), vue 88,9. O teste `cores_iguais_as_do_shiki` exige esses valores; `SHIKI_DETALHE=<ext>` lista
 as diferenças.

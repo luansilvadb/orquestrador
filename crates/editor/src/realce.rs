@@ -1110,6 +1110,45 @@ mod testes {
         assert_eq!(cor_em(".env.example", t, "valor"), Some(gpui::rgb(0xd4d4d4).into()));
     }
 
+    /// A gramática convertida ancora o valor com `\G`: se o `syntect` guardar o "não achou" dele na linha, a string
+    /// depois de `[` ou `{` vira `invalid`, o array não fecha e o vermelho segue pelo resto do arquivo.
+    #[test]
+    fn toml_com_array_e_tabela_inline_sem_invalido() {
+        let t = r#"[workspace]
+members = ["a", "b", "c"]
+
+# comentário
+[workspace.package]
+version = "0.4.0"
+debug = "x"
+debug = false
+
+[patch.crates-io]
+gpui-base = { path = "p" }
+gpui-component = { path = "q" }
+"#;
+        let tr = colorir_caminho("Cargo.toml", t);
+        let vermelhos: Vec<&str> =
+            tr.iter().filter(|(_, s)| s.color == Some(gpui::rgb(0xf44747).into())).map(|(r, _)| &t[r.clone()]).collect();
+        assert!(vermelhos.is_empty(), "inválidos: {vermelhos:?}");
+        // Todos os caracteres de todas as ocorrências.
+        let exigir = |cor: u32, trechos: &[&str]| {
+            for trecho in trechos {
+                assert!(t.contains(trecho), "{trecho:?} fora da amostra");
+                for (i, _) in t.match_indices(trecho) {
+                    for j in i..i + trecho.len() {
+                        let obtida = tr.iter().find(|(r, _)| r.contains(&j)).and_then(|(_, s)| s.color);
+                        assert_eq!(obtida, Some(gpui::rgb(cor).into()), "{trecho:?} no byte {j}");
+                    }
+                }
+            }
+        };
+        exigir(0x9cdcfe, &["members", "version", "debug", "gpui-base", "gpui-component", "path"]);
+        exigir(0xce9178, &["\"a\"", "\"b\"", "\"c\"", "\"0.4.0\"", "\"x\"", "\"p\"", "\"q\""]);
+        exigir(0x569cd6, &["false"]);
+        exigir(0xd4d4d4, &["workspace.package"]);
+    }
+
     #[test]
     fn batch_rem_rotulo_set_variavel_string_e_operador() {
         let t = "@echo off\nREM nota (a)\nset NOME=1\n:inicio\necho \"olá %NOME%\" && goto inicio\nif exist x.txt (\n  del x.txt\n)\n";

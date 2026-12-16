@@ -14,3 +14,15 @@ regex = "1"
 [[bin]]
 name = 'app'
 path = "src/main.rs"
+
+[workspace]
+members = ["a", "b", "c"]
+resolver = "2"
+
+# Perfis
+[profile.dev]
+debug = false
+
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
+gpui-component = { path = "vendor/gpui-component" }
