@@ -1,0 +1,4 @@
+{"id": 1, "result": {"userAgent": "sonda/0.178.0 (Windows 10.0.26300; x86_64) xterm-256color (sonda; 0)", "codexHome": "C:\\Users\\exemplo\\.codex", "platformFamily": "windows", "platformOs": "windows"}}
+{"method": "remoteControl/status/changed", "params": {"status": "disabled", "serverName": "redigido", "installationId": "redigido", "environmentId": null}, "emittedAtMs": 1797411942926}
+{"error": {"code": -32600, "message": "codex account authentication required to read rate limits"}, "id": 2}
+{"id": 3, "result": {"account": null, "userId": null, "requiresOpenaiAuth": true, "workspaceRouting": null}}

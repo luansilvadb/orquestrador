@@ -5830,6 +5830,7 @@ dependencies = [
  "alacritty_terminal",
  "async-channel",
  "base64 0.22.1",
+ "chrono",
  "embed-resource",
  "gpui-kit",
  "minisign-verify",

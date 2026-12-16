@@ -93,6 +93,8 @@ const PROPRIOS: &[(&str, &[u8])] = embutidos![
     "icons/info.svg",
     "icons/triangle-alert.svg",
     "icons/circle-check-big.svg",
+    // Anel de uso da máquina, no rodapé da navegação.
+    "icons/gauge.svg",
 ];
 
 pub struct Recursos;
@@ -132,4 +134,7 @@ pub mod icone {
     pub const FECHAR_JANELA: &str = "icons/window-close.svg";
     pub const MARCA: &str = "app-mark.svg";
     pub const MARCA_MONO: &str = "icons/app-mark-mono.svg";
+    pub const MEDIDOR: &str = "icons/gauge.svg";
+    pub const CLAUDE: &str = "icons/claude.svg";
+    pub const CODEX: &str = "icons/codex.svg";
 }

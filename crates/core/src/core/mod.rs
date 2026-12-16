@@ -3,6 +3,7 @@
 pub mod capacity;
 pub mod commit;
 pub mod foto;
+pub mod maquina;
 pub mod projects;
 pub mod pty;
 pub mod validacao;

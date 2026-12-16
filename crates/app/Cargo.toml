@@ -26,6 +26,8 @@ ureq = "3"
 minisign-verify = "0.3"
 semver = "1"
 base64 = "0.22"
+# A hora local da última leitura do uso (uso/cartao.rs); a mesma versão do orquestrador-git.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

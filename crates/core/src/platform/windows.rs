@@ -1,5 +1,6 @@
 //! As primitivas do Windows: Job Objects, consulta de processo, criação sem janela, COM e a Lixeira, o Explorer, o
-//! clipboard, a memória física e as pastas do usuário. Cada função é a chamada da API; a regra do app fica fora.
+//! clipboard, a memória física, a CPU, o nome do computador e as pastas do usuário. Cada função é a chamada da API; a
+//! regra do app fica fora.
 use super::{ErroShell, Situacao, Snapshot};
 use std::ffi::{c_void, OsStr};
 use std::fs::{File, OpenOptions};
@@ -28,9 +29,11 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::SystemInformation::{
+    ComputerNamePhysicalDnsHostname, GetComputerNameExW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
+    GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
     CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
@@ -239,6 +242,30 @@ pub fn memoria() -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((status.ullTotalPhys, status.ullAvailPhys, status.ullAvailPageFile))
+}
+
+/// Tempo somado dos processadores desde a partida, em unidades de 100 ns: (ocioso, kernel, usuário). O de kernel já
+/// inclui o ocioso. `None` se a API falhar.
+pub fn tempos_de_cpu() -> Option<(u64, u64, u64)> {
+    // SAFETY: FILETIME é só números; zerada é um valor válido.
+    let [mut ocioso, mut kernel, mut usuario]: [FILETIME; 3] = unsafe { std::mem::zeroed() };
+    // SAFETY: a API só escreve nas três estruturas passadas, que vivem até a chamada acabar.
+    if unsafe { GetSystemTimes(&mut ocioso, &mut kernel, &mut usuario) } == 0 {
+        return None;
+    }
+    Some((filetime(ocioso), filetime(kernel), filetime(usuario)))
+}
+
+/// O nome DNS deste computador físico ou, se a API falhar, `%COMPUTERNAME%`. `None` sem nenhum dos dois.
+pub fn nome_do_computador() -> Option<String> {
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: o buffer vai com o próprio tamanho em caracteres, e a API não escreve além dele.
+    let ok = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len) };
+    (ok != 0)
+        .then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        .filter(|nome| !nome.is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|nome| !nome.is_empty()))
 }
 
 /// `%LOCALAPPDATA%`, se estiver definido e não for vazio.

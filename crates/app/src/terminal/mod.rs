@@ -9,4 +9,4 @@ pub mod escolha;
 pub mod painel;
 pub mod portao;
 #[cfg(test)]
-mod testes;
+pub(crate) mod testes;

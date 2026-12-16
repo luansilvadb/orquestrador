@@ -87,7 +87,7 @@ fn texto_da_tela(cx: &mut TestAppContext, v: &Entity<VistaTerminal>) -> String {
 }
 
 /// Abre o painel pelo botão da barra de status e completa `n` shells pelo "+", esperando cada um abrir.
-fn abrir_shells(cx: &mut TestAppContext, janela: WindowHandle<Root>, b: &Entity<Bancada>, n: usize) -> Vec<String> {
+pub(crate) fn abrir_shells(cx: &mut TestAppContext, janela: WindowHandle<Root>, b: &Entity<Bancada>, n: usize) -> Vec<String> {
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, cx| window.click("status-terminal", cx)).expect("janela");
     let t = terminais(cx, b);

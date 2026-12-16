@@ -91,6 +91,8 @@ impl Bancada {
             .child(self.botao_nav("nav-arquivos", Rota::Arquivos, ic::ARQUIVOS, 0, cx))
             .child(self.botao_nav("nav-pesquisa", Rota::Pesquisa, ic::PESQUISAR, 0, cx))
             .child(self.botao_nav("nav-git", Rota::Git, ic::GIT, alterados, cx))
+            // Os anéis de uso, que se encostam embaixo.
+            .child(self.uso.clone())
     }
 
     /// Botão de 36 px com ícone de 20 px; o ativo tem fundo e filete de 2 px à esquerda, encostado na borda.

@@ -1,5 +1,6 @@
 //! Macos e Linux: as mesmas primitivas do `windows.rs`, sem o recurso. O que é só ausência (processo ilegível, pasta
-//! do usuário, memória) devolve `None`; o que é recurso do Windows devolve "Ainda não suportado neste sistema.".
+//! do usuário, memória, CPU, nome do computador) devolve `None`; o que é recurso do Windows devolve "Ainda não suportado
+//! neste sistema.".
 use super::{ErroShell, Situacao, Snapshot};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -67,6 +68,14 @@ pub fn situacao_do_processo(_pid: u32) -> Situacao {
 }
 
 pub fn memoria() -> Option<(u64, u64, u64)> {
+    None
+}
+
+pub fn tempos_de_cpu() -> Option<(u64, u64, u64)> {
+    None
+}
+
+pub fn nome_do_computador() -> Option<String> {
     None
 }
 

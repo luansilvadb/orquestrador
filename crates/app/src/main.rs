@@ -17,6 +17,7 @@ mod paineis;
 mod telas;
 use orquestrador_ui::{recursos, tema};
 mod terminal;
+mod uso;
 #[cfg(test)]
 mod testes;
 

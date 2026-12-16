@@ -5,6 +5,7 @@ use crate::fechamento::Fechamento;
 use crate::telas::Telas;
 use crate::tema;
 use crate::terminal::painel::{finalizado, EventoTerminais, Terminais};
+use crate::uso::PainelUso;
 use gpui_kit::{
     actions, App, AppContext, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Pixels, Point, Subscription,
     Task, WeakEntity, Window,
@@ -77,6 +78,8 @@ pub struct Bancada {
     pub abas_ui: orquestrador_ui::EstadoFaixa,
     /// Orquestrador, executores e shells de cada projeto (terminal/painel.rs).
     pub terminais: Entity<Terminais>,
+    /// Os anéis de uso no rodapé da navegação (uso.rs). A bancada não o observa: ele redesenha por conta própria.
+    pub uso: Entity<PainelUso>,
     /// Árvore, editor, pesquisa e Git de cada projeto aberto (telas.rs).
     pub telas: HashMap<String, Telas>,
     /// O editor sem projeto.
@@ -145,6 +148,8 @@ impl Bancada {
             }
         })
         .detach();
+        let abertura = terminais.read(cx).abertura.clone();
+        let uso = cx.new(|cx| PainelUso::new(&backend, abertura, cx));
         // Ctrl+clique de caminho nos terminais vai ao editor e à árvore do projeto ativo.
         let eu = cx.weak_entity();
         cx.set_global(crate::terminal::vista::AbrirLinks(Rc::new(move |alvo, window, cx| {
@@ -160,6 +165,7 @@ impl Bancada {
         };
         let mut bancada = Bancada {
             terminais,
+            uso,
             backend,
             abas: Vec::new(),
             ativa: None,

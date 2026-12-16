@@ -42,6 +42,12 @@ pub mod cor {
     pub fn aba_ativa_texto() -> Hsla { rgb(0xececec).into() }
     pub fn aba_inativa_texto() -> Hsla { rgb(0x999999).into() }
     pub fn badge_git() -> Hsla { rgb(0x307e9f).into() }
+    /// Anéis de uso, no tom normal: o de fora (Sessão e Memória), verde-água.
+    pub fn medidor_externo() -> Hsla { rgb(0x3ecf8e).into() }
+    /// O anel de dentro (Semana e CPU), lilás.
+    pub fn medidor_interno() -> Hsla { rgb(0xa594f9).into() }
+    /// O laranja do logo do Claude.
+    pub fn marca_claude() -> Hsla { rgb(0xd97757).into() }
     /// Fundo dos `DraggablePanel` (Orquestrador e Terminal), medido nas capturas de referência.
     pub fn painel_arrastavel() -> Hsla { rgb(0x0b0b0b).into() }
     /// Máscara do `Modal` do Lobe UI: `colorBgContainer` (o painel) a 60%, que clareia o preto em vez de escurecer.
