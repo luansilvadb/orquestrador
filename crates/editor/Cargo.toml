@@ -2,6 +2,7 @@
 name = "orquestrador-editor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "orquestrador_editor"

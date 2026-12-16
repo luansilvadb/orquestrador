@@ -2,6 +2,7 @@
 name = "orquestrador-midia"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "orquestrador_midia"

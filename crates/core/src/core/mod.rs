@@ -1715,9 +1715,10 @@ mod tests {
         assert_eq!(core.git_idle(|dir| git::switch(dir, "main")), Ok(()), "a operação seguinte passa");
     }
 
-    /// Espera `ok` ficar verdadeiro, até 15 segundos.
+    /// Espera `ok` ficar verdadeiro, até 60 segundos. O prazo só corre inteiro quando algo quebrou (o que passa volta na
+    /// hora), e é folgado porque, com a máquina carregada, os processos de um lote (Git e validação) passam de 15 segundos.
     fn espera(mut ok: impl FnMut() -> bool) -> bool {
-        let fim = std::time::Instant::now() + Duration::from_secs(15);
+        let fim = std::time::Instant::now() + Duration::from_secs(60);
         while !ok() {
             if std::time::Instant::now() > fim {
                 return false;
@@ -1795,7 +1796,9 @@ mod tests {
         let linhas: String = (1..=4000).map(|n| format!("linha-{n} çãõ\n")).collect();
         write(&root.0.join("repo"), "grande.txt", &linhas);
         core.start_shell_in("shell-1", 120, 30, None).unwrap();
-        core.term_write("shell-1", "Get-Content -Encoding utf8 grande.txt\r").unwrap();
+        // `-Raw` escreve o arquivo de uma vez: linha a linha, são 4000 escritas no console, que sob carga passam do
+        // prazo de `espera`.
+        core.term_write("shell-1", "Get-Content -Raw -Encoding utf8 grande.txt\r").unwrap();
         let pronto = |d: &[u8]| String::from_utf8_lossy(d).contains("linha-4000");
         assert!(espera(|| pronto(&entregas.lock().unwrap().iter().flat_map(|(_, b)| b.clone()).collect::<Vec<u8>>())), "a saída não terminou");
         std::thread::sleep(Duration::from_millis(800));
@@ -2496,7 +2499,7 @@ mod tests {
         volta(&core);
         // Sem a foto do fim não dá para saber se o lote alterou algo: o revisor abre, depois de ela estourar o prazo.
         let revisor = || core.inner.lock().unwrap().batches.iter().any(|b| b.fase == Fase::Revisando);
-        assert!(espera(revisor) || espera(revisor), "o revisor abre depois do prazo do Git");
+        assert!(espera(revisor), "o revisor abre depois do prazo do Git");
         assert!(started.elapsed() >= prazo, "saiu em {:?}", started.elapsed());
         std::fs::write(&gate, "").unwrap();
         let text = fechar_lote(&core, &session, "A");

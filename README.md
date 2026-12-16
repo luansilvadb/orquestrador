@@ -28,6 +28,8 @@ Requisitos:
 
 ## Desenvolvimento
 
+O desenvolvimento exige Rust 1.100 ou mais novo (o toolchain `stable` atual serve).
+
 ```powershell
 cargo run -p orquestrador-app
 cargo test --workspace
