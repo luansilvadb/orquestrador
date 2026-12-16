@@ -47,8 +47,8 @@ const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// A espera até a nova tentativa de publicar um resultado que falhou: dobra a cada falha, até `RETRY_MAX`.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// Quanto cada foto do Git (`foto.rs`) espera o Git. Os testes encurtam, para o estouro caber neles.
-const GIT_PRAZO: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// Quanto cada foto do Git (`foto.rs`) espera o Git num `Core` novo.
+const GIT_PRAZO: Duration = Duration::from_secs(60);
 /// Até quantos caracteres o relato de um executor vai inteiro no resultado; acima disso, vai o começo e o caminho do
 /// relato completo.
 const RELATO_MAX: usize = 3_000;
@@ -286,12 +286,12 @@ impl Fechamento {
 
     /// Uma rodada da validação, com os logs em `logs\<rodada>`. A foto depois dela passa a ser a mais recente, e o que
     /// ela alterou é dito na seção. Devolve se algum comando falhou; sem comandos, nada roda.
-    fn validar(&mut self, dir: &Path, logs: &Path) -> bool {
+    fn validar(&mut self, dir: &Path, logs: &Path, git_prazo: Duration) -> bool {
         if self.comandos.is_empty() {
             return false;
         }
         let rodada = validacao::rodar(dir, &self.comandos, &logs.join((self.tentativas + 1).to_string()), validacao::PRAZO);
-        let depois = Arc::new(foto::fotografar(dir, GIT_PRAZO));
+        let depois = Arc::new(foto::fotografar(dir, git_prazo));
         self.validacao = rodada.secao;
         if let Some(nomes) = foto::alterados_entre(&self.depois, &depois) {
             self.validacao += &format!("a validação alterou arquivos: {nomes}\n");
@@ -398,6 +398,8 @@ pub struct Core {
     capacity: Arc<Global>,
     config_lock: Arc<Mutex<()>>,
     owner: String,
+    /// O prazo de cada foto do Git deste Core.
+    git_prazo: Duration,
 }
 
 impl Core {
@@ -436,7 +438,8 @@ impl Core {
             detectar: validacao::detectar,
         };
         let term_out: TermOut = Arc::new(|_, _, _| {});
-        Core { inner: Arc::new(Mutex::new(inner)), emit, term_out, writers: Writers::default(), capacity, config_lock, owner }
+        let writers = Writers::default();
+        Core { inner: Arc::new(Mutex::new(inner)), emit, term_out, writers, capacity, config_lock, owner, git_prazo: GIT_PRAZO }
     }
 
     /// Para onde vai a saída dos terminais; sem isto ela só fica no buffer (o retrato).
@@ -449,6 +452,13 @@ impl Core {
     /// põem recursos fixos, para o resultado não depender da máquina.
     pub fn with_resources(mut self, resources: Resources) -> Core {
         self.capacity = Global::new(resources);
+        self
+    }
+
+    /// Encurta o prazo das fotos do Git, para o estouro dele caber num teste.
+    #[cfg(test)]
+    fn with_git_prazo(mut self, prazo: Duration) -> Core {
+        self.git_prazo = prazo;
         self
     }
 
@@ -535,7 +545,7 @@ impl Core {
         };
         session::recover_orphans(&places);
         // A foto da sessão sai antes do lock, pela mesma razão: o Git pode demorar.
-        let foto = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
+        let foto = Arc::new(foto::fotografar(Path::new(&project), self.git_prazo));
         let mut inner = self.lock()?;
         let project = inner.project.clone().ok_or(SEM_PROJETO)?;
         if inner.session.is_some() {
@@ -855,7 +865,7 @@ impl Core {
         // O lote da vez é o primeiro que espera ou, sem nenhum, o primeiro válido que acabou de chegar.
         let foto = vez.and_then(|(project, ultima, esperando)| {
             let id = esperando.or_else(|| batches.iter().find(|(_, tasks)| tasks.is_ok()).map(|(id, _)| id.clone()))?;
-            let inicio = foto::fotografar(Path::new(&project), GIT_PRAZO);
+            let inicio = foto::fotografar(Path::new(&project), self.git_prazo);
             let fora = foto::fora_de_lote(&ultima, &inicio);
             Some((id, Arc::new(inicio), fora))
         });
@@ -996,13 +1006,13 @@ impl Core {
     fn request_start(&self, id: &str, batch: &str) {
         let inner = Arc::downgrade(&self.inner);
         let (emit, term_out, writers) = (self.emit.clone(), self.term_out.clone(), self.writers.clone());
-        let owner = self.owner.clone();
+        let (owner, git_prazo) = (self.owner.clone(), self.git_prazo);
         let capacity = Arc::downgrade(&self.capacity);
         let config_lock = self.config_lock.clone();
         let job = id.to_string();
         self.capacity.request(&self.owner, batch, id, move |grant| {
             let (Some(inner), Some(capacity)) = (inner.upgrade(), capacity.upgrade()) else { return };
-            let core = Core { inner, emit, term_out, writers, capacity, config_lock, owner };
+            let core = Core { inner, emit, term_out, writers, capacity, config_lock, owner, git_prazo };
             core.start_granted(&job, grant);
         });
     }
@@ -1111,7 +1121,7 @@ impl Core {
         let core = self.clone();
         std::thread::spawn(move || {
             let dir = Path::new(&project);
-            let fim = foto::fotografar(dir, GIT_PRAZO);
+            let fim = foto::fotografar(dir, core.git_prazo);
             let git = foto::secao(&sessao, &inicio, &fim, fora.as_deref());
             let revisar = foto::lote_alterou(&inicio, &fim);
             // Um lote que não alterou nada não quebrou nada: sem validação e sem comandos para ela.
@@ -1120,7 +1130,7 @@ impl Core {
                 items, git, correcao: String::new(), validacao: String::new(), comandos, tentativas: 0, depois: Arc::new(fim),
             };
             // A validação roda depois da foto do fim: o que ela gerar não conta como do lote, e o que alterar é dito.
-            let falhou = fechamento.validar(dir, &logs);
+            let falhou = fechamento.validar(dir, &logs, core.git_prazo);
             core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, revisar, falhou && !interrompido);
         });
     }
@@ -1138,7 +1148,7 @@ impl Core {
         let core = self.clone();
         std::thread::spawn(move || {
             let dir = Path::new(&project);
-            let depois = Arc::new(foto::fotografar(dir, GIT_PRAZO));
+            let depois = Arc::new(foto::fotografar(dir, core.git_prazo));
             let alterou = foto::alteracoes(&fechamento.depois, &depois);
             // Sem as fotos não dá para saber o que o corretor fez: conta como alterado.
             let mexeu = foto::lote_alterou(&fechamento.depois, &depois);
@@ -1151,7 +1161,7 @@ impl Core {
             fechamento.correcao += &format!("tentativa {}/{TENTATIVAS}:\n{relato}\n{mudou}\n", fechamento.tentativas);
             fechamento.depois = depois;
             // Um corretor que não mexeu em nada deixa a validação como estava.
-            let falhou = mexeu && fechamento.validar(dir, &logs);
+            let falhou = mexeu && fechamento.validar(dir, &logs, core.git_prazo);
             // Outra tentativa só quando as fotos mostram que este alterou alguma coisa.
             let corrigir = alterou.is_some() && !interrompido && falhou;
             core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, true, corrigir);
@@ -1208,7 +1218,7 @@ impl Core {
         let guarda = Guarda { inner: Arc::downgrade(&self.inner), epoch: inner.epoch, id: batch.to_string(), fase: Fase::Fechando };
         let core = self.clone();
         std::thread::spawn(move || {
-            let depois = Arc::new(foto::fotografar(Path::new(&project), GIT_PRAZO));
+            let depois = Arc::new(foto::fotografar(Path::new(&project), core.git_prazo));
             let mut secao = format!("--- REVISÃO ---\n{}\n", relato("revisor", &fim));
             if let Some(mudou) = foto::alteracoes(&fechamento.depois, &depois) {
                 secao += &format!("REVISÃO INVÁLIDA: o revisor alterou {mudou}\n");
@@ -2256,7 +2266,7 @@ mod tests {
         std::fs::write(session.join("owner"), format!("{me} {} strategist-teste", crate::platform::start_time(me).unwrap())).unwrap();
         let repo = core.repo().unwrap();
         write(&repo, "a.txt", "pendente antes da sessão");
-        let foto = Arc::new(foto::fotografar(&repo, GIT_PRAZO));
+        let foto = Arc::new(foto::fotografar(&repo, core.git_prazo));
         {
             let mut inner = core.inner.lock().unwrap();
             inner.foto_sessao = foto.clone();
@@ -2474,6 +2484,9 @@ mod tests {
     #[test]
     fn git_status_travado_estoura_o_prazo_e_o_resultado_sai_sem_ele() {
         let (core, root) = git_core("git-travado");
+        // Só este teste encurta o prazo: nos outros, uma máquina carregada não pode estourar a foto.
+        let prazo = Duration::from_secs(5);
+        let core = core.with_git_prazo(prazo);
         let session = sessao(&core, &root.0);
         let gate = root.0.join("solta");
         git_preso(&core, &gate);
@@ -2481,10 +2494,10 @@ mod tests {
         write(&root.0.join("exec-1"), "hook/1.json", r#"{"hook_event_name":"Stop","last_assistant_message":"A"}"#);
         let started = Instant::now();
         volta(&core);
-        // Sem as fotos não dá para saber se o lote alterou algo: o revisor abre, depois das duas fotos estourarem.
+        // Sem a foto do fim não dá para saber se o lote alterou algo: o revisor abre, depois de ela estourar o prazo.
         let revisor = || core.inner.lock().unwrap().batches.iter().any(|b| b.fase == Fase::Revisando);
         assert!(espera(revisor) || espera(revisor), "o revisor abre depois do prazo do Git");
-        assert!(started.elapsed() >= GIT_PRAZO, "saiu em {:?}", started.elapsed());
+        assert!(started.elapsed() >= prazo, "saiu em {:?}", started.elapsed());
         std::fs::write(&gate, "").unwrap();
         let text = fechar_lote(&core, &session, "A");
         assert!(text.contains("executor_exit: 0\n--- GIT ---\n(o Git não respondeu a tempo)\n--- REVISÃO ---\n"), "{text}");

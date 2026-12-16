@@ -3,7 +3,8 @@
 use orquestrador_core::{platform, proc};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -129,6 +130,63 @@ fn leitura_de_stdout_e_stderr_grandes_acontece_em_paralelo() {
         saida.err.iter().filter(|&&byte| byte == b'E').count(),
         1024 * 1024
     );
+}
+
+/// O `spawn_com_prazo` cria o processo suspenso: o filho só chega a criar o neto se foi retomado, e o neto nasce
+/// dentro do Job, então morre quando o Job é encerrado.
+#[test]
+fn filho_retomado_roda_e_o_neto_morre_com_o_job() {
+    let marker = marker();
+    let mut cmd = helper("pai-vivo", Some(&marker.arquivo));
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let (mut child, job) = platform::spawn_com_prazo(&mut cmd).unwrap();
+    // A linha inteira do marcador, e não só o arquivo: o neto o cria antes de escrever nele.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(&marker.arquivo).is_ok_and(|linha| linha.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "o filho ficou suspenso ou não criou o neto");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (pid, created) = dono(&marker.arquivo);
+    assert_eq!(proc::owner_state(pid, created), proc::Owner::Alive);
+    assert!(job.pids().unwrap().contains(&pid), "o neto ficou fora do Job");
+    job.kill();
+    assert!(!child.wait().unwrap().success());
+    aguardar_morto(pid, created);
+}
+
+/// Medida, não verificação: quanto custa um `git --version` pelo `saida_com_prazo` com 1, 8 e 24 ao mesmo tempo.
+#[test]
+#[ignore = "medida de desempenho; rode à mão com --ignored --nocapture"]
+fn medida_do_lancamento_com_prazo() {
+    const RODADAS: usize = 20;
+    for simultaneos in [1, 8, 24] {
+        let mut tempos = Vec::new();
+        for _ in 0..RODADAS {
+            let largada = Barrier::new(simultaneos);
+            thread::scope(|escopo| {
+                let lancamentos: Vec<_> = (0..simultaneos)
+                    .map(|_| {
+                        escopo.spawn(|| {
+                            let mut cmd = proc::quiet("git");
+                            cmd.arg("--version");
+                            largada.wait();
+                            let inicio = Instant::now();
+                            let saida = proc::saida_com_prazo(cmd, b"", Duration::from_secs(60)).unwrap();
+                            let tempo = inicio.elapsed();
+                            assert!(saida.status.success() && !saida.estourou);
+                            tempo
+                        })
+                    })
+                    .collect();
+                tempos.extend(lancamentos.into_iter().map(|t| t.join().unwrap()));
+            });
+        }
+        tempos.sort();
+        let ms = |tempo: Duration| tempo.as_secs_f64() * 1000.0;
+        let media = ms(tempos.iter().sum::<Duration>() / tempos.len() as u32);
+        let p95 = ms(tempos[(tempos.len() * 95).div_ceil(100) - 1]);
+        println!("{simultaneos:>2} simultâneos ({} amostras): média {media:.0} ms, p95 {p95:.0} ms", tempos.len());
+    }
 }
 
 fn helper(mode: &str, marker: Option<&Path>) -> Command {

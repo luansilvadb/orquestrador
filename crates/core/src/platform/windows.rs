@@ -7,7 +7,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::process::CommandExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::{ChildExt, CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::core::{GUID, HRESULT};
@@ -17,9 +18,6 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, FILE_SHARE_READ};
 use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD,
-};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -33,9 +31,9 @@ use windows_sys::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
+    GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
     CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::{
     DragQueryFileW, SHCreateItemFromParsingName, DROPFILES, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
@@ -63,44 +61,14 @@ pub fn spawn_com_prazo(cmd: &mut Command) -> io::Result<(std::process::Child, Jo
             return Err(error);
         }
     };
-    if let Err(error) = resume_thread(child.id()) {
+    // SAFETY: o handle é o da thread principal do filho, e `child` o mantém aberto durante a chamada.
+    if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
+        let error = io::Error::last_os_error();
         job.kill();
         let _ = child.wait();
         return Err(error);
     }
     Ok((child, job))
-}
-
-fn resume_thread(pid: u32) -> io::Result<()> {
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot == usize::MAX as HANDLE {
-            return Err(io::Error::last_os_error());
-        }
-        let mut entry: THREADENTRY32 = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        let result = if Thread32First(snapshot, &mut entry) == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            loop {
-                if entry.th32OwnerProcessID == pid {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if thread.is_null() {
-                        break Err(io::Error::last_os_error());
-                    }
-                    let resumed = ResumeThread(thread);
-                    let result = if resumed == u32::MAX { Err(io::Error::last_os_error()) } else { Ok(()) };
-                    CloseHandle(thread);
-                    break result;
-                }
-                if Thread32Next(snapshot, &mut entry) == 0 {
-                    break Err(io::Error::last_os_error());
-                }
-            }
-        };
-        CloseHandle(snapshot);
-        result
-    }
 }
 
 /// Job do Windows: tudo o que o processo criar morre junto, no `kill` ou quando o app fecha o
