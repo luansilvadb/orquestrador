@@ -1,5 +1,7 @@
 //! Tarefas do projeto em Rust: `cargo xtask <comando>`.
 mod despejar;
+#[cfg(test)]
+mod hooks_testes;
 mod limpar;
 mod medir;
 mod release;
