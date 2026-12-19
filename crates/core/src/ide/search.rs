@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Mais linhas casadas que isto não voltam: a resposta marca `truncated` e para de procurar.
-const MAX_LINES: usize = 2000;
+pub const MAX_LINES: usize = 2000;
 /// Tamanho máximo do texto de uma linha, em caracteres.
 const MAX_TEXT: usize = 400;
 /// Quantos caracteres antes da ocorrência a janela começa, quando a linha é mais longa que a janela.
@@ -483,7 +483,7 @@ fn ler(r: impl std::io::Read) -> Result<Doc, SkipReason> {
 }
 
 /// As linhas do texto como a busca as vê: número a partir de 1, sem CR no fim.
-fn lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
+pub fn lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
     text.split('\n').enumerate().map(|(i, line)| (i as u32 + 1, line.strip_suffix('\r').unwrap_or(line)))
 }
 

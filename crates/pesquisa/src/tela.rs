@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use orquestrador_core::ide::search::{self, ApplyRequest, Pick, Preview, Query, Results};
 use orquestrador_ui::estado::{self, Secao};
+use orquestrador_ui::recursos::icone::FECHAR;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{self, icone, Medida, TooltipTexto};
 use regex::Regex;
@@ -43,7 +44,6 @@ mod icones {
     pub const SUBSTITUIR_TUDO: &str = "icons/replace-all.svg";
     pub const DETALHES: &str = "icons/ellipsis.svg";
     pub const ABERTOS: &str = "icons/book-open.svg";
-    pub const FECHAR: &str = "icons/x.svg";
 }
 
 // Cores do realce e do antd escuro (fill-secondary/tertiary).
@@ -86,11 +86,25 @@ impl Secao for PreferenciaPesquisa {
     }
 }
 
+/// Qual campo do formulário.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Opcao {
-    Caixa,
-    Palavra,
-    Regex,
+enum Campo {
+    Consulta,
+    Substituir,
+    Incluir,
+    Excluir,
+}
+
+/// De onde vem a busca.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origem {
+    /// Do formulário: entra no histórico e limpa recolhidos e dispensados.
+    Formulario,
+    /// Atualização silenciosa (depois de gravar, troca de projeto ou dos abertos): mantém recolhidos e dispensados, sem
+    /// entrar no histórico.
+    Atualizacao,
+    /// Navegação no histórico: limpa recolhidos e dispensados, sem reordenar o histórico.
+    Historico,
 }
 
 /// A prévia que está valendo: a consulta e a substituição que a geraram e a resposta.
@@ -161,13 +175,14 @@ pub struct TelaPesquisa {
     confirmando: Option<Previa>,
     atual: Option<(Rc<str>, u32, u32)>,
     linha_focada: Option<String>,
-    lista_com_foco: bool,
 
     // Derivados, refeitos só quando o que os gera muda (digitar nos campos não os recalcula).
     todas: Vec<ArquivoVisivel>,
     arquivos: Vec<ArquivoVisivel>,
     parcial: HashSet<String>,
     linhas: Rc<Vec<Linha>>,
+    // Há pasta ou arquivo aberto: decide entre "Recolher Tudo" e "Expandir Tudo".
+    algum_aberto: bool,
     total: usize,
     substitutos: HashMap<String, SubstitutosArquivo>,
 
@@ -203,9 +218,13 @@ impl TelaPesquisa {
         let campo_substituir = novo("Substituir", window, cx);
         let campo_incluir = novo("por exemplo, *.ts, ./src", window, cx);
         let campo_excluir = novo("por exemplo, *.test.ts, ./dist", window, cx);
-        for (c, qual) in [(&campo, 0u8), (&campo_substituir, 1), (&campo_incluir, 2), (&campo_excluir, 3)] {
-            cx.subscribe_in(c, window, move |this, c, ev: &InputEvent, window, cx| this.no_campo(qual, c, ev, window, cx))
-                .detach();
+        for (c, qual) in [
+            (&campo, Campo::Consulta),
+            (&campo_substituir, Campo::Substituir),
+            (&campo_incluir, Campo::Incluir),
+            (&campo_excluir, Campo::Excluir),
+        ] {
+            cx.subscribe(c, move |this, c, ev: &InputEvent, cx| this.no_campo(qual, &c, ev, cx)).detach();
         }
         TelaPesquisa {
             foco: cx.focus_handle(),
@@ -247,11 +266,11 @@ impl TelaPesquisa {
             confirmando: None,
             atual: None,
             linha_focada: None,
-            lista_com_foco: false,
             todas: Vec::new(),
             arquivos: Vec::new(),
             parcial: HashSet::new(),
             linhas: Rc::new(Vec::new()),
+            algum_aberto: false,
             total: 0,
             substitutos: HashMap::new(),
             rolagem: UniformListScrollHandle::new(),
@@ -272,7 +291,7 @@ impl TelaPesquisa {
     pub fn definir_raiz(&mut self, raiz: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.raiz != raiz {
             self.raiz = raiz;
-            self.buscar(true, cx);
+            self.buscar(Origem::Atualizacao, cx);
         }
     }
 
@@ -281,7 +300,7 @@ impl TelaPesquisa {
         let mudou = self.abertos != abertos;
         self.abertos = abertos;
         if mudou && self.so_abertos {
-            self.buscar(true, cx);
+            self.buscar(Origem::Atualizacao, cx);
         }
     }
 
@@ -301,9 +320,8 @@ impl TelaPesquisa {
 
     /// Localizar na pasta (`pasta` relativa, "" é o projeto): vira `./pasta` no incluir, os detalhes abrem e a busca refaz.
     pub fn pesquisar_na_pasta(&mut self, pasta: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.incluir = if pasta.is_empty() { String::new() } else { format!("./{pasta}") };
-        let v = self.incluir.clone();
-        self.campo_incluir.update(cx, |s, cx| s.set_value(v, window, cx));
+        let incluir = if pasta.is_empty() { String::new() } else { format!("./{pasta}") };
+        Self::preencher(&mut self.incluir, &self.campo_incluir, incluir, window, cx);
         self.detalhes = true;
         if !self.consulta.is_empty() {
             self.agora(cx);
@@ -324,7 +342,7 @@ impl TelaPesquisa {
     /// Gravação no editor: refaz a busca sem entrar no histórico e sem tirar o recolhido e o dispensado.
     pub fn atualizar_apos_gravar(&mut self, cx: &mut Context<Self>) {
         if !self.consulta.is_empty() {
-            self.buscar(true, cx);
+            self.buscar(Origem::Atualizacao, cx);
         }
     }
 
@@ -336,19 +354,15 @@ impl TelaPesquisa {
         for a in logica::ancestrais(&o.caminho) {
             self.recolhidos.remove(&a);
         }
-        self.marcar(&o);
         self.refazer_linhas();
-        self.rolar_atual();
-        cx.emit(EventoPesquisa::AbrirArquivo { caminho: o.caminho.to_string(), linha: o.linha, coluna: o.col, permanente: false });
-        cx.notify();
+        self.abrir(&o, false, cx);
+        self.rolar_para(&o.chave());
     }
 
     /// Abre o Substituir com `texto` (a prévia segue os campos).
     pub fn definir_substituicao(&mut self, texto: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.substituir = true;
-        self.substituto = texto.to_string();
-        let v = self.substituto.clone();
-        self.campo_substituir.update(cx, |s, cx| s.set_value(v, window, cx));
+        Self::preencher(&mut self.substituto, &self.campo_substituir, texto.to_string(), window, cx);
         self.mudou(Modo::Nada, cx);
     }
 
@@ -374,36 +388,28 @@ impl TelaPesquisa {
 
     // ---------- formulário ----------
 
-    fn no_campo(&mut self, qual: u8, c: &Entity<InputState>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn no_campo(&mut self, qual: Campo, c: &Entity<InputState>, ev: &InputEvent, cx: &mut Context<Self>) {
         match ev {
             InputEvent::Change => {
                 let v = c.read(cx).value().to_string();
-                match qual {
-                    0 if v != self.consulta => {
-                        // Digitar sai da navegação do histórico: o texto novo vira o rascunho.
+                let (valor, modo) = match qual {
+                    Campo::Consulta => (&mut self.consulta, Modo::Depois),
+                    Campo::Substituir => (&mut self.substituto, Modo::Nada),
+                    Campo::Incluir => (&mut self.incluir, Modo::Depois),
+                    Campo::Excluir => (&mut self.excluir, Modo::Depois),
+                };
+                if *valor != v {
+                    *valor = v;
+                    // Digitar sai da navegação do histórico: o texto novo vira o rascunho.
+                    if qual == Campo::Consulta {
                         self.navegando = -1;
-                        self.consulta = v;
-                        self.mudou(Modo::Depois, cx);
                     }
-                    1 if v != self.substituto => {
-                        self.substituto = v;
-                        self.mudou(Modo::Nada, cx);
-                    }
-                    2 if v != self.incluir => {
-                        self.incluir = v;
-                        self.mudou(Modo::Depois, cx);
-                    }
-                    3 if v != self.excluir => {
-                        self.excluir = v;
-                        self.mudou(Modo::Depois, cx);
-                    }
-                    _ => {}
+                    self.mudou(modo, cx);
                 }
             }
-            InputEvent::PressEnter { .. } if qual != 1 => self.agora(cx),
+            InputEvent::PressEnter { .. } if qual != Campo::Substituir => self.agora(cx),
             _ => {}
         }
-        let _ = window;
     }
 
     /// Algo do formulário mudou: o relatório sai, a busca roda (agora, depois ou não) e a prévia acompanha.
@@ -413,7 +419,7 @@ impl TelaPesquisa {
             Modo::Depois => {
                 self.espera = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(ESPERA).await;
-                    let _ = this.update(cx, |this, cx| this.buscar(false, cx));
+                    let _ = this.update(cx, |this, cx| this.buscar(Origem::Formulario, cx));
                 }));
             }
             Modo::Agora => self.agora(cx),
@@ -425,22 +431,17 @@ impl TelaPesquisa {
 
     fn agora(&mut self, cx: &mut Context<Self>) {
         self.espera = None;
-        self.buscar(false, cx);
+        self.buscar(Origem::Formulario, cx);
     }
 
-    fn alternar(&mut self, o: Opcao, cx: &mut Context<Self>) {
-        match o {
-            Opcao::Caixa => self.caixa = !self.caixa,
-            Opcao::Palavra => self.palavra = !self.palavra,
-            Opcao::Regex => self.regex = !self.regex,
-        }
-        self.mudou(Modo::Agora, cx);
+    /// Guarda `texto` e o põe no campo.
+    fn preencher(valor: &mut String, campo: &Entity<InputState>, texto: String, window: &mut Window, cx: &mut Context<Self>) {
+        valor.clone_from(&texto);
+        campo.update(cx, |s, cx| s.set_value(texto, window, cx));
     }
 
     fn trocar_consulta(&mut self, texto: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.consulta = texto.to_string();
-        let v = self.consulta.clone();
-        self.campo.update(cx, |s, cx| s.set_value(v, window, cx));
+        Self::preencher(&mut self.consulta, &self.campo, texto.to_string(), window, cx);
     }
 
     /// Limpar: como o VS Code, tira a consulta, a substituição, os filtros e os resultados.
@@ -451,6 +452,7 @@ impl TelaPesquisa {
         self.incluir.clear();
         self.excluir.clear();
         self.so_abertos = false;
+        self.previa = None;
         for c in [&self.campo, &self.campo_substituir, &self.campo_incluir, &self.campo_excluir] {
             c.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -471,7 +473,7 @@ impl TelaPesquisa {
         self.trocar_consulta(&t, window, cx);
         self.relatorio = None;
         self.espera = None;
-        self.executar(false, false, cx);
+        self.buscar(Origem::Historico, cx);
         self.agendar_previa(cx);
         cx.notify();
     }
@@ -514,13 +516,8 @@ impl TelaPesquisa {
 
     // ---------- busca ----------
 
-    fn buscar(&mut self, silencioso: bool, cx: &mut Context<Self>) {
-        self.executar(silencioso, !silencioso, cx);
-    }
-
-    /// Uma busca. Consulta vazia limpa sem chamar o core. `silencioso` é a atualização depois de gravar: mantém
-    /// recolhidos e dispensados.
-    fn executar(&mut self, silencioso: bool, historico: bool, cx: &mut Context<Self>) {
+    /// Uma busca. Consulta vazia limpa sem chamar o core.
+    fn buscar(&mut self, origem: Origem, cx: &mut Context<Self>) {
         self.geracao += 1;
         let id = self.geracao;
         self.erro.clear();
@@ -531,7 +528,7 @@ impl TelaPesquisa {
             self.refazer(cx);
             return;
         }
-        if historico {
+        if origem == Origem::Formulario {
             logica::lembrar(&mut self.historico, &self.consulta);
             self.salvar(cx);
         }
@@ -557,7 +554,7 @@ impl TelaPesquisa {
                 this.pendente = false;
                 match r {
                     Ok(r) => {
-                        if silencioso {
+                        if origem == Origem::Atualizacao {
                             // Recolhido só sai se o arquivo sumiu da busca.
                             let ficam: HashSet<String> = r.files.iter().map(|f| logica::chave_arquivo(&f.path)).collect();
                             this.recolhidos.retain(|k| !k.starts_with("f:") || ficam.contains(k));
@@ -620,6 +617,7 @@ impl TelaPesquisa {
 
     fn refazer_linhas(&mut self) {
         self.linhas = Rc::new(logica::linhas_da_tela(&self.arquivos, self.visao, &self.recolhidos));
+        self.algum_aberto = self.colapsaveis().iter().any(|k| !self.recolhidos.contains(k));
     }
 
     // ---------- substituição ----------
@@ -701,7 +699,7 @@ impl TelaPesquisa {
     /// O que entra no lugar da ocorrência, ou `None` quando a prévia não diz (arquivo fora dela ou linha ambígua).
     fn substituto_de(&self, o: &Ocorrencia) -> Option<&str> {
         o.trecho?;
-        self.substitutos.get(&*o.caminho)?.get(&o.linha)?.as_ref()?.get(&o.col).map(String::as_str)
+        self.substitutos.get(&*o.caminho)?.get(&(o.linha, o.col)).map(String::as_str)
     }
 
     /// Substituir Tudo (Ctrl+Alt+Enter): com a prévia pronta, pede confirmação; sem ela, pede a prévia e confirma depois.
@@ -709,13 +707,13 @@ impl TelaPesquisa {
         if self.consulta.is_empty() || self.aplicando || self.arquivos.is_empty() {
             return;
         }
-        match self.previa_viva().cloned() {
-            Some(p) => self.confirmando = Some(p),
-            None => self.carregar_previa(Some(Box::new(|this, p, cx| {
+        self.com_previa(
+            Box::new(|this, p, cx| {
                 this.confirmando = Some(p);
                 cx.notify();
-            })), cx),
-        }
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -723,9 +721,14 @@ impl TelaPesquisa {
         if self.consulta.is_empty() || self.aplicando {
             return;
         }
+        self.com_previa(Box::new(move |this, p, cx| this.aplicar(vec![caminho], p, cx)), cx);
+    }
+
+    /// Roda `depois` com a prévia pronta; sem ela, pede a prévia e roda quando chegar.
+    fn com_previa(&mut self, depois: DepoisPrevia, cx: &mut Context<Self>) {
         match self.previa_viva().cloned() {
-            Some(p) => self.aplicar(vec![caminho], p, cx),
-            None => self.carregar_previa(Some(Box::new(move |this, p, cx| this.aplicar(vec![caminho], p, cx))), cx),
+            Some(p) => depois(self, p, cx),
+            None => self.carregar_previa(Some(depois), cx),
         }
     }
 
@@ -739,21 +742,15 @@ impl TelaPesquisa {
     /// fora e é dito no relatório.
     fn aplicar(&mut self, caminhos: Vec<String>, p: Previa, cx: &mut Context<Self>) {
         let Some(raiz) = self.raiz.clone() else { return };
-        let vis: HashSet<&str> = self.arquivos.iter().map(|f| &*f.caminho).collect();
         let mut fora = Vec::new();
         let mut escolhas = Vec::new();
-        for f in p.dados.files.iter().filter(|f| vis.contains(f.path.as_str()) && caminhos.contains(&f.path)) {
-            let por = if self.alterados.contains(&f.path) {
-                "alteração não salva no editor"
+        for f in self.arquivos_confirmar(&p).into_iter().filter(|f| caminhos.contains(&f.path)) {
+            if self.alterados.contains(&f.path) {
+                fora.push(format!("{}: alteração não salva no editor", f.path));
             } else if self.parcial.contains(&f.path) {
-                "ocorrência dispensada (a troca é do arquivo inteiro)"
+                fora.push(format!("{}: ocorrência dispensada (a troca é do arquivo inteiro)", f.path));
             } else {
-                ""
-            };
-            if por.is_empty() {
                 escolhas.push(Pick { path: f.path.clone(), revision: f.revision.clone() });
-            } else {
-                fora.push(format!("{}: {por}", f.path));
             }
         }
         for c in &caminhos {
@@ -790,7 +787,7 @@ impl TelaPesquisa {
                     }
                     Err(e) => Relatorio { trocadas: 0, arquivos: 0, substituto, erros: vec![(String::new(), e)], fora },
                 });
-                this.buscar(true, cx);
+                this.buscar(Origem::Atualizacao, cx);
             });
         }));
         cx.notify();
@@ -812,12 +809,8 @@ impl TelaPesquisa {
         self.atual.as_ref().is_some_and(|(c, l, col)| **c == *o.caminho && *l == o.linha && *col == o.col)
     }
 
-    fn rolar_atual(&self) {
-        let i = self.linhas.iter().position(|l| match l {
-            Linha::Ocorrencia { arquivo, indice, .. } => self.eh_atual(&self.arquivos[*arquivo].ocorrencias[*indice]),
-            _ => false,
-        });
-        if let Some(i) = i {
+    fn rolar_para(&self, chave: &str) {
+        if let Some(i) = self.linhas.iter().position(|l| l.chave() == chave) {
             self.rolagem.scroll_to_item(i, ScrollStrategy::Nearest);
         }
     }
@@ -828,19 +821,14 @@ impl TelaPesquisa {
             // Arquivos recolhidos só para não gerar as ocorrências; as linhas de arquivo saem do mesmo jeito.
             Visao::Arvore => logica::linhas_da_tela(&self.arquivos, self.visao, &arquivos.into_iter().collect())
                 .into_iter()
-                .filter(|l| !matches!(l, Linha::Ocorrencia { .. }))
                 .map(|l| l.chave().to_string())
                 .collect(),
             Visao::Lista => arquivos,
         }
     }
 
-    fn algum_aberto(&self) -> bool {
-        self.colapsaveis().iter().any(|k| !self.recolhidos.contains(k))
-    }
-
     fn alternar_tudo(&mut self, cx: &mut Context<Self>) {
-        if self.algum_aberto() {
+        if self.algum_aberto {
             self.recolhidos = self.colapsaveis().into_iter().collect();
         } else {
             self.recolhidos.clear();
@@ -895,9 +883,7 @@ impl TelaPesquisa {
                 self.campo.update(cx, |s, cx| s.focus(window, cx));
             }
             Some(k) => {
-                if let Some(i) = self.linhas.iter().position(|l| l.chave() == k) {
-                    self.rolagem.scroll_to_item(i, ScrollStrategy::Nearest);
-                }
+                self.rolar_para(&k);
                 self.linha_focada = Some(k);
                 self.foco_lista.focus(window, cx);
             }
@@ -1022,6 +1008,20 @@ impl TelaPesquisa {
             .child(icone(caminho, 16., if ligado { cor::text_primary() } else { cor::text_secondary() }))
     }
 
+    /// Botão ao lado dos campos, com ícone de 16 px centrado; quem chama dá posição, tamanho e clique.
+    fn botao_lateral(id: &'static str, caminho: &'static str, dica: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.))
+            .cursor_pointer()
+            .hover(|s| s.bg(fill_terciario()))
+            .tooltip_texto(dica)
+            .child(icone(caminho, 16., cor::text_secondary()))
+    }
+
     fn caixa_campo(campo: &Entity<InputState>, sufixo: Option<AnyElement>) -> gpui_kit::Div {
         div()
             .flex()
@@ -1046,15 +1046,24 @@ impl TelaPesquisa {
             .gap(px(2.))
             .child(
                 Self::alternador("op-caixa", icones::CAIXA, "Diferenciar maiúsculas de minúsculas", self.caixa)
-                    .on_click(cx.listener(|this, _, _, cx| this.alternar(Opcao::Caixa, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.caixa = !this.caixa;
+                        this.mudou(Modo::Agora, cx);
+                    })),
             )
             .child(
                 Self::alternador("op-palavra", icones::PALAVRA, "Palavra inteira", self.palavra)
-                    .on_click(cx.listener(|this, _, _, cx| this.alternar(Opcao::Palavra, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.palavra = !this.palavra;
+                        this.mudou(Modo::Agora, cx);
+                    })),
             )
             .child(
                 Self::alternador("op-regex", icones::REGEX, "Expressão regular", self.regex)
-                    .on_click(cx.listener(|this, _, _, cx| this.alternar(Opcao::Regex, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.regex = !this.regex;
+                        this.mudou(Modo::Agora, cx);
+                    })),
             );
         let campo = div()
             .flex()
@@ -1091,27 +1100,22 @@ impl TelaPesquisa {
                         .tooltip_texto("Substituir Tudo (Ctrl+Alt+Enter)"),
                 )
         });
-        let seta = div()
-            .id("alternar-substituir")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
-            .w(px(16.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(3.))
-            .cursor_pointer()
-            .hover(|s| s.bg(fill_terciario()))
-            .tooltip_texto("Ativar/Desativar Substituição")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.substituir = !this.substituir;
-                this.relatorio = None;
-                this.agendar_previa(cx);
-                cx.notify();
-            }))
-            .child(icone(if self.substituir { icones::SETA_ABERTA } else { icones::SETA }, 16., cor::text_secondary()));
+        let seta = Self::botao_lateral(
+            "alternar-substituir",
+            if self.substituir { icones::SETA_ABERTA } else { icones::SETA },
+            "Ativar/Desativar Substituição",
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(px(16.))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.substituir = !this.substituir;
+            this.relatorio = None;
+            this.agendar_previa(cx);
+            cx.notify();
+        }));
         let rotulo = |t: &'static str| div().pt(px(4.)).text_size(px(11.)).line_height(px(18.)).truncate().child(t);
         let detalhes = self.detalhes.then(|| {
             div()
@@ -1149,25 +1153,16 @@ impl TelaPesquisa {
                     .ml(px(18.))
                     .min_h(px(16.))
                     .child(
-                        div()
-                            .id("alternar-detalhes")
+                        Self::botao_lateral("alternar-detalhes", icones::DETALHES, "Ativar/Desativar os Detalhes da Pesquisa")
                             .absolute()
                             .right(px(-2.))
                             .top_0()
                             .h(px(16.))
                             .w(px(25.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(fill_terciario()))
-                            .tooltip_texto("Ativar/Desativar os Detalhes da Pesquisa")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.detalhes = !this.detalhes;
                                 cx.notify();
-                            }))
-                            .child(icone(icones::DETALHES, 16., cor::text_secondary())),
+                            })),
                     )
                     .children(detalhes),
             )
@@ -1253,8 +1248,9 @@ impl TelaPesquisa {
         el
     }
 
-    fn render_linha(&self, i: usize, linha: &Linha, eu: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let focada = self.lista_com_foco && self.linha_focada.as_deref() == Some(linha.chave());
+    fn render_linha(&self, i: usize, linha: &Linha, lista_com_foco: bool, cx: &mut Context<Self>) -> AnyElement {
+        let focada = lista_com_foco && self.linha_focada.as_deref() == Some(linha.chave());
+        let eu = cx.weak_entity();
         let base = |id: SharedString| {
             div()
                 .id(id)
@@ -1271,28 +1267,20 @@ impl TelaPesquisa {
                 .when(focada, |d| d.border_1().border_color(cor::focus_blue()))
         };
         let fechar = |id: &str| {
-            div()
-                .id(SharedString::from(format!("x-{id}")))
-                .flex()
-                .items_center()
-                .justify_center()
+            let id = SharedString::from(format!("x-{id}"));
+            widgets::botao_icone(id, icone(FECHAR, 14., cor::text_secondary()), Medida::Secao, true)
                 .size(px(20.))
-                .rounded(tema::RAIO_XS)
-                .cursor_pointer()
-                .hover(|s| s.bg(cor::fill_hover()))
                 .tooltip_texto("Ignorar (Delete)")
-                .child(icone(icones::FECHAR, 14., cor::text_secondary()))
         };
         match linha {
             Linha::Ocorrencia { chave, arquivo, indice, .. } => {
                 let o = self.arquivos[*arquivo].ocorrencias[*indice].clone();
                 let atual = self.eh_atual(&o);
-                let riscar = self.mostra_substituicao() && o.trecho.is_some();
-                let rep = if self.mostra_substituicao() { self.substituto_de(&o) } else { None };
+                let riscar = self.mostra_substituicao();
+                let rep = riscar.then(|| self.substituto_de(&o)).flatten();
                 let (texto, destaques) = trecho_da_linha(&o, riscar, rep);
-                let (c1, c2, c3) = (chave.clone(), o.clone(), o.clone());
-                let caminho = o.caminho.to_string();
-                let e1 = eu.clone();
+                let (c1, c2, c3) = (chave.clone(), chave.clone(), o.clone());
+                let caminho = o.caminho.clone();
                 base(SharedString::from(format!("o-{chave}")))
                     .when(atual, |d| d.bg(fill_secundario()))
                     .child(
@@ -1319,27 +1307,20 @@ impl TelaPesquisa {
                     )
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_, ev: &gpui_kit::MouseDownEvent, _, cx| {
                         if !ev.modifiers.modified() {
-                            cx.emit(EventoPesquisa::PreLer { caminho: caminho.clone() });
+                            cx.emit(EventoPesquisa::PreLer { caminho: caminho.to_string() });
                         }
                     }))
                     .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, w, cx| {
-                        this.linha_focada = Some(c2.chave());
+                        this.linha_focada = Some(c2.clone());
                         this.foco_lista.focus(w, cx);
-                        this.abrir(&c2, ev.click_count() >= 2, cx);
+                        this.abrir(&o, ev.click_count() >= 2, cx);
                     }))
                     .context_menu(move |m: PopupMenu, _, _| {
-                        let o = c3.clone();
-                        let (a, b, c, d) = (e1.clone(), e1.clone(), e1.clone(), e1.clone());
-                        let (t, p) = (o.texto.trim_start().to_string(), o.caminho.to_string());
-                        let k = o.chave();
-                        m.item(PopupMenuItem::new("Copiar").on_click(move |_, _, cx| {
-                            let t = t.clone();
-                            let _ = a.update(cx, |_, cx| Self::copiar(t, "Linha copiada".into(), cx));
-                        }))
-                        .item(PopupMenuItem::new("Copiar caminho").on_click(move |_, _, cx| {
-                            let p = p.clone();
-                            let _ = b.update(cx, |_, cx| Self::copiar(p, "Caminho copiado".into(), cx));
-                        }))
+                        let (c, d) = (eu.clone(), eu.clone());
+                        let (t, p) = (c3.texto.trim_start().to_string(), c3.caminho.clone());
+                        let k = c3.chave();
+                        m.item(item_copiar(&eu, "Copiar", "Linha copiada", move || t.clone()))
+                        .item(item_copiar(&eu, "Copiar caminho", "Caminho copiado", move || p.to_string()))
                         .item(PopupMenuItem::new("Copiar tudo").on_click(move |_, _, cx| {
                             let _ = c.update(cx, |this, cx| {
                                 let aviso = logica::plural(this.total, "resultado copiado", "resultados copiados");
@@ -1365,17 +1346,17 @@ impl TelaPesquisa {
                     )
                     .into_any_element()
             }
-            Linha::Arquivo { chave, arquivo, arvore, .. } => {
+            Linha::Arquivo { chave, arquivo, .. } => {
                 let f = &self.arquivos[*arquivo];
-                let caminho = f.caminho.to_string();
+                let caminho = f.caminho.clone();
                 let aberto = !self.recolhidos.contains(chave);
                 let (pasta, nome) = logica::dividir(&caminho);
-                let alterado = self.alterados.contains(&caminho);
+                let arvore = self.visao == Visao::Arvore;
+                let alterado = self.alterados.contains(&*caminho);
                 let (c1, c2, c3) = (caminho.clone(), caminho.clone(), caminho.clone());
                 let mostra = self.mostra_substituicao();
                 let aplicando = self.aplicando;
                 let ocorrencias = f.ocorrencias.clone();
-                let e1 = eu.clone();
                 base(SharedString::from(format!("a-{chave}")))
                     .on_click(cx.listener(Self::ao_alternar(chave.clone())))
                     .child(
@@ -1418,45 +1399,35 @@ impl TelaPesquisa {
                             .invisible()
                             .group_hover("linha", |s| s.visible())
                             .when(mostra, |d| {
+                                let id = SharedString::from(format!("r-{caminho}"));
+                                let svg = icone(icones::SUBSTITUIR_TUDO, 14., cor::text_secondary());
                                 d.child(
-                                    div()
-                                        .id(SharedString::from(format!("r-{caminho}")))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                    widgets::botao_icone(id, svg, Medida::Secao, !aplicando)
                                         .size(px(20.))
-                                        .rounded(tema::RAIO_XS)
-                                        .when(aplicando, |d| d.opacity(0.35))
-                                        .when(!aplicando, |d| d.cursor_pointer())
-                                        .hover(|s| s.bg(cor::fill_hover()))
+                                        .when(aplicando, |d| d.hover(|s| s.bg(cor::fill_hover())))
                                         .tooltip_texto("Substituir Tudo")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.substituir_arquivo(c1.clone(), cx);
-                                        }))
-                                        .child(icone(icones::SUBSTITUIR_TUDO, 14., cor::text_secondary())),
+                                            this.substituir_arquivo(c1.to_string(), cx);
+                                        })),
                                 )
                             })
                             .child(fechar(chave).on_click(cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
-                                this.dispensar_arquivo(c2.clone(), Some(i), w, cx);
+                                this.dispensar_arquivo(c2.to_string(), Some(i), w, cx);
                             }))),
                     )
                     .context_menu(move |m: PopupMenu, _, _| {
-                        let (a, b, d) = (e1.clone(), e1.clone(), e1.clone());
-                        let (p1, p2) = (c3.clone(), c3.clone());
-                        let bloco = logica::texto_bloco(&c3, &ocorrencias);
-                        m.item(PopupMenuItem::new("Copiar caminho").on_click(move |_, _, cx| {
-                            let p = p1.clone();
-                            let _ = a.update(cx, |_, cx| Self::copiar(p, "Caminho copiado".into(), cx));
-                        }))
-                        .item(PopupMenuItem::new("Copiar tudo").on_click(move |_, _, cx| {
-                            let t = bloco.clone();
-                            let _ = b.update(cx, |_, cx| Self::copiar(t, "Resultados do arquivo copiados".into(), cx));
+                        let d = eu.clone();
+                        let (p1, p2, p3) = (c3.clone(), c3.clone(), c3.clone());
+                        let os = ocorrencias.clone();
+                        m.item(item_copiar(&eu, "Copiar caminho", "Caminho copiado", move || p1.to_string()))
+                        .item(item_copiar(&eu, "Copiar tudo", "Resultados do arquivo copiados", move || {
+                            logica::texto_bloco(&p2, &os)
                         }))
                         .separator()
                         .item(PopupMenuItem::new("Dispensar").on_click(move |_, w, cx| {
-                            let p = p2.clone();
+                            let p = p3.to_string();
                             let _ = d.update(cx, |this, cx| this.dispensar_arquivo(p, None, w, cx));
                         }))
                     })
@@ -1466,8 +1437,8 @@ impl TelaPesquisa {
     }
 
     fn render_confirmar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let p = self.confirmando.clone()?;
-        let arquivos = self.arquivos_confirmar(&p);
+        let p = self.confirmando.as_ref()?;
+        let arquivos = self.arquivos_confirmar(p);
         let n: usize = arquivos.iter().map(|f| f.count).sum();
         let titulo = format!(
             "Substituir {} em {}?",
@@ -1615,6 +1586,20 @@ fn contador(n: usize) -> impl IntoElement {
         .child(n.to_string())
 }
 
+/// Item de menu que copia o que `texto` devolve (montado só no clique) e avisa.
+fn item_copiar(
+    eu: &WeakEntity<TelaPesquisa>,
+    rotulo: &'static str,
+    aviso: &'static str,
+    texto: impl Fn() -> String + 'static,
+) -> PopupMenuItem {
+    let eu = eu.clone();
+    PopupMenuItem::new(rotulo).on_click(move |_, _, cx| {
+        let t = texto();
+        let _ = eu.update(cx, |_, cx| TelaPesquisa::copiar(t, aviso.into(), cx));
+    })
+}
+
 /// O texto da linha (antes cortado pelo `lcut`, ocorrência, substituto e depois) e os destaques de cada parte.
 fn trecho_da_linha(o: &Ocorrencia, riscar: bool, rep: Option<&str>) -> (SharedString, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
     let Some((a, b)) = o.trecho else {
@@ -1636,10 +1621,8 @@ fn trecho_da_linha(o: &Ocorrencia, riscar: bool, rep: Option<&str>) -> (SharedSt
     } else {
         HighlightStyle { background_color: Some(cor_achado()), ..Default::default() }
     };
-    if !dentro.is_empty() {
-        d.push((i..t.len(), estilo));
-    }
-    if let Some(r) = rep.filter(|_| riscar) {
+    d.push((i..t.len(), estilo));
+    if let Some(r) = rep {
         let j = t.len();
         t.push_str(r);
         if !r.is_empty() {
@@ -1652,8 +1635,6 @@ fn trecho_da_linha(o: &Ocorrencia, riscar: bool, rep: Option<&str>) -> (SharedSt
 
 impl Render for TelaPesquisa {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Sem foco na lista, nenhuma linha mostra a moldura do teclado.
-        self.lista_com_foco = self.foco_lista.is_focused(window);
         let tem = !self.consulta.is_empty();
         let pode_limpar = tem
             || !self.substituto.is_empty()
@@ -1661,7 +1642,7 @@ impl Render for TelaPesquisa {
             || !self.excluir.is_empty()
             || self.resultados.is_some();
         let lista = self.visao == Visao::Lista;
-        let aberto = self.algum_aberto();
+        let aberto = self.algum_aberto;
         let girar = self.pendente;
         let cabecalho = div()
             .flex()
@@ -1709,7 +1690,6 @@ impl Render for TelaPesquisa {
                 cx,
             ));
         let linhas = self.linhas.clone();
-        let eu = cx.weak_entity();
         let resultados = div()
             .id("resultados")
             .track_focus(&self.foco_lista)
@@ -1720,8 +1700,10 @@ impl Render for TelaPesquisa {
                 uniform_list(
                     "linhas",
                     linhas.len(),
-                    cx.processor(move |this, faixa: std::ops::Range<usize>, _, cx| {
-                        faixa.map(|i| this.render_linha(i, &linhas[i], &eu, cx)).collect::<Vec<_>>()
+                    cx.processor(move |this, faixa: std::ops::Range<usize>, window, cx| {
+                        // Sem foco na lista, nenhuma linha mostra a moldura do teclado.
+                        let foco = this.foco_lista.is_focused(window);
+                        faixa.map(|i| this.render_linha(i, &linhas[i], foco, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .size_full()

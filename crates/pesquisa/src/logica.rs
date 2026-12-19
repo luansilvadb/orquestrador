@@ -1,12 +1,13 @@
 //! Regras da tela sem interface: ocorrências por linha, corte do trecho, alinhamento da prévia, linhas da lista (lista e
 //! árvore), resumo e histórico.
-use orquestrador_core::ide::search::{FileMatches, Match, SkipReason};
+use orquestrador_core::ide::search::{self, FileMatches, Match, SkipReason};
+use orquestrador_ui::caminhos::juntar;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 /// Mesmo limite do backend: com mais linhas casadas, só as primeiras aparecem e a lista avisa.
-pub const LIMITE: usize = 2000;
+pub const LIMITE: usize = search::MAX_LINES;
 pub const HISTORICO_MAX: usize = 20;
 /// Como no VS Code: o trecho antes da ocorrência fica com no máximo 26 caracteres (cortado em limite de palavra, com "…").
 pub const ANTES_MAX: usize = 26;
@@ -43,18 +44,8 @@ pub fn lcut(texto: &str, max: usize) -> String {
     if n < max {
         return t.to_string();
     }
-    let mut at = 0;
-    for b in 0..=n {
-        let antes = b > 0 && palavra(chars[b - 1]);
-        let depois = b < n && palavra(chars[b]);
-        if antes == depois {
-            continue;
-        }
-        if n - b < max {
-            break;
-        }
-        at = b;
-    }
+    // O último limite de palavra que ainda deixa pelo menos `max` caracteres.
+    let at = chars.windows(2).take(n - max).rposition(|p| palavra(p[0]) != palavra(p[1])).map_or(0, |i| i + 1);
     if at == 0 {
         t.to_string()
     } else {
@@ -92,24 +83,26 @@ pub fn chave_pasta(caminho: &str) -> String {
     format!("d:{caminho}")
 }
 
+/// Os casamentos não vazios, em bytes de `texto`.
+fn achados(re: &Regex, texto: &str) -> Vec<(usize, usize)> {
+    re.find_iter(texto).filter(|x| !x.is_empty()).map(|x| (x.start(), x.end())).collect()
+}
+
 /// As ocorrências de uma linha do backend. A coluna de cada uma sai da coluna da primeira.
 pub fn ocorrencias(caminho: &Rc<str>, m: &Match, padrao: Option<&Regex>) -> Vec<Ocorrencia> {
     let texto: Rc<str> = m.text.as_str().into();
-    let achados: Vec<(usize, usize)> = padrao
-        .map(|re| re.find_iter(&m.text).filter(|x| !x.is_empty()).map(|x| (x.start(), x.end())).collect())
-        .unwrap_or_default();
+    let achados = padrao.map(|re| achados(re, &m.text)).unwrap_or_default();
     if achados.is_empty() {
         return vec![Ocorrencia { caminho: caminho.clone(), linha: m.line, col: m.col, texto, trecho: None }];
     }
-    let primeira = achados[0].0;
+    // A coluna anda a partir da ocorrência anterior, sem recontar a linha.
+    let (mut anterior, mut col) = (achados[0].0, m.col);
     achados
         .into_iter()
-        .map(|(a, b)| Ocorrencia {
-            caminho: caminho.clone(),
-            linha: m.line,
-            col: m.col + utf16(&m.text[primeira..a]),
-            texto: texto.clone(),
-            trecho: Some((a, b)),
+        .map(|(a, b)| {
+            col += utf16(&m.text[anterior..a]);
+            anterior = a;
+            Ocorrencia { caminho: caminho.clone(), linha: m.line, col, texto: texto.clone(), trecho: Some((a, b)) }
         })
         .collect()
 }
@@ -118,26 +111,18 @@ pub fn ocorrencias(caminho: &Rc<str>, m: &Match, padrao: Option<&Regex>) -> Vec<
 /// ocorrências não muda e serve de âncora. Devolve coluna UTF-16 (a partir de 1) → substituto, ou `None` quando o
 /// alinhamento é ambíguo.
 pub fn substitutos(antes: &str, depois: &str, re: &Regex) -> Option<HashMap<u32, String>> {
-    let achados: Vec<(usize, usize)> =
-        re.find_iter(antes).filter(|x| !x.is_empty()).map(|x| (x.start(), x.end())).collect();
-    if achados.is_empty() {
-        return None;
-    }
-    let mut vaos = Vec::new();
-    let mut ultimo = 0;
-    for &(a, b) in &achados {
-        vaos.push(&antes[ultimo..a]);
-        ultimo = b;
-    }
-    let cauda = &antes[ultimo..];
-    if !depois.starts_with(vaos[0]) || !depois.ends_with(cauda) || depois.len() < vaos[0].len() + cauda.len() {
+    let achados = achados(re, antes);
+    let (&(primeiro, _), &(_, ultimo)) = (achados.first()?, achados.last()?);
+    let (cabeca, cauda) = (&antes[..primeiro], &antes[ultimo..]);
+    if !depois.starts_with(cabeca) || !depois.ends_with(cauda) {
         return None;
     }
     let fim = depois.len() - cauda.len();
     let mut out = HashMap::new();
-    let mut pos = vaos[0].len();
-    for (i, &(a, _)) in achados.iter().enumerate() {
-        let vao = vaos.get(i + 1).copied();
+    let mut pos = cabeca.len();
+    let (mut anterior, mut col) = (0, 1);
+    for (i, &(a, b)) in achados.iter().enumerate() {
+        let vao = achados.get(i + 1).map(|&(seguinte, _)| &antes[b..seguinte]);
         // Ocorrências coladas: não dá para saber onde uma termina.
         if vao == Some("") {
             return None;
@@ -149,7 +134,9 @@ pub fn substitutos(antes: &str, depois: &str, re: &Regex) -> Option<HashMap<u32,
         if prox < pos || prox > fim {
             return None;
         }
-        out.insert(utf16(&antes[..a]) + 1, depois[pos..prox].to_string());
+        col += utf16(&antes[anterior..a]);
+        anterior = a;
+        out.insert(col, depois[pos..prox].to_string());
         pos = prox + vao.map_or(0, str::len);
     }
     Some(out)
@@ -157,11 +144,11 @@ pub fn substitutos(antes: &str, depois: &str, re: &Regex) -> Option<HashMap<u32,
 
 /// Linhas de um texto da prévia, sem o CR do fim. A substituição não cria nem junta linhas.
 pub fn linhas(texto: &str) -> Vec<&str> {
-    texto.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
+    search::lines(texto).map(|(_, l)| l).collect()
 }
 
-/// Substitutos de um arquivo da prévia: linha → (coluna → texto), `None` na linha ambígua.
-pub type SubstitutosArquivo = HashMap<u32, Option<HashMap<u32, String>>>;
+/// Substitutos de um arquivo da prévia: (linha, coluna) → texto. A linha ambígua não entra.
+pub type SubstitutosArquivo = HashMap<(u32, u32), String>;
 
 pub fn substitutos_arquivo(original: &str, resultado: &str, re: &Regex) -> SubstitutosArquivo {
     let antes = linhas(original);
@@ -170,7 +157,8 @@ pub fn substitutos_arquivo(original: &str, resultado: &str, re: &Regex) -> Subst
     for (i, b) in antes.iter().enumerate() {
         let a = depois.get(i).copied().unwrap_or("");
         if *b != a {
-            out.insert(i as u32 + 1, substitutos(b, a, re));
+            let linha = i as u32 + 1;
+            out.extend(substitutos(b, a, re).into_iter().flatten().map(|(col, t)| ((linha, col), t)));
         }
     }
     out
@@ -211,10 +199,11 @@ pub use orquestrador_ui::caminhos::dividir;
 /// Texto de um arquivo para a área de transferência: caminho e, depois, "  linha: texto" por linha com resultado.
 pub fn texto_bloco(caminho: &str, ocorrencias: &[Ocorrencia]) -> String {
     let mut linhas: Vec<(u32, &str)> = Vec::new();
+    // As ocorrências vêm em ordem de linha, com as da mesma linha juntas.
     for o in ocorrencias {
-        match linhas.iter_mut().find(|(l, _)| *l == o.linha) {
-            Some(x) => x.1 = &o.texto,
-            None => linhas.push((o.linha, &o.texto)),
+        match linhas.last_mut() {
+            Some(x) if x.0 == o.linha => x.1 = &o.texto,
+            _ => linhas.push((o.linha, &o.texto)),
         }
     }
     let mut out = caminho.to_string();
@@ -235,7 +224,7 @@ pub fn ancestrais(caminho: &str) -> Vec<String> {
 #[derive(Clone, Debug)]
 pub struct ArquivoVisivel {
     pub caminho: Rc<str>,
-    pub ocorrencias: Vec<Ocorrencia>,
+    pub ocorrencias: Rc<[Ocorrencia]>,
 }
 
 /// Arquivos na tela (sem os dispensados) e os que têm alguma ocorrência dispensada (`parcial`).
@@ -247,8 +236,12 @@ pub fn visiveis(
     let mut parcial = HashSet::new();
     let mut out = Vec::new();
     for f in todos.iter().filter(|f| !arquivos_fora.contains(&*f.caminho)) {
-        let ficam: Vec<Ocorrencia> =
-            f.ocorrencias.iter().filter(|o| !ocorrencias_fora.contains(&o.chave())).cloned().collect();
+        let ficam: Rc<[Ocorrencia]> = f
+            .ocorrencias
+            .iter()
+            .filter(|o| ocorrencias_fora.is_empty() || !ocorrencias_fora.contains(&o.chave()))
+            .cloned()
+            .collect();
         if ficam.len() != f.ocorrencias.len() {
             parcial.insert(f.caminho.to_string());
         }
@@ -283,7 +276,7 @@ pub enum Visao {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Linha {
     Pasta { chave: String, caminho: String, rotulo: String, nivel: usize, total: usize },
-    Arquivo { chave: String, arquivo: usize, nivel: usize, arvore: bool },
+    Arquivo { chave: String, arquivo: usize, nivel: usize },
     Ocorrencia { chave: String, arquivo: usize, indice: usize, nivel: usize },
 }
 
@@ -300,33 +293,31 @@ impl Linha {
     }
 }
 
-/// Põe o arquivo `i` (e as ocorrências, se aberto) no nível dado.
-type Empurrar<'a> = dyn Fn(&mut Vec<Linha>, usize, usize, bool) + 'a;
-
 #[derive(Default)]
 struct Pasta {
-    nome: String,
     caminho: String,
     pastas: BTreeMap<String, Pasta>,
     arquivos: Vec<usize>,
 }
 
+/// Põe o arquivo `i` (e as ocorrências, se aberto) no nível dado.
+fn empurrar(out: &mut Vec<Linha>, arquivos: &[ArquivoVisivel], recolhidos: &HashSet<String>, i: usize, nivel: usize) {
+    let chave = chave_arquivo(&arquivos[i].caminho);
+    let aberto = !recolhidos.contains(&chave);
+    out.push(Linha::Arquivo { chave, arquivo: i, nivel });
+    if aberto {
+        for (j, o) in arquivos[i].ocorrencias.iter().enumerate() {
+            out.push(Linha::Ocorrencia { chave: o.chave(), arquivo: i, indice: j, nivel: nivel + 1 });
+        }
+    }
+}
+
 /// As linhas da tela, na ordem. Na árvore, pastas com uma só subpasta e sem arquivo ficam numa linha só ("src/components").
 pub fn linhas_da_tela(arquivos: &[ArquivoVisivel], visao: Visao, recolhidos: &HashSet<String>) -> Vec<Linha> {
     let mut out = Vec::new();
-    let empurrar = |out: &mut Vec<Linha>, i: usize, nivel: usize, arvore: bool| {
-        let chave = chave_arquivo(&arquivos[i].caminho);
-        let aberto = !recolhidos.contains(&chave);
-        out.push(Linha::Arquivo { chave, arquivo: i, nivel, arvore });
-        if aberto {
-            for (j, o) in arquivos[i].ocorrencias.iter().enumerate() {
-                out.push(Linha::Ocorrencia { chave: o.chave(), arquivo: i, indice: j, nivel: nivel + 1 });
-            }
-        }
-    };
     if visao == Visao::Lista {
         for i in 0..arquivos.len() {
-            empurrar(&mut out, i, 0, false);
+            empurrar(&mut out, arquivos, recolhidos, i, 0);
         }
         return out;
     }
@@ -334,12 +325,8 @@ pub fn linhas_da_tela(arquivos: &[ArquivoVisivel], visao: Visao, recolhidos: &Ha
     for (i, f) in arquivos.iter().enumerate() {
         let mut no = &mut raiz;
         for parte in dividir(&f.caminho).0.split('/').filter(|p| !p.is_empty()) {
-            let caminho = if no.caminho.is_empty() { parte.to_string() } else { format!("{}/{parte}", no.caminho) };
-            no = no.pastas.entry(parte.to_string()).or_insert_with(|| Pasta {
-                nome: parte.into(),
-                caminho,
-                ..Pasta::default()
-            });
+            let caminho = juntar(&no.caminho, parte);
+            no = no.pastas.entry(parte.to_string()).or_insert_with(|| Pasta { caminho, ..Pasta::default() });
         }
         no.arquivos.push(i);
     }
@@ -353,47 +340,42 @@ pub fn linhas_da_tela(arquivos: &[ArquivoVisivel], visao: Visao, recolhidos: &Ha
         arquivos: &[ArquivoVisivel],
         recolhidos: &HashSet<String>,
         out: &mut Vec<Linha>,
-        empurrar: &Empurrar<'_>,
     ) {
         // `localeCompare` sem localidade: a do navegador, pt-BR no WebView2.
-        let mut filhos: Vec<&Pasta> = p.pastas.values().collect();
-        filhos.sort_by(|a, b| orquestrador_ui::colagem::comparar(&a.nome, &b.nome));
-        for filho in filhos {
+        let mut filhos: Vec<(&String, &Pasta)> = p.pastas.iter().collect();
+        filhos.sort_by(|a, b| orquestrador_ui::colagem::comparar(a.0, b.0));
+        for (nome, filho) in filhos {
             let mut no = filho;
-            let mut rotulo = filho.nome.clone();
+            let mut rotulo = nome.clone();
             while no.arquivos.is_empty() && no.pastas.len() == 1 {
-                no = no.pastas.values().next().unwrap();
+                let (nome, unico) = no.pastas.iter().next().unwrap();
+                no = unico;
                 rotulo.push('/');
-                rotulo.push_str(&no.nome);
+                rotulo.push_str(nome);
             }
             let chave = chave_pasta(&no.caminho);
             let aberta = !recolhidos.contains(&chave);
             out.push(Linha::Pasta { chave, caminho: no.caminho.clone(), rotulo, nivel, total: total(no, arquivos) });
             if aberta {
-                andar(no, nivel + 1, arquivos, recolhidos, out, empurrar);
+                andar(no, nivel + 1, arquivos, recolhidos, out);
             }
         }
         for &i in &p.arquivos {
-            empurrar(out, i, nivel, true);
+            empurrar(out, arquivos, recolhidos, i, nivel);
         }
     }
-    andar(&raiz, 0, arquivos, recolhidos, &mut out, &empurrar);
+    andar(&raiz, 0, arquivos, recolhidos, &mut out);
     out
 }
 
 /// A linha seguinte à que sai (pulando as de dentro, se for arquivo ou pasta) ou, no fim, a anterior.
 pub fn vizinha(linhas: &[Linha], indice: usize) -> Option<String> {
     let l = &linhas[indice];
-    let mut fim = indice + 1;
-    if !matches!(l, Linha::Ocorrencia { .. }) {
-        while fim < linhas.len() && linhas[fim].nivel() > l.nivel() {
-            fim += 1;
-        }
-    }
-    linhas
-        .get(fim)
-        .or_else(|| indice.checked_sub(1).and_then(|i| linhas.get(i)))
-        .map(|l| l.chave().to_string())
+    linhas[indice + 1..]
+        .iter()
+        .find(|x| x.nivel() <= l.nivel())
+        .or_else(|| linhas[..indice].last())
+        .map(|x| x.chave().to_string())
 }
 
 /// Próxima ocorrência do F4 (`dir` 1) ou Shift+F4 (`dir` -1), com volta, na ordem da tela.
