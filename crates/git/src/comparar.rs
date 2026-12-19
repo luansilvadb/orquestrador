@@ -124,34 +124,30 @@ pub fn ler(patch: &str, blocos: Option<&[Intervalo]>) -> Patch {
 /// Liga cada linha de mudança à sua unidade e descreve as unidades: a linha nova da primeira linha de cada uma (numa
 /// remoção, a seguinte à última nova vista antes dela) e se ela inclui, remove ou troca.
 fn ligar(linhas: &mut [Linha], blocos: Option<&[Intervalo]>) -> Vec<Unidade> {
-    let mut trecho: isize = -1;
-    let mut anterior = Tipo::Contexto;
+    let mut trechos = 0;
+    let mut em_contexto = true;
     for l in linhas.iter_mut() {
         if l.tipo == Tipo::Contexto {
-            anterior = Tipo::Contexto;
+            em_contexto = true;
             continue;
         }
-        if anterior == Tipo::Contexto {
-            trecho += 1;
+        if em_contexto {
+            trechos += 1;
+            em_contexto = false;
         }
-        anterior = l.tipo;
         l.unidade = match blocos {
-            None => Some(trecho as usize),
-            Some(rs) => {
-                if l.tipo == Tipo::Removida {
-                    let v = l.antiga.unwrap_or(0);
-                    rs.iter().position(|r| r.antigo_n > 0 && v >= r.antigo && v < r.antigo + r.antigo_n)
-                } else {
-                    let v = l.nova.unwrap_or(0);
-                    rs.iter().position(|r| r.novo_n > 0 && v >= r.novo && v < r.novo + r.novo_n)
-                }
-            }
+            None => Some(trechos - 1),
+            Some(rs) => rs.iter().position(|r| {
+                let (v, ini, n) = match l.tipo {
+                    Tipo::Removida => (l.antiga, r.antigo, r.antigo_n),
+                    _ => (l.nova, r.novo, r.novo_n),
+                };
+                let v = v.unwrap_or(0);
+                n > 0 && v >= ini && v < ini + n
+            }),
         };
     }
-    let total = match blocos {
-        Some(rs) => rs.len(),
-        None => (trecho + 1) as usize,
-    };
+    let total = blocos.map_or(trechos, |rs| rs.len());
     // Primeira linha, se inclui e se remove, de cada unidade.
     let mut achadas: Vec<(Option<usize>, bool, bool)> = vec![(None, false, false); total];
     let mut ultima_nova = 0;
@@ -188,19 +184,15 @@ pub struct BlocoPatch {
 pub fn blocos_patch(patch: &str) -> Vec<BlocoPatch> {
     let mut blocos = Vec::new();
     let mut atual: Option<Vec<&str>> = None;
+    let fechar = |a: Vec<&str>| BlocoPatch { cabecalho: a[0].to_string(), texto: a.join("\n") };
     for linha in patch.split('\n') {
         if linha.starts_with("@@") {
-            if let Some(a) = atual.take() {
-                blocos.push(BlocoPatch { cabecalho: a[0].to_string(), texto: a.join("\n") });
-            }
-            atual = Some(vec![linha]);
+            blocos.extend(atual.replace(vec![linha]).map(fechar));
         } else if let Some(a) = atual.as_mut() {
             a.push(linha);
         }
     }
-    if let Some(a) = atual {
-        blocos.push(BlocoPatch { cabecalho: a[0].to_string(), texto: a.join("\n") });
-    }
+    blocos.extend(atual.map(fechar));
     blocos
 }
 

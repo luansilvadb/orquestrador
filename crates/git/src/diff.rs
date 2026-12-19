@@ -3,7 +3,7 @@
 //! por palavra. No diff do índice, as ações por bloco (preparar, tirar do preparo, descartar) e descartar o arquivo; no
 //! commit, só leitura.
 use crate::comparador::{limitar_pct, Comparador, Corpo, Realce};
-use crate::comparar::{self, BlocoPatch, Intervalo, TipoUnidade};
+use crate::comparar::{self, BlocoPatch, TipoUnidade};
 use crate::comum::{self, acao, botao, Alvo};
 use crate::fonte::{Diff, Fonte, HunkRef, ReviewDiff};
 use crate::guarda::GuardaGit;
@@ -12,7 +12,7 @@ use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     actions, div, prelude::*, px, rgb, App, Context, CursorStyle, Div, EventEmitter, FocusHandle, Focusable, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, Stateful, Task, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Stateful, Task, Window,
 };
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::TooltipTexto as _;
@@ -44,6 +44,11 @@ pub(crate) fn init(cx: &mut App) {
 
 /// Intervalo da releitura do diff do índice (`POLL_MS`).
 pub(crate) const RELEITURA: Duration = Duration::from_millis(2500);
+
+/// Por que o descarte está desligado, na dica do botão, e a recusa de quem confirmou com o rascunho já aberto.
+const RASCUNHO_DICA: &str = "Resolva o rascunho aberto deste arquivo antes de descartar.";
+const RASCUNHO_BLOCO: &str = "Há um rascunho aberto deste arquivo. Salve ou descarte antes de descartar o bloco.";
+const RASCUNHO_ARQUIVO: &str = "Há um rascunho aberto deste arquivo. Salve ou descarte antes de descartar as alterações.";
 
 use crate::comparador::cores;
 
@@ -92,6 +97,8 @@ pub struct VisaoDiff {
     /// Ponteiro parado sobre o divisor há 300 ms: a linha fica azul e larga.
     divisor_realce: bool,
     divisor_sobre: bool,
+    /// A ação do Git em curso: uma por vez, guardada por `ocupado`.
+    _acao: Option<Task<()>>,
     _tarefas: Vec<Task<()>>,
 }
 
@@ -126,6 +133,7 @@ impl VisaoDiff {
             foco_divisor: cx.focus_handle(),
             divisor_realce: false,
             divisor_sobre: false,
+            _acao: None,
             _tarefas: Vec::new(),
         };
         // "Lendo…" só aparece depois de 200 ms, para a leitura rápida não piscar.
@@ -141,10 +149,6 @@ impl VisaoDiff {
         }
         v.definir_ativa(true, window, cx);
         v
-    }
-
-    pub fn alvo(&self) -> &Alvo {
-        &self.alvo
     }
 
     /// Aba visível e tela ativa: só então o diff do índice é relido. Ao voltar, relê na hora.
@@ -213,20 +217,21 @@ impl VisaoDiff {
 
     /// Unidade atual (bloco no índice, trecho no commit), limitada à última.
     pub fn atual(&self) -> Option<usize> {
-        let n = self.total();
+        let n = self.total_unidades();
         (n > 0).then(|| self.atual.min(n - 1))
     }
 
-    fn total(&self) -> usize {
+    /// Blocos do índice (o não rastreado não tem) ou trechos do commit.
+    pub fn total_unidades(&self) -> usize {
         match &self.leitura {
             Some(Lido::Indice(_)) => self.blocos,
-            Some(_) => self.mostrado.as_ref().map_or(0, |m| m.estado.borrow().modelo.unidades.len()),
+            Some(Lido::Commit(_)) => self.mostrado.as_ref().map_or(0, |m| m.estado.borrow().modelo.unidades.len()),
             None => 0,
         }
     }
 
     pub fn passo(&mut self, por: i32, cx: &mut Context<Self>) {
-        let n = self.total();
+        let n = self.total_unidades();
         if n == 0 {
             return;
         }
@@ -254,6 +259,11 @@ impl VisaoDiff {
         if !matches!(self.alvo, Alvo::Diff { .. }) {
             return Task::ready(());
         }
+        self.ler_e_aplicar(cx)
+    }
+
+    /// Lê o alvo no executor de fundo e aplica o resultado.
+    fn ler_e_aplicar(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let leitura = self.ler(cx);
         cx.spawn(async move |this, cx| {
             let l = leitura.await;
@@ -282,26 +292,19 @@ impl VisaoDiff {
     }
 
     fn ler_commit(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.alvo, Alvo::Commit { .. }) || self.leitura.is_some() {
-            return;
-        }
-        let leitura = self.ler(cx);
-        self._tarefas.push(cx.spawn(async move |this, cx| {
-            let l = leitura.await;
-            let _ = this.update(cx, |this, cx| this.aplicar(l, cx));
-        }));
+        let tarefa = self.ler_e_aplicar(cx);
+        self._tarefas.push(tarefa);
     }
 
     /// Resposta nova: só refaz o comparador quando o patch mostrado mudou (o poll igual não rola nem pisca). Refeito, o
     /// comparador mantém a rolagem e a proporção, e só rola se a unidade atual mudar.
-    fn receber(&mut self, leitura: Lido, realce: Option<(String, Realce, Realce)>, cx: &mut Context<Self>) {
-        let (mostrar, blocos) = mostrar(&leitura);
+    fn receber(&mut self, leitura: Lido, realce: Option<(Realce, Realce)>, cx: &mut Context<Self>) {
         self.blocos = match &leitura {
             Lido::Indice(r) if !r.untracked => comparar::blocos_patch(&r.diff.patch).len(),
             _ => 0,
         };
-        self.leitura = Some(leitura);
-        let Some(patch) = mostrar else {
+        let leitura = self.leitura.insert(leitura);
+        let Some(patch) = mostrar(leitura) else {
             self.mostrado = None;
             return;
         };
@@ -309,8 +312,7 @@ impl VisaoDiff {
             return;
         }
         let anterior = self.mostrado.take();
-        let realce = realce.filter(|(p, _, _)| *p == patch).map(|(_, a, n)| (a, n));
-        self.mostrado = montar(&patch, blocos.as_deref(), self.alvo.caminho(), anterior.as_ref(), realce, cx);
+        self.mostrado = montar(patch, leitura, self.alvo.caminho(), anterior.as_ref(), realce, cx);
     }
 
     fn bloco_ref(&self, i: usize) -> Option<(HunkRef, BlocoPatch, String)> {
@@ -331,29 +333,43 @@ impl VisaoDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ocupado || self.travado || !self.guarda.entrar(window, cx) {
+        if !self.livre() || !self.guarda.entrar(window, cx) {
             return;
         }
         self.ocupado = true;
         cx.notify();
         let fonte = self.fonte.clone();
         let tarefa = cx.background_spawn(async move { trabalho(&*fonte) });
-        self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
+        self._acao = Some(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
             let releitura = this.update(cx, |this, cx| this.ler_indice(cx));
             if let Ok(t) = releitura {
                 t.await;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 this.ocupado = false;
                 this.guarda.sair();
                 match r {
                     Ok(()) => cx.emit(EventoDiff::AtualizarGit),
-                    Err(e) => comum::falha(e, window, cx),
+                    Err(e) => comum::falha(e, cx),
                 }
                 cx.notify();
             });
         }));
+    }
+
+    /// Pode agir: sem executores vivos e sem outra ação desta aba em curso.
+    fn livre(&self) -> bool {
+        !self.travado && !self.ocupado
+    }
+
+    /// Descartar pede, além disso, que o arquivo não tenha rascunho aberto.
+    fn pode_descartar(&self) -> bool {
+        self.livre() && !self.rascunho
+    }
+
+    fn nao_rastreado(&self) -> bool {
+        matches!(&self.leitura, Some(Lido::Indice(r)) if r.untracked)
     }
 
     pub fn preparar_bloco(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,24 +404,21 @@ impl VisaoDiff {
     /// O descarte depois da confirmação, com o bloco que ela mostrou. Rascunho aberto agora ainda bloqueia.
     pub fn descartar_bloco_confirmado(&mut self, r: HunkRef, window: &mut Window, cx: &mut Context<Self>) {
         if self.rascunho {
-            comum::falha("Há um rascunho aberto deste arquivo. Salve ou descarte antes de descartar o bloco.", window, cx);
+            comum::falha(RASCUNHO_BLOCO, cx);
             return;
         }
         self.rodar(move |f| f.discard_hunk(&r), window, cx);
     }
 
     /// O `HunkRef` do bloco `i` como está na tela agora (o que a confirmação captura).
-    pub fn bloco(&self, i: usize) -> Option<HunkRef> {
+    #[cfg(test)]
+    pub(crate) fn bloco(&self, i: usize) -> Option<HunkRef> {
         self.bloco_ref(i).map(|(r, _, _)| r)
     }
 
     #[cfg(test)]
     pub(crate) fn tem_comparador(&self) -> bool {
         self.mostrado.is_some()
-    }
-
-    pub fn total_unidades(&self) -> usize {
-        self.total()
     }
 
     pub fn descartar_arquivo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,7 +435,7 @@ impl VisaoDiff {
                 this.update(cx, |this, cx| {
                     // Rascunho pode ter surgido durante a confirmação: a checagem vale agora.
                     if this.rascunho {
-                        comum::falha("Há um rascunho aberto deste arquivo. Salve ou descarte antes de descartar as alterações.", window, cx);
+                        comum::falha(RASCUNHO_ARQUIVO, cx);
                         return;
                     }
                     this.rodar(move |f| f.discard_file(&caminho, &revisao), window, cx);
@@ -445,7 +458,7 @@ impl VisaoDiff {
 
     /// Preparar (alterações) ou tirar do preparo (preparadas) o bloco `c` de `n`, na barra ou no vão.
     fn acao_preparo(&self, vao: bool, c: usize, n: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let livre = !self.travado && !self.ocupado;
+        let livre = self.livre();
         if self.staged() {
             acao(if vao { "vao-tirar" } else { "tirar-bloco" }, "icons/minus.svg", livre)
                 .tooltip_texto(format!("Tirar o bloco {} de {n} do preparo", c + 1))
@@ -460,14 +473,14 @@ impl VisaoDiff {
     /// Descartar o bloco `c` de `n`. Rascunho aberto do arquivo desliga o botão; na barra, a dica diz por quê.
     fn acao_descartar(&self, vao: bool, c: usize, n: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let dica = if self.rascunho && !vao {
-            "Resolva o rascunho aberto deste arquivo antes de descartar.".to_string()
+            RASCUNHO_DICA.to_string()
         } else {
             format!("Descartar o bloco {} de {n}", c + 1)
         };
-        acao(if vao { "vao-descartar" } else { "descartar-bloco" }, "icons/arrow-right.svg", !self.travado && !self.ocupado && !self.rascunho)
+        acao(if vao { "vao-descartar" } else { "descartar-bloco" }, "icons/arrow-right.svg", self.pode_descartar())
             .tooltip_texto(dica)
             .on_click(cx.listener(move |this, _, w, cx| {
-                if !this.travado && !this.ocupado && !this.rascunho {
+                if this.pode_descartar() {
                     this.descartar_bloco(c, w, cx)
                 }
             }))
@@ -477,14 +490,13 @@ impl VisaoDiff {
         let caminho = self.alvo.caminho().to_string();
         let staged = self.staged();
         let commit = match &self.alvo {
-            Alvo::Commit { hash, .. } => Some(hash[..hash.len().min(7)].to_string()),
+            Alvo::Commit { hash, .. } => Some(comum::curto(hash).to_string()),
             _ => None,
         };
-        let n = self.total();
+        let n = self.total_unidades();
         let cur = self.atual();
         let novo = self.mostrado.as_ref().is_some_and(|m| m.estado.borrow().modelo.arquivo_novo);
-        let nao_rastreado = matches!(&self.leitura, Some(Lido::Indice(r)) if r.untracked);
-        let bloqueado = self.travado || self.ocupado;
+        let nao_rastreado = self.nao_rastreado();
         let unidade = if commit.is_some() { "Mudança" } else { "Bloco" };
         let contador = match (&commit, n, cur) {
             (Some(h), _, _) => format!("commit {h} · somente leitura"),
@@ -548,7 +560,7 @@ impl VisaoDiff {
         });
         barra
             .when(nao_rastreado && !staged, |d| {
-                d.child(botao("preparar-arquivo", "Preparar arquivo", !bloqueado).on_click(cx.listener(|this, _, w, cx| this.preparar_arquivo(w, cx))))
+                d.child(botao("preparar-arquivo", "Preparar arquivo", self.livre()).on_click(cx.listener(|this, _, w, cx| this.preparar_arquivo(w, cx))))
             })
             .when(!novo && self.mostrado.is_some(), |d| {
                 let split = self.lado;
@@ -560,14 +572,10 @@ impl VisaoDiff {
             })
             .when(commit.is_none() && !staged, |d| {
                 d.child(
-                    acao("descartar-arquivo", "icons/undo-2.svg", !bloqueado && !self.rascunho)
-                        .tooltip_texto(if self.rascunho {
-                            "Resolva o rascunho aberto deste arquivo antes de descartar."
-                        } else {
-                            "Descartar todas as alterações deste arquivo"
-                        })
+                    acao("descartar-arquivo", "icons/undo-2.svg", self.pode_descartar())
+                        .tooltip_texto(if self.rascunho { RASCUNHO_DICA } else { "Descartar todas as alterações deste arquivo" })
                         .on_click(cx.listener(|this, _, w, cx| {
-                            if !this.travado && !this.ocupado && !this.rascunho {
+                            if this.pode_descartar() {
                                 this.descartar_arquivo(w, cx)
                             }
                         })),
@@ -595,7 +603,7 @@ impl VisaoDiff {
                     cx.notify();
                     return;
                 }
-                this._tarefas.push(cx.spawn(async move |this, cx| {
+                cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_millis(300)).await;
                     let _ = this.update(cx, |this, cx| {
                         if this.divisor_sobre {
@@ -603,7 +611,8 @@ impl VisaoDiff {
                             cx.notify();
                         }
                     });
-                }));
+                })
+                .detach();
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -645,12 +654,11 @@ impl VisaoDiff {
     /// As ações do bloco atual no vão, centradas na altura dele (rolam com o conteúdo).
     fn acoes_vao(&self, centro: f32, meio: f32, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let staged = self.staged();
-        let nao_rastreado = matches!(&self.leitura, Some(Lido::Indice(r)) if r.untracked);
         let (Some(c), Alvo::Diff { .. }) = (self.atual(), &self.alvo) else { return None };
-        if nao_rastreado {
+        if self.nao_rastreado() {
             return None;
         }
-        let n = self.total();
+        let n = self.total_unidades();
         // Ícone de 24 px, `padding` 2 e borda 1: 30 px de largura, e a altura de um ou dois ícones com 2 px entre eles.
         let alto = if staged { 30. } else { 56. };
         let mut caixa = div()
@@ -678,7 +686,7 @@ impl VisaoDiff {
         let mut regua = div().absolute().top_0().right_0().bottom_0().w(px(10.));
         let Some(m) = &self.mostrado else { return regua };
         let e = m.estado.borrow();
-        if e.geo.as_ref().is_none_or(|g| g.lado != e.lado) {
+        if e.geo_atual().is_none() {
             return regua;
         }
         let altura = e.altura_palco().max(1.);
@@ -725,7 +733,7 @@ enum Lido {
 /// Resultado de uma leitura: o diff e, quando dá para comparar, o realce do patch mostrado.
 struct Leitura {
     lido: Result<Lido, String>,
-    realce: Option<(String, Realce, Realce)>,
+    realce: Option<(Realce, Realce)>,
 }
 
 /// Lê o alvo e calcula o realce do que a aba vai mostrar. O patch igual ao `mostrado` não é realçado de novo: a
@@ -737,22 +745,33 @@ fn ler(fonte: &Fonte, alvo: &Alvo, mostrado: Option<&str>) -> Leitura {
         Alvo::Conflito { .. } => Err("conflito não tem diff".into()),
     };
     let realce = lido.as_ref().ok().and_then(|l| {
-        let patch = mostrar(l).0.filter(|p| mostrado != Some(p.as_str()))?;
-        let (antigo, novo) = realcar(&patch, alvo.caminho())?;
-        Some((patch, antigo, novo))
+        let patch = mostrar(l).filter(|p| mostrado != Some(*p))?;
+        realcar(patch, alvo.caminho())
     });
     Leitura { lido, realce }
 }
 
-/// O patch que a aba mostra (nenhum para binário, grande demais ou vazio) e os blocos do Git.
-fn mostrar(l: &Lido) -> (Option<String>, Option<Vec<Intervalo>>) {
+/// Por que a aba não mostra o diff (binário, grande demais ou vazio).
+fn nota(l: &Lido) -> Option<&'static str> {
     match l {
-        Lido::Indice(r) => {
-            let ok = !r.display.binary && !r.display.too_large && !r.diff.too_large && !r.diff.binary && !r.diff.patch.is_empty();
-            let blocos = (!r.untracked && !r.diff.patch.is_empty()).then(|| comparar::intervalos(&r.diff.patch));
-            (ok.then(|| r.display.patch.clone()), blocos)
-        }
-        Lido::Commit(d) => ((!d.binary && !d.too_large && !d.patch.is_empty()).then(|| d.patch.clone()), None),
+        Lido::Indice(r) if r.diff.binary => Some("Arquivo binário: o diff não é mostrado."),
+        Lido::Indice(r) if r.diff.too_large || r.display.too_large => Some("Diff grande demais para mostrar aqui."),
+        Lido::Indice(r) if r.diff.patch.is_empty() => Some("Não há alterações neste lado."),
+        Lido::Commit(d) if d.binary => Some("Arquivo binário: o diff não é mostrado."),
+        Lido::Commit(d) if d.too_large => Some("Diff grande demais para mostrar aqui."),
+        Lido::Commit(d) if d.patch.is_empty() => Some("Este commit não altera o texto deste arquivo."),
+        _ => None,
+    }
+}
+
+/// O patch que a aba mostra; nenhum quando há [`nota`] ou o arquivo inteiro é binário.
+fn mostrar(l: &Lido) -> Option<&str> {
+    if nota(l).is_some() {
+        return None;
+    }
+    match l {
+        Lido::Indice(r) => (!r.display.binary).then_some(r.display.patch.as_str()),
+        Lido::Commit(d) => Some(&d.patch),
     }
 }
 
@@ -769,44 +788,46 @@ fn realcar(patch: &str, caminho: &str) -> Option<(Realce, Realce)> {
 /// (renomeação pura, modo trocado e arquivo vazio dão comparador vazio). `anterior` é o da mesma aba antes da releitura: a
 /// rolagem, a proporção e a unidade passam para o novo, e a rolagem só muda se a unidade mudar.
 fn montar(
-    patch: &str, blocos: Option<&[Intervalo]>, caminho: &str, anterior: Option<&Mostrado>, realce: Option<(Realce, Realce)>,
+    patch: &str, lido: &Lido, caminho: &str, anterior: Option<&Mostrado>, realce: Option<(Realce, Realce)>,
     cx: &mut Context<VisaoDiff>,
 ) -> Option<Mostrado> {
     if !interpretavel(patch) {
         return None;
     }
-    let mut c = Comparador::new(patch, blocos);
+    // Os blocos do Git definem as unidades; o não rastreado e o commit não os têm.
+    let blocos = match lido {
+        Lido::Indice(r) if !r.untracked => Some(comparar::intervalos(&r.diff.patch)),
+        _ => None,
+    };
+    let mut c = Comparador::new(patch, blocos.as_deref());
     if let Some(a) = anterior {
-        let a = a.estado.borrow();
-        c.pct = a.pct;
-        c.rolagem = a.rolagem;
-        c.atual = a.atual;
-        c.caixa = a.caixa;
-        c.lado = a.lado && !c.modelo.arquivo_novo;
-        c.pular = false;
+        c.herdar_vista(&a.estado.borrow());
     }
-    // Realce calculado junto com a leitura: a aba abre colorida.
-    if let Some((a, n)) = realce {
-        c.definir_realce(a, n);
-        let estado = Rc::new(RefCell::new(c));
-        return Some(Mostrado { patch: patch.into(), estado, _realce: Task::ready(()) });
-    }
-    let linhas = c.modelo.linhas.clone();
     let estado = Rc::new(RefCell::new(c));
-    let cam = caminho.to_string();
-    // O realce chega depois: o diff aparece sem cores e ganha as cores em seguida.
-    let tarefa = cx.background_spawn(async move { Comparador::realcar(&cam, &linhas) });
-    let e2 = estado.clone();
-    let realce = cx.spawn(async move |this, cx| {
-        let (a, n) = tarefa.await;
-        e2.borrow_mut().definir_realce(a, n);
-        let _ = this.update(cx, |_, cx| cx.notify());
-    });
+    let realce = match realce {
+        // Realce calculado junto com a leitura: a aba abre colorida.
+        Some((a, n)) => {
+            estado.borrow_mut().definir_realce(a, n);
+            Task::ready(())
+        }
+        // O realce chega depois: o diff aparece sem cores e ganha as cores em seguida.
+        None => {
+            let modelo = estado.borrow().modelo.clone();
+            let cam = caminho.to_string();
+            let tarefa = cx.background_spawn(async move { Comparador::realcar(&cam, &modelo.linhas) });
+            let e2 = estado.clone();
+            cx.spawn(async move |this, cx| {
+                let (a, n) = tarefa.await;
+                e2.borrow_mut().definir_realce(a, n);
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        }
+    };
     Some(Mostrado { patch: patch.into(), estado, _realce: realce })
 }
 
 pub(crate) fn interpretavel(patch: &str) -> bool {
-    !comparar::intervalos(patch).is_empty() || patch.lines().any(|l| l.starts_with("diff --git ") || l.starts_with("--- "))
+    patch.split('\n').any(|l| comparar::cabecalho(l).is_some()) || patch.lines().any(|l| l.starts_with("diff --git ") || l.starts_with("--- "))
 }
 
 /// Diálogo de confirmação com o texto em monoespaçado.
@@ -819,6 +840,8 @@ pub(crate) fn confirmar(
     cx: &mut App,
 ) {
     let aceitar = std::rc::Rc::new(aceitar);
+    // O diálogo se redesenha a cada quadro: as linhas são separadas uma vez só.
+    let linhas: Rc<[SharedString]> = corpo.lines().map(|l| if l.is_empty() { " ".into() } else { l.to_string().into() }).collect();
     window.open_alert_dialog(cx, move |alerta, _, _| {
         let aceitar = aceitar.clone();
         alerta
@@ -831,7 +854,7 @@ pub(crate) fn confirmar(
                     .font_family(tema::FONTE_MONO)
                     .text_size(tema::TEXTO_LABEL)
                     .whitespace_nowrap()
-                    .children(corpo.lines().map(|l| div().child(if l.is_empty() { " ".to_string() } else { l.to_string() }))),
+                    .children(linhas.iter().map(|l| div().child(l.clone()))),
             )
             .ok_text(ok)
             .ok_variant(ButtonVariant::Danger)
@@ -871,36 +894,18 @@ impl Render for VisaoDiff {
             .text_color(cor::text_primary())
             .font_family(tema::FONTE);
         let commit = matches!(self.alvo, Alvo::Commit { .. });
-        let aviso = |t: &str, perigo: bool| {
-            div()
-                .flex()
-                .flex_1()
-                .p(px(16.))
-                .text_size(tema::TEXTO_BODY)
-                .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
-                .child(t.to_string())
-        };
         let Some(leitura) = &self.leitura else {
             if !self.erro.is_empty() {
-                return raiz.child(aviso(&self.erro.clone(), true));
+                return raiz.child(comum::aviso_da_aba(self.erro.clone(), true));
             }
             let texto = if commit { "Lendo o commit…" } else { "Lendo as alterações…" };
-            return raiz.when(self.tarde, |d| d.child(aviso(texto, false)));
+            return raiz.when(self.tarde, |d| d.child(comum::aviso_da_aba(texto, false)));
         };
-        let nota = match leitura {
-            Lido::Indice(r) if r.diff.binary => Some("Arquivo binário: o diff não é mostrado."),
-            Lido::Indice(r) if r.diff.too_large || r.display.too_large => Some("Diff grande demais para mostrar aqui."),
-            Lido::Indice(r) if r.diff.patch.is_empty() => Some("Não há alterações neste lado."),
-            Lido::Commit(d) if d.binary => Some("Arquivo binário: o diff não é mostrado."),
-            Lido::Commit(d) if d.too_large => Some("Diff grande demais para mostrar aqui."),
-            Lido::Commit(d) if d.patch.is_empty() => Some("Este commit não altera o texto deste arquivo."),
-            _ => None,
-        };
-        if let Some(n) = nota {
-            return raiz.child(aviso(n, false));
+        if let Some(n) = nota(leitura) {
+            return raiz.child(comum::aviso_da_aba(n, false));
         }
         let Some(m) = &self.mostrado else {
-            return raiz.child(aviso("Não foi possível interpretar o diff.", true));
+            return raiz.child(comum::aviso_da_aba("Não foi possível interpretar o diff.", true));
         };
         let estado = m.estado.clone();
         // O estado do comparador segue a vista: unidade atual e modo.
@@ -928,7 +933,7 @@ impl Render for VisaoDiff {
         let sobre = {
             let e = estado.borrow();
             let mut v = Vec::new();
-            if let Some(g) = e.geo.clone().filter(|g| g.lado == e.lado && e.lado) {
+            if let Some(g) = e.geo_atual().filter(|_| e.lado) {
                 let centro = g.colunas.centro;
                 v.push(self.divisor(centro, e.arrastando_divisor(), cx));
                 if let Some((topo, base)) = e.atual.and_then(|u| e.faixa(u)) {

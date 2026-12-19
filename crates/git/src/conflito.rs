@@ -242,11 +242,11 @@ impl VisaoConflito {
             return;
         }
         if marcar && tem_marcadores(&r.texto) {
-            comum::falha("Ainda há marcadores de conflito no texto. Remova-os antes de marcar como resolvido.", window, cx);
+            comum::falha("Ainda há marcadores de conflito no texto. Remova-os antes de marcar como resolvido.", cx);
             return;
         }
         if self.arquivo_sujo {
-            comum::falha("Salve ou descarte a edição aberta deste arquivo antes de gravar a resolução.", window, cx);
+            comum::falha("Salve ou descarte a edição aberta deste arquivo antes de gravar a resolução.", cx);
             return;
         }
         if !self.guarda.entrar(window, cx) {
@@ -269,13 +269,13 @@ impl VisaoConflito {
         let enviado = r.texto.clone();
         self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 this.guarda.sair();
                 this.ocupado = false;
                 this.marcando = false;
                 this.aplicar_somente_leitura(cx);
                 match r {
-                    Err(e) => comum::falha(e, window, cx),
+                    Err(e) => comum::falha(e, cx),
                     Ok(None) => {
                         cx.emit(EventoConflito::AtualizarGit);
                         cx.emit(EventoConflito::Fechar);
@@ -331,10 +331,10 @@ impl VisaoConflito {
         let tarefa = cx.background_spawn(async move { fonte.accept_deletion(&caminho, &revisao) });
         self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 this.ocupado = false;
                 match r {
-                    Err(e) => comum::falha(e, window, cx),
+                    Err(e) => comum::falha(e, cx),
                     Ok(()) => {
                         cx.emit(EventoConflito::AtualizarGit);
                         cx.emit(EventoConflito::Fechar);
@@ -388,25 +388,16 @@ impl Render for VisaoConflito {
             .bg(cor::pitch_black())
             .text_color(cor::text_primary())
             .font_family(tema::FONTE);
-        let aviso = |t: String, perigo: bool| {
-            div()
-                .flex()
-                .flex_1()
-                .p(px(16.))
-                .text_size(tema::TEXTO_BODY)
-                .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
-                .child(t)
-        };
         let (Some(c), Some(r)) = (&self.conflito, &self.rascunho) else {
             return raiz.child(if !self.erro.is_empty() && self.conflito.is_none() {
-                aviso(self.erro.clone(), true)
+                comum::aviso_da_aba(self.erro.clone(), true)
             } else {
-                aviso("Lendo o conflito…".into(), false)
+                comum::aviso_da_aba("Lendo o conflito…", false)
             });
         };
         if c.binary {
-            return raiz.child(aviso(
-                "Conflito em arquivo binário: escolha um lado pelo Git; não há texto para resolver aqui.".into(),
+            return raiz.child(comum::aviso_da_aba(
+                "Conflito em arquivo binário: escolha um lado pelo Git; não há texto para resolver aqui.",
                 false,
             ));
         }

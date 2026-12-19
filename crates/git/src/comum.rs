@@ -44,9 +44,14 @@ impl Alvo {
             Alvo::Diff { lado: Lado::Preparadas, .. } => format!("{nome} · preparadas"),
             Alvo::Diff { lado: Lado::Alteracoes, .. } => format!("{nome} · alterações"),
             Alvo::Conflito { .. } => format!("{nome} · conflito"),
-            Alvo::Commit { hash, .. } => format!("{} · {nome}", &hash[..hash.len().min(7)]),
+            Alvo::Commit { hash, .. } => format!("{} · {nome}", curto(hash)),
         }
     }
+}
+
+/// O hash curto de um commit: os 7 primeiros caracteres.
+pub fn curto(hash: &str) -> &str {
+    &hash[..hash.len().min(7)]
 }
 
 /// Título e descrição numa linha cada.
@@ -59,21 +64,21 @@ fn com_descricao(titulo: SharedString, descricao: &str) -> SharedString {
 }
 
 /// Erro de ação: a mensagem do backend em aviso por 7 s.
-pub fn falha(texto: impl Into<SharedString>, _: &mut Window, cx: &mut App) {
+pub fn falha(texto: impl Into<SharedString>, cx: &mut App) {
     avisos::mostrar(Aviso::erro(texto, 7000), cx);
 }
 
 /// Recusa explicada (executor ativo, operação em andamento), por 4 s.
-pub fn aviso(texto: impl Into<SharedString>, _: &mut Window, cx: &mut App) {
+pub fn aviso(texto: impl Into<SharedString>, cx: &mut App) {
     avisos::mostrar(Aviso::alerta(texto, 4000), cx);
 }
 
-pub fn aviso_longo(titulo: impl Into<SharedString>, descricao: &str, _: &mut Window, cx: &mut App) {
+pub fn aviso_longo(titulo: impl Into<SharedString>, descricao: &str, cx: &mut App) {
     avisos::mostrar(Aviso::alerta(com_descricao(titulo.into(), descricao), 7000), cx);
 }
 
 /// Sucesso por 3 s, com a descrição quando houver.
-pub fn sucesso(titulo: impl Into<SharedString>, descricao: &str, _: &mut Window, cx: &mut App) {
+pub fn sucesso(titulo: impl Into<SharedString>, descricao: &str, cx: &mut App) {
     avisos::mostrar(Aviso::sucesso(com_descricao(titulo.into(), descricao), 3000), cx);
 }
 
@@ -204,6 +209,17 @@ pub fn nota(texto: impl Into<SharedString>, perigo: bool) -> Div {
         .px(px(12.))
         .py(px(6.))
         .text_size(tema::TEXTO_LABEL)
+        .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
+        .child(texto.into())
+}
+
+/// O recado no lugar do conteúdo de uma aba do editor (lendo, binário, erro).
+pub fn aviso_da_aba(texto: impl Into<SharedString>, perigo: bool) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .p(px(16.))
+        .text_size(tema::TEXTO_BODY)
         .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
         .child(texto.into())
 }

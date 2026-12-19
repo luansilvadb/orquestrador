@@ -26,6 +26,13 @@ pub struct Fileira {
     pub b: Celula,
 }
 
+impl Fileira {
+    /// A célula da coluna: a modificada em `b`, senão a `a`.
+    pub fn celula(&self, b: bool) -> Celula {
+        if b { self.b } else { self.a }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Modelo {
     pub linhas: Vec<Linha>,
@@ -98,13 +105,12 @@ pub fn montar(patch: Patch) -> Modelo {
                 let (d, a) = (dels.get(p).copied(), adds.get(p).copied());
                 for x in d.iter().chain(a.iter()) {
                     m.fileira_lado[*x] = m.lado.len();
-                    if linhas[*x].sem_quebra {
-                        if linhas[*x].tipo == Tipo::Removida {
-                            sem_d = Some(Tipo::Removida);
-                        } else {
-                            sem_a = Some(Tipo::Incluida);
-                        }
-                    }
+                }
+                if d.is_some_and(|x| linhas[x].sem_quebra) {
+                    sem_d = Some(Tipo::Removida);
+                }
+                if a.is_some_and(|x| linhas[x].sem_quebra) {
+                    sem_a = Some(Tipo::Incluida);
                 }
                 m.lado.push(Fileira {
                     a: d.map_or(Celula::Vazia, Celula::Linha),
@@ -141,12 +147,12 @@ impl Modelo {
     pub fn numero(&self, c: Celula, coluna_b: bool, lado: bool) -> Option<usize> {
         let Celula::Linha(i) = c else { return None };
         let l = &self.linhas[i];
-        match (lado, coluna_b, l.tipo) {
-            (true, false, _) => l.antiga,
-            (true, true, _) => l.nova,
-            (false, _, Tipo::Removida) => l.antiga,
-            (false, _, _) => l.nova,
-        }
+        if self.lado_novo(i, coluna_b, lado) { l.nova } else { l.antiga }
+    }
+
+    /// Se a linha `i` é lida no arquivo novo: na coluna modificada do lado a lado; no unificado, fora das remoções.
+    pub fn lado_novo(&self, i: usize, coluna_b: bool, lado: bool) -> bool {
+        (lado && coluna_b) || (!lado && self.linhas[i].tipo != Tipo::Removida)
     }
 
     /// Tipo de uma célula (o `data-line-type`): `None` para vazio.

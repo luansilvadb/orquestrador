@@ -121,10 +121,7 @@ pub fn componentes(antigas: &[&str], novas: &[&str]) -> Vec<Componente> {
     while edicao as usize <= max {
         let mut d = min_d.max(-edicao);
         while d <= max_d.min(edicao) {
-            let remover = melhor[ix(d - 1)];
-            if remover.is_some() {
-                melhor[ix(d - 1)] = None;
-            }
+            let remover = melhor[ix(d - 1)].take();
             let incluir = melhor[ix(d + 1)];
             let pode_incluir = incluir.is_some_and(|c| {
                 let novo = c.antigo - d;
@@ -171,19 +168,23 @@ pub struct Parte<'a> {
 pub fn diferenca<'a>(antiga: &'a str, nova: &'a str) -> Vec<Parte<'a>> {
     let (fa, fn_) = (fichas(antiga), fichas(nova));
     let mut v = Vec::new();
+    // Por lado, a próxima ficha e o byte onde ela começa: as fichas são fatias contíguas da linha, desde o início.
     let (mut pa, mut pn) = (0usize, 0usize);
-    // Posições em bytes: as fichas são fatias contíguas da linha.
-    let fim = |f: &[&str], ate: usize, base: &str| -> usize { if ate == 0 { 0 } else { f[ate - 1].as_ptr() as usize - base.as_ptr() as usize + f[ate - 1].len() } };
+    let (mut ba, mut bn) = (0usize, 0usize);
+    let bytes = |f: &[&str]| f.iter().map(|x| x.len()).sum::<usize>();
     for c in componentes(&fa, &fn_) {
         if c.removida {
-            let (a, b) = (fim(&fa, pa, antiga), fim(&fa, pa + c.n, antiga));
-            v.push(Parte { valor: &antiga[a..b], incluida: false, removida: true });
+            let t = bytes(&fa[pa..pa + c.n]);
+            v.push(Parte { valor: &antiga[ba..ba + t], incluida: false, removida: true });
             pa += c.n;
+            ba += t;
         } else {
-            let (a, b) = (fim(&fn_, pn, nova), fim(&fn_, pn + c.n, nova));
-            v.push(Parte { valor: &nova[a..b], incluida: c.incluida, removida: false });
+            let t = bytes(&fn_[pn..pn + c.n]);
+            v.push(Parte { valor: &nova[bn..bn + t], incluida: c.incluida, removida: false });
             pn += c.n;
+            bn += t;
             if !c.incluida {
+                ba += bytes(&fa[pa..pa + c.n]);
                 pa += c.n;
             }
         }
@@ -194,15 +195,8 @@ pub fn diferenca<'a>(antiga: &'a str, nova: &'a str) -> Vec<Parte<'a>> {
 /// `pushOrJoinSpan` com `enableJoin`: (realçado, comprimento em bytes).
 fn juntar(v: &mut Vec<(bool, usize)>, valor: &str, neutro: bool, ultimo: bool) {
     match v.last_mut() {
-        Some(u) if !ultimo => {
-            let u_neutro = !u.0;
-            // Igual depois de igual, mudança depois de mudança, ou um caractere igual entre mudanças: cola no anterior.
-            if neutro == u_neutro || (neutro && valor.encode_utf16().count() == 1 && !u_neutro) {
-                u.1 += valor.len();
-                return;
-            }
-            v.push((!neutro, valor.len()));
-        }
+        // Igual depois de igual, mudança depois de mudança, ou um caractere igual entre mudanças: cola no anterior.
+        Some(u) if !ultimo && (neutro != u.0 || (neutro && valor.encode_utf16().count() == 1 && u.0)) => u.1 += valor.len(),
         _ => v.push((!neutro, valor.len())),
     }
 }

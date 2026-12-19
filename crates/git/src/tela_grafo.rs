@@ -498,7 +498,7 @@ impl TelaGit {
                             .child(div().font_family(tema::FONTE_MONO).text_size(tema::TEXTO_LABEL).child(c.short.clone()))
                             .child(
                                 comum::botao("copiar-hash", "Copiar hash", true)
-                                    .on_click(cx.listener(move |_, _, w, cx| copiar(&hash_copia, "Hash copiado", w, cx))),
+                                    .on_click(cx.listener(move |_, _, _, cx| copiar(&hash_copia, "Hash copiado", cx))),
                             )
                             .when_some(url, |d, url| {
                                 d.child(comum::botao("abrir-github", "Abrir no GitHub", true).on_click(cx.listener(move |this, _, w, cx| {
@@ -507,7 +507,7 @@ impl TelaGit {
                                     let t = cx.background_spawn(async move { fonte.abrir_url(&url) });
                                     this._tarefas.push(cx.spawn_in(w, async move |this, cx| {
                                         if let Err(e) = t.await {
-                                            let _ = this.update_in(cx, |_, w, cx| comum::falha(e, w, cx));
+                                            let _ = this.update_in(cx, |_, _, cx| comum::falha(e, cx));
                                         }
                                     }));
                                 })))
@@ -747,8 +747,8 @@ impl TelaGit {
             .on_click(cx.listener(move |this, _, _, cx| this.alternar_commit(true, &h3, cx)))
             .context_menu(move |menu, _, _| {
                 let (a, b) = (copia_hash.clone(), copia_assunto.clone());
-                menu.item(PopupMenuItem::new("Copiar hash").on_click(move |_, w, cx| copiar(&a, "Hash copiado", w, cx)))
-                    .item(PopupMenuItem::new("Copiar assunto").on_click(move |_, w, cx| copiar(&b, "Assunto copiado", w, cx)))
+                menu.item(PopupMenuItem::new("Copiar hash").on_click(move |_, _, cx| copiar(&a, "Hash copiado", cx)))
+                    .item(PopupMenuItem::new("Copiar assunto").on_click(move |_, _, cx| copiar(&b, "Assunto copiado", cx)))
             })
             .child(canvas(move |b, _, _| {
                 registro.borrow_mut().insert(chave.clone(), b);
@@ -1003,7 +1003,7 @@ fn nota_vao(linha: &LinhaGrafo, texto: &str, perigo: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn copiar(texto: &str, aviso: &str, window: &mut Window, cx: &mut App) {
+fn copiar(texto: &str, aviso: &str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(texto.to_string()));
-    comum::sucesso(aviso.to_string(), "", window, cx);
+    comum::sucesso(aviso.to_string(), "", cx);
 }

@@ -14,9 +14,11 @@ use gpui_kit::{
 };
 use crate::comparar::{self, Intervalo, Linha, Tipo};
 use modelo::{Celula, Modelo};
+use orquestrador_editor::realce::Trechos;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Medidas do código no tema (as do `unsafeCSS` do app, na largura que o Chromium desenha).
 pub const LINHA: f32 = orquestrador_ui::tema::LINHA_CODIGO;
@@ -36,6 +38,9 @@ const ULTIMA_LINHA_MINIMA: f32 = 0.25;
 const UNIDADE: f32 = 1. / 64.;
 /// Pixels por linha de roda do mouse (o Chromium rola 100 px por entalhe de 3 linhas).
 const PIXELS_POR_LINHA: f32 = 100. / 3.;
+/// A borda à direita da calha e a margem do sinal −/+.
+const BORDA_CALHA: f32 = 2.;
+const MARGEM_SINAL: f32 = 4.;
 
 pub fn limitar_pct(p: f32) -> f32 {
     p.clamp(MIN_PCT, MAX_PCT)
@@ -44,9 +49,9 @@ pub fn limitar_pct(p: f32) -> f32 {
 /// Cores do `unsafeCSS` do app e as que o pacote calcula para o tema escuro.
 pub mod cores {
     use gpui_kit::{rgb, rgba, Hsla};
-    pub fn fundo() -> Hsla {
-        rgb(0x1f1f1f).into()
-    }
+    /// As do editor: o comparador usa as mesmas.
+    pub use orquestrador_editor::documento::cor::{fundo, numero, selecao};
+    pub use orquestrador_editor::realce::cor_texto as texto;
     /// `#ff000033` e `#9bb95533` sobre o fundo.
     pub fn linha_removida() -> Hsla {
         rgb(0x4c1919).into()
@@ -74,12 +79,6 @@ pub mod cores {
     pub fn numero_incluido() -> Hsla {
         rgb(0x0dbe4e).into()
     }
-    pub fn numero() -> Hsla {
-        rgb(0x6e7681).into()
-    }
-    pub fn texto() -> Hsla {
-        rgb(0xd4d4d4).into()
-    }
     pub fn borda() -> Hsla {
         rgb(0x3c3c3c).into()
     }
@@ -89,13 +88,10 @@ pub mod cores {
     pub fn atual() -> Hsla {
         rgb(0x007fd4).into()
     }
-    pub fn selecao() -> Hsla {
-        rgb(0x264f78).into()
-    }
 }
 
 /// Faixas coloridas de cada linha do patch, já no texto exibido (com as tabulações expandidas).
-pub type Realce = Vec<Vec<(Range<usize>, HighlightStyle)>>;
+pub type Realce = Vec<Trechos>;
 
 /// Texto exibido de uma linha: tabulação com `tab-size: 2`, e o mapa de bytes do original para o exibido.
 #[derive(Clone, Debug, Default)]
@@ -134,6 +130,11 @@ impl Exibido {
         self.mapa.as_ref().map_or(i, |m| m[i.min(m.len() - 1)])
     }
 
+    /// Uma faixa do original no texto exibido.
+    fn faixa(&self, r: &Range<usize>) -> Range<usize> {
+        self.para_exibido(r.start)..self.para_exibido(r.end)
+    }
+
     /// Byte do original de uma posição exibida (dentro de uma tabulação, o início dela).
     fn para_original(&self, d: usize) -> usize {
         match &self.mapa {
@@ -145,7 +146,7 @@ impl Exibido {
 
 /// `totalLines` do `DiffHunksRenderer`: o fim do último bloco em cada lado e as linhas de cada lado no patch.
 fn total_linhas(patch: &str, modelo: &Modelo) -> usize {
-    let fim = comparar::intervalos(patch).last().map_or(0, |b| (b.novo + b.novo_n).max(b.antigo + b.antigo_n));
+    let fim = patch.rsplit('\n').find_map(comparar::cabecalho).map_or(0, |b| (b.novo + b.novo_n).max(b.antigo + b.antigo_n));
     let novas = modelo.linhas.iter().filter(|l| l.tipo != Tipo::Removida).count();
     let antigas = modelo.linhas.iter().filter(|l| l.tipo != Tipo::Incluida).count();
     fim.max(novas).max(antigas)
@@ -206,13 +207,12 @@ fn quebrar_linha(texto: &str, util: f32, largura: &mut dyn FnMut(char) -> f32) -
     }
     // `text-wrap: pretty` (o `ScoreLineBreaker` do Chromium): sem palavra cortada e com a última linha curta, as
     // últimas 4 linhas são refeitas pelo menor custo (folga² de cada linha; a última só conta se ficar curta).
-    let ultima = |a: usize| seg[a..].iter().map(|s| s.2 + s.3).sum::<f32>() - seg.last().map_or(0., |s| s.3);
-    if forcada || linhas.len() < 2 || ultima(*linhas.last().unwrap()) >= util * ULTIMA_LINHA_MINIMA {
+    let n = seg.len();
+    let largura_linha = |a: usize, b: usize| seg[a..b].iter().map(|s| s.2 + s.3).sum::<f32>() - seg[b - 1].3;
+    if forcada || linhas.len() < 2 || largura_linha(*linhas.last().unwrap(), n) >= util * ULTIMA_LINHA_MINIMA {
         return out;
     }
     let base = linhas[linhas.len().saturating_sub(MAX_LINHAS_PRETTY)];
-    let largura_linha = |a: usize, b: usize| seg[a..b].iter().map(|s| s.2 + s.3).sum::<f32>() - seg[b - 1].3;
-    let n = seg.len();
     // custo[j]: menor custo das linhas de `base` até o segmento `j` (exclusivo), começando linha em `j`.
     let mut custo = vec![f32::INFINITY; n + 1];
     let mut de = vec![usize::MAX; n + 1];
@@ -227,7 +227,7 @@ fn quebrar_linha(texto: &str, util: f32, largura: &mut dyn FnMut(char) -> f32) -
                 continue;
             }
             let folga = util - lw;
-            let c = if b < n { folga * folga } else if lw >= util * ULTIMA_LINHA_MINIMA { 0. } else { folga * folga };
+            let c = if b == n && lw >= util * ULTIMA_LINHA_MINIMA { 0. } else { folga * folga };
             if custo[a] + c < custo[b] {
                 custo[b] = custo[a] + c;
                 de[b] = a;
@@ -247,8 +247,8 @@ fn quebrar_linha(texto: &str, util: f32, largura: &mut dyn FnMut(char) -> f32) -
         b = a;
     }
     inicios.reverse();
-    let corte = if base == 0 { 0 } else { cs[seg[base].0].0 };
-    out.retain(|&q| q <= corte && base != 0);
+    let corte = cs[seg[base].0].0;
+    out.retain(|&q| q <= corte);
     out.extend(inicios);
     out
 }
@@ -271,6 +271,14 @@ pub struct Colunas {
     pub centro: f32,
 }
 
+impl Colunas {
+    /// A coluna de texto que contém o `x` do palco: `true` na modificada, que só existe no lado a lado.
+    fn texto_em(&self, lado: bool, x: f32) -> Option<bool> {
+        let dentro = |(ini, fim): (f32, f32)| x >= ini && x < fim;
+        if lado && dentro(self.txt_b) { Some(true) } else { dentro(self.txt_a).then_some(false) }
+    }
+}
+
 /// Geometria de um modo numa largura: colunas e o topo de cada fileira no palco.
 #[derive(Clone, Debug, Default)]
 pub struct Geometria {
@@ -278,6 +286,8 @@ pub struct Geometria {
     pub largura: f32,
     pub pct: f32,
     pub colunas: Colunas,
+    /// As medidas da fonte com que a grade foi calculada.
+    medidas: Medidas,
     /// Topo de cada fileira e, no fim, a base da última.
     pub topos: Vec<f32>,
     /// Início das linhas quebradas de cada célula (bytes do texto exibido), sem o 0.
@@ -298,10 +308,15 @@ impl Geometria {
 }
 
 /// Medidas da fonte que a grade usa.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Medidas {
     ch: f32,
     sinal: f32,
+}
+
+/// `padding-right` da calha: 4 px no lado a lado, 1ch no unificado.
+fn pad_d(lado: bool, m: Medidas) -> f32 {
+    if lado { 4. } else { m.ch }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -331,7 +346,7 @@ enum Arraste {
 
 /// Estado do comparador, guardado pela vista entre os quadros.
 pub struct Comparador {
-    pub modelo: Rc<Modelo>,
+    pub modelo: Arc<Modelo>,
     exibidos: Vec<Exibido>,
     pub unidades: Vec<FaixaUnidade>,
     pub lado: bool,
@@ -340,10 +355,10 @@ pub struct Comparador {
     pub atual: Option<usize>,
     /// Rolar até a unidade atual assim que houver geometria.
     pub pular: bool,
-    realce_antigo: Option<Rc<Realce>>,
-    realce_novo: Option<Rc<Realce>>,
+    /// O realce dos lados antigo e novo.
+    realce: Option<(Realce, Realce)>,
     pub geo: Option<Rc<Geometria>>,
-    larguras: Option<Vec<f32>>,
+    larguras: Option<Rc<[f32]>>,
     medidas: Option<Medidas>,
     pub caixa: Bounds<Pixels>,
     /// Largura mínima do número em dígitos: os do total de linhas (`--diffs-min-number-column-width-default`).
@@ -368,7 +383,7 @@ impl Comparador {
         let lado = !modelo.arquivo_novo;
         let digitos_min = total_linhas(patch, &modelo).to_string().len();
         Comparador {
-            modelo: Rc::new(modelo),
+            modelo: Arc::new(modelo),
             exibidos,
             unidades: faixas,
             lado,
@@ -376,8 +391,7 @@ impl Comparador {
             rolagem: 0.,
             atual: None,
             pular: true,
-            realce_antigo: None,
-            realce_novo: None,
+            realce: None,
             geo: None,
             larguras: None,
             medidas: None,
@@ -404,46 +418,42 @@ impl Comparador {
         (a, b)
     }
 
-    /// Realce de sintaxe dos dois lados (`realce::realcar` sobre `textos`), por linha. Bloqueia: roda em segundo plano.
+    /// Realce de sintaxe dos dois lados (`realce::realcar` sobre `textos`), por linha, um lado em cada thread. Bloqueia:
+    /// roda em segundo plano.
     pub fn realcar(caminho: &str, linhas: &[Linha]) -> (Realce, Realce) {
         let (antigo, novo) = Self::textos(linhas);
-        let por_linha = |texto: &str, lado: Tipo| -> Realce {
+        // `fora` é o tipo de linha que o texto do lado não tem.
+        let por_linha = |texto: &str, fora: Tipo| -> Realce {
             let faixas = realce::realcar(caminho, texto);
             let mut v: Realce = vec![Vec::new(); linhas.len()];
-            let mut k = 0;
             let mut base = 0;
             for (i, l) in linhas.iter().enumerate() {
-                if l.tipo == lado {
+                if l.tipo == fora {
                     continue;
                 }
                 let fim = base + l.texto.len();
-                while k < faixas.len() && faixas[k].0.end <= base {
-                    k += 1;
-                }
-                let mut j = k;
-                while j < faixas.len() && faixas[j].0.start < fim {
-                    let (r, s) = &faixas[j];
-                    v[i].push((r.start.max(base) - base..r.end.min(fim) - base, *s));
-                    j += 1;
-                }
+                let k = faixas.partition_point(|(r, _)| r.end <= base);
+                v[i] = faixas[k..]
+                    .iter()
+                    .take_while(|(r, _)| r.start < fim)
+                    .map(|(r, s)| (r.start.max(base) - base..r.end.min(fim) - base, *s))
+                    .collect();
                 base = fim + 1;
             }
             v
         };
-        (por_linha(&antigo, Tipo::Incluida), por_linha(&novo, Tipo::Removida))
+        std::thread::scope(|s| {
+            let do_antigo = s.spawn(|| por_linha(&antigo, Tipo::Incluida));
+            let do_novo = por_linha(&novo, Tipo::Removida);
+            (do_antigo.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), do_novo)
+        })
     }
 
     pub fn definir_realce(&mut self, antigo: Realce, novo: Realce) {
-        let mapear = |r: Realce| -> Rc<Realce> {
-            Rc::new(
-                r.into_iter()
-                    .zip(&self.exibidos)
-                    .map(|(v, e)| v.into_iter().map(|(f, s)| (e.para_exibido(f.start)..e.para_exibido(f.end), s)).collect())
-                    .collect(),
-            )
+        let mapear = |r: Realce| -> Realce {
+            r.into_iter().zip(&self.exibidos).map(|(v, e)| v.into_iter().map(|(f, s)| (e.faixa(&f), s)).collect()).collect()
         };
-        self.realce_antigo = Some(mapear(antigo));
-        self.realce_novo = Some(mapear(novo));
+        self.realce = Some((mapear(antigo), mapear(novo)));
     }
 
     pub fn definir_lado(&mut self, lado: bool) {
@@ -455,14 +465,30 @@ impl Comparador {
         }
     }
 
+    /// Refeito na releitura, mantém a vista do comparador anterior: proporção, rolagem, unidade, caixa e modo. A rolagem
+    /// só muda se a unidade mudar.
+    pub fn herdar_vista(&mut self, anterior: &Comparador) {
+        self.pct = anterior.pct;
+        self.rolagem = anterior.rolagem;
+        self.atual = anterior.atual;
+        self.caixa = anterior.caixa;
+        self.definir_lado(anterior.lado);
+        self.pular = false;
+    }
+
     pub fn escolher(&mut self, unidade: Option<usize>) {
         self.atual = unidade;
         self.pular = true;
     }
 
+    /// A geometria do modo atual (`None` antes do primeiro desenho e logo depois de trocar de modo).
+    pub fn geo_atual(&self) -> Option<&Rc<Geometria>> {
+        self.geo.as_ref().filter(|g| g.lado == self.lado)
+    }
+
     /// Faixa (topo, base) da unidade no palco, no modo atual.
     pub fn faixa(&self, u: usize) -> Option<(f32, f32)> {
-        let g = self.geo.as_ref().filter(|g| g.lado == self.lado)?;
+        let g = self.geo_atual()?;
         let f = self.unidades.get(u)?;
         let (a, b) = if self.lado { f.lado? } else { f.unificado? };
         Some((g.topos[a], g.topos[b + 1]))
@@ -492,8 +518,7 @@ impl Comparador {
         let fileiras = self.modelo.fileiras(self.lado);
         let mut partes = Vec::new();
         for (f, fila) in fileiras.iter().enumerate().take(b.fileira + 1).skip(a.fileira) {
-            let celula = if s.b { fila.b } else { fila.a };
-            let Celula::Linha(i) = celula else { continue };
+            let Celula::Linha(i) = fila.celula(s.b) else { continue };
             let e = &self.exibidos[i];
             let ini = if f == a.fileira { a.byte } else { 0 };
             let fim = if f == b.fileira { b.byte } else { e.texto.len() };
@@ -534,22 +559,8 @@ impl Comparador {
 
     /// Largura de cada linha (sem quebra), uma vez por texto: com ela, só as linhas maiores que a coluna passam pelo
     /// quebrador.
-    fn larguras(&mut self, window: &mut Window) -> Vec<f32> {
-        if let Some(v) = self.larguras.take() {
-            return v;
-        }
-        let ts = window.text_system().clone();
-        let id = ts.resolve_font(&fonte());
-        let mut cache: std::collections::HashMap<char, f32> = std::collections::HashMap::new();
-        self.exibidos
-            .iter()
-            .map(|e| {
-                e.texto
-                    .chars()
-                    .map(|c| *cache.entry(c).or_insert_with(|| ts.advance(id, px(TAMANHO), c).map_or(TAMANHO, |s| f32::from(s.width))))
-                    .sum()
-            })
-            .collect()
+    fn larguras(&mut self, avanco: &mut dyn FnMut(char) -> f32) -> Rc<[f32]> {
+        self.larguras.get_or_insert_with(|| self.exibidos.iter().map(|e| e.texto.chars().map(&mut *avanco).sum()).collect()).clone()
     }
 
     /// Calha de uma coluna: `padding-left: 2ch`, número com no mínimo os dígitos do total de linhas, o sinal −/+ com 4 px de margem nas linhas
@@ -558,16 +569,16 @@ impl Comparador {
     /// só batem com a coluna de texto 1 px mais estreita.
     fn largura_calha(&self, m: Medidas, b: bool) -> f32 {
         let fileiras = self.modelo.fileiras(self.lado);
-        let pad_d = if self.lado { 4. } else { m.ch };
+        let pad_d = pad_d(self.lado, m);
         let mut maior: f32 = 0.;
         for f in fileiras {
-            let c = if b { f.b } else { f.a };
+            let c = f.celula(b);
             let w = match c {
                 Celula::Linha(i) => {
                     let n = self.modelo.numero(c, b, self.lado).unwrap_or(0);
                     let digitos = n.max(1).ilog10() as f32 + 1.;
                     let mudada = self.modelo.linhas[i].tipo != Tipo::Contexto;
-                    2. * m.ch + digitos.max(self.digitos_min as f32) * m.ch + if mudada { 4. + m.sinal } else { 0. } + pad_d
+                    2. * m.ch + digitos.max(self.digitos_min as f32) * m.ch + if mudada { MARGEM_SINAL + m.sinal } else { 0. } + pad_d
                 }
                 // `[data-gutter-buffer]`: 2ch, o mínimo do número e 1ch.
                 Celula::SemQuebra(_) | Celula::Vazia => (3 + self.digitos_min) as f32 * m.ch,
@@ -575,7 +586,7 @@ impl Comparador {
             };
             maior = maior.max(w);
         }
-        maior + 2. + if self.lado && b { 1. } else { 0. }
+        maior + BORDA_CALHA + if self.lado && b { 1. } else { 0. }
     }
 
     fn geometria(&mut self, window: &mut Window) -> Rc<Geometria> {
@@ -586,15 +597,10 @@ impl Comparador {
             }
         }
         let m = self.medidas(window);
-        let larguras = self.larguras(window);
-        let ts = window.text_system().clone();
-        let id = ts.resolve_font(&fonte());
-        let mut cache: std::collections::HashMap<char, f32> = std::collections::HashMap::new();
-        let mut avanco = |c: char| *cache.entry(c).or_insert_with(|| ts.advance(id, px(TAMANHO), c).map_or(TAMANHO, |s| f32::from(s.width)));
+        let mut avanco = avancos(window);
+        let larguras = self.larguras(&mut avanco);
         let mut quebrar = |texto: &str, util: f32| quebrar_linha(texto, util, &mut avanco);
-        let g = self.calcular(largura, m, &larguras, &mut quebrar);
-        self.larguras = Some(larguras);
-        g
+        self.calcular(largura, m, &larguras, &mut quebrar)
     }
 
     /// A geometria numa largura do palco. `larguras` é a largura sem quebra de cada linha; `quebrar(texto, util)` dá os
@@ -647,7 +653,7 @@ impl Comparador {
         }
         topos.push(y);
         let anterior = self.geo.take();
-        let g = Rc::new(Geometria { lado: self.lado, largura, pct: self.pct, colunas, topos, quebras, altura: y + margem });
+        let g = Rc::new(Geometria { lado: self.lado, largura, pct: self.pct, colunas, medidas: m, topos, quebras, altura: y + margem });
         // Âncora de rolagem: a fileira do topo continua no topo quando as quebras mudam a altura das fileiras.
         if let Some(a) = anterior.filter(|a| a.lado == g.lado && a.topos.len() == g.topos.len()) {
             if let Some(r) = a.fileira_em(self.rolagem) {
@@ -662,7 +668,7 @@ impl Comparador {
 
     /// Aplica o pedido de rolagem da navegação: a primeira linha da unidade atual a um terço da altura visível.
     pub fn aplicar_pulo(&mut self) {
-        if !self.pular || self.geo.as_ref().is_none_or(|g| g.lado != self.lado) {
+        if !self.pular || self.geo_atual().is_none() {
             return;
         }
         if let Some((topo, _)) = self.atual.and_then(|u| self.faixa(u)) {
@@ -675,10 +681,7 @@ impl Comparador {
     /// Fileira e byte sob um ponto do palco, numa coluna.
     fn ponto_em(&self, g: &Geometria, b: bool, x: f32, y: f32, window: &mut Window) -> Ponto {
         let n = g.topos.len() - 1;
-        if n == 0 {
-            return Ponto { fileira: 0, byte: 0 };
-        }
-        if y < g.topos[0] {
+        if n == 0 || y < g.topos[0] {
             return Ponto { fileira: 0, byte: 0 };
         }
         let Some(f) = g.fileira_em(y) else {
@@ -690,7 +693,7 @@ impl Comparador {
         let seg = (((y - g.topos[f]) / LINHA) as usize).min(q.len());
         let ini = if seg == 0 { 0 } else { q[seg - 1] };
         let fim = q.get(seg).copied().unwrap_or(texto.len());
-        let ch = self.medidas.map_or(7.7, |m| m.ch);
+        let ch = g.medidas.ch;
         let col = if b { g.colunas.txt_b.0 } else { g.colunas.txt_a.0 };
         let linha = window.text_system().shape_line(
             SharedString::from(texto[ini..fim].to_string()),
@@ -703,8 +706,7 @@ impl Comparador {
     }
 
     fn texto_celula(&self, f: usize, b: bool) -> Option<&str> {
-        let fileira = self.modelo.fileiras(self.lado).get(f)?;
-        match if b { fileira.b } else { fileira.a } {
+        match self.modelo.fileiras(self.lado).get(f)?.celula(b) {
             Celula::Linha(i) => Some(&self.exibidos[i].texto),
             _ => None,
         }
@@ -712,8 +714,7 @@ impl Comparador {
 
     /// Unidade de uma linha de mudança na fileira e coluna (o `onLineClick`).
     pub fn unidade_em(&self, f: usize, b: bool) -> Option<usize> {
-        let fileira = self.modelo.fileiras(self.lado).get(f)?;
-        match if b { fileira.b } else { fileira.a } {
+        match self.modelo.fileiras(self.lado).get(f)?.celula(b) {
             Celula::Linha(i) if self.modelo.linhas[i].tipo != Tipo::Contexto => self.modelo.linhas[i].unidade,
             _ => None,
         }
@@ -740,8 +741,16 @@ fn corrida(len: usize, f: &Font, cor: Hsla) -> TextRun {
     TextRun { len, font: f.clone(), color: cor, background_color: None, underline: None, strikethrough: None }
 }
 
+/// O avanço de cada caractere na fonte do código, medido uma vez por caractere.
+fn avancos(window: &Window) -> impl FnMut(char) -> f32 {
+    let ts = window.text_system().clone();
+    let id = ts.resolve_font(&fonte());
+    let mut cache: std::collections::HashMap<char, f32> = std::collections::HashMap::new();
+    move |c| *cache.entry(c).or_insert_with(|| ts.advance(id, px(TAMANHO), c).map_or(TAMANHO, |s| f32::from(s.width)))
+}
+
 /// Corridas de um pedaço `[ini, fim)` do texto com as faixas de realce.
-fn corridas(ini: usize, fim: usize, faixas: Option<&Vec<(Range<usize>, HighlightStyle)>>) -> Vec<TextRun> {
+fn corridas(ini: usize, fim: usize, faixas: Option<&Trechos>) -> Vec<TextRun> {
     let base = fonte();
     let mut v = Vec::new();
     let mut pos = ini;
@@ -759,7 +768,7 @@ fn corridas(ini: usize, fim: usize, faixas: Option<&Vec<(Range<usize>, Highlight
             }
         }
         let cor = s.and_then(|s| s.color).unwrap_or_else(cores::texto);
-        v.push(TextRun { len: b - a, font: f, color: cor, background_color: None, underline: None, strikethrough: None });
+        v.push(corrida(b - a, &f, cor));
     };
     if let Some(faixas) = faixas {
         let k = faixas.partition_point(|(r, _)| r.end <= ini);
@@ -808,6 +817,11 @@ impl IntoElement for Corpo {
     fn into_element(self) -> Self {
         self
     }
+}
+
+/// O ponto do palco sob o ponteiro.
+fn no_palco(pos: Point<Pixels>, bounds: Bounds<Pixels>, rolagem: f32) -> (f32, f32) {
+    (f32::from(pos.x - bounds.origin.x), f32::from(pos.y - bounds.origin.y) + rolagem)
 }
 
 /// O que o `prepaint` deixa para o `paint`.
@@ -885,11 +899,9 @@ impl Element for Corpo {
             if e.arrastando_divisor() {
                 window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
             } else if let Some(pos) = p.hitbox.is_hovered(window).then(|| window.mouse_position()) {
-                let (x, y) = (f32::from(pos.x - bounds.origin.x), f32::from(pos.y - bounds.origin.y) + e.rolagem);
-                let c = g.colunas;
-                let em_texto = (x >= c.txt_a.0 && x < c.txt_a.1) || (e.lado && x >= c.txt_b.0 && x < c.txt_b.1);
-                let b = e.lado && x >= c.txt_b.0;
-                if em_texto && g.fileira_em(y).is_some_and(|f| e.texto_celula(f, b).is_some()) {
+                let (x, y) = no_palco(pos, bounds, e.rolagem);
+                let sob = g.fileira_em(y).zip(g.colunas.texto_em(e.lado, x));
+                if sob.is_some_and(|(f, b)| e.texto_celula(f, b).is_some()) {
                     window.set_cursor_style(CursorStyle::PointingHand, &p.hitbox);
                 }
             }
@@ -921,20 +933,18 @@ impl Element for Corpo {
             }
             focar(window, cx);
             let mut e = estado.borrow_mut();
-            let (x, y) = (f32::from(ev.position.x - bounds.origin.x), f32::from(ev.position.y - bounds.origin.y) + e.rolagem);
+            let (x, y) = no_palco(ev.position, bounds, e.rolagem);
             let b = e.lado && x >= g2.colunas.num_b.0;
             let ponto = e.ponto_em(&g2, b, x, y, window);
-            let selecao = match ev.click_count {
-                2 => {
-                    let t = e.texto_celula(ponto.fileira, b).unwrap_or("");
-                    let r = palavra_em(t, ponto.byte);
-                    Selecao { b, ancora: Ponto { fileira: ponto.fileira, byte: r.start }, foco: Ponto { fileira: ponto.fileira, byte: r.end } }
-                }
-                n if n >= 3 => {
-                    let fim = e.texto_celula(ponto.fileira, b).map_or(0, str::len);
-                    Selecao { b, ancora: Ponto { fileira: ponto.fileira, byte: 0 }, foco: Ponto { fileira: ponto.fileira, byte: fim } }
-                }
-                _ if ev.modifiers.shift && e.selecao.is_some_and(|s| s.b == b) => Selecao { foco: ponto, ..e.selecao.unwrap() },
+            // O duplo clique pega a palavra da fileira; o triplo, o texto todo.
+            let pontas = match ev.click_count {
+                2 => Some(palavra_em(e.texto_celula(ponto.fileira, b).unwrap_or(""), ponto.byte)),
+                n if n >= 3 => Some(0..e.texto_celula(ponto.fileira, b).map_or(0, str::len)),
+                _ => None,
+            };
+            let selecao = match (pontas, e.selecao) {
+                (Some(r), _) => Selecao { b, ancora: Ponto { byte: r.start, ..ponto }, foco: Ponto { byte: r.end, ..ponto } },
+                (None, Some(s)) if ev.modifiers.shift && s.b == b => Selecao { foco: ponto, ..s },
                 _ => Selecao { b, ancora: ponto, foco: ponto },
             };
             e.selecao = Some(selecao);
@@ -1003,11 +1013,8 @@ impl Element for Corpo {
                 Some(Arraste::Texto { moveu: false, .. }) => {
                     // Clique sem arrastar: limpa a seleção e escolhe a unidade da linha de mudança.
                     e.selecao = None;
-                    let (x, y) = (f32::from(ev.position.x - bounds.origin.x), f32::from(ev.position.y - bounds.origin.y) + e.rolagem);
-                    let c = g4.colunas;
-                    let em_a = x >= c.txt_a.0 && x < c.txt_a.1;
-                    let em_b = e.lado && x >= c.txt_b.0 && x < c.txt_b.1;
-                    let u = g4.fileira_em(y).filter(|_| em_a || em_b).and_then(|f| e.unidade_em(f, em_b));
+                    let (x, y) = no_palco(ev.position, bounds, e.rolagem);
+                    let u = g4.fileira_em(y).zip(g4.colunas.texto_em(e.lado, x)).and_then(|(f, b)| e.unidade_em(f, b));
                     drop(e);
                     if let Some(u) = u {
                         escolher(u, window, cx);
@@ -1037,7 +1044,7 @@ fn palavra_em(t: &str, byte: usize) -> Range<usize> {
 type Coluna = (bool, (f32, f32), (f32, f32));
 
 fn pintar(e: &Comparador, g: &Geometria, visiveis: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let Some(m) = e.medidas else { return };
+    let m = g.medidas;
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y) - e.rolagem;
     let caixa = |x0: f32, x1: f32, y0: f32, y1: f32| Bounds::new(point(px(ox + x0), px(oy + y0)), size(px(x1 - x0), px(y1 - y0)));
@@ -1056,35 +1063,34 @@ fn pintar(e: &Comparador, g: &Geometria, visiveis: Range<usize>, bounds: Bounds<
     for r in visiveis.clone() {
         let (y0, y1) = (g.topos[r], g.topos[r + 1]);
         for &(b, num, txt) in colunas {
-            let celula = if b { fileiras[r].b } else { fileiras[r].a };
+            let celula = fileiras[r].celula(b);
             let tipo = e.modelo.tipo(celula);
-            // Fundo da calha e do texto.
-            let (fundo_calha, fundo_texto) = match tipo {
-                Some(Tipo::Removida) => (cores::calha_removida(), cores::linha_removida()),
-                Some(Tipo::Incluida) => (cores::calha_incluida(), cores::linha_incluida()),
-                _ => (cores::fundo(), cores::fundo()),
+            let mudada = tipo.is_some_and(|t| t != Tipo::Contexto);
+            // No lado a lado, o texto original para antes da borda.
+            let fim_txt = if e.lado && !b { txt.1 - 1. } else { txt.1 };
+            // Fundo da calha e do texto, só nas linhas mudadas.
+            let fundos = match tipo {
+                Some(Tipo::Removida) => Some((cores::calha_removida(), cores::linha_removida())),
+                Some(Tipo::Incluida) => Some((cores::calha_incluida(), cores::linha_incluida())),
+                _ => None,
             };
-            if tipo.is_some_and(|t| t != Tipo::Contexto) {
-                window.paint_quad(fill(caixa(num.0, num.1 - 2., y0, y1), fundo_calha));
-                let fim_txt = if e.lado && !b { txt.1 - 1. } else { txt.1 };
+            if let Some((fundo_calha, fundo_texto)) = fundos {
+                window.paint_quad(fill(caixa(num.0, num.1 - BORDA_CALHA, y0, y1), fundo_calha));
                 window.paint_quad(fill(caixa(txt.0, fim_txt, y0, y1), fundo_texto));
             }
             if celula == Celula::Vazia {
-                hachurar(caixa(txt.0, if e.lado && !b { txt.1 - 1. } else { txt.1 }, y0, y1), window);
+                hachurar(caixa(txt.0, fim_txt, y0, y1), window);
             }
             let x_txt = txt.0 + m.ch;
             match celula {
                 Celula::Linha(i) => {
                     let ex = &e.exibidos[i];
-                    let realce = if b || (!e.lado && e.modelo.linhas[i].tipo != Tipo::Removida) || e.modelo.linhas[i].tipo == Tipo::Incluida {
-                        e.realce_novo.as_ref()
-                    } else {
-                        e.realce_antigo.as_ref()
-                    };
-                    let faixas = realce.and_then(|r| r.get(i));
+                    let faixas = e.realce.as_ref().and_then(|(antigo, novo)| {
+                        let lado = if e.modelo.lado_novo(i, b, e.lado) { novo } else { antigo };
+                        lado.get(i)
+                    });
                     let q = &g.quebras[r][b as usize];
-                    let enfase: Vec<Range<usize>> =
-                        e.modelo.enfase[i].iter().map(|x| ex.para_exibido(x.start)..ex.para_exibido(x.end)).collect();
+                    let enfase: Vec<Range<usize>> = e.modelo.enfase[i].iter().map(|x| ex.faixa(x)).collect();
                     let cor_enfase = if e.modelo.linhas[i].tipo == Tipo::Removida { cores::enfase_removida() } else { cores::enfase_incluida() };
                     for s in 0..=q.len() {
                         let ini = if s == 0 { 0 } else { q[s - 1] };
@@ -1130,15 +1136,13 @@ fn pintar(e: &Comparador, g: &Geometria, visiveis: Range<usize>, bounds: Bounds<
             }
             // Número e sinal na calha, alinhados à direita.
             if let Some(n) = e.modelo.numero(celula, b, e.lado) {
-                let pad_d = if e.lado { 4. } else { m.ch };
-                let mudada = tipo.is_some_and(|t| t != Tipo::Contexto);
-                let direita = num.1 - 2. - pad_d;
+                let direita = num.1 - BORDA_CALHA - pad_d(e.lado, m);
                 let cor_num = match tipo {
                     Some(Tipo::Removida) => cores::numero_removido(),
                     Some(Tipo::Incluida) => cores::numero_incluido(),
                     _ => cores::numero(),
                 };
-                let fim_num = if mudada { direita - m.sinal - 4. } else { direita };
+                let fim_num = if mudada { direita - m.sinal - MARGEM_SINAL } else { direita };
                 let texto = SharedString::from(n.to_string());
                 let len = texto.len();
                 let linha = ts.shape_line(texto, tam, &[corrida(len, &f, cor_num)], None);

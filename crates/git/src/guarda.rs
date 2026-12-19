@@ -13,9 +13,9 @@ impl GuardaGit {
     }
 
     /// Começa uma operação. `false` (e avisa) se outra já está rodando.
-    pub fn entrar(&self, window: &mut Window, cx: &mut App) -> bool {
+    pub fn entrar(&self, _: &mut Window, cx: &mut App) -> bool {
         if self.0.get() {
-            crate::comum::aviso("Espere a operação do Git em andamento terminar.", window, cx);
+            crate::comum::aviso("Espere a operação do Git em andamento terminar.", cx);
             return false;
         }
         self.0.set(true);

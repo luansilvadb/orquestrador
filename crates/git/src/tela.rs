@@ -515,7 +515,7 @@ impl TelaGit {
                 this.ocupado = None;
                 this.guarda.sair();
                 if let Err(e) = &r {
-                    comum::falha(e.clone(), window, cx);
+                    comum::falha(e.clone(), cx);
                 }
                 depois(this, r, window, cx);
                 cx.notify();
@@ -528,7 +528,7 @@ impl TelaGit {
 
     pub fn remoto(&mut self, tipo: Remoto, window: &mut Window, cx: &mut Context<Self>) {
         if tipo == Remoto::Pull && self.travado {
-            comum::aviso(comum::TRAVADO, window, cx);
+            comum::aviso(comum::TRAVADO, cx);
             return;
         }
         let feito = match tipo {
@@ -543,10 +543,10 @@ impl TelaGit {
                 Remoto::Pull => f.pull(),
                 Remoto::Push => f.push(),
             },
-            move |this, r, window, cx| {
+            move |this, r, _, cx| {
                 this.grafo_tick += 1;
                 if let Ok(saida) = r {
-                    comum::sucesso(feito, &comum::ultima_linha(&saida), window, cx);
+                    comum::sucesso(feito, &comum::ultima_linha(&saida), cx);
                 }
             },
             window,
@@ -584,14 +584,13 @@ impl TelaGit {
                     this.mensagem.update(cx, |m, cx| m.set_value("", window, cx));
                 }
                 match push {
-                    None => comum::sucesso("Commit criado", "", window, cx),
-                    Some(Ok(saida)) => comum::sucesso("Enviado", &comum::ultima_linha(&saida), window, cx),
+                    None => comum::sucesso("Commit criado", "", cx),
+                    Some(Ok(saida)) => comum::sucesso("Enviado", &comum::ultima_linha(&saida), cx),
                     Some(Err(e)) => {
-                        comum::falha(e, window, cx);
+                        comum::falha(e, cx);
                         comum::aviso_longo(
                             "Commit criado, mas o envio falhou",
                             "Use Enviar no gráfico para tentar de novo. Não precisa commitar outra vez.",
-                            window,
                             cx,
                         );
                     }
@@ -665,9 +664,9 @@ impl TelaGit {
         let tarefa = cx.background_spawn(async move { fonte.init() });
         self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
-            let _ = this.update_in(cx, |_, window, cx| {
+            let _ = this.update_in(cx, |_, _, cx| {
                 if let Err(e) = r {
-                    comum::falha(e, window, cx);
+                    comum::falha(e, cx);
                 }
             });
             if let Ok(t) = this.update(cx, |this, cx| this.atualizar(cx)) {
@@ -732,7 +731,7 @@ impl TelaGit {
             return;
         }
         if self.travado {
-            comum::aviso(comum::TRAVADO, window, cx);
+            comum::aviso(comum::TRAVADO, cx);
             return;
         }
         self.com_ocupado(Ocupado::Branch, trabalho, |this, r, _, _| {
