@@ -1,0 +1,52 @@
+# Cache e ferramentas da release, os mesmos no release.yml e no aquecer-release.yml, que aquece em main o cache que a release
+# restaura: um lado diferente do outro inutiliza o aquecimento sem erro. Rust-cache do target de cada workspace, cargo-packager
+# e os binários do assinador e do compat-tauri. A toolchain fica no workflow: a release roda o xtask antes deste passo.
+name: preparar-release
+description: Cache do target, cargo-packager e build do assinador e do compat-tauri, iguais na release e no aquecimento.
+
+inputs:
+  cache-on-failure:
+    description: Salvar o cache do target mesmo se um passo posterior do job falhar.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    # Cada workspace tem target próprio: a limpeza do rust-cache apaga do target o que não é dependência do seu workspace.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: release
+        cache-bin: 'false'
+        cache-workspace-crates: 'true'
+        cache-on-failure: ${{ inputs.cache-on-failure }}
+        workspaces: |
+          . -> target
+          crates/app/empacotamento/assinador -> target
+          crates/app/empacotamento/compat-tauri -> target
+
+    # Binário compilado uma vez e guardado: o cargo-packager não publica binários no GitHub.
+    - name: Cache do cargo-packager
+      id: cache-packager
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cargo/bin/cargo-packager.exe
+        key: cargo-packager-0.11.8-${{ runner.os }}
+
+    - name: Instalar o cargo-packager
+      if: steps.cache-packager.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install cargo-packager --version 0.11.8 --locked
+
+    - name: Salvar o cache do cargo-packager
+      if: steps.cache-packager.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cargo/bin/cargo-packager.exe
+        key: ${{ steps.cache-packager.outputs.cache-primary-key }}
+
+    # No target de cada workspace; o empacotar.ps1 e a conferência reusam os binários.
+    - name: Compilar o assinador e o compat-tauri
+      shell: bash
+      run: |
+        cargo build --release --locked --manifest-path crates/app/empacotamento/assinador/Cargo.toml --target-dir crates/app/empacotamento/assinador/target
+        cargo build --release --locked --manifest-path crates/app/empacotamento/compat-tauri/Cargo.toml --target-dir crates/app/empacotamento/compat-tauri/target
