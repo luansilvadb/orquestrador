@@ -6,7 +6,7 @@ use std::ops::Range;
 
 /// Distância máxima da busca do par.
 const DISTANCIA: usize = 10_000;
-const COLCHETES: &[u8; 6] = b"()[]{}";
+pub(crate) const COLCHETES: &[u8; 6] = b"()[]{}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Casamento {

@@ -194,7 +194,7 @@ impl AreaEditor {
         let s = editor.read(cx);
         let aberto = e.aberto().map(|i| {
             let b = &e.blocos[i];
-            let linha = if b.tipo == gg::Tipo::Apagado && b.fim { s.text().lines_len() } else { b.de - 1 };
+            let linha = b.linha_do_widget(s.text().lines_len());
             let largura = (s.input_bounds().size.width - s.gutter_width().unwrap_or_default() - px(gg::SOB_MINIMAPA)).max(px(0.));
             let info = gg::InfoBloco {
                 antigas: e.antigas(i),
@@ -203,7 +203,6 @@ impl AreaEditor {
                 total: e.blocos.len(),
                 pode_preparar: e.pode_preparar(),
                 somente_leitura: d.buffer.read_only(),
-                com_indice: true,
                 ocupado: e.ocupado,
                 caminho: d.buffer.path.clone(),
             };

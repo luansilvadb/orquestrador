@@ -14,6 +14,7 @@ use orquestrador_hunks::{self as hunks, Faixa, Trecho};
 use orquestrador_ui::tema;
 use gpui_kit::TestSupportExt as _;
 use orquestrador_ui::widgets::{icone, TooltipTexto};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -70,10 +71,8 @@ impl FonteGutter for FonteCore {
     fn base(&self, caminho: &str) -> Result<Option<BaseGit>, String> {
         let b = orquestrador_core::ide::git::file_base(&self.raiz, caminho)?;
         // Os textos chegam com o fim de linha do checkout; o editor trabalha com `\n`.
-        Ok(b.map(|b| BaseGit {
-            head: b.head.map(|t| crate::armazem::normalizar_quebras(&t)),
-            index: b.index.map(|t| crate::armazem::normalizar_quebras(&t)),
-        }))
+        let lf = |t: String| if t.contains('\r') { crate::armazem::normalizar_quebras(&t) } else { t };
+        Ok(b.map(|b| BaseGit { head: b.head.map(lf), index: b.index.map(lf) }))
     }
     fn gravar_indice(&self, caminho: &str, texto: &str, esperado: &str) -> Result<(), String> {
         orquestrador_core::ide::git::write_index(&self.raiz, caminho, texto, esperado)
@@ -97,6 +96,17 @@ pub struct Bloco {
     pub ate: usize,
     pub fim: bool,
     pub trecho: Trecho,
+}
+
+impl Bloco {
+    /// Linha (base 0) do widget do bloco aberto; `linhas`, o total do buffer, põe abaixo da última.
+    pub(crate) fn linha_do_widget(&self, linhas: usize) -> usize {
+        if self.tipo == Tipo::Apagado && self.fim {
+            linhas
+        } else {
+            self.de - 1
+        }
+    }
 }
 
 /// Começos de linha (bytes) de `t`.
@@ -133,7 +143,7 @@ fn blocos(head: &str, indice: &str, doc: &str) -> Vec<Bloco> {
         let de = linha_de(&ini, t.de_b.min(doc.len()));
         // `endB` do `Chunk`: o fim sem a quebra que fecha o trecho.
         let fim_b = t.de_b.max(t.ate_b.saturating_sub(1));
-        let ate = if tipo == Tipo::Apagado { de } else { linha_de(&ini, fim_b.min(doc.len())) };
+        let ate = linha_de(&ini, fim_b.min(doc.len()));
         out.push(Bloco { tipo, preparado, de, ate, fim, trecho: t });
     }
     out
@@ -149,8 +159,6 @@ fn bloco_em(blocos: &[Bloco], pos: usize) -> Option<usize> {
 pub(crate) struct EstadoGit {
     /// `None`: sem marcadores (sem base, rascunho, acima do limite).
     pub base: Option<BaseGit>,
-    head: String,
-    indice: String,
     pub blocos: Vec<Bloco>,
     /// Começo (`de_b`) do bloco aberto.
     aberto: Option<usize>,
@@ -163,11 +171,6 @@ impl EstadoGit {
     pub fn definir_base(&mut self, base: Option<BaseGit>, doc: &str) -> bool {
         if base == self.base && self.texto == doc {
             return false;
-        }
-        if let Some(b) = &base {
-            // HEAD ausente (novo no índice) aparece todo como acrescentado; índice ausente (conflito) cai no HEAD.
-            self.head = b.head.clone().unwrap_or_default();
-            self.indice = b.index.clone().or_else(|| b.head.clone()).unwrap_or_default();
         }
         self.base = base;
         self.texto = doc.to_string();
@@ -185,9 +188,19 @@ impl EstadoGit {
         self.recalcular_blocos();
     }
 
+    /// Texto do HEAD. Ausente (novo no índice), o arquivo aparece todo como acrescentado.
+    fn head(&self) -> &str {
+        self.base.as_ref().and_then(|b| b.head.as_deref()).unwrap_or("")
+    }
+
+    /// Texto do índice; ausente (conflito), cai no HEAD.
+    fn indice(&self) -> &str {
+        self.base.as_ref().and_then(|b| b.index.as_deref()).unwrap_or_else(|| self.head())
+    }
+
     fn recalcular_blocos(&mut self) {
         self.blocos = match &self.base {
-            Some(_) if crate::armazem::tamanho_js(&self.texto) <= realce::LIMITE_COR => blocos(&self.head, &self.indice, &self.texto),
+            Some(_) if crate::armazem::tamanho_js(&self.texto) <= realce::LIMITE_COR => blocos(self.head(), self.indice(), &self.texto),
             _ => Vec::new(),
         };
         // Se nenhum bloco contém mais a posição (restaurado, base nova), fecha.
@@ -216,14 +229,15 @@ impl EstadoGit {
 
     /// Linhas antigas do bloco (o trecho do HEAD sem a quebra que o fecha).
     pub fn antigas(&self, bloco: usize) -> Vec<String> {
-        self.blocos.get(bloco).map(|b| hunks::linhas_antigas(&self.head, &b.trecho)).unwrap_or_default()
+        self.blocos.get(bloco).map(|b| hunks::linhas_antigas(self.head(), &b.trecho)).unwrap_or_default()
     }
 
     /// Restaurar: o trecho do buffer a trocar e o texto do HEAD que entra.
     pub fn restauracao(&self, bloco: usize) -> Option<(std::ops::Range<usize>, String)> {
         let t = self.blocos.get(bloco)?.trecho;
         // Posições "tamanho + 1" (trecho até o fim) caem no tamanho.
-        let novo = self.head[t.de_a.min(self.head.len())..t.ate_a.min(self.head.len())].to_string();
+        let head = self.head();
+        let novo = head[t.de_a.min(head.len())..t.ate_a.min(head.len())].to_string();
         Some((t.de_b.min(self.texto.len())..t.ate_b.min(self.texto.len()), novo))
     }
 
@@ -251,8 +265,7 @@ impl EstadoGit {
         let i = self.aberto()?;
         let b = &self.blocos[i];
         let antigas = self.antigas(i).len();
-        let linha = if b.tipo == Tipo::Apagado && b.fim { linhas } else { b.de - 1 };
-        Some((linha, altura_widget(antigas, altura_linha)))
+        Some((b.linha_do_widget(linhas), altura_widget(antigas, altura_linha)))
     }
 }
 
@@ -285,7 +298,6 @@ pub(crate) struct InfoBloco {
     pub total: usize,
     pub pode_preparar: bool,
     pub somente_leitura: bool,
-    pub com_indice: bool,
     pub ocupado: bool,
     pub caminho: String,
 }
@@ -322,17 +334,43 @@ fn botao(
         .test_support()
 }
 
+/// Caminho, texto, gramáticas carregadas na hora e as cores que saíram.
+type CoresGuardadas = (String, String, usize, Rc<realce::Trechos>);
+
+thread_local! {
+    static CORES_ANTIGAS: RefCell<Option<CoresGuardadas>> = const { RefCell::new(None) };
+}
+
+/// `colorir_caminho` guardando o último resultado: o bloco aberto redesenha o mesmo texto a cada quadro. Gramática nova
+/// pode mudar as cores, e então refaz.
+fn cores_antigas(caminho: &str, texto: &str) -> Rc<realce::Trechos> {
+    let carregadas = realce::gramaticas_carregadas();
+    CORES_ANTIGAS.with_borrow_mut(|cache| match cache {
+        Some((c, t, n, cores)) if c == caminho && t == texto && *n == carregadas => cores.clone(),
+        _ => {
+            let cores = Rc::new(realce::colorir_caminho(caminho, texto));
+            *cache = Some((caminho.to_string(), texto.to_string(), carregadas, cores.clone()));
+            cores
+        }
+    })
+}
+
 /// Linhas antigas com a sintaxe do arquivo, lidas fora de contexto.
 fn linhas_antigas(caminho: &str, antigas: &[String]) -> Vec<AnyElement> {
     let texto = antigas[..antigas.len().min(LIMITE_ANTIGAS)].join("\n");
-    let marcas = if texto.len() <= LIMITE_COR_ANTIGAS { realce::colorir_caminho(caminho, &texto) } else { Vec::new() };
+    let marcas = if texto.len() <= LIMITE_COR_ANTIGAS { cores_antigas(caminho, &texto) } else { Rc::default() };
     let mut out = Vec::new();
     let mut pos = 0;
+    // Primeira marca que termina depois do começo da linha: elas vêm em ordem, o índice só avança.
+    let mut primeira = 0;
     for l in texto.split('\n') {
         let fim = pos + l.len();
-        let destaques: Vec<(std::ops::Range<usize>, HighlightStyle)> = marcas
+        while marcas.get(primeira).is_some_and(|(r, _)| r.end <= pos) {
+            primeira += 1;
+        }
+        let destaques: Vec<(std::ops::Range<usize>, HighlightStyle)> = marcas[primeira..]
             .iter()
-            .filter(|(r, _)| r.end > pos && r.start < fim)
+            .take_while(|(r, _)| r.start < fim)
             .map(|(r, s)| (r.start.max(pos) - pos..r.end.min(fim) - pos, *s))
             .filter(|(r, _)| !r.is_empty())
             .collect();
@@ -378,24 +416,22 @@ pub(crate) fn widget(info: InfoBloco, acoes: &Acoes, largura: Pixels) -> AnyElem
         .line_height(px(BARRA))
         .text_color(rgb(0xcccccc))
         .child(div().mr_auto().min_w_0().truncate().text_color(rgb(0x9d9d9d)).child(titulo));
-    if info.com_indice {
-        let bloqueio = if info.somente_leitura {
-            Some(leitura)
-        } else if !info.pode_preparar {
-            Some("Sem índice para este arquivo (conflito): não há como preparar.")
-        } else {
-            None
-        };
-        let (dica, svg, texto) = if info.preparado {
-            ("Tirar este bloco do preparo", "icons/minus.svg", "Tirar do preparo")
-        } else {
-            ("Preparar este bloco (o texto do editor, mesmo não salvo)", "icons/plus.svg", "Preparar")
-        };
-        barra = barra.child(botao(
-            "git-hunk-preparar", bloqueio.unwrap_or(dica).into(), svg, Some(texto), bloqueio.is_some(), ocupado,
-            acoes.preparar.clone(),
-        ));
-    }
+    let bloqueio = if info.somente_leitura {
+        Some(leitura)
+    } else if !info.pode_preparar {
+        Some("Sem índice para este arquivo (conflito): não há como preparar.")
+    } else {
+        None
+    };
+    let (dica, svg, texto) = if info.preparado {
+        ("Tirar este bloco do preparo", "icons/minus.svg", "Tirar do preparo")
+    } else {
+        ("Preparar este bloco (o texto do editor, mesmo não salvo)", "icons/plus.svg", "Preparar")
+    };
+    barra = barra.child(botao(
+        "git-hunk-preparar", bloqueio.unwrap_or(dica).into(), svg, Some(texto), bloqueio.is_some(), ocupado,
+        acoes.preparar.clone(),
+    ));
     let restaurar_dica = if info.somente_leitura { leitura } else { "Restaurar as linhas do HEAD neste bloco (Ctrl+Z desfaz)" };
     let (ir1, ir2) = (acoes.ir.clone(), acoes.ir.clone());
     barra = barra
@@ -460,11 +496,19 @@ pub(crate) const SOB_MINIMAPA: f32 = 13.;
 const LARGURA_BARRA_ROLAGEM: f32 = 14.;
 const MARCA_MINIMA: f32 = 3.;
 
-/// Marcas da régua (`overview` de git-gutter.ts): posição do bloco na altura do documento, na escala da faixa. Sem
-/// rolagem vertical não há faixa. Devolve as marcas (y relativo à faixa), o topo e a altura da faixa.
 /// Marcas (tipo, y, altura), o topo e a altura da faixa.
 type Regua = (Vec<(Tipo, Pixels, Pixels)>, Pixels, Pixels);
 
+/// Topo e base da linha `n` (base 1) do buffer, a partir de `origem`; `None` na linha escondida por uma dobra.
+fn topo_e_base(s: &EditorState, n: usize, lh: Pixels, origem: Pixels) -> Option<(Pixels, Pixels)> {
+    let mapa = s.display_map();
+    let r = mapa.buffer_line_to_display_row_range(n - 1)?;
+    let topo = origem + mapa.display_row_top(r.start, lh);
+    Some((topo, topo + lh * r.len() as f32))
+}
+
+/// Marcas da régua (`overview` de git-gutter.ts): posição do bloco na altura do documento, na escala da faixa. Sem
+/// rolagem vertical não há faixa. Devolve as marcas (y relativo à faixa), o topo e a altura da faixa.
 fn regua(s: &EditorState, blocos: &[Bloco]) -> Option<Regua> {
     let lh = s.line_height()?;
     let mapa = s.display_map();
@@ -474,7 +518,7 @@ fn regua(s: &EditorState, blocos: &[Bloco]) -> Option<Regua> {
     if total <= faixa || faixa <= px(0.) {
         return None;
     }
-    let topo_linha = |n: usize| mapa.buffer_line_to_display_row_range(n - 1).map(|r| (mapa.display_row_top(r.start, lh), mapa.display_row_top(r.start, lh) + lh * r.len() as f32));
+    let topo_linha = |n: usize| topo_e_base(s, n, lh, px(0.));
     let mut out = Vec::new();
     for b in blocos {
         let (Some(a), Some(z)) = (topo_linha(b.de), topo_linha(b.ate)) else { continue };
@@ -501,18 +545,19 @@ fn marcas(s: &EditorState, blocos: &[Bloco]) -> Option<(Vec<Marca>, Pixels, Boun
     let lh = s.line_height()?;
     let calha = s.gutter_width()?;
     let entrada = s.input_bounds();
-    let mapa = s.display_map();
     let x = entrada.left() + calha - px(RECUO_CALHA);
     let mut out = Vec::new();
-    for (i, b) in blocos.iter().enumerate() {
+    'blocos: for (i, b) in blocos.iter().enumerate() {
         for n in b.de..=b.ate {
-            let Some(r) = mapa.buffer_line_to_display_row_range(n - 1) else { continue };
-            let topo = texto.top() + mapa.display_row_top(r.start, lh);
-            let base = topo + lh * r.len() as f32;
-            if base < entrada.top() - lh || topo > entrada.bottom() + lh {
+            let Some((topo, base)) = topo_e_base(s, n, lh, texto.top()) else { continue };
+            // Blocos e linhas vêm em ordem: daqui para baixo nada aparece.
+            if topo > entrada.bottom() + lh {
+                break 'blocos;
+            }
+            if base < entrada.top() - lh {
                 continue;
             }
-            let (topo, base) = if b.tipo == Tipo::Apagado { (if b.fim { base } else { topo }, base) } else { (topo, base) };
+            let topo = if b.tipo == Tipo::Apagado && b.fim { base } else { topo };
             out.push(Marca { bloco: i, tipo: b.tipo, preparado: b.preparado, topo, base, primeira: n == b.de, ultima: n == b.ate });
         }
     }
@@ -542,50 +587,45 @@ fn triangulo(x: Pixels, y: Pixels, cheio: bool, cor: Hsla, window: &mut Window) 
 /// reservada. Lê a geometria do editor no mesmo quadro (vem depois dele na árvore).
 pub(crate) fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Option<(usize, AnyElement)>, acoes: Acoes) -> impl IntoElement {
     canvas(
-        {
-            let editor = editor.clone();
-            move |_, window, cx| {
-                let s = editor.read(cx);
-                let geometria = marcas(s, &blocos);
-                let caixa = aberto.as_ref().and_then(|(linha, _)| s.block_bounds(*linha)).map(|mut c| {
-                    c.size.width = (c.size.width - px(SOB_MINIMAPA)).max(px(0.));
-                    c
+        move |_, window, cx| {
+            let s = editor.read(cx);
+            let geometria = marcas(s, &blocos);
+            let caixa = aberto.as_ref().and_then(|(linha, _)| s.block_bounds(*linha)).map(|mut c| {
+                c.size.width = (c.size.width - px(SOB_MINIMAPA)).max(px(0.));
+                c
+            });
+            let regua = regua(s, &blocos);
+            let mut widget = None;
+            if let (Some((_, mut el)), Some(caixa)) = (aberto, caixa) {
+                let espaco = size(gpui::AvailableSpace::Definite(caixa.size.width), gpui::AvailableSpace::Definite(caixa.size.height));
+                window.with_content_mask(Some(gpui::ContentMask { bounds: caixa }), |window| {
+                    el.prepaint_as_root(caixa.origin, espaco, window, cx);
                 });
-                let regua = regua(s, &blocos);
-                let mut widget = None;
-                if let (Some((_, mut el)), Some(caixa)) = (aberto, caixa) {
-                    let espaco = size(gpui::AvailableSpace::Definite(caixa.size.width), gpui::AvailableSpace::Definite(caixa.size.height));
-                    window.with_content_mask(Some(gpui::ContentMask { bounds: caixa }), |window| {
-                        el.prepaint_as_root(caixa.origin, espaco, window, cx);
-                    });
-                    widget = Some((el, caixa));
-                }
-                let alvos: Vec<(usize, Hitbox)> = geometria
-                    .as_ref()
-                    .map(|(ms, x, entrada)| {
-                        let mut v: Vec<(usize, Bounds<Pixels>)> = Vec::new();
-                        for m in ms {
-                            let (topo, base) =
-                                if m.tipo == Tipo::Apagado { (m.topo - px(4.), m.topo + px(4.)) } else { (m.topo, m.base) };
-                            let r = Bounds::from_corners(point(*x, topo.max(entrada.top())), point(*x + px(LARGURA_CALHA), base.min(entrada.bottom())));
-                            match v.last_mut() {
-                                Some((b, u)) if *b == m.bloco => *u = u.union(&r),
-                                _ => v.push((m.bloco, r)),
-                            }
-                        }
-                        v.into_iter().filter(|(_, r)| r.size.height > px(0.)).map(|(b, r)| (b, window.insert_hitbox(r, HitboxBehavior::Normal))).collect()
-                    })
-                    .unwrap_or_default();
-                (geometria, widget, alvos, regua)
+                widget = Some((el, caixa));
             }
+            let alvos: Vec<(usize, Hitbox)> = geometria
+                .as_ref()
+                .map(|(ms, x, entrada)| {
+                    let mut v: Vec<(usize, Bounds<Pixels>)> = Vec::new();
+                    for m in ms {
+                        let (topo, base) = if m.tipo == Tipo::Apagado { (m.topo - px(4.), m.topo + px(4.)) } else { (m.topo, m.base) };
+                        let r = Bounds::from_corners(point(*x, topo.max(entrada.top())), point(*x + px(LARGURA_CALHA), base.min(entrada.bottom())));
+                        match v.last_mut() {
+                            Some((b, u)) if *b == m.bloco => *u = u.union(&r),
+                            _ => v.push((m.bloco, r)),
+                        }
+                    }
+                    v.into_iter().filter(|(_, r)| r.size.height > px(0.)).map(|(b, r)| (b, window.insert_hitbox(r, HitboxBehavior::Normal))).collect()
+                })
+                .unwrap_or_default();
+            (geometria, widget, alvos, regua)
         },
         move |caixa_camada, (geometria, widget, alvos, regua), window, cx| {
             // Régua na faixa da barra de rolagem vertical (os 14 px da direita, por cima do minimapa), faixa da esquerda.
             if let Some((marcas_regua, topo, altura)) = regua {
                 let x = caixa_camada.right() - px(LARGURA_BARRA_ROLAGEM);
                 for (tipo, y, h) in marcas_regua {
-                    let r = Bounds::new(point(x, topo + y), size(px(LARGURA_CALHA), h));
-                    let r = Bounds::from_corners(r.origin, point(r.right(), r.bottom().min(topo + altura)));
+                    let r = Bounds::from_corners(point(x, topo + y), point(x + px(LARGURA_CALHA), (topo + y + h).min(topo + altura)));
                     window.paint_quad(fill(r, cor_regua(tipo)));
                 }
             }

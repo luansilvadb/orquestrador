@@ -135,6 +135,11 @@ fn embutida_carregada(lang: &str) -> bool {
     CARREGADAS.lock().unwrap_or_else(|e| e.into_inner()).contains(lang)
 }
 
+/// Quantas linguagens já carregaram a gramática. Só cresce: quando muda, o mesmo texto pode ganhar cores novas.
+pub(crate) fn gramaticas_carregadas() -> usize {
+    CARREGADAS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 fn sintaxe_sem_registro(lang: &str, caminho: &str) -> Option<&'static SyntaxReference> {
     let s = &*SINTAXES;
     if let Some(x) = s.find_syntax_by_name(&format!("shiki-{lang}")) {
@@ -214,7 +219,8 @@ struct Linha {
 
 /// Cores de uma linha (`linha` com o fim de linha), em deslocamentos relativos a ela, avançando o estado.
 fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
-    let (fora_str, fora_com, lista, embutido) = &*ESCOPOS;
+    let fixos = &*ESCOPOS;
+    let util = linha.trim_end_matches(['\n', '\r']).len();
     let mut da_linha: Trechos = Vec::new();
     let ops = match estado.parse.as_mut().map(|p| p.parse_line(linha, &SINTAXES)) {
         Some(Ok(ops)) => Some(ops),
@@ -233,6 +239,8 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
         let mut cursor = 0;
         // No `.env`, o valor depois do `=` é texto para os pares.
         let mut valor = false;
+        // O último bloco embutido consultado e se a gramática dele está carregada.
+        let mut ultimo_embutido: Option<(Scope, bool)> = None;
         let mut marcar = |a: usize, b: usize, pilha: &ScopeStack| {
             if a >= b {
                 return;
@@ -240,21 +248,28 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
             let escopos = pilha.as_slice();
             if valor {
                 fora.push(a..b);
-            } else if escopos.iter().any(|e| ATRIBUICAO_ENV.with(|t| t.is_prefix_of(*e))) {
+            } else if escopos.iter().any(|e| fixos.atribuicao_env.is_prefix_of(*e)) {
                 valor = true;
             }
             // Dentro de `${…}` da template string os colchetes voltam a contar.
-            let texto = escopos.iter().rposition(|e| fora_str.is_prefix_of(*e) || fora_com.is_prefix_of(*e));
-            let expressao = escopos.iter().rposition(|e| TEMPLATE.with(|t| t.is_prefix_of(*e)));
+            let texto = escopos.iter().rposition(|e| fixos.string.is_prefix_of(*e) || fixos.comentario.is_prefix_of(*e));
+            let expressao = escopos.iter().rposition(|e| fixos.template.is_prefix_of(*e));
             if texto.is_some_and(|t| expressao.is_none_or(|x| x < t)) {
                 fora.push(a..b);
             }
-            if escopos.iter().any(|e| lista.is_prefix_of(*e)) {
+            if escopos.iter().any(|e| fixos.lista.is_prefix_of(*e)) {
                 listas.push(a..b);
             }
-            if let Some(e) = escopos.iter().find(|e| embutido.is_prefix_of(**e)) {
-                let nome = e.build_string();
-                if !embutida_carregada(nome.trim_start_matches("meta.embedded.block.")) {
+            if let Some(&e) = escopos.iter().find(|e| fixos.embutido.is_prefix_of(**e)) {
+                let carregada = match ultimo_embutido {
+                    Some((ultimo, c)) if ultimo == e => c,
+                    _ => {
+                        let c = embutida_carregada(e.build_string().trim_start_matches("meta.embedded.block."));
+                        ultimo_embutido = Some((e, c));
+                        c
+                    }
+                };
+                if !carregada {
                     sem_realce.push(a..b);
                 }
             }
@@ -266,7 +281,6 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
         }
         marcar(cursor, linha.len(), &pilha);
         let mut pos = 0;
-        let util = linha.trim_end_matches(['\n', '\r']).len();
         for (st, pedaco) in HighlightIterator::new(&mut estado.tema, ops, linha, &REALCADOR) {
             let fim = pos + pedaco.len();
             let alcance = pos..fim.min(util).max(pos);
@@ -281,7 +295,6 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
         }
     }
     for r in sem_realce {
-        let util = linha.trim_end_matches(['\n', '\r']).len();
         let r = r.start..r.end.min(util);
         if !r.is_empty() {
             cortar(&mut da_linha, r.clone());
@@ -291,7 +304,8 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
     // Colchetes, como o caminho "pares lidos do texto" de bracket-colors.ts.
     let abertos = &mut estado.abertos;
     for (i, b) in linha.bytes().enumerate() {
-        if !b"()[]{}".contains(&b) || fora.iter().any(|r| r.contains(&i)) {
+        // As faixas de `fora` vêm em ordem (e só se repetem iguais): basta a primeira que termina depois de `i`.
+        if !crate::par::COLCHETES.contains(&b) || fora.get(fora.partition_point(|r| r.end <= i)).is_some_and(|r| r.start <= i) {
             continue;
         }
         let cor = match b {
@@ -346,6 +360,7 @@ pub struct Motor {
     /// Linhas visíveis pedidas por último, para só redesenhar quando o trabalho as alcança.
     visivel: Range<usize>,
     /// Linhas processadas desde a criação (medida dos testes).
+    #[cfg(test)]
     pub processadas: usize,
 }
 
@@ -372,6 +387,7 @@ impl Motor {
             reserva: Vec::new(),
             paleta: Vec::new(),
             visivel: 0..0,
+            #[cfg(test)]
             processadas: 0,
         }
     }
@@ -416,7 +432,10 @@ impl Motor {
         let trechos = colorir_linha(estado, &linha);
         let tokens = trechos.into_iter().map(|(r, s)| Token { ini: r.start as u32, fim: r.end as u32, estilo: self.indice(s) }).collect();
         self.linhas[i] = Some(Linha { tokens, exata });
-        self.processadas += 1;
+        #[cfg(test)]
+        {
+            self.processadas += 1;
+        }
     }
 
     /// Estado exato no início de `frente`, reprocessando desde o último guardado.
@@ -499,10 +518,8 @@ impl Motor {
         };
         for i in inicio..b {
             if i < a || self.linhas[i].as_ref().is_some_and(|l| l.exata) {
-                let mut lixo = e.clone();
                 // Só para levar o estado adiante.
-                let _ = colorir_linha(&mut lixo, &self.texto_linha(i));
-                e = lixo;
+                let _ = colorir_linha(&mut e, &self.texto_linha(i));
                 continue;
             }
             self.processar(i, &mut e, false);
@@ -518,9 +535,6 @@ impl Motor {
             return;
         }
         if !ligado {
-            let n = self.texto.lines_len();
-            self.linhas.resize_with(n, || None);
-            self.estados.resize_with(n, || None);
             return;
         }
         let a = ed.start_position.row;
@@ -556,13 +570,18 @@ impl Motor {
         self.frente = self.frente.min(a);
     }
 
+    /// Primeira e última linha que `alcance` (bytes) toca.
+    fn linhas_do_alcance(&self, alcance: &Range<usize>) -> (usize, usize) {
+        let linha = |off| self.texto.offset_to_point(off).row;
+        (linha(alcance.start), linha(alcance.end.saturating_sub(1).max(alcance.start)))
+    }
+
     /// Estilos de `alcance` (bytes), sem buracos.
     pub fn estilos(&self, alcance: &Range<usize>) -> Trechos {
         let mut out = Vec::new();
         let mut cursor = alcance.start;
         if self.ligado && alcance.start < alcance.end {
-            let a = self.texto.offset_to_point(alcance.start).row;
-            let b = self.texto.offset_to_point(alcance.end.saturating_sub(1).max(alcance.start)).row;
+            let (a, b) = self.linhas_do_alcance(alcance);
             for i in a..=b.min(self.linhas.len().saturating_sub(1)) {
                 let Some(l) = &self.linhas[i] else { continue };
                 let base = self.texto.line_start_offset(i);
@@ -594,9 +613,10 @@ impl Motor {
         let row = self.texto.offset_to_point(off).row;
         let Some(Some(l)) = self.linhas.get(row) else { return true };
         let rel = off - self.texto.line_start_offset(row);
+        // Os tokens vêm em ordem e sem sobreposição: só o primeiro que termina depois de `rel` pode contê-lo.
         l.tokens
-            .iter()
-            .find(|t| (t.ini as usize..t.fim as usize).contains(&rel))
+            .get(l.tokens.partition_point(|t| (t.fim as usize) <= rel))
+            .filter(|t| t.ini as usize <= rel)
             .and_then(|t| self.paleta[t.estilo as usize].color)
             .is_some_and(|c| c == cor_inesperado() || NIVEIS.iter().any(|n| c == gpui::rgb(*n).into()))
     }
@@ -622,23 +642,34 @@ pub fn colorir(sintaxe: Option<&'static SyntaxReference>, texto: &str) -> Trecho
 
 /// Colore um trecho solto com a linguagem do arquivo (as linhas antigas do bloco do Git).
 pub fn colorir_caminho(caminho: &str, texto: &str) -> Trechos {
-    let sintaxe = linguagem::linguagem(caminho).as_deref().and_then(|l| sintaxe(l, caminho));
-    colorir(sintaxe, texto)
+    colorir(sintaxe_do_caminho(caminho), texto)
 }
 
-thread_local! {
-    static TEMPLATE: Scope = Scope::new("meta.template.expression").unwrap();
-    static ATRIBUICAO_ENV: Scope = Scope::new("keyword.operator.assignment.env").unwrap();
+/// A gramática do arquivo, pela linguagem do caminho.
+fn sintaxe_do_caminho(caminho: &str) -> Option<&'static SyntaxReference> {
+    linguagem::linguagem(caminho).as_deref().and_then(|l| sintaxe(l, caminho))
 }
 
-/// Escopos que contam nos colchetes e no marcador de lista.
-static ESCOPOS: LazyLock<(Scope, Scope, Scope, Scope)> = LazyLock::new(|| {
-    (
-        Scope::new("string").unwrap(),
-        Scope::new("comment").unwrap(),
-        Scope::new("punctuation.definition.list").unwrap(),
-        Scope::new("meta.embedded.block").unwrap(),
-    )
+/// Escopos que contam nos colchetes, no marcador de lista e nos blocos embutidos.
+struct EscoposFixos {
+    string: Scope,
+    comentario: Scope,
+    lista: Scope,
+    embutido: Scope,
+    template: Scope,
+    atribuicao_env: Scope,
+}
+
+static ESCOPOS: LazyLock<EscoposFixos> = LazyLock::new(|| {
+    let escopo = |s| Scope::new(s).unwrap();
+    EscoposFixos {
+        string: escopo("string"),
+        comentario: escopo("comment"),
+        lista: escopo("punctuation.definition.list"),
+        embutido: escopo("meta.embedded.block"),
+        template: escopo("meta.template.expression"),
+        atribuicao_env: escopo("keyword.operator.assignment.env"),
+    }
 });
 
 /// Tira dos trechos o `alcance` (os pedaços de fora ficam).
@@ -734,7 +765,7 @@ impl Ligacao {
 
 struct Realce {
     lang: SharedString,
-    ligacao: Option<Rc<Ligacao>>,
+    ligacao: Rc<Ligacao>,
     motor: Arc<Mutex<Motor>>,
     dobras: Rc<RefCell<Vec<FoldRange>>>,
     tarefa: Option<Task<()>>,
@@ -762,13 +793,13 @@ impl Realce {
     }
 
     fn atualizar_dobras(&mut self, edicao: bool, texto: &Rope, dobrar: bool, window: &mut gpui::Window, cx: &mut gpui::Context<EditorState>) {
+        // A tarefa anterior é descartada em qualquer caso.
+        self.tarefa_dobras = None;
         if !dobrar {
-            self.tarefa_dobras = None;
             self.dobras.borrow_mut().clear();
             return;
         }
         if texto.len() <= SINCRONO_ATE {
-            self.tarefa_dobras = None;
             *self.dobras.borrow_mut() = dobras(&texto.to_string());
             return;
         }
@@ -802,15 +833,12 @@ impl InputHighlighter for Realce {
 
     fn styles(&self, alcance: &Range<usize>, _: &dyn HighlightStyleResolver) -> Vec<(Range<usize>, HighlightStyle)> {
         let Ok(mut m) = self.motor.lock() else { return vec![(alcance.clone(), HighlightStyle::default())] };
-        let a = m.texto.offset_to_point(alcance.start).row;
-        let b = m.texto.offset_to_point(alcance.end.saturating_sub(1).max(alcance.start)).row + 1;
-        m.preparar(a, b);
+        let (a, b) = m.linhas_do_alcance(alcance);
+        m.preparar(a, b + 1);
         let mut out = m.estilos(alcance);
-        if let Some(l) = &self.ligacao {
-            for r in l.sem_par.borrow().iter() {
-                if r.start >= alcance.start && r.end <= alcance.end {
-                    sobrepor(&mut out, r.clone(), cor_inesperado());
-                }
+        for r in self.ligacao.sem_par.borrow().iter() {
+            if r.start >= alcance.start && r.end <= alcance.end {
+                sobrepor(&mut out, r.clone(), cor_inesperado());
             }
         }
         out
@@ -822,25 +850,13 @@ impl InputHighlighter for Realce {
 }
 
 /// Fábrica para o `EditorState`: o "nome de linguagem" que o editor recebe é o caminho do arquivo, e daí sai a
-/// linguagem Shiki e a gramática. Sem gramática, ainda colore os colchetes.
-pub fn fabrica() -> InputHighlighterFactory {
-    fabrica_com(None)
-}
-
-/// A fábrica que deixa o motor à vista de `ligacao` (o par sob o cursor do documento).
+/// linguagem Shiki e a gramática. Sem gramática, ainda colore os colchetes. O motor fica à vista de `ligacao` (o par sob
+/// o cursor do documento).
 pub fn fabrica_ligada(ligacao: Rc<Ligacao>) -> InputHighlighterFactory {
-    fabrica_com(Some(ligacao))
-}
-
-fn fabrica_com(ligacao: Option<Rc<Ligacao>>) -> InputHighlighterFactory {
     Rc::new(move |caminho: &str| {
-        let lang = linguagem::linguagem(caminho);
-        let sintaxe = lang.as_deref().and_then(|l| sintaxe(l, caminho));
-        let motor = Arc::new(Mutex::new(Motor::novo(sintaxe, Rope::new())));
-        if let Some(l) = &ligacao {
-            *l.motor.borrow_mut() = Some(motor.clone());
-            l.sem_par.borrow_mut().clear();
-        }
+        let motor = Arc::new(Mutex::new(Motor::novo(sintaxe_do_caminho(caminho), Rope::new())));
+        *ligacao.motor.borrow_mut() = Some(motor.clone());
+        ligacao.sem_par.borrow_mut().clear();
         Some(Box::new(Realce {
             lang: caminho.to_string().into(),
             ligacao: ligacao.clone(),

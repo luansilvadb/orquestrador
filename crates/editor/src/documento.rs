@@ -6,11 +6,13 @@ use crate::realce;
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Context, Entity, Hsla, KeyBinding, Pixels, SharedString, Window,
 };
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::input::{
     EditorState, RangeDecorationCollection, Rope, RopeExt, WrappingIndent,
 };
-use gpui_kit::component::{ActiveTheme as _, Theme};
+use gpui_kit::component::Theme;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Contexto de teclado do editor de arquivo (por cima do do Kit).
 pub const CONTEXTO: &str = "EditorArquivo";
@@ -153,13 +155,14 @@ impl Documento {
         let novo: &str = &crate::armazem::normalizar_quebras(novo);
         let atual = self.texto(cx);
         if atual != novo {
-            let (ini, fim_velho, fim_novo) = diferenca(&atual, novo);
+            let mudou = diferenca(&atual, novo);
+            let (ini, fim_velho, fim_novo) = mudou;
             let trecho = novo[ini..fim_novo].to_string();
             self.editor.update(cx, |s, cx| {
                 let cursor = s.cursor();
                 s.set_selected_range(ini..fim_velho, cx);
                 s.replace(trecho, window, cx);
-                let c = mapear(&atual, novo, cursor);
+                let c = levar_posicao(mudou, atual.len(), novo.len(), cursor);
                 s.set_selected_range(c..c, cx);
             });
         }
@@ -313,11 +316,15 @@ pub fn diferenca(velho: &str, novo: &str) -> (usize, usize, usize) {
 
 /// `mapPosition` de file-view.tsx: leva uma posição do texto velho para o novo pela diferença.
 pub fn mapear(antes: &str, depois: &str, pos: usize) -> usize {
-    let (ini, fim_velho, fim_novo) = diferenca(antes, depois);
+    levar_posicao(diferenca(antes, depois), antes.len(), depois.len(), pos)
+}
+
+/// A conta de [`mapear`] com a diferença já pronta; `antes` e `depois` são os tamanhos dos textos.
+fn levar_posicao((ini, fim_velho, fim_novo): (usize, usize, usize), antes: usize, depois: usize, pos: usize) -> usize {
     if pos <= ini {
         pos
     } else if pos >= fim_velho {
-        depois.len() - (antes.len() - pos)
+        depois - (antes - pos)
     } else {
         pos.min(fim_novo)
     }
@@ -366,8 +373,19 @@ fn linhas_de(t: &Rope, r: &Range<usize>) -> (usize, usize) {
     (a, b)
 }
 
-fn fim_da_linha(t: &Rope, l: usize) -> usize {
-    t.line_end_offset(l)
+/// As linhas `a` a `b` inteiras: começo, fim (sem a última quebra) e texto.
+fn bloco_de_linhas(t: &Rope, a: usize, b: usize) -> (usize, usize, String) {
+    let (ini, fim) = (t.line_start_offset(a), t.line_end_offset(b));
+    (ini, fim, t.slice(ini..fim).to_string())
+}
+
+/// Fim da linha `b` com a quebra; na última, o fim do texto.
+fn fim_com_quebra(t: &Rope, b: usize) -> usize {
+    if b + 1 < t.lines_len() {
+        t.line_start_offset(b + 1)
+    } else {
+        t.len()
+    }
 }
 
 /// Bordas da palavra em torno de `pos`; faixa vazia se não há palavra ali.
@@ -394,9 +412,7 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
         Comando::Comentar => {
             let (a, b) = linhas_de(&t, &sel);
             let (abre, fecha) = comentario(caminho);
-            let ini = t.line_start_offset(a);
-            let fim = fim_da_linha(&t, b);
-            let bloco = t.slice(ini..fim).to_string();
+            let (ini, fim, bloco) = bloco_de_linhas(&t, a, b);
             let linhas: Vec<&str> = bloco.split('\n').collect();
             let novo = match fecha {
                 None => {
@@ -431,9 +447,8 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
                     }
                 }
             };
-            let delta = novo.len() as isize - bloco.len() as isize;
-            let fim_novo = (fim as isize + delta) as usize;
-            substituir(s, ini..fim, novo, ini..fim_novo, window, cx);
+            let depois = ini..ini + novo.len();
+            substituir(s, ini..fim, novo, depois, window, cx);
         }
         Comando::MoverLinhaAcima | Comando::MoverLinhaAbaixo => {
             let (a, b) = linhas_de(&t, &sel);
@@ -442,27 +457,25 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
                 return;
             }
             let (x, y) = if acima { (a - 1, b) } else { (a, b + 1) };
-            let ini = t.line_start_offset(x);
-            let fim = fim_da_linha(&t, y);
-            let bloco = t.slice(ini..fim).to_string();
+            let (ini, fim, bloco) = bloco_de_linhas(&t, x, y);
             let mut linhas: Vec<&str> = bloco.split('\n').collect();
-            if acima {
-                let primeira = linhas.remove(0);
-                linhas.push(primeira);
+            // A seleção anda o tamanho (com a quebra) da linha que passa para o outro lado, medido antes de girar.
+            let desloc = if acima {
+                let passa = linhas[0].len() as isize + 1;
+                linhas.rotate_left(1);
+                -passa
             } else {
-                let ultima = linhas.pop().unwrap();
-                linhas.insert(0, ultima);
-            }
+                let passa = linhas[linhas.len() - 1].len() as isize + 1;
+                linhas.rotate_right(1);
+                passa
+            };
             let novo = linhas.join("\n");
-            let desloc = if acima { -(t.slice_line(x).to_string().trim_end_matches('\n').len() as isize + 1) } else { t.slice_line(y).to_string().trim_end_matches('\n').len() as isize + 1 };
             let depois = (sel.start as isize + desloc) as usize..(sel.end as isize + desloc) as usize;
             substituir(s, ini..fim, novo, depois, window, cx);
         }
         Comando::CopiarLinhaAbaixo | Comando::CopiarLinhaAcima => {
             let (a, b) = linhas_de(&t, &sel);
-            let ini = t.line_start_offset(a);
-            let fim = fim_da_linha(&t, b);
-            let bloco = t.slice(ini..fim).to_string();
+            let (ini, fim, bloco) = bloco_de_linhas(&t, a, b);
             let novo = format!("{bloco}\n{bloco}");
             let depois = if cmd == Comando::CopiarLinhaAbaixo {
                 let d = bloco.len() + 1;
@@ -475,12 +488,13 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
         Comando::ExcluirLinha => {
             let (a, b) = linhas_de(&t, &sel);
             let ini = t.line_start_offset(a);
-            let (ini, fim) = if b + 1 < total { (ini, t.line_start_offset(b + 1)) } else { (ini.saturating_sub(usize::from(a > 0)), t.len()) };
-            substituir(s, ini..fim, String::new(), ini..ini, window, cx);
+            // Na última linha sai a quebra de antes.
+            let ini = if b + 1 < total { ini } else { ini.saturating_sub(usize::from(a > 0)) };
+            substituir(s, ini..fim_com_quebra(&t, b), String::new(), ini..ini, window, cx);
         }
         Comando::InserirLinhaAbaixo => {
             let l = t.offset_to_position(sel.end).line as usize;
-            let fim = fim_da_linha(&t, l);
+            let fim = t.line_end_offset(l);
             let linha = t.slice_line(l).to_string();
             let recuo: String = linha.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
             let novo = format!("\n{recuo}");
@@ -489,8 +503,7 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
         }
         Comando::SelecionarLinha => {
             let (a, b) = linhas_de(&t, &sel);
-            let fim = if b + 1 < total { t.line_start_offset(b + 1) } else { t.len() };
-            s.set_selected_range(t.line_start_offset(a)..fim, cx);
+            s.set_selected_range(t.line_start_offset(a)..fim_com_quebra(&t, b), cx);
         }
         Comando::SelecionarProxima => {
             let texto = t.to_string();
@@ -520,15 +533,13 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
 /// Posição do par do colchete junto ao cursor.
 fn par_de(t: &str, pos: usize) -> Option<usize> {
     let b = t.as_bytes();
-    let (i, c) = [pos, pos.wrapping_sub(1)].into_iter().filter_map(|i| b.get(i).map(|c| (i, *c))).find(|(_, c)| b"()[]{}".contains(c))?;
-    let (abre, fecha, frente) = match c {
-        b'(' => (b'(', b')', true),
-        b'[' => (b'[', b']', true),
-        b'{' => (b'{', b'}', true),
-        b')' => (b'(', b')', false),
-        b']' => (b'[', b']', false),
-        _ => (b'{', b'}', false),
+    let (i, c) = [pos, pos.wrapping_sub(1)].into_iter().filter_map(|i| b.get(i).map(|c| (i, *c))).find(|(_, c)| crate::par::COLCHETES.contains(c))?;
+    let (abre, fecha) = match c {
+        b'(' | b')' => (b'(', b')'),
+        b'[' | b']' => (b'[', b']'),
+        _ => (b'{', b'}'),
     };
+    let frente = c == abre;
     let mut n = 0i32;
     if frente {
         for (j, &x) in b.iter().enumerate().skip(i) {
@@ -566,58 +577,27 @@ pub enum Comando {
 /// tema global ao montar o `Editor`; o resto da interface continua com o tema do app.
 pub struct ComTemaDoEditor(pub Option<AnyElement>);
 
-/// Como [`ComTemaDoEditor`], com outra troca de tema (o Preview do Markdown).
-pub struct ComTema(pub Option<AnyElement>, pub fn(&mut Theme));
-
-impl IntoElement for ComTema {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
+thread_local! {
+    /// O tema de realce do app e o mesmo com as cores do editor: o ajustado só é remontado quando o do app muda.
+    static REALCE_DO_EDITOR: std::cell::RefCell<Option<(Arc<HighlightTheme>, Arc<HighlightTheme>)>> = const { std::cell::RefCell::new(None) };
 }
 
-impl gpui::Element for ComTema {
-    type RequestLayoutState = AnyElement;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App,
-    ) -> (gpui::LayoutId, AnyElement) {
-        let antes = cx.theme().clone();
-        (self.1)(Theme::global_mut(cx));
-        let mut el = self.0.take().unwrap_or_else(|| div().into_any_element());
-        let id = el.request_layout(window, cx);
-        *Theme::global_mut(cx) = antes;
-        (id, el)
-    }
-
-    fn prepaint(
-        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, _: gpui::Bounds<Pixels>, el: &mut AnyElement,
-        window: &mut Window, cx: &mut App,
-    ) {
-        let antes = cx.theme().clone();
-        (self.1)(Theme::global_mut(cx));
-        el.prepaint(window, cx);
-        *Theme::global_mut(cx) = antes;
-    }
-
-    fn paint(
-        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, _: gpui::Bounds<Pixels>, el: &mut AnyElement,
-        _: &mut (), window: &mut Window, cx: &mut App,
-    ) {
-        let antes = cx.theme().clone();
-        (self.1)(Theme::global_mut(cx));
-        el.paint(window, cx);
-        *Theme::global_mut(cx) = antes;
-    }
+fn realce_do_editor(app: &Arc<HighlightTheme>) -> Arc<HighlightTheme> {
+    REALCE_DO_EDITOR.with_borrow_mut(|cache| match cache {
+        Some((de, ajustado)) if Arc::ptr_eq(de, app) => ajustado.clone(),
+        _ => {
+            let mut h = (**app).clone();
+            h.style.editor_background = Some(cor::fundo());
+            h.style.editor_foreground = Some(cor::texto());
+            h.style.editor_active_line = None;
+            h.style.editor_line_number = Some(cor::numero());
+            h.style.editor_active_line_number = Some(cor::texto());
+            h.style.editor_gutter_background = Some(cor::fundo());
+            let ajustado = Arc::new(h);
+            *cache = Some((app.clone(), ajustado.clone()));
+            ajustado
+        }
+    })
 }
 
 impl IntoElement for ComTemaDoEditor {
@@ -642,28 +622,21 @@ impl gpui::Element for ComTemaDoEditor {
     fn request_layout(
         &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App,
     ) -> (gpui::LayoutId, AnyElement) {
-        let antes = cx.theme().clone();
-        {
-            let t = Theme::global_mut(cx);
-            t.foreground = cor::texto();
-            t.muted_foreground = cor::numero();
-            t.selection = cor::selecao();
-            // A seleção fica por baixo e mantém a cor do texto.
-            t.selection_foreground = None;
-            t.inactive_selection = Some(cor::selecao_inativa());
-            t.caret = cor::cursor();
-            let mut h = (*t.highlight_theme).clone();
-            h.style.editor_background = Some(cor::fundo());
-            h.style.editor_foreground = Some(cor::texto());
-            h.style.editor_active_line = None;
-            h.style.editor_line_number = Some(cor::numero());
-            h.style.editor_active_line_number = Some(cor::texto());
-            h.style.editor_gutter_background = Some(cor::fundo());
-            t.highlight_theme = std::sync::Arc::new(h);
-        }
+        let t = Theme::global_mut(cx);
+        // Só o que muda é guardado: clonar o tema inteiro a cada quadro custa caro.
+        let antes = (t.foreground, t.muted_foreground, t.selection, t.selection_foreground, t.inactive_selection, t.caret, t.highlight_theme.clone());
+        t.foreground = cor::texto();
+        t.muted_foreground = cor::numero();
+        t.selection = cor::selecao();
+        // A seleção fica por baixo e mantém a cor do texto.
+        t.selection_foreground = None;
+        t.inactive_selection = Some(cor::selecao_inativa());
+        t.caret = cor::cursor();
+        t.highlight_theme = realce_do_editor(&antes.6);
         let mut el = self.0.take().unwrap_or_else(|| div().into_any_element());
         let id = el.request_layout(window, cx);
-        *Theme::global_mut(cx) = antes;
+        let t = Theme::global_mut(cx);
+        (t.foreground, t.muted_foreground, t.selection, t.selection_foreground, t.inactive_selection, t.caret, t.highlight_theme) = antes;
         (id, el)
     }
 

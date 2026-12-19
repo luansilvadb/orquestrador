@@ -5,6 +5,7 @@
 //! que nunca muda; o caminho só diz onde o arquivo está. Dentro de um grupo uma identidade aparece no máximo uma vez,
 //! fixadas vêm primeiro, há no máximo uma prévia e fixada nunca é prévia. Toda operação devolve um estado novo; operação
 //! inválida devolve o mesmo estado. Fechar é em duas etapas: [`planejar_fechamento`] e [`fechar_abas`].
+use crate::armazem::tamanho_js;
 use orquestrador_core::ide::files;
 use orquestrador_ui::caminhos::{eh_absoluto, trocar_base};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ pub const VERSAO_WORKSPACE: u64 = 1;
 pub const MAX_GRUPOS: usize = 2;
 const MAX_FECHADAS: usize = 20;
 /// `Number.MAX_SAFE_INTEGER`: o JSON salvo segue o formato da 0.1.48 migrada.
-const MAX_SEGURO: u64 = (1 << 53) - 1;
+pub(crate) const MAX_SEGURO: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Grupo {
@@ -98,7 +99,7 @@ impl Alvo {
                 format!("diff:{}:{}", if *side == Lado::Staged { "staged" } else { "unstaged" }, path.to_lowercase())
             }
             Alvo::Commit { hash, path } => format!("commit:{}:{}", hash.to_lowercase(), path.to_lowercase()),
-            Alvo::Conflict { path } => format!("conflict:{}", path.to_lowercase()),
+            Alvo::Conflict { path } => crate::armazem::chave_conflito(path),
             Alvo::Draft { doc_id, .. } => format!("draft:{doc_id}"),
         }
     }
@@ -135,6 +136,10 @@ pub struct GrupoAbas {
 }
 
 impl GrupoAbas {
+    fn vazio(id: Grupo) -> GrupoAbas {
+        GrupoAbas { id, tabs: vec![], active: None }
+    }
+
     /// A aba de id `active`.
     pub fn ativa(&self) -> Option<&Aba> {
         self.tabs.iter().find(|t| Some(&t.id) == self.active.as_ref())
@@ -166,7 +171,7 @@ impl Default for Workspace {
     fn default() -> Self {
         Workspace {
             version: VERSAO_WORKSPACE,
-            groups: vec![GrupoAbas { id: Grupo::A, tabs: vec![], active: None }],
+            groups: vec![GrupoAbas::vazio(Grupo::A)],
             focus: Grupo::A,
             closed: vec![],
             next_id: 1,
@@ -177,6 +182,10 @@ impl Default for Workspace {
 impl Workspace {
     pub fn grupo(&self, id: Grupo) -> Option<&GrupoAbas> {
         self.groups.iter().find(|g| g.id == id)
+    }
+
+    fn grupo_mut(&mut self, id: Grupo) -> Option<&mut GrupoAbas> {
+        self.groups.iter_mut().find(|g| g.id == id)
     }
 
     pub fn abas(&self) -> impl Iterator<Item = &Aba> {
@@ -216,10 +225,7 @@ pub struct PlanoFechamento {
 /// Abre um rascunho novo, permanente e ativo, com o menor número livre.
 pub fn abrir_rascunho(s: &Workspace, grupo: Grupo, doc_id: &str) -> Workspace {
     let usados: HashSet<u64> = s.abas().filter_map(|t| if let Alvo::Draft { num, .. } = t.alvo { Some(num) } else { None }).collect();
-    let mut num = 1;
-    while usados.contains(&num) {
-        num += 1;
-    }
+    let num = (1..).find(|n| !usados.contains(n)).expect("sobra número livre");
     abrir_permanente(s, grupo, Alvo::Draft { doc_id: doc_id.into(), num })
 }
 
@@ -260,7 +266,7 @@ pub fn ativar(s: &Workspace, id: &str) -> Workspace {
     let Some((g, _)) = s.localizar(id) else { return s.clone() };
     let gid = g.id;
     let mut n = s.clone();
-    if let Some(g) = n.groups.iter_mut().find(|g| g.id == gid) {
+    if let Some(g) = n.grupo_mut(gid) {
         g.active = Some(id.to_string());
     }
     n.focus = gid;
@@ -367,7 +373,7 @@ pub fn mover_aba(s: &Workspace, id: &str, para: Grupo, indice: Option<usize>) ->
         if base.groups.len() >= MAX_GRUPOS {
             return s.clone();
         }
-        base.groups.push(GrupoAbas { id: para, tabs: vec![], active: None });
+        base.groups.push(GrupoAbas::vazio(para));
     }
     let chave = aba.alvo.chave();
     if base.grupo(para).is_some_and(|d| d.tabs.iter().any(|t| t.alvo.chave() == chave)) {
@@ -380,7 +386,6 @@ pub fn mover_aba(s: &Workspace, id: &str, para: Grupo, indice: Option<usize>) ->
         } else if g.id == para {
             let i = indice.unwrap_or(g.tabs.len()).min(g.tabs.len());
             g.tabs.insert(i, aba.clone());
-            g.active = Some(id.to_string());
         }
     }
     ativar(&base, id)
@@ -391,7 +396,7 @@ pub fn reordenar_aba(s: &Workspace, id: &str, indice: usize) -> Workspace {
     let Some((g, aba)) = s.localizar(id) else { return s.clone() };
     let (gid, aba) = (g.id, aba.clone());
     let mut n = s.clone();
-    if let Some(g) = n.groups.iter_mut().find(|g| g.id == gid) {
+    if let Some(g) = n.grupo_mut(gid) {
         g.tabs.retain(|t| t.id != id);
         let i = indice.min(g.tabs.len());
         g.tabs.insert(i, aba);
@@ -406,7 +411,7 @@ pub fn dividir_aba(s: &Workspace, id: &str) -> Workspace {
     let (alvo, vista) = (aba.alvo.clone(), aba.view);
     let mut base = s.clone();
     if base.grupo(outro).is_none() {
-        base.groups.push(GrupoAbas { id: outro, tabs: vec![], active: None });
+        base.groups.push(GrupoAbas::vazio(outro));
     }
     abrir_em(&base, outro, alvo, false, &|_| false, vista)
 }
@@ -419,7 +424,8 @@ pub fn unir_grupos(s: &Workspace) -> Workspace {
     let (primeiro, segundo) = (&s.groups[0], &s.groups[1]);
     let mut tabs = primeiro.tabs.clone();
     for t in &segundo.tabs {
-        match tabs.iter().position(|x| x.alvo.chave() == t.alvo.chave()) {
+        let chave = t.alvo.chave();
+        match tabs.iter().position(|x| x.alvo.chave() == chave) {
             None => tabs.push(t.clone()),
             Some(i) => {
                 tabs[i].pinned |= t.pinned;
@@ -480,16 +486,16 @@ pub fn carregar(texto: &str, aceitar_rascunhos: bool) -> Carregado {
     let mut ids_aba = HashSet::new();
     for g in como_lista(cru.get("groups")) {
         let id = g.get("id").and_then(grupo_de);
-        let Some(id) = id.filter(|id| g.is_object() && !grupos.iter().any(|x| x.id == *id) && grupos.len() < MAX_GRUPOS) else {
+        let Some(id) = id.filter(|id| !grupos.iter().any(|x| x.id == *id) && grupos.len() < MAX_GRUPOS) else {
             notas.push("Grupo inválido ou excedente descartado.".into());
             continue;
         };
         let mut tabs = Vec::new();
         for t in como_lista(g.get("tabs")) {
-            let tid = t.get("id").and_then(Value::as_str).filter(|i| !i.is_empty() && i.encode_utf16().count() <= 64);
+            let tid = t.get("id").and_then(Value::as_str).filter(|i| !i.is_empty() && tamanho_js(i) <= 64);
             let alvo = t.get("target").and_then(|a| alvo_seguro(a, aceitar_rascunhos));
             match (tid, alvo) {
-                (Some(tid), Some(alvo)) if t.is_object() && !ids_aba.contains(tid) => {
+                (Some(tid), Some(alvo)) if !ids_aba.contains(tid) => {
                     ids_aba.insert(tid.to_string());
                     tabs.push(Aba {
                         id: tid.to_string(),
@@ -509,22 +515,24 @@ pub fn carregar(texto: &str, aceitar_rascunhos: bool) -> Carregado {
         let grupo = f.get("group").and_then(grupo_de);
         let alvo = f.get("target").and_then(|a| alvo_seguro(a, aceitar_rascunhos));
         match (grupo, alvo) {
-            (Some(group), Some(alvo)) if f.is_object() => fechadas.push(Fechada { group, alvo, view: vista_de(f) }),
+            (Some(group), Some(alvo)) => fechadas.push(Fechada { group, alvo, view: vista_de(f) }),
             _ => notas.push("Aba fechada inválida descartada.".into()),
         }
     }
-    let next_id = cru
-        .get("nextId")
-        .and_then(Value::as_f64)
-        .filter(|n| n.fract() == 0. && *n >= 1. && *n < MAX_SEGURO as f64)
-        .map_or(1, |n| n as u64);
+    let next_id = cru.get("nextId").and_then(|v| inteiro_entre(v, 1, MAX_SEGURO - 1)).unwrap_or(1);
     let focus = cru.get("focus").and_then(grupo_de).unwrap_or(Grupo::A);
     let estado = arrumar(Workspace { version: VERSAO_WORKSPACE, groups: grupos, focus, closed: fechadas, next_id });
     Carregado { estado, notas }
 }
 
-fn como_lista(v: Option<&Value>) -> &[Value] {
+/// Os itens da lista; o que não é lista não tem itens.
+pub(crate) fn como_lista(v: Option<&Value>) -> &[Value] {
     v.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Número do JSON que é um inteiro de `min` a `max`, inclusive.
+pub(crate) fn inteiro_entre(v: &Value, min: u64, max: u64) -> Option<u64> {
+    v.as_f64().filter(|n| n.fract() == 0. && *n >= min as f64 && *n <= max as f64).map(|n| n as u64)
 }
 
 fn grupo_de(v: &Value) -> Option<Grupo> {
@@ -542,7 +550,7 @@ fn vista_de(v: &Value) -> Option<Vista> {
 fn alvo_seguro(v: &Value, aceitar_rascunhos: bool) -> Option<Alvo> {
     let o = v.as_object()?;
     let s = |k: &str| o.get(k).and_then(Value::as_str);
-    let doc_ok = |d: Option<&str>| d.filter(|d| !d.is_empty() && d.encode_utf16().count() <= 128).map(str::to_string);
+    let doc_ok = |d: Option<&str>| d.filter(|d| !d.is_empty() && tamanho_js(d) <= 128).map(str::to_string);
     match s("kind")? {
         "file" => {
             let path = s("path").filter(|p| caminho_arquivo_seguro(p))?;
@@ -564,8 +572,8 @@ fn alvo_seguro(v: &Value, aceitar_rascunhos: bool) -> Option<Alvo> {
         }
         "conflict" => Some(Alvo::Conflict { path: s("path").filter(|p| caminho_seguro(p))?.into() }),
         "draft" if aceitar_rascunhos => {
-            let num = o.get("num").and_then(Value::as_f64).filter(|n| n.fract() == 0. && *n > 0. && *n <= MAX_SEGURO as f64)?;
-            Some(Alvo::Draft { doc_id: doc_ok(s("docId"))?, num: num as u64 })
+            let num = o.get("num").and_then(|v| inteiro_entre(v, 1, MAX_SEGURO))?;
+            Some(Alvo::Draft { doc_id: doc_ok(s("docId"))?, num })
         }
         _ => None,
     }
@@ -575,12 +583,11 @@ fn abrir_em(s: &Workspace, gid: Grupo, alvo: Alvo, previa: bool, sujo: &dyn Fn(&
     let Some(grupo) = s.grupo(gid) else { return s.clone() };
     let chave = alvo.chave();
     if let Some(mesma) = grupo.tabs.iter().find(|t| t.alvo.chave() == chave) {
-        let mantido = if !previa && mesma.preview { marcar_editada(s, &mesma.id) } else { s.clone() };
-        return ativar(&mantido, &mesma.id);
+        return if !previa && mesma.preview { ativar(&marcar_editada(s, &mesma.id), &mesma.id) } else { ativar(s, &mesma.id) };
     }
     let (mut n, id) = cunhar(s);
     let aba = Aba { id: id.clone(), alvo, pinned: false, preview: previa, view: vista };
-    let g = n.groups.iter_mut().find(|g| g.id == gid).expect("grupo existe");
+    let g = n.grupo_mut(gid).expect("grupo existe");
     let previa_atual = g.tabs.iter().position(|t| t.preview);
     match previa_atual {
         Some(i) if previa && !sujo(&g.tabs[i].alvo) => g.tabs[i] = aba,
@@ -650,16 +657,13 @@ fn arrumar(s: Workspace) -> Workspace {
         grupos.push(arrumar_grupo(g));
     }
     // Grupo vazio some quando o outro tem abas; os dois vazios ficam um só.
-    if grupos.len() == 2 {
-        let cheios = grupos.iter().filter(|g| !g.tabs.is_empty()).count();
-        if cheios == 0 {
-            grupos.truncate(1);
-        } else if cheios == 1 {
-            grupos.retain(|g| !g.tabs.is_empty());
-        }
+    if grupos.iter().any(|g| !g.tabs.is_empty()) {
+        grupos.retain(|g| !g.tabs.is_empty());
+    } else {
+        grupos.truncate(1);
     }
     if grupos.is_empty() {
-        grupos.push(GrupoAbas { id: Grupo::A, tabs: vec![], active: None });
+        grupos.push(GrupoAbas::vazio(Grupo::A));
     }
     let focus = if grupos.iter().any(|g| g.id == s.focus) { s.focus } else { grupos[0].id };
     let pular = s.closed.len().saturating_sub(MAX_FECHADAS);
@@ -684,19 +688,15 @@ fn arrumar_grupo(g: GrupoAbas) -> GrupoAbas {
         previa_vista |= t.preview;
         tabs.push(t);
     }
-    let (mut fixadas, demais): (Vec<_>, Vec<_>) = tabs.into_iter().partition(|t| t.pinned);
-    fixadas.extend(demais);
-    let active = if fixadas.iter().any(|t| Some(&t.id) == g.active.as_ref()) {
-        g.active
-    } else {
-        fixadas.first().map(|t| t.id.clone())
-    };
-    GrupoAbas { id: g.id, tabs: fixadas, active }
+    // Fixadas primeiro; a ordenação é estável.
+    tabs.sort_by_key(|t| !t.pinned);
+    let active = if tabs.iter().any(|t| Some(&t.id) == g.active.as_ref()) { g.active } else { tabs.first().map(|t| t.id.clone()) };
+    GrupoAbas { id: g.id, tabs, active }
 }
 
 /// Caminho relativo seguro: não vazio, sem barra inicial, `\`, `:`, `.`/`..`, controle nem `.git`.
 pub fn caminho_seguro(p: &str) -> bool {
-    if p.is_empty() || p.encode_utf16().count() > 1024 || p.starts_with('/') {
+    if p.is_empty() || tamanho_js(p) > 1024 || p.starts_with('/') {
         return false;
     }
     if p.chars().any(|c| (c as u32) < 0x20 || c == '\\' || c == ':') {
@@ -710,7 +710,7 @@ pub fn caminho_arquivo_seguro(p: &str) -> bool {
     if caminho_seguro(p) {
         return true;
     }
-    if p.is_empty() || p.encode_utf16().count() > 32_768 || !eh_absoluto(p) {
+    if p.is_empty() || tamanho_js(p) > 32_768 || !eh_absoluto(p) {
         return false;
     }
     !p.chars().any(|c| (c as u32) < 0x20) && !p.split(['\\', '/']).any(|s| s == "." || s == "..")

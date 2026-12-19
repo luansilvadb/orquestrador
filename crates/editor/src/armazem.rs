@@ -1,7 +1,7 @@
 //! Buffers, rascunhos, conflitos e recuperação do editor (porte de `src/editor/workspace-store.ts`). Sem tela e sem
 //! disco: quem chama lê e grava. Um buffer é do arquivo (`doc_id`), não do caminho. `raw` é o texto como veio do disco
 //! (sem BOM); `draft` é o que o editor mostra, com `\n`. Sujo é `draft` diferente do `raw` normalizado.
-use crate::modelo::{caminho_arquivo_seguro, caminho_seguro};
+use crate::modelo::{caminho_arquivo_seguro, caminho_seguro, como_lista, inteiro_entre, MAX_SEGURO};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -273,14 +273,8 @@ pub const SEM_PROJETO: &str = "__sem-projeto__";
 /// Grafia única do caminho do projeto: `D:\Proj`, `d:/proj` e `D:\Proj\.` dão o mesmo texto.
 fn normalizar_projeto(p: &str) -> String {
     let mut s = p.to_lowercase().replace('/', "\\");
-    loop {
-        if let Some(t) = s.strip_suffix("\\.") {
-            s = t.to_string();
-        } else if let Some(t) = s.strip_suffix('\\') {
-            s = t.to_string();
-        } else {
-            break;
-        }
+    while let Some(t) = s.strip_suffix("\\.").or_else(|| s.strip_suffix('\\')) {
+        s = t.to_string();
     }
     s
 }
@@ -306,25 +300,13 @@ pub fn ler_recuperacao(a: &mut dyn Chaves, projeto: &str) -> Option<String> {
         return texto;
     }
     let alvo = normalizar_projeto(projeto);
-    let mut antigas = vec![format!("{PREFIXO}{projeto}")];
-    for k in a.chaves() {
-        if let Some(resto) = k.strip_prefix(PREFIXO) {
-            if k != chave && normalizar_projeto(resto) == alvo {
-                antigas.push(k);
-            }
-        }
+    let crua = format!("{PREFIXO}{projeto}");
+    let demais = a.chaves().into_iter().filter(|k| k.strip_prefix(PREFIXO).is_some_and(|resto| normalizar_projeto(resto) == alvo));
+    let (antiga, achado) = std::iter::once(crua).chain(demais).filter(|k| *k != chave).find_map(|k| a.ler(&k).map(|t| (k, t)))?;
+    if a.gravar(&chave, &achado).is_ok() {
+        a.apagar(&antiga);
     }
-    for k in antigas {
-        if k == chave {
-            continue;
-        }
-        let Some(achado) = a.ler(&k) else { continue };
-        if a.gravar(&chave, &achado).is_ok() {
-            a.apagar(&k);
-        }
-        return Some(achado);
-    }
-    None
+    Some(achado)
 }
 
 /// Monta o texto salvo: só rascunho sujo leva texto. Passando do limite total, descarta rascunhos do fim e avisa.
@@ -366,10 +348,9 @@ pub fn codificar_recuperacao(projeto: &str, r: &Recuperacao) -> (String, Vec<Str
         .to_string()
     };
     let mut texto = montar(&buffers, &conflitos);
-    while tamanho_js(&texto) > MAX_RECUPERACAO && (!conflitos.is_empty() || buffers.iter().any(|b| b.dirty.is_some())) {
-        if !conflitos.is_empty() {
-            conflitos.pop();
-        } else if let Some(b) = buffers.iter_mut().rev().find(|b| b.dirty.is_some()) {
+    while tamanho_js(&texto) > MAX_RECUPERACAO {
+        if conflitos.pop().is_none() {
+            let Some(b) = buffers.iter_mut().rev().find(|b| b.dirty.is_some()) else { break };
             b.dirty = None;
         }
         notas.push("Espaço de recuperação cheio: alguns rascunhos não foram guardados.".into());
@@ -396,7 +377,7 @@ pub fn decodificar_recuperacao(texto: &str, projeto: &str) -> (Recuperacao, Vec<
     let mut notas = Vec::new();
     let mut buffers = Vec::new();
     let mut ids = HashSet::new();
-    for e in o.get("buffers").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]).iter().take(MAX_BUFFERS) {
+    for e in como_lista(o.get("buffers")).iter().take(MAX_BUFFERS) {
         let doc = e.get("docId").and_then(Value::as_str).filter(|d| !d.is_empty() && tamanho_js(d) <= 128 && !ids.contains(*d));
         let path = e.get("path").and_then(Value::as_str).filter(|p| p.is_empty() || caminho_arquivo_seguro(p));
         let (Some(doc), Some(path)) = (doc, path) else {
@@ -419,7 +400,7 @@ pub fn decodificar_recuperacao(texto: &str, projeto: &str) -> (Recuperacao, Vec<
     }
     let mut conflitos = Vec::new();
     let mut caminhos = HashSet::new();
-    for e in o.get("conflicts").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+    for e in como_lista(o.get("conflicts")) {
         let s = |k: &str| e.get(k).and_then(Value::as_str);
         match (s("path"), s("origin"), s("draft"), s("revision")) {
             (Some(p), Some(origin), Some(draft), Some(revision))
@@ -451,7 +432,7 @@ fn ler_sujeira(v: &Value) -> Option<Sujeira> {
 }
 
 fn ler_cursor(v: &Value) -> Option<crate::caminhos::Cursor> {
-    let ok = |k: &str| v.get(k)?.as_f64().filter(|n| n.fract() == 0. && *n >= 1. && *n <= 9_007_199_254_740_991.).map(|n| n as u64);
+    let ok = |k: &str| inteiro_entre(v.get(k)?, 1, MAX_SEGURO);
     Some(crate::caminhos::Cursor { line: ok("line")?, col: ok("col")? })
 }
 
