@@ -3,7 +3,6 @@
 //! `update`. Falha de PATH ou de `update` vira aviso; CLI ausente ou `--version` quebrado bloqueia. A máquina entra por
 //! `Maquina`, para os testes não tocarem na rede nem na instalação.
 use crate::platform;
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -24,7 +23,7 @@ pub enum Cli {
 }
 
 impl Cli {
-    fn nome(self) -> &'static str {
+    pub(crate) fn nome(self) -> &'static str {
         match self {
             Cli::Claude => "Claude Code",
             Cli::Codex => "Codex",
@@ -55,8 +54,7 @@ impl Cli {
 }
 
 /// O passo de um CLI, como a tela o mostra.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Passo {
     Checking,
     Installing,
@@ -64,7 +62,7 @@ pub enum Passo {
     Ready,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Andamento {
     pub step: Passo,
     /// O número lido de `--version`; `None` enquanto não foi lido.
@@ -122,14 +120,8 @@ impl Maquina for Real {
         cmd.args(args).envs(env.iter().copied());
         match crate::proc::saida_com_prazo(cmd, b"", prazo) {
             Err(falha) => Execucao::NaoIniciou(format!("{falha:?}")),
-            Ok(s) => {
-                let saida = s.texto();
-                if s.estourou {
-                    Execucao::Estourou(saida)
-                } else {
-                    Execucao::Saiu { codigo: s.status.code(), saida }
-                }
-            }
+            Ok(s) if s.estourou => Execucao::Estourou(s.texto()),
+            Ok(s) => Execucao::Saiu { codigo: s.status.code(), saida: s.texto() },
         }
     }
 
@@ -264,8 +256,7 @@ fn com_sucesso(m: &dyn Maquina, programa: &Path, args: &[&str], env: &[(&str, &s
         Execucao::Estourou(saida) => Err(format!("não terminou em {}{}", minutos(prazo), fim(&saida))),
         Execucao::Saiu { codigo: Some(0), saida } => Ok(saida),
         Execucao::Saiu { codigo, saida } => {
-            let codigo = codigo.map(|c| c.to_string()).unwrap_or_else(|| "desconhecido".into());
-            Err(format!("saiu com código {codigo}{}", fim(&saida)))
+            Err(format!("saiu com código {}{}", crate::proc::codigo_ou_desconhecido(codigo), fim(&saida)))
         }
     }
 }
@@ -288,21 +279,21 @@ fn instalar(m: &dyn Maquina, cli: Cli) -> Result<PathBuf, String> {
 fn garantir(m: &dyn Maquina, cli: Cli, avisar: &dyn Fn(Andamento)) -> Result<(PathBuf, Vec<Aviso>), String> {
     let passo = |step, version: Option<&String>| avisar(Andamento { step, version: version.cloned() });
     passo(Passo::Checking, None);
-    let (mut exe, mut instalado) = (localizar(m, cli), false);
-    if exe.is_none() {
+    let reinstalar = || -> Result<PathBuf, String> {
         passo(Passo::Installing, None);
-        exe = Some(instalar(m, cli)?);
-        instalado = true;
+        let exe = instalar(m, cli)?;
         passo(Passo::Checking, None);
-    }
-    let mut exe = exe.expect("localizado ou instalado");
+        Ok(exe)
+    };
+    let (mut exe, instalado) = match localizar(m, cli) {
+        Some(e) => (e, false),
+        None => (reinstalar()?, true),
+    };
     let lida = match versao(m, &exe) {
         Ok(v) => v,
         Err(motivo) if instalado => return Err(format!("{}: `--version` falhou depois da instalação: {motivo}.", cli.nome())),
         Err(motivo) => {
-            passo(Passo::Installing, None);
-            exe = instalar(m, cli)?;
-            passo(Passo::Checking, None);
+            exe = reinstalar()?;
             versao(m, &exe).map_err(|de_novo| {
                 format!("{}: `--version` falhou ({motivo}) e continuou falhando depois de reinstalar: {de_novo}.", cli.nome())
             })?

@@ -1,7 +1,7 @@
 //! Uso do plano (cotas de 5 h e semanal) do Claude Code e do Codex: a leitura, feita perguntando ao próprio CLI, a
 //! agenda de releitura e o texto que a tela mostra. Só a leitura abre processo; o resto é puro e recebe `agora`.
 use crate::clis::Cli;
-use crate::platform;
+use crate::{platform, proc};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -185,7 +185,7 @@ impl Agenda {
 /// fundo. Não chama modelo, não grava sessão e, no Claude, não roda os hooks do usuário.
 pub fn ler(cli: Cli, exe: &Path, prazo: Duration) -> Resultado {
     let mut cmd = Command::new(exe);
-    let (nome, saida) = match cli {
+    let lida = match cli {
         Cli::Claude => {
             // Sem `--bare`: ele ignora o login OAuth.
             cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
@@ -195,7 +195,7 @@ pub fn ler(cli: Cli, exe: &Path, prazo: Duration) -> Resultado {
                 json!({ "type": "control_request", "request_id": "u1", "request": { "subtype": "get_usage", "skip_behaviors": true } }),
             ]);
             let completa = |v: &Value| v["type"] == "control_response" && v["response"]["request_id"] == "u1";
-            ("Claude Code", conversar(cmd, &entrada, prazo, completa))
+            conversar(cmd, &entrada, prazo, completa).map(|s| interpretar_claude(&s, agora()))
         }
         Cli::Codex => {
             cmd.arg("app-server");
@@ -214,14 +214,10 @@ pub fn ler(cli: Cli, exe: &Path, prazo: Duration) -> Resultado {
                 }
                 uso && conta
             };
-            ("Codex", conversar(cmd, &entrada, prazo, completa))
+            conversar(cmd, &entrada, prazo, completa).map(|s| interpretar_codex(&s, agora()))
         }
     };
-    match (saida, cli) {
-        (Ok(saida), Cli::Claude) => interpretar_claude(&saida, agora()),
-        (Ok(saida), Cli::Codex) => interpretar_codex(&saida, agora()),
-        (Err(motivo), _) => Resultado::Falha(format!("{nome}: {motivo}.")),
-    }
+    lida.unwrap_or_else(|motivo| Resultado::Falha(format!("{}: {motivo}.", cli.nome())))
 }
 
 fn linhas(mensagens: &[Value]) -> String {
@@ -273,16 +269,14 @@ fn conversar(mut cmd: Command, entrada: &str, prazo: Duration, mut completa: imp
             thread::sleep(Duration::from_millis(10));
         }
     }
-    job.kill();
-    let _ = child.kill();
-    let status = child.wait();
+    let status = proc::encerrar(&job, &mut child);
     // Com a árvore morta, o pipe fecha e a leitura acaba.
     let _ = leitor.join();
     match fim {
         Ok(()) => Ok(saida),
         Err(RecvTimeoutError::Timeout) => Err(format!("não respondeu em {} s", prazo.as_secs())),
         Err(RecvTimeoutError::Disconnected) => {
-            let codigo = status.ok().and_then(|s| s.code()).map_or_else(|| "desconhecido".into(), |c| c.to_string());
+            let codigo = proc::codigo_ou_desconhecido(status.ok().and_then(|s| s.code()));
             Err(format!("saiu sem responder (código {codigo})"))
         }
     }
@@ -311,7 +305,7 @@ pub fn interpretar_claude(saida: &str, agora: i64) -> Resultado {
         mensagens(saida).filter(|v| v["type"] == "control_response").map(|mut v| v["response"].take()).collect();
     let resposta = |id: &str| respostas.iter().find(|r| r["request_id"] == id);
     let Some(uso) = resposta("u1") else {
-        return Resultado::Falha("Claude Code: não respondeu ao pedido de uso.".into());
+        return Resultado::Falha(format!("{}: não respondeu ao pedido de uso.", Cli::Claude.nome()));
     };
     let conta = resposta("i1").map(|r| &r["response"]["account"]).filter(|c| c.is_object());
     // Com chave de API, o 2.1.348 também manda `tokenSource: "none"`, mas diz de onde veio a chave em `apiKeySource`.
@@ -325,13 +319,13 @@ pub fn interpretar_claude(saida: &str, agora: i64) -> Resultado {
     }
     if uso["subtype"] != "success" {
         let motivo = uso["error"].as_str().unwrap_or("sem motivo");
-        return Resultado::Falha(format!("Claude Code: recusou o pedido de uso ({motivo})."));
+        return Resultado::Falha(format!("{}: recusou o pedido de uso ({motivo}).", Cli::Claude.nome()));
     }
     let dados = &uso["response"];
     match dados["rate_limits_available"].as_bool() {
         Some(true) => {}
         Some(false) if conta.is_some() => return Resultado::SemPlano,
-        _ => return Resultado::Falha("Claude Code: a resposta de uso veio em formato desconhecido.".into()),
+        _ => return Resultado::Falha(format!("{}: a resposta de uso veio em formato desconhecido.", Cli::Claude.nome())),
     }
     let limites = &dados["rate_limits"];
     let mut janelas: Vec<Janela> = limites["limits"].as_array().into_iter().flatten().filter_map(limite_claude).collect();
@@ -339,13 +333,18 @@ pub fn interpretar_claude(saida: &str, agora: i64) -> Resultado {
         janelas = [("five_hour", "Sessão", TipoJanela::Sessao, SESSAO_MIN), ("seven_day", "Semana", TipoJanela::Semana, SEMANA_MIN)]
             .into_iter()
             .filter_map(|(chave, rotulo, tipo, duracao)| {
-                let j = &limites[chave];
-                let usado = j["utilization_precise"].as_f64().or_else(|| j["utilization"].as_f64())?;
-                Some(janela(rotulo, tipo, usado, j["resets_at"].as_str().and_then(segundos_unix), Some(duracao)))
+                let (usado, reset) = uso_e_reset(&limites[chave], "utilization")?;
+                Some(janela(rotulo, tipo, usado, reset, Some(duracao)))
             })
             .collect();
     }
-    plano("Claude Code", conta.and_then(|c| c["email"].as_str()), janelas, agora)
+    plano(Cli::Claude.nome(), conta.and_then(|c| c["email"].as_str()), janelas, agora)
+}
+
+/// O percentual usado de um limite do Claude (`{chave}_precise`, senão `{chave}`) e o reset dele; `None` sem percentual.
+fn uso_e_reset(limite: &Value, chave: &str) -> Option<(f64, Option<i64>)> {
+    let usado = limite[format!("{chave}_precise")].as_f64().or_else(|| limite[chave].as_f64())?;
+    Some((usado, limite["resets_at"].as_str().and_then(segundos_unix)))
 }
 
 /// Um item de `rate_limits.limits`; `None` para o `kind` desconhecido ou sem percentual.
@@ -359,8 +358,8 @@ fn limite_claude(limite: &Value) -> Option<Janela> {
         }
         _ => return None,
     };
-    let usado = limite["percent_precise"].as_f64().or_else(|| limite["percent"].as_f64())?;
-    Some(janela(&rotulo, tipo, usado, limite["resets_at"].as_str().and_then(segundos_unix), Some(duracao)))
+    let (usado, reset) = uso_e_reset(limite, "percent")?;
+    Some(janela(&rotulo, tipo, usado, reset, Some(duracao)))
 }
 
 /// A saída do `codex app-server`: as respostas de id 2 (`account/rateLimits/read`) e 3 (`account/read`). `agora` vira
@@ -370,10 +369,10 @@ pub fn interpretar_codex(saida: &str, agora: i64) -> Resultado {
     let resposta = |id: i64| respostas.iter().find(|v| v["id"] == id);
     let recusou = |pedido: &str, v: &Value| {
         let motivo = v["error"]["message"].as_str().unwrap_or("formato desconhecido");
-        Resultado::Falha(format!("Codex: não informou {pedido} ({motivo})."))
+        Resultado::Falha(format!("{}: não informou {pedido} ({motivo}).", Cli::Codex.nome()))
     };
     let Some(resposta_conta) = resposta(3) else {
-        return Resultado::Falha("Codex: não respondeu ao pedido da conta.".into());
+        return Resultado::Falha(format!("{}: não respondeu ao pedido da conta.", Cli::Codex.nome()));
     };
     let Some(conta) = resposta_conta["result"].get("account") else {
         return recusou("a conta", resposta_conta);
@@ -385,7 +384,7 @@ pub fn interpretar_codex(saida: &str, agora: i64) -> Resultado {
         return Resultado::SemPlano;
     }
     let Some(uso) = resposta(2) else {
-        return Resultado::Falha("Codex: não respondeu ao pedido de uso.".into());
+        return Resultado::Falha(format!("{}: não respondeu ao pedido de uso.", Cli::Codex.nome()));
     };
     let Some(resultado) = uso.get("result") else {
         return recusou("o uso", uso);
@@ -395,7 +394,7 @@ pub fn interpretar_codex(saida: &str, agora: i64) -> Resultado {
         .into_iter()
         .filter_map(|(chave, da_posicao)| limite_codex(&limites[chave], da_posicao))
         .collect();
-    plano("Codex", conta["email"].as_str(), janelas, agora)
+    plano(Cli::Codex.nome(), conta["email"].as_str(), janelas, agora)
 }
 
 /// Uma janela do Codex, rotulada pela duração; sem ela, vale a da posição (`primary` curta, `secondary` semanal).

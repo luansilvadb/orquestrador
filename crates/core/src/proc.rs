@@ -4,7 +4,7 @@ use crate::platform::{self, Job, Situacao};
 use std::collections::HashSet;
 use std::path::Path;
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,18 @@ pub struct Saida {
 impl Saida {
     /// `out` seguido de `err`, em UTF-8 com troca de byte inválido.
     pub fn texto(&self) -> String {
-        String::from_utf8_lossy(&self.out).into_owned() + &String::from_utf8_lossy(&self.err)
+        texto_junto(&self.out, &self.err)
     }
+}
+
+/// `out` seguido de `err`, em UTF-8 com troca de byte inválido.
+fn texto_junto(out: &[u8], err: &[u8]) -> String {
+    String::from_utf8_lossy(out).into_owned() + &String::from_utf8_lossy(err)
+}
+
+/// O texto de uma saída que não será mais usada: em UTF-8 válido, sem cópia; senão, com troca de byte inválido.
+fn texto_de(v: Vec<u8>) -> String {
+    String::from_utf8(v).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Por que o comando com prazo não deixou saída: ele não iniciou, não pôde ser aguardado (ou encerrado), ou a saída
@@ -50,62 +60,56 @@ pub fn saida_com_prazo(mut cmd: Command, entrada: &[u8], prazo: Duration) -> Res
     let mut stdin = child.stdin.take().expect("stdin pedido com pipe");
     let stdout = child.stdout.take().expect("stdout pedido com pipe");
     let stderr = child.stderr.take().expect("stderr pedido com pipe");
-    let bytes = entrada.to_vec();
-    let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&bytes);
-    });
     let out_reader = thread::spawn(move || ler_pipe(stdout));
     let err_reader = thread::spawn(move || ler_pipe(stderr));
-    let mut status = None;
-    let estourou = loop {
-        if started.elapsed() >= prazo {
-            job.kill();
-            let _ = child.kill();
-            if status.is_none() {
-                match child.wait() {
-                    Ok(exit) => status = Some(exit),
-                    Err(error) => {
-                        let _ = juntar_saidas(writer, out_reader, err_reader);
-                        return Err(FalhaPrazo::Aguardar(error));
-                    }
-                }
+    thread::scope(|s| {
+        let writer = s.spawn(move || {
+            let _ = stdin.write_all(entrada);
+        });
+        // A espera começa curta, para o comando rápido voltar logo, e dobra até 10 ms.
+        let mut espera = Duration::from_millis(1);
+        let (status, estourou) = loop {
+            if started.elapsed() >= prazo {
+                break (encerrar(&job, &mut child), true);
             }
-            break true;
-        }
-        if status.is_none() {
             match child.try_wait() {
-                Ok(exit) => status = exit,
+                Ok(Some(exit)) if writer.is_finished() && out_reader.is_finished() && err_reader.is_finished() => {
+                    break (Ok(exit), false);
+                }
+                Ok(_) => {}
                 Err(error) => {
-                    job.kill();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = juntar_saidas(writer, out_reader, err_reader);
-                    return Err(FalhaPrazo::Aguardar(error));
+                    let _ = encerrar(&job, &mut child);
+                    break (Err(error), false);
                 }
             }
-        }
-        if status.is_some() && writer.is_finished() && out_reader.is_finished() && err_reader.is_finished() {
-            break false;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let (out, err) = juntar_saidas(writer, out_reader, err_reader)?;
-    let status = status.expect("o processo terminou ou foi aguardado");
-    Ok(Saida { status, out, err, estourou })
+            thread::sleep(espera);
+            espera = (espera * 2).min(Duration::from_millis(10));
+        };
+        let saidas = juntar_saidas(writer, out_reader, err_reader);
+        let status = status.map_err(FalhaPrazo::Aguardar)?;
+        let (out, err) = saidas?;
+        Ok(Saida { status, out, err, estourou })
+    })
+}
+
+/// Encerra a árvore do comando e o aguarda; devolve como ele terminou.
+pub(crate) fn encerrar(job: &Job, child: &mut Child) -> io::Result<ExitStatus> {
+    job.kill();
+    let _ = child.kill();
+    child.wait()
 }
 
 fn juntar_saidas(
-    writer: thread::JoinHandle<()>,
+    writer: thread::ScopedJoinHandle<'_, ()>,
     out_reader: thread::JoinHandle<io::Result<Vec<u8>>>,
     err_reader: thread::JoinHandle<io::Result<Vec<u8>>>,
 ) -> Result<(Vec<u8>, Vec<u8>), FalhaPrazo> {
-    let _ = writer.join();
-    let out = out_reader.join().map_err(leitura_caiu).and_then(|result| result.map_err(FalhaPrazo::Ler));
-    let err = err_reader.join().map_err(leitura_caiu).and_then(|result| result.map_err(FalhaPrazo::Ler));
-    match (out, err) {
-        (Ok(out), Ok(err)) => Ok((out, err)),
-        (Err(error), _) | (_, Err(error)) => Err(error),
+    fn juntar(leitor: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>, FalhaPrazo> {
+        leitor.join().map_err(leitura_caiu)?.map_err(FalhaPrazo::Ler)
     }
+    let _ = writer.join();
+    let (out, err) = (juntar(out_reader), juntar(err_reader));
+    Ok((out?, err?))
 }
 
 /// A thread de leitura caiu (pânico): não há saída para devolver.
@@ -159,33 +163,47 @@ fn run(dir: &Path, args: &[&str], entrada: Option<&[u8]>) -> Result<(Vec<u8>, Ve
     run_as(dir, &["--literal-pathspecs"], args, entrada)
 }
 
-/// O `run` com as opções globais `globais` no lugar do `--literal-pathspecs`, que o `check-ignore` recusa.
+/// O `run` com as opções globais `globais`.
 fn run_as(dir: &Path, globais: &[&str], args: &[&str], entrada: Option<&[u8]>) -> Result<(Vec<u8>, Vec<u8>), Falha> {
-    let mut cmd = comando(dir, globais, args);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let out = match entrada {
-        None => cmd.stdin(Stdio::null()).output(),
-        Some(bytes) => cmd.stdin(Stdio::piped()).spawn().and_then(|mut child| {
-            // A escrita corre em outra thread enquanto a saída é lida: escrever tudo antes trava quando a saída enche o
-            // pipe. Se o Git sair antes de ler tudo, o erro dele é o que importa: por isso a falha de escrita não é reportada.
-            let writer = child.stdin.take().map(|mut stdin| {
-                let bytes = bytes.to_vec();
-                std::thread::spawn(move || {
-                    let _ = stdin.write_all(&bytes);
-                })
-            });
-            let out = child.wait_with_output();
-            if let Some(writer) = writer {
-                let _ = writer.join();
-            }
-            out
-        }),
-    }
-    .map_err(|e| Falha::Ausente(format!("git não pôde ser executado: {e}")))?;
+    let out = executar(dir, globais, args, entrada)?;
     if out.status.success() {
         return Ok((out.stdout, out.stderr));
     }
     Err(Falha::Erro(motivo(out.status, &out.stderr, &out.stdout)))
+}
+
+/// Roda o Git até o fim sem julgar o status: só falha, com `Ausente`, quando ele não pôde ser executado. `entrada` vai
+/// pela entrada padrão; sem ela, a entrada é nula.
+fn executar(dir: &Path, globais: &[&str], args: &[&str], entrada: Option<&[u8]>) -> Result<std::process::Output, Falha> {
+    let mut cmd = comando(dir, globais, args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    match entrada {
+        None => cmd.stdin(Stdio::null()).output(),
+        Some(bytes) => cmd.stdin(Stdio::piped()).spawn().and_then(|mut child| {
+            // A escrita corre em outra thread enquanto a saída é lida: escrever tudo antes trava quando a saída enche o
+            // pipe. Se o Git sair antes de ler tudo, o erro dele é o que importa: por isso a falha de escrita não é reportada.
+            let stdin = child.stdin.take();
+            thread::scope(|s| {
+                if let Some(mut stdin) = stdin {
+                    s.spawn(move || {
+                        let _ = stdin.write_all(bytes);
+                    });
+                }
+                child.wait_with_output()
+            })
+        }),
+    }
+    .map_err(|e| Falha::Ausente(ausente(e)))
+}
+
+/// O texto de quando o Git não pôde ser executado.
+fn ausente(e: io::Error) -> String {
+    format!("git não pôde ser executado: {e}")
+}
+
+/// O código de saída para uma mensagem; sem ele, "desconhecido".
+pub(crate) fn codigo_ou_desconhecido(c: Option<i32>) -> String {
+    c.map_or_else(|| "desconhecido".into(), |c| c.to_string())
 }
 
 /// O que o Git escreveu (stderr e stdout, aparados e em UTF-8 com troca de byte inválido), ou o código de saída.
@@ -201,12 +219,12 @@ pub fn git_saida(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Igual a `git_saida`, mas a falha diz se o Git nem começou (`Ausente`) ou se ele recusou (`Erro`).
 pub fn git_falha(dir: &Path, args: &[&str]) -> Result<String, Falha> {
-    run(dir, args, None).map(|(out, _)| String::from_utf8_lossy(&out).into_owned())
+    run(dir, args, None).map(|(out, _)| texto_de(out))
 }
 
 /// A saída completa do Git (stdout e stderr juntos), para mostrar na tela. Na falha, o erro traz o texto do Git.
 pub fn git_completa(dir: &Path, args: &[&str]) -> Result<String, String> {
-    run(dir, args, None).map(|(out, err)| String::from_utf8_lossy(&out).into_owned() + &String::from_utf8_lossy(&err)).map_err(String::from)
+    run(dir, args, None).map(|(out, err)| texto_junto(&out, &err)).map_err(String::from)
 }
 
 /// A saída (stdout) do Git em bytes crus, sem trocar byte inválido: para saber se um conteúdo é UTF-8. Na falha, o erro é o de `run`.
@@ -219,7 +237,6 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 pub fn git_bytes_ate(dir: &Path, args: &[&str], limite: usize) -> Result<Vec<u8>, String> {
     let mut cmd = comando(dir, &["--literal-pathspecs"], args);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let ausente = |e: std::io::Error| format!("git não pôde ser executado: {e}");
     let mut child = cmd.spawn().map_err(ausente)?;
     // O stderr é lido em outra thread: cheio, ele pararia o Git antes de a saída chegar ao limite.
     let erro = child.stderr.take().map(|mut stderr| {
@@ -244,23 +261,19 @@ pub fn git_bytes_ate(dir: &Path, args: &[&str], limite: usize) -> Result<Vec<u8>
     Err(motivo(status, &err, &out))
 }
 
-/// O Git de `git_falha` com `prazo`: no estouro, a árvore é encerrada e volta `None`.
-pub fn git_com_prazo(dir: &Path, args: &[&str], prazo: Duration) -> Option<Result<String, Falha>> {
-    git_com_prazo_entrada(dir, args, b"", prazo)
-}
-
-/// O `git_com_prazo` com `entrada` pela entrada padrão, como o `hash-object --stdin-paths` das fotos do lote.
+/// O Git de `git_falha` com `entrada` pela entrada padrão (como o `hash-object --stdin-paths` das fotos do lote) e com
+/// `prazo`: no estouro, a árvore é encerrada e volta `None`.
 pub fn git_com_prazo_entrada(dir: &Path, args: &[&str], entrada: &[u8], prazo: Duration) -> Option<Result<String, Falha>> {
     let saida = match saida_com_prazo(comando(dir, &["--literal-pathspecs"], args), entrada, prazo) {
         Ok(saida) if saida.estourou => return None,
         Ok(saida) => saida,
-        Err(FalhaPrazo::Iniciar(e)) => return Some(Err(Falha::Ausente(format!("git não pôde ser executado: {e}")))),
+        Err(FalhaPrazo::Iniciar(e)) => return Some(Err(Falha::Ausente(ausente(e)))),
         Err(FalhaPrazo::Aguardar(e) | FalhaPrazo::Ler(e)) => return Some(Err(Falha::Erro(format!("git não pôde ser acompanhado: {e}")))),
     };
     if !saida.status.success() {
         return Some(Err(Falha::Erro(motivo(saida.status, &saida.err, &saida.out))));
     }
-    Some(Ok(String::from_utf8_lossy(&saida.out).into_owned()))
+    Some(Ok(texto_de(saida.out)))
 }
 
 /// O Git com `entrada` pela entrada padrão, como o `git apply` que recebe o patch. Na falha, o erro é o de `run`.
@@ -270,7 +283,7 @@ pub fn git_entrada(dir: &Path, args: &[&str], entrada: &[u8]) -> Result<(), Stri
 
 /// O `git_entrada` que devolve a saída (stdout), como o hash do `git hash-object --stdin`. Na falha, o erro é o de `run`.
 pub fn git_entrada_saida(dir: &Path, args: &[&str], entrada: &[u8]) -> Result<String, String> {
-    run(dir, args, Some(entrada)).map(|(out, _)| String::from_utf8_lossy(&out).into_owned()).map_err(String::from)
+    run(dir, args, Some(entrada)).map(|(out, _)| texto_de(out)).map_err(String::from)
 }
 
 /// Os caminhos, cada um terminado por NUL, como a entrada padrão que o Git lê com `-z`.
@@ -282,11 +295,16 @@ pub fn nul_separados(paths: &[String]) -> Vec<u8> {
 /// com 1 quando nenhum é ignorado: isso não é falha. Fora de um repositório, o erro é o do Git.
 pub fn git_ignorados(dir: &Path, paths: &[String]) -> Result<HashSet<String>, String> {
     let entrada = nul_separados(paths);
-    match run_as(dir, &[], &["check-ignore", "-z", "--stdin"], Some(&entrada)) {
-        Ok((out, _)) => Ok(out.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()),
-        Err(Falha::Erro(why)) if why == "código 1" => Ok(HashSet::new()),
-        Err(falha) => Err(falha.into()),
+    // Sem o `--literal-pathspecs`, que o `check-ignore` recusa.
+    let out = executar(dir, &[], &["check-ignore", "-z", "--stdin"], Some(&entrada))?;
+    if out.status.success() {
+        return Ok(out.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect());
     }
+    let calado = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().is_empty();
+    if out.status.code() == Some(1) && calado(&out.stdout) && calado(&out.stderr) {
+        return Ok(HashSet::new());
+    }
+    Err(motivo(out.status, &out.stderr, &out.stdout))
 }
 
 /// Pasta -> raiz do repositório Git (com barras invertidas), ou `None` fora de um work tree.

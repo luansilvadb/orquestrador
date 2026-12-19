@@ -14,19 +14,24 @@ pub use windows::*;
 #[cfg(not(windows))]
 pub use other::*;
 
+/// Sem os espaços nem as aspas em volta.
+fn sem_aspas(s: &str) -> &str {
+    s.trim().trim_matches('"').trim()
+}
+
 /// Uma pasta na forma de comparar: sem espaços nem aspas em volta, sem a barra final (`\` ou `/`) e em minúsculas.
 pub fn normalizar_pasta(p: &str) -> String {
-    p.trim().trim_matches('"').trim().trim_end_matches(['\\', '/']).to_lowercase()
+    sem_aspas(p).trim_end_matches(['\\', '/']).to_lowercase()
 }
 
 /// Os itens de um valor de PATH: divididos por `;`, sem espaços nem aspas em volta e sem os vazios.
 pub fn itens_do_path(valor: &str) -> impl Iterator<Item = &str> {
-    valor.split(';').map(|p| p.trim().trim_matches('"').trim()).filter(|p| !p.is_empty())
+    valor.split(';').map(sem_aspas).filter(|p| !p.is_empty())
 }
 
 /// Os arquivos no clipboard: os caminhos, na ordem, e se foram recortados (`cut`) ou copiados. `paths` vem vazio quando
 /// o clipboard não tem arquivos.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub paths: Vec<PathBuf>,
     pub cut: bool,

@@ -35,16 +35,13 @@ fn gravar(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn renomear(de: &Path, para: &Path) -> std::io::Result<()> {
-    let mut tentativa = 1;
-    loop {
-        match std::fs::rename(de, para) {
-            Err(_) if tentativa < TENTATIVAS => {
-                tentativa += 1;
-                std::thread::sleep(PAUSA);
-            }
-            feito => return feito,
+    for _ in 1..TENTATIVAS {
+        if std::fs::rename(de, para).is_ok() {
+            return Ok(());
         }
+        std::thread::sleep(PAUSA);
     }
+    std::fs::rename(de, para)
 }
 
 #[cfg(test)]

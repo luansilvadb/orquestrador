@@ -4,7 +4,7 @@
 use crate::agents::delegate;
 use crate::agents::roles::{self, EXECUTOR};
 use crate::agents::session::Session;
-use crate::config::Choice;
+use crate::config::{strs, Choice};
 use serde_json::{json, Value};
 use crate::clis::{self, Caminhos};
 use std::path::{Path, PathBuf};
@@ -61,10 +61,6 @@ pub struct Spawn {
     pub args: Vec<String>,
     pub cwd: String,
     pub env: Vec<(String, String)>,
-}
-
-fn strs(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
 }
 
 // Texto como valor TOML de `-c`: string básica, com as mesmas fugas do JSON.

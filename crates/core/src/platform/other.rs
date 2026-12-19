@@ -91,8 +91,12 @@ pub fn pasta_pessoal() -> PathBuf {
 /// Sem PowerShell: a lista vazia faz o shell do usuário responder "Ainda não suportado neste sistema.".
 pub const SHELLS: [&str; 0] = [];
 
-pub fn mover_sem_substituir(_from: &Path, _to: &Path) -> io::Result<()> {
+fn nao_suportado<T>() -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::Unsupported, AINDA_NAO))
+}
+
+pub fn mover_sem_substituir(_from: &Path, _to: &Path) -> io::Result<()> {
+    nao_suportado()
 }
 
 pub fn ja_existe(_erro: &io::Error) -> bool {
@@ -105,7 +109,7 @@ pub fn em_uso(_erro: &io::Error) -> bool {
 
 /// Sem links simbólicos de arquivo pelo Windows: só os testes usam.
 pub fn symlink_arquivo(_alvo: &Path, _link: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, AINDA_NAO))
+    nao_suportado()
 }
 
 /// Sem o compartilhamento do Windows, o arquivo abre só para ler e gravar.
@@ -114,18 +118,18 @@ pub fn abrir_para_gravar(path: &Path) -> io::Result<File> {
 }
 
 pub fn revelar_no_explorador(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, AINDA_NAO))
+    nao_suportado()
 }
 
 pub fn abrir_pasta_no_explorador(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, AINDA_NAO))
+    nao_suportado()
 }
 
 pub fn open_url(_url: &str) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, AINDA_NAO))
+    nao_suportado()
 }
 
-pub fn cabe_na_lixeira(_file: &Path, _bytes: u64) -> bool {
+pub fn cabe_na_lixeira(_file: &Path, _bytes: impl FnOnce() -> u64) -> bool {
     true
 }
 

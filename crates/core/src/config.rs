@@ -6,6 +6,10 @@ use std::time::Duration;
 
 pub const TOOLS: [&str; 2] = ["claude", "codex"];
 
+pub(crate) fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
 /// Esforços aceitos por ferramenta, conferidos nos CLIs instalados (`claude --help`, união de
 /// `codex debug models`). Vazio mantém o padrão do CLI.
 pub fn efforts(tool: &str) -> Option<&'static [&'static str]> {
@@ -126,21 +130,20 @@ pub fn save(path: &Path, cfg: &Config) -> Result<(), String> {
         .map_err(|e| format!("Não foi possível gravar a configuração em {}: {e}", path.display()))
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ModelOption {
     pub name: String,
     pub efforts: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ToolOption {
     pub name: String,
     pub efforts: Vec<String>,
     pub models: Vec<ModelOption>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub tools: Vec<ToolOption>,
     pub last: Config,
@@ -149,15 +152,16 @@ pub struct Options {
 /// A saída de `codex debug models` -> modelos visíveis, cada um com os esforços que aceita.
 pub fn parse_codex_models(json: &str) -> Vec<ModelOption> {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    let models = v["models"].as_array().cloned().unwrap_or_default();
-    models
-        .iter()
+    v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|m| m["visibility"] == "list")
         .filter_map(|m| {
-            let levels = m["supported_reasoning_levels"].as_array().cloned().unwrap_or_default();
+            let levels = m["supported_reasoning_levels"].as_array().into_iter().flatten();
             Some(ModelOption {
                 name: m["slug"].as_str()?.to_string(),
-                efforts: levels.iter().filter_map(|l| l["effort"].as_str().map(String::from)).collect(),
+                efforts: levels.filter_map(|l| l["effort"].as_str().map(String::from)).collect(),
             })
         })
         .collect()
@@ -189,23 +193,19 @@ impl CacheModelosCodex {
     }
 
     fn get_or_query(&self, query: impl FnOnce() -> Vec<ModelOption>) -> Vec<ModelOption> {
-        let (consulta, dono) = {
+        let consulta = {
             let mut estado = self.0.lock().unwrap();
             if !estado.cache.is_empty() {
                 return estado.cache.clone();
             }
-            if let Some(consulta) = &estado.em_consulta {
-                (consulta.clone(), false)
-            } else {
-                let consulta = Arc::new(ModelosEmConsulta { resultado: Mutex::new(None), pronto: Condvar::new() });
-                estado.em_consulta = Some(consulta.clone());
-                (consulta, true)
+            if let Some(consulta) = estado.em_consulta.clone() {
+                drop(estado);
+                return consulta.aguardar();
             }
+            let consulta = Arc::new(ModelosEmConsulta { resultado: Mutex::new(None), pronto: Condvar::new() });
+            estado.em_consulta = Some(consulta.clone());
+            consulta
         };
-
-        if !dono {
-            return consulta.aguardar();
-        }
 
         let resposta = std::panic::catch_unwind(std::panic::AssertUnwindSafe(query));
         let (resultado, panico) = match resposta {
@@ -237,21 +237,18 @@ static CODEX_MODELS: CacheModelosCodex = CacheModelosCodex::new();
 const PRAZO_MODELOS: Duration = Duration::from_secs(5);
 
 pub fn models(tool: &str, codex_exe: &str) -> Vec<ModelOption> {
-    let all = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     if tool == "claude" {
-        let efforts = all(efforts("claude").unwrap());
-        return all(&["fable", "opus", "sonnet", "haiku"]).into_iter().map(|name| ModelOption { name, efforts: efforts.clone() }).collect();
+        let efforts = strs(efforts("claude").unwrap());
+        return strs(&["fable", "opus", "sonnet", "haiku"]).into_iter().map(|name| ModelOption { name, efforts: efforts.clone() }).collect();
     }
     CODEX_MODELS.get_or_query(|| {
         let mut cmd = crate::proc::quiet(codex_exe);
         cmd.args(["debug", "models"]);
         // Estourou o prazo, saiu com erro ou não devolveu uma lista: fica vazia, e a próxima pergunta tenta de novo.
-        if let Ok(saida) = crate::proc::saida_com_prazo(cmd, b"", PRAZO_MODELOS) {
-            if !saida.estourou && saida.status.success() {
-                return parse_codex_models(&String::from_utf8_lossy(&saida.out));
-            }
+        match crate::proc::saida_com_prazo(cmd, b"", PRAZO_MODELOS) {
+            Ok(saida) if !saida.estourou && saida.status.success() => parse_codex_models(&String::from_utf8_lossy(&saida.out)),
+            _ => Vec::new(),
         }
-        Vec::new()
     })
 }
 
@@ -261,7 +258,7 @@ pub fn options(cfg: &Config, codex_exe: &str) -> Options {
             .iter()
             .map(|t| ToolOption {
                 name: t.to_string(),
-                efforts: efforts(t).unwrap().iter().map(|s| s.to_string()).collect(),
+                efforts: strs(efforts(t).unwrap()),
                 models: models(t, codex_exe),
             })
             .collect(),

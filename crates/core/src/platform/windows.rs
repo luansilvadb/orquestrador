@@ -266,7 +266,7 @@ fn valor_do_registro(
 ) -> io::Result<Option<(u32, String)>> {
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::RegGetValueW;
-    let (chave, nome) = (wide(OsStr::new(chave)), wide(OsStr::new(nome)));
+    let (chave, nome) = (wide(chave), wide(nome));
     let (mut tipo, mut bytes) = (0u32, 0u32);
     let existe = |r| match r {
         0 => Ok(true),
@@ -299,7 +299,7 @@ pub fn por_no_path_do_usuario(pasta: &Path) -> io::Result<()> {
     // Claude e Codex chegam aqui em threads paralelas; sem a trava, um ler-e-regravar apagaria a pasta do outro.
     static TRAVA: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let pasta = pasta.to_string_lossy();
-    let ambiente = wide(OsStr::new("Environment"));
+    let ambiente = wide("Environment");
     {
         let _trava = TRAVA.lock().unwrap_or_else(|e| e.into_inner());
         let atual = valor_do_registro(HKEY_CURRENT_USER, "Environment", "Path", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND)?;
@@ -307,12 +307,9 @@ pub fn por_no_path_do_usuario(pasta: &Path) -> io::Result<()> {
         if atual.as_ref().is_some_and(|(_, v)| super::itens_do_path(v).any(|item| super::normalizar_pasta(item) == alvo)) {
             return Ok(());
         }
-        let (tipo, novo) = match atual {
-            Some((tipo, v)) if !v.trim().is_empty() => (tipo, format!("{};{pasta}", v.trim_end_matches(';'))),
-            Some((tipo, _)) => (tipo, pasta.to_string()),
-            None => (REG_EXPAND_SZ, pasta.to_string()),
-        };
-        let (nome, dados) = (wide(OsStr::new("Path")), wide(OsStr::new(&novo)));
+        let (tipo, v) = atual.unwrap_or((REG_EXPAND_SZ, String::new()));
+        let novo = if v.trim().is_empty() { pasta.to_string() } else { format!("{};{pasta}", v.trim_end_matches(';')) };
+        let (nome, dados) = (wide("Path"), wide(&novo));
         // SAFETY: os três terminam em zero e o tamanho passado em bytes é o do vetor `dados` inteiro.
         let r = unsafe {
             RegSetKeyValueW(HKEY_CURRENT_USER, ambiente.as_ptr(), nome.as_ptr(), tipo, dados.as_ptr().cast(), (dados.len() * 2) as u32)
@@ -381,12 +378,12 @@ pub fn abrir_para_gravar(path: &Path) -> io::Result<File> {
 
 /// Abre o Explorer com `path` selecionado.
 pub fn revelar_no_explorador(path: &Path) -> io::Result<()> {
-    abrir_cru("explorer.exe", &format!("/select,\"{}\"", path.display()))
+    explorer_cru(&format!("/select,\"{}\"", path.display()))
 }
 
 /// Abre o Explorer na pasta `path`.
 pub fn abrir_pasta_no_explorador(path: &Path) -> io::Result<()> {
-    abrir_cru("explorer.exe", &format!("\"{}\"", path.display()))
+    explorer_cru(&format!("\"{}\"", path.display()))
 }
 
 /// Abre a URL no navegador padrão pelo Explorer do Windows.
@@ -396,17 +393,17 @@ pub fn open_url(url: &str) -> io::Result<()> {
     cmd.arg(url).spawn().map(drop)
 }
 
-/// Abre `programa` sem janela com `arg` como linha de comando crua. O código de saída não é lido: o Explorer sai com 1
-/// mesmo quando funciona.
-fn abrir_cru(programa: &str, arg: &str) -> io::Result<()> {
-    let mut cmd = Command::new(programa);
+/// Abre o Explorer com `arg` como linha de comando crua. O código de saída não é lido: ele sai com 1 mesmo quando
+/// funciona.
+fn explorer_cru(arg: &str) -> io::Result<()> {
+    let mut cmd = Command::new("explorer.exe");
     sem_janela(&mut cmd);
     cmd.raw_arg(arg).spawn().map(drop)
 }
 
 /// O item de `bytes` em `file` cabe na Lixeira da unidade, pela configuração dela no Windows (a cota em MB e o "não mover
 /// para a Lixeira")? Sem configuração legível, sim: quem decide é o Windows, que pergunta antes de apagar de vez.
-pub fn cabe_na_lixeira(file: &Path, bytes: u64) -> bool {
+pub fn cabe_na_lixeira(file: &Path, bytes: impl FnOnce() -> u64) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let caminho = wide(file.as_os_str());
@@ -423,9 +420,9 @@ pub fn cabe_na_lixeira(file: &Path, bytes: u64) -> bool {
     // `\\?\Volume{guid}\`: a chave é só o `{guid}`.
     let volume = String::from_utf16_lossy(&volume);
     let Some(guid) = volume.find('{').and_then(|i| volume[i..].find('}').map(|f| &volume[i..=i + f])) else { return true };
-    let chave = wide(OsStr::new(&format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}")));
+    let chave = wide(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"));
     let ler = |nome: &str| {
-        let nome = wide(OsStr::new(nome));
+        let nome = wide(nome);
         let (mut valor, mut tamanho) = (0u32, std::mem::size_of::<u32>() as u32);
         // SAFETY: `valor` tem os 4 bytes de `tamanho`, e o filtro só aceita DWORD.
         let erro = unsafe {
@@ -435,7 +432,7 @@ pub fn cabe_na_lixeira(file: &Path, bytes: u64) -> bool {
         };
         (erro == 0).then_some(valor)
     };
-    ler("NukeOnDelete") != Some(1) && ler("MaxCapacity").is_none_or(|mb| bytes <= u64::from(mb) << 20)
+    ler("NukeOnDelete") != Some(1) && ler("MaxCapacity").is_none_or(|mb| bytes() <= u64::from(mb) << 20)
 }
 
 /// Manda `file` (arquivo ou pasta já validada) para a Lixeira pelo `IFileOperation` com `FOFX_RECYCLEONDELETE`. Link e
@@ -458,7 +455,7 @@ pub fn mandar_para_lixeira(file: &Path) -> Result<(), ErroShell> {
 /// em conflito: nada existente é sobrescrito; um conflito que apareça na hora ganha outro nome.
 pub fn copiar_ou_mover(src: &Path, parent: &Path, name: &str, cut: bool) -> Result<(), ErroShell> {
     let _apartment = Apartment::enter()?;
-    let name_w = wide(OsStr::new(name));
+    let name_w = wide(name);
     let flags = FOF_RENAMEONCOLLISION | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
     // SAFETY: as chamadas COM são feitas na thread que acabou de inicializar o COM, e cada `Com` solta a sua referência.
     unsafe {
@@ -535,7 +532,10 @@ unsafe fn run_operation(flags: u32, add: impl FnOnce(&FileOperationVtbl, *mut c_
     let op = Com(op);
     let vtbl = &**(op.0 as *const *const FileOperationVtbl);
     let flagged = (vtbl.set_operation_flags)(op.0, flags);
-    let (mut hr, _items) = if flagged >= 0 { add(vtbl, op.0)? } else { (flagged, Vec::new()) };
+    if flagged < 0 {
+        return Err(ErroShell::Recusada);
+    }
+    let (mut hr, _items) = add(vtbl, op.0)?;
     if hr >= 0 {
         hr = (vtbl.perform_operations)(op.0);
     }
@@ -562,8 +562,8 @@ unsafe fn shell_item(path: &Path) -> Result<Com, ErroShell> {
 }
 
 /// Caminho com zero final, para as APIs do Windows.
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Inicializa o COM na thread que chama e desfaz ao sair, inclusive quando a chamada já o tinha inicializado.
@@ -587,14 +587,24 @@ impl Drop for Apartment {
     }
 }
 
+/// O clipboard aberto por `open`; fecha ao sair do escopo.
+struct Clipboard;
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        // SAFETY: par do `OpenClipboard` de `open`.
+        unsafe { CloseClipboard() };
+    }
+}
+
 /// Abre o clipboard. Outro programa pode estar com ele aberto por um instante, então tenta algumas vezes.
-fn open() -> bool {
-    (0..10).any(|_| {
-        let ok = unsafe { OpenClipboard(std::ptr::null_mut()) } != 0;
-        if !ok {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+fn open() -> Option<Clipboard> {
+    (0..10).find_map(|_| {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return Some(Clipboard);
         }
-        ok
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        None
     })
 }
 
@@ -606,12 +616,8 @@ const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
 /// Os arquivos e o efeito (copiar ou recortar) do clipboard, lidos na mesma abertura. Vazio quando o clipboard
 /// não abre ou não tem arquivo.
 pub fn snapshot() -> Snapshot {
-    if !open() {
-        return Snapshot::default();
-    }
-    let out = read_open();
-    unsafe { CloseClipboard() };
-    out
+    let Some(_clipboard) = open() else { return Snapshot::default() };
+    read_open()
 }
 
 /// Lê os arquivos e o efeito do clipboard já aberto por quem chama. Não fecha o clipboard.
@@ -636,18 +642,15 @@ fn read_open() -> Snapshot {
 /// Esvazia o clipboard só se ele ainda tem exatamente `expected` (os mesmos arquivos, na ordem, com o mesmo efeito).
 /// Lê e esvazia na mesma abertura, então um clipboard trocado por outro programa ou pelo usuário fica como está.
 pub fn clear_if_same(expected: &Snapshot) {
-    if !open() {
-        return;
-    }
+    let Some(_clipboard) = open() else { return };
     if read_open() == *expected {
         unsafe { EmptyClipboard() };
     }
-    unsafe { CloseClipboard() };
 }
 
 /// O formato "Preferred DropEffect" registrado no Windows. `0` se o sistema não o dá.
 fn drop_effect_format() -> u32 {
-    let name: Vec<u16> = PREFERRED_DROP_EFFECT.encode_utf16().chain(std::iter::once(0)).collect();
+    let name = wide(PREFERRED_DROP_EFFECT);
     unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
@@ -719,7 +722,7 @@ fn payload(paths: &[PathBuf], cut: bool) -> (Vec<u8>, u32) {
         std::slice::from_raw_parts(&header as *const DROPFILES as *const u8, std::mem::size_of::<DROPFILES>()).to_vec()
     };
     for path in paths {
-        for unit in path.as_os_str().encode_wide().chain(std::iter::once(0)) {
+        for unit in wide(path) {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
     }
@@ -733,9 +736,9 @@ fn payload(paths: &[PathBuf], cut: bool) -> (Vec<u8>, u32) {
 pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     let (bytes, effect) = payload(paths, cut);
 
-    if !open() {
+    let Some(_clipboard) = open() else {
         return Err("A área de transferência está ocupada. Tente de novo.".into());
-    }
+    };
     let result = unsafe {
         if EmptyClipboard() == 0 {
             Err("Não foi possível limpar a área de transferência.".to_string())
@@ -754,7 +757,6 @@ pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
         // Quem escreveu é o próprio backend: esvaziar aqui não apaga nada do usuário, só o que ficou pela metade.
         unsafe { EmptyClipboard() };
     }
-    unsafe { CloseClipboard() };
     result
 }
 

@@ -836,7 +836,7 @@ pub fn mais_externos(rels: &[String]) -> Vec<String> {
 /// do link sai só ele, nunca o destino. O que não cabe na Lixeira fica e vem com `sem_lixeira`.
 pub fn recycle_many(project: &Path, rels: &[String]) -> Exclusao {
     excluir_cada(project, rels, |path| {
-        if !platform::cabe_na_lixeira(path, tamanho(path, std::fs::symlink_metadata(path))) {
+        if !platform::cabe_na_lixeira(path, || tamanho(path, std::fs::symlink_metadata(path))) {
             return Err((erro_lixeira(ErroShell::SemLixeira), true));
         }
         match platform::mandar_para_lixeira(path) {

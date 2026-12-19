@@ -24,7 +24,7 @@ pub fn extract_paths(args: &[String], cwd: &Path) -> Vec<PathBuf> {
             return None;
         }
         let path = if arg.ends_with(':') { PathBuf::from(format!("{arg}\\")) } else { PathBuf::from(arg) };
-        Some(if path.is_absolute() { path } else { cwd.join(path) })
+        Some(cwd.join(path))
     }).collect()
 }
 
