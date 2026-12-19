@@ -9,7 +9,8 @@ use crate::ide::git;
 use crate::proc;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// Mais linhas casadas que isto não voltam: a resposta marca `truncated` e para de procurar.
 pub const MAX_LINES: usize = 2000;
@@ -187,8 +188,9 @@ pub fn search(dir: &Path, query: &Query) -> Result<Results, String> {
     let re = compile(query)?;
     let filter = filters(query)?;
     let mut hits = 0usize;
+    let base = files::base_projeto(dir);
     for path in candidates(dir, &filter)? {
-        let doc = match load(dir, &path) {
+        let doc = match load_em(dir, &base, &path) {
             Ok(doc) => doc,
             Err(reason) => {
                 skip(&mut out.skipped, &mut out.skipped_omitted, path, reason);
@@ -228,15 +230,19 @@ pub fn quick_open(dir: &Path, term: &str) -> Result<Quick, String> {
         })
         .collect();
     let name_of = |p: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase();
-    hits.sort_by_cached_key(|p| (!words.iter().all(|w| name_of(p).contains(w)), p.len(), p.clone()));
-    // `plain` toca o disco, então só confere os que entram na lista. O total desconta os recusados entre os conferidos.
+    hits.sort_by_cached_key(|p| {
+        let name = name_of(p);
+        (!words.iter().all(|w| name.contains(w)), p.len(), p.clone())
+    });
+    // `plain_em` toca o disco, então só confere os que entram na lista. O total desconta os recusados entre os conferidos.
     let mut total = hits.len();
     let mut paths = Vec::new();
+    let base = files::base_projeto(dir);
     for p in hits {
         if paths.len() == MAX_QUICK {
             break;
         }
-        if files::plain(dir, &p, false).is_ok() { paths.push(p) } else { total -= 1 }
+        if files::plain_em(dir, &base, &p, false).is_ok() { paths.push(p) } else { total -= 1 }
     }
     Ok(Quick { paths, total })
 }
@@ -251,14 +257,20 @@ pub fn preview(dir: &Path, query: &Query, replacement: &str) -> Result<Preview, 
     let rep = template(query, &re, replacement)?;
     let filter = filters(query)?;
     let mut shown = 0usize;
+    let base = files::base_projeto(dir);
     for path in candidates(dir, &filter)? {
-        let Ok(doc) = load(dir, &path) else { continue };
-        let (result, count) = replace_text(&re, &doc.text, &rep, query.preserve_case);
-        if count == 0 {
+        let Ok(doc) = load_em(dir, &base, &path) else { continue };
+        if !lines(&doc.text).any(|(_, body)| first_hit(&re, body).is_some()) {
             continue;
         }
+        // Com a lista cheia o arquivo só conta, sem montar o resultado.
+        if out.files.len() >= MAX_PREVIEW_FILES {
+            out.omitted_files += 1;
+            continue;
+        }
+        let (result, count) = replace_text(&re, &doc.text, &rep, query.preserve_case);
         let size = doc.text.len() + result.len();
-        if out.files.len() >= MAX_PREVIEW_FILES || shown + size > MAX_PREVIEW_BYTES {
+        if shown + size > MAX_PREVIEW_BYTES {
             out.omitted_files += 1;
             continue;
         }
@@ -280,8 +292,9 @@ pub fn apply(dir: &Path, request: &ApplyRequest) -> Result<Applied, String> {
     let rep = template(query, &re, &request.replacement)?;
     let listed = candidates(dir, &filters(query)?)?;
     let mut out = Applied { applied: Vec::new(), errors: Vec::new() };
+    let base = files::base_projeto(dir);
     for pick in &request.files {
-        match apply_one(dir, &listed, &re, &rep, query.preserve_case, pick) {
+        match apply_one(dir, &base, &listed, &re, &rep, query.preserve_case, pick) {
             Ok(count) => out.applied.push(Done { path: pick.path.clone(), count }),
             Err(error) => out.errors.push(Failed { path: pick.path.clone(), error }),
         }
@@ -289,11 +302,11 @@ pub fn apply(dir: &Path, request: &ApplyRequest) -> Result<Applied, String> {
     Ok(out)
 }
 
-fn apply_one(dir: &Path, listed: &[String], re: &Regex, rep: &str, preserve: bool, pick: &Pick) -> Result<usize, String> {
+fn apply_one(dir: &Path, base: &Result<PathBuf, String>, listed: &[String], re: &Regex, rep: &str, preserve: bool, pick: &Pick) -> Result<usize, String> {
     if listed.binary_search(&pick.path).is_err() {
         return Err("Este arquivo não está na pesquisa atual (filtro, ignorado ou apagado). Nada foi gravado.".into());
     }
-    let doc = load(dir, &pick.path).map_err(|reason| format!("{} Nada foi gravado.", reason_text(reason)))?;
+    let doc = load_em(dir, base, &pick.path).map_err(|reason| format!("{} Nada foi gravado.", reason_text(reason)))?;
     if doc.revision != pick.revision {
         return Err("O arquivo mudou desde a prévia. Nada foi gravado; faça a prévia de novo.".into());
     }
@@ -381,7 +394,7 @@ fn template(query: &Query, re: &Regex, replacement: &str) -> Result<String, Stri
 struct Filter {
     include: Vec<Regex>,
     exclude: Vec<Regex>,
-    only: Option<Vec<String>>,
+    only: Option<HashSet<String>>,
 }
 
 /// Os filtros de caminho de `query`: cada trecho vira um padrão sem diferença de caixa; `only` vai com "/".
@@ -413,9 +426,15 @@ fn glob(term: &str) -> Result<Regex, String> {
 /// Os caminhos que a busca enxerga, em ordem, depois dos filtros. Com repositório, são os do `git ls-files`
 /// (rastreados e não ignorados); sem ele, a pasta percorrida (`caminhos_da_pasta`).
 fn candidates(dir: &Path, filter: &Filter) -> Result<Vec<String>, String> {
-    let mut paths = match git::modo(dir)? {
+    // O `ls-files` corre junto com o modo; fora do modo repositório, o que ele respondeu é descartado.
+    let (modo, listados) = std::thread::scope(|scope| {
+        let modo = scope.spawn(|| git::modo(dir));
+        let listados = scope.spawn(|| proc::git_saida(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]));
+        (modo.join(), listados.join())
+    });
+    let mut paths = match git::juntar(modo, "o modo do Git")? {
         git::Modo::Repo => {
-            let out = proc::git_saida(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+            let out = git::juntar(listados, "os arquivos do Git")?;
             out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
         }
         _ => caminhos_da_pasta(dir)?,
@@ -453,13 +472,20 @@ fn caminhos_da_pasta(dir: &Path) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-/// Lê `path` como texto para a busca ou a substituição. Diz o motivo quando não entra. Nada é gravado aqui.
+/// O `load_em` de um arquivo só. Só os testes usam esta forma.
+#[cfg(test)]
 fn load(dir: &Path, path: &str) -> Result<Doc, SkipReason> {
+    load_em(dir, &files::base_projeto(dir), path)
+}
+
+/// Lê `path` como texto para a busca ou a substituição. Diz o motivo quando não entra. Nada é gravado aqui. `base` é o
+/// projeto canonizado (`files::base_projeto`), lido uma vez para todos os arquivos.
+fn load_em(dir: &Path, base: &Result<PathBuf, String>, path: &str) -> Result<Doc, SkipReason> {
     let meta = std::fs::symlink_metadata(dir.join(path)).map_err(|_| SkipReason::Unreadable)?;
     if !meta.is_file() {
         return Err(SkipReason::NotFile);
     }
-    files::plain(dir, path, false).map_err(|_| SkipReason::NotFile)?;
+    files::plain_em(dir, base, path, false).map_err(|_| SkipReason::NotFile)?;
     if meta.len() > files::MAX_FILE {
         return Err(SkipReason::TooLarge);
     }
@@ -565,13 +591,12 @@ fn reason_text(reason: SkipReason) -> &'static str {
 
 /// A janela de até 400 caracteres de `line` que contém a ocorrência em `at` (em bytes). Começa uns 40 caracteres antes.
 fn window(line: &str, at: usize) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= MAX_TEXT {
+    if line.chars().nth(MAX_TEXT).is_none() {
         return line.to_string();
     }
     let hit = line[..at].chars().count();
     let start = hit.saturating_sub(CONTEXT_BEFORE);
-    chars[start..(start + MAX_TEXT).min(chars.len())].iter().collect()
+    line.chars().skip(start).take(MAX_TEXT).collect()
 }
 
 #[cfg(test)]

@@ -46,13 +46,23 @@ pub(crate) fn classificar(bytes: &[u8], max: u64) -> Texto<'_> {
     if is_binary(bytes) {
         return Texto::Binario;
     }
-    let corpo = bytes.strip_prefix(&BOM).unwrap_or(bytes);
+    let corpo = sem_bom_bytes(bytes);
     Texto::Lido { corpo, bom: corpo.len() < bytes.len(), utf8: std::str::from_utf8(corpo).ok() }
+}
+
+/// Os bytes sem o BOM, que é o que a tela mostra.
+pub(crate) fn sem_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&BOM).unwrap_or(bytes)
 }
 
 /// Impressão digital (FNV-1a de 64 bits) dos bytes. Serve de revisão: se o conteúdo mudar, a revisão muda.
 pub(crate) fn fingerprint(bytes: &[u8]) -> String {
-    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    fingerprint_partes(&[bytes])
+}
+
+/// A `fingerprint` das partes em sequência, como se fossem um bloco só, sem juntá-las.
+pub(crate) fn fingerprint_partes(partes: &[&[u8]]) -> String {
+    let hash = partes.iter().copied().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
 }
 
@@ -121,10 +131,10 @@ fn with_ignored(mut entries: Vec<Entry>, paths: &[String], ignored: &HashSet<Str
     entries
 }
 
-/// As entradas de uma pasta e o caminho de cada uma, relativo ao projeto (o que o `check-ignore` recebe).
-/// Entradas de uma pasta e os nomes ignorados.
+/// As entradas de uma pasta e, na mesma ordem, o caminho de cada uma.
 type Listagem = (Vec<Entry>, Vec<String>);
 
+/// As entradas de uma pasta e o caminho de cada uma, relativo ao projeto (o que o `check-ignore` recebe).
 fn list_one(project: &Path, rel: &str) -> Result<Listagem, String> {
     let dir = inside(project, rel, true)?;
     let root = rel.is_empty();
@@ -141,9 +151,18 @@ fn list_one(project: &Path, rel: &str) -> Result<Listagem, String> {
             Some(Entry { name, dir, ignored: false })
         })
         .collect();
-    entries.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
-    let paths: Vec<String> = entries.iter().map(|e| if root { e.name.clone() } else { format!("{rel}/{}", e.name) }).collect();
+    entries.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
+    let paths: Vec<String> = entries.iter().map(|e| juntar_rel(rel, &e.name)).collect();
     Ok((entries, paths))
+}
+
+/// `nome` dentro da pasta `pasta` do projeto (com "/"; vazia é a raiz).
+fn juntar_rel(pasta: &str, nome: &str) -> String {
+    if pasta.is_empty() {
+        nome.to_string()
+    } else {
+        format!("{pasta}/{nome}")
+    }
 }
 
 /// O arquivo `rel` do projeto (com barras "/"). Arquivo grande ou binário volta sem `text`.
@@ -159,7 +178,7 @@ pub fn read_at(path: &Path) -> Result<Content, String> {
 }
 
 /// Recusa caminho relativo onde só vale o absoluto que o usuário escolheu.
-fn absoluto(path: &Path) -> Result<(), String> {
+pub(crate) fn absoluto(path: &Path) -> Result<(), String> {
     if path.is_absolute() {
         Ok(())
     } else {
@@ -167,9 +186,9 @@ fn absoluto(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Recusa o que não é imagem para `midia::classificar` (que decide pela extensão).
+/// Recusa o que não é imagem para `midia::por_extensao`, sem abrir o arquivo.
 fn media_ext(path: &Path, label: &str) -> Result<(), String> {
-    if super::midia::classificar(path) == Some(super::midia::TipoMidia::Imagem) {
+    if super::midia::por_extensao(path) == Some(super::midia::TipoMidia::Imagem) {
         Ok(())
     } else {
         Err(format!("Tipo de arquivo não aberto como mídia: {label}"))
@@ -192,7 +211,7 @@ fn read_path(file: &Path) -> Result<Content, String> {
 /// Imagem acima disto não é lida: a aba mostra o erro. Os bytes inteiros passam pela memória do app.
 pub(crate) const MAX_MEDIA: u64 = 32 * 1_048_576;
 
-/// Os bytes do arquivo de imagem `rel` do projeto, para a aba de mídia. A extensão precisa ser de imagem (`midia::classificar`);
+/// Os bytes do arquivo de imagem `rel` do projeto, para a aba de mídia. A extensão precisa ser de imagem (`midia::por_extensao`);
 /// o caminho passa por `plain` (sem `.git`, sem link em nenhuma parte, sem sair do projeto); e o arquivo não pode passar
 /// de `MAX_MEDIA`. Não há sniff de conteúdo: o navegador é quem decodifica (e recusa o que não for imagem).
 pub fn read_media(project: &Path, rel: &str) -> Result<Vec<u8>, String> {
@@ -212,13 +231,12 @@ pub fn read_media_at(path: &Path) -> Result<Vec<u8>, String> {
 fn read_media_path(file: &Path, label: &str) -> Result<Vec<u8>, String> {
     let grande = || format!("Arquivo grande demais para abrir aqui (limite de 32 MiB): {label}");
     let erro = |e: std::io::Error| format!("Não foi possível ler o arquivo: {e}");
-    // Um handle só: o tamanho checado é o do arquivo que se lê. O `take` corta o que crescer depois do `metadata`.
+    // Um handle só: o tamanho checado é o do arquivo que se lê. O `ler_ate` corta o que crescer depois do `metadata`.
     let handle = File::open(file).map_err(erro)?;
     if handle.metadata().map_err(erro)?.len() > MAX_MEDIA {
         return Err(grande());
     }
-    let mut bytes = Vec::new();
-    handle.take(MAX_MEDIA + 1).read_to_end(&mut bytes).map_err(erro)?;
+    let bytes = ler_ate(handle, MAX_MEDIA).map_err(erro)?;
     if bytes.len() as u64 > MAX_MEDIA {
         return Err(grande());
     }
@@ -401,11 +419,9 @@ fn put(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
 /// confere de novo que o último nível não virou link e que o caminho ainda leva ao mesmo arquivo. Como o arquivo aberto não
 /// pode mais ser renomeado por outro programa, isso fecha a troca por link entre a validação e a abertura.
 fn hold(project: &Path, rel: &str) -> Result<File, String> {
-    let lexical = plain(project, rel, false)?;
-    let real = inside(project, rel, false)?;
+    let (lexical, real) = plain_em(project, &base_projeto(project), rel, false)?;
     let file = platform::abrir_para_gravar(&lexical).map_err(open_err)?;
-    let link = std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink());
-    if link || lexical.canonicalize().ok().as_deref() != Some(real.as_path()) {
+    if lexical.is_symlink() || lexical.canonicalize().ok().as_deref() != Some(real.as_path()) {
         return Err(format!("{rel} mudou de lugar desde a validação. Nada foi gravado."));
     }
     Ok(file)
@@ -425,10 +441,10 @@ fn hold_absolute(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Mensagem para quem não conseguiu abrir o arquivo para gravar. Outro programa com o arquivo aberto para gravar cai aqui.
 /// A recusa de gravação que pode passar sozinha: outro programa está com o arquivo aberto.
 pub const EM_USO: &str = "Outro programa está gravando este arquivo agora. Nada foi gravado; tente de novo.";
 
+/// Mensagem para quem não conseguiu abrir o arquivo para gravar. Outro programa com o arquivo aberto para gravar cai aqui.
 fn open_err(e: std::io::Error) -> String {
     if platform::em_uso(&e) {
         EM_USO.into()
@@ -474,10 +490,12 @@ pub fn check_name(name: &str) -> Result<(), String> {
 pub(crate) fn no_git(rel: &str) -> Result<(), String> {
     separador_ok(rel)?;
     if rel.split('/').any(eh_git) {
-        return Err("A pasta .git não pode ser alterada aqui.".into());
+        return Err(GIT_PROTEGIDO.into());
     }
     Ok(())
 }
+
+const GIT_PROTEGIDO: &str = "A pasta .git não pode ser alterada aqui.";
 
 /// Recusa barra invertida e `:` em caminho relativo (ver `no_git`): o separador do contrato é `/`.
 fn separador_ok(rel: &str) -> Result<(), String> {
@@ -492,6 +510,11 @@ pub fn eh_git(parte: &str) -> bool {
     parte.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
 }
 
+/// O `eh_git` de uma parte de um caminho do sistema.
+fn componente_git(c: Component) -> bool {
+    eh_git(&c.as_os_str().to_string_lossy())
+}
+
 /// Recusa link simbólico ou junction em qualquer parte de `rel`, inclusive pasta do meio. Seguir um desses faria a ação
 /// cair em outro lugar, mesmo que o destino esteja dentro do projeto (um alias para `.git`, por exemplo). A raiz do
 /// projeto fica de fora: ela pode ser um link legítimo.
@@ -500,7 +523,7 @@ pub(crate) fn no_links(project: &Path, rel: &str) -> Result<(), String> {
     let mut cur = project.to_path_buf();
     for (i, part) in parts.iter().enumerate() {
         cur.push(part);
-        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        if cur.is_symlink() {
             return Err(if i + 1 == parts.len() {
                 format!("{rel} é um link. Links não são renomeados nem excluídos por aqui.")
             } else {
@@ -515,16 +538,27 @@ pub(crate) fn no_links(project: &Path, rel: &str) -> Result<(), String> {
 /// forma `\\?\` que o `canonicalize` devolve. `dir` diz se é pasta (o cwd do shell) ou arquivo. Recusa `.git`, barra
 /// invertida, link em qualquer parte do caminho (a ação não pode seguir o link e mexer no destino dele) e o que sai do projeto.
 pub fn plain(project: &Path, rel: &str, dir: bool) -> Result<PathBuf, String> {
+    plain_em(project, &base_projeto(project), rel, dir).map(|(lexical, _)| lexical)
+}
+
+/// O `plain` com o projeto já canonizado em `base` (ver `base_projeto`), para quem confere muitos caminhos. Devolve o
+/// caminho de `plain` e o real. O erro de `base` só aparece depois das recusas que não dependem dele.
+pub(crate) fn plain_em(project: &Path, base: &Result<PathBuf, String>, rel: &str, dir: bool) -> Result<(PathBuf, PathBuf), String> {
     no_git(rel)?;
     no_links(project, rel)?;
     valid_rel(rel)?;
-    let base = canon_project(project)?;
+    let base = base.clone()?;
     let real = inside_em(&base, rel, dir)?;
     // O caminho real pega o `.git` que o nome escrito esconde, como o nome curto `GIT~1`.
-    if real.strip_prefix(&base).is_ok_and(|r| r.components().any(|c| eh_git(&c.as_os_str().to_string_lossy()))) {
-        return Err("A pasta .git não pode ser alterada aqui.".into());
+    if real.strip_prefix(&base).is_ok_and(|r| r.components().any(componente_git)) {
+        return Err(GIT_PROTEGIDO.into());
     }
-    Ok(rel.split('/').filter(|p| !p.is_empty()).fold(project.to_path_buf(), |path, part| path.join(part)))
+    Ok((juntar_partes(project, rel), real))
+}
+
+/// `project` mais as partes de `rel`, uma a uma.
+fn juntar_partes(project: &Path, rel: &str) -> PathBuf {
+    rel.split('/').filter(|p| !p.is_empty()).fold(project.to_path_buf(), |path, part| path.join(part))
 }
 
 /// Renomeia o arquivo `rel` para `name`, na mesma pasta. Não sobrescreve: se o nome já existe (inclusive como link quebrado),
@@ -535,19 +569,15 @@ pub fn rename(project: &Path, rel: &str, name: &str) -> Result<String, String> {
     if it.name == name {
         return Ok(it.rel);
     }
-    let next = match it.rel.rsplit_once('/') {
-        Some((parent, _)) => format!("{parent}/{name}"),
-        None => name.to_string(),
-    };
+    let next = juntar_rel(it.rel.rsplit_once('/').map_or("", |(parent, _)| parent), name);
     let dest = it.path.with_file_name(name);
-    let meta = std::fs::symlink_metadata(&dest);
-    let occupied = meta.is_ok();
-    let link = meta.is_ok_and(|m| m.file_type().is_symlink());
-    let same_file = occupied && !link && dest.canonicalize().ok() == it.path.canonicalize().ok();
-    if occupied && !same_file {
-        return Err(format!("Já existe um item chamado “{name}” nesta pasta."));
-    }
-    if same_file {
+    // O nome ocupado só passa quando é o próprio arquivo, com outra caixa.
+    let troca_de_caixa = match std::fs::symlink_metadata(&dest) {
+        Err(_) => false,
+        Ok(m) if !m.file_type().is_symlink() && dest.canonicalize().ok() == it.path.canonicalize().ok() => true,
+        Ok(_) => return Err(format!("Já existe um item chamado “{name}” nesta pasta.")),
+    };
+    if troca_de_caixa {
         // O Windows vê `a.txt` e `A.txt` como um só: vai primeiro para um nome temporário, sem sobrescrever.
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let tmp = it.path.with_file_name(format!(".orq-renomear-{}-{stamp}.tmp", std::process::id()));
@@ -723,8 +753,7 @@ fn colados(n: usize, total: usize, msg: &str) -> String {
 /// Devolve, por item, o caminho de destino e o `rel` novo.
 fn move_plan(project: &Path, rels: &[String], dest: &str) -> Result<Vec<(Item, PathBuf, String)>, String> {
     let items = selection(project, rels)?;
-    let dest_path = plain(project, dest, true)?;
-    let dest_canon = dest_path.canonicalize().map_err(|e| format!("Não foi possível abrir a pasta de destino: {e}"))?;
+    let (dest_path, dest_canon) = pasta_destino(project, dest)?;
     let dest_rel = limpo(dest);
     let mut taken = HashSet::new();
     let mut plan = Vec::with_capacity(items.len());
@@ -733,7 +762,7 @@ fn move_plan(project: &Path, rels: &[String], dest: &str) -> Result<Vec<(Item, P
         if it.dir && dest_canon.starts_with(&src_canon) {
             return Err(format!("Não é possível mover “{}” para dentro dela mesma ou de uma pasta dentro dela. Nada foi movido.", it.name));
         }
-        if it.path.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(dest_canon.as_path()) {
+        if ja_esta_em(&it.path, &dest_canon) {
             return Err(format!("“{}” já está nesta pasta. Nada foi movido.", it.name));
         }
         let clash = !taken.insert(it.name.to_lowercase());
@@ -741,10 +770,22 @@ fn move_plan(project: &Path, rels: &[String], dest: &str) -> Result<Vec<(Item, P
         if clash || std::fs::symlink_metadata(&to).is_ok() {
             return Err(format!("Já existe um item chamado “{}” na pasta de destino. Nada foi movido.", it.name));
         }
-        let to_rel = if dest_rel.is_empty() { it.name.clone() } else { format!("{dest_rel}/{}", it.name) };
+        let to_rel = juntar_rel(&dest_rel, &it.name);
         plan.push((it, to, to_rel));
     }
     Ok(plan)
+}
+
+/// A pasta de destino `dest` do projeto: o caminho para a ação e o real.
+fn pasta_destino(project: &Path, dest: &str) -> Result<(PathBuf, PathBuf), String> {
+    let path = plain(project, dest, true)?;
+    let canon = path.canonicalize().map_err(|e| format!("Não foi possível abrir a pasta de destino: {e}"))?;
+    Ok((path, canon))
+}
+
+/// `path` já é um item da pasta cujo caminho real é `dest_canon`.
+fn ja_esta_em(path: &Path, dest_canon: &Path) -> bool {
+    path.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(dest_canon)
 }
 
 /// Move os itens `rels` para a pasta `dest` do projeto (vazio é a raiz), como o arrastar e soltar. Tudo é checado antes
@@ -795,7 +836,7 @@ pub fn mais_externos(rels: &[String]) -> Vec<String> {
 /// do link sai só ele, nunca o destino. O que não cabe na Lixeira fica e vem com `sem_lixeira`.
 pub fn recycle_many(project: &Path, rels: &[String]) -> Exclusao {
     excluir_cada(project, rels, |path| {
-        if !platform::cabe_na_lixeira(path, tamanho(path)) {
+        if !platform::cabe_na_lixeira(path, tamanho(path, std::fs::symlink_metadata(path))) {
             return Err((erro_lixeira(ErroShell::SemLixeira), true));
         }
         match platform::mandar_para_lixeira(path) {
@@ -846,9 +887,9 @@ fn alvo_excluir(project: &Path, rel: &str) -> Result<PathBuf, String> {
     valid_rel(rel)?;
     let (pai, nome) = rel.rsplit_once('/').unwrap_or(("", rel));
     no_links(project, pai)?;
-    let path = rel.split('/').fold(project.to_path_buf(), |path, part| path.join(part));
+    let path = juntar_partes(project, rel);
     let meta = std::fs::symlink_metadata(&path).map_err(|_| "Não existe mais.".to_string())?;
-    let base = canon_project(project)?;
+    let base = base_projeto(project)?;
     let abrir = |e: std::io::Error| format!("Não foi possível abrir: {e}");
     // O caminho real pega o `.git` que o nome escrito esconde (`GIT~1`, `.git.`). O do link não é seguido: vale o da pasta dele.
     let real = if meta.file_type().is_symlink() {
@@ -859,24 +900,16 @@ fn alvo_excluir(project: &Path, rel: &str) -> Result<PathBuf, String> {
     let dentro = real.strip_prefix(&base).ok().and_then(|r| r.components().next());
     match dentro {
         None => Err(format!("Caminho fora do projeto: {rel}")),
-        Some(c) if eh_git(&c.as_os_str().to_string_lossy()) => Err("A pasta .git do projeto não pode ser excluída aqui.".into()),
+        Some(c) if componente_git(c) => Err("A pasta .git do projeto não pode ser excluída aqui.".into()),
         Some(_) => Ok(path),
     }
 }
 
-/// Os bytes de `path`, com tudo o que há dentro, sem seguir link. O que não dá para ler conta como zero.
-fn tamanho(path: &Path) -> u64 {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| tamanho_da_entrada(&e)).sum(),
-        Ok(m) if m.is_file() => m.len(),
-        _ => 0,
-    }
-}
-
-/// O `metadata` da entrada vem da própria listagem no Windows e não segue link.
-fn tamanho_da_entrada(entrada: &std::fs::DirEntry) -> u64 {
-    match entrada.metadata() {
-        Ok(m) if m.is_dir() => std::fs::read_dir(entrada.path()).into_iter().flatten().flatten().map(|e| tamanho_da_entrada(&e)).sum(),
+/// Os bytes de `path`, com tudo o que há dentro, sem seguir link. `meta` é o `metadata` dele, também sem seguir link: o
+/// de uma entrada vem da própria listagem no Windows. O que não dá para ler conta como zero.
+fn tamanho(path: &Path, meta: std::io::Result<std::fs::Metadata>) -> u64 {
+    match meta {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| tamanho(&e.path(), e.metadata())).sum(),
         Ok(m) if m.is_file() => m.len(),
         _ => 0,
     }
@@ -913,7 +946,14 @@ pub fn reveal(project: &Path, rel: &str) -> Result<(), String> {
 /// Cria um arquivo vazio `name` dentro da pasta `dir` do projeto (vazio é a raiz). Devolve o caminho relativo criado.
 /// Não sobrescreve: `create_new` recusa nome já existente, inclusive link quebrado.
 pub fn create_file(project: &Path, dir: &str, name: &str) -> Result<String, String> {
-    create(project, dir, name, false, "")
+    create(project, dir, name, false, "").map_err(motivo_da_falha)
+}
+
+/// A mensagem de uma falha de criação.
+fn motivo_da_falha(falha: FalhaNovo) -> String {
+    match falha {
+        FalhaNovo::Existe(why) | FalhaNovo::Criar(why) | FalhaNovo::Gravar(why) => why,
+    }
 }
 
 /// Por que `create_written` não gravou.
@@ -936,7 +976,7 @@ pub fn create_written(project: &Path, rel: &str, text: &str) -> Result<(), Falha
 /// `create_written` com a gravação trocável, para o teste simular a falha depois de criar.
 fn create_written_with(project: &Path, rel: &str, text: &str, write: impl FnOnce(&Path, &str, &str) -> Result<(), String>) -> Result<(), FalhaNovo> {
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    create(project, dir, name, false, text).map_err(|why| if why == exists(name) { FalhaNovo::Existe(why) } else { FalhaNovo::Criar(why) })?;
+    create(project, dir, name, false, text)?;
     write(project, rel, text).map_err(|why| {
         let file = project.join(rel);
         if std::fs::metadata(&file).is_ok_and(|m| m.len() == 0) {
@@ -951,28 +991,28 @@ fn create_written_with(project: &Path, rel: &str, text: &str, write: impl FnOnce
 /// Cria a pasta `name` dentro da pasta `dir` do projeto (vazio é a raiz). Devolve o caminho relativo criado.
 /// Não sobrescreve: `create_dir` falha se o nome já existe, seja arquivo, pasta ou link.
 pub fn create_dir(project: &Path, dir: &str, name: &str) -> Result<String, String> {
-    create(project, dir, name, true, "")
+    create(project, dir, name, true, "").map_err(motivo_da_falha)
 }
 
-/// `text` é o que vai ser gravado no arquivo logo depois: grande demais, nada é criado.
-fn create(project: &Path, dir: &str, name: &str, folder: bool, text: &str) -> Result<String, String> {
-    let parent = plain(project, dir, true)?;
-    check_new_name(name)?;
+/// `text` é o que vai ser gravado no arquivo logo depois: grande demais, nada é criado. A falha é `Existe` ou `Criar`.
+fn create(project: &Path, dir: &str, name: &str, folder: bool, text: &str) -> Result<String, FalhaNovo> {
+    let parent = plain(project, dir, true).map_err(FalhaNovo::Criar)?;
+    check_new_name(name).map_err(FalhaNovo::Criar)?;
     let path = parent.join(name);
     // `symlink_metadata` também vê link quebrado, que o `create_new` recusaria de qualquer jeito; a checagem dá a mensagem certa.
     if std::fs::symlink_metadata(&path).is_ok() {
-        return Err(exists(name));
+        return Err(FalhaNovo::Existe(exists(name)));
     }
-    check_size(text)?;
+    check_size(text).map_err(FalhaNovo::Criar)?;
     let made = if folder {
         std::fs::create_dir(&path)
     } else {
         std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map(drop)
     };
     match made {
-        Ok(()) => Ok(if dir.trim_end_matches('/').is_empty() { name.to_string() } else { format!("{}/{name}", dir.trim_end_matches('/')) }),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(exists(name)),
-        Err(e) => Err(format!("Não foi possível criar {}: {e}", if folder { "a pasta" } else { "o arquivo" })),
+        Ok(()) => Ok(juntar_rel(dir.trim_end_matches('/'), name)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(FalhaNovo::Existe(exists(name))),
+        Err(e) => Err(FalhaNovo::Criar(format!("Não foi possível criar {}: {e}", if folder { "a pasta" } else { "o arquivo" }))),
     }
 }
 
@@ -985,7 +1025,7 @@ fn exists(name: &str) -> String {
 pub fn check_new_name(name: &str) -> Result<(), String> {
     check_name(name)?;
     if eh_git(name) {
-        return Err("A pasta .git não pode ser alterada aqui.".into());
+        return Err(GIT_PROTEGIDO.into());
     }
     Ok(())
 }
@@ -1010,7 +1050,7 @@ pub fn paste_detailed(project: &Path, dest: &str, snap: &Snapshot) -> Batch<Move
     let base = dest.trim_end_matches('/');
     executar(Ok(plan), colados, |(src, name)| {
         transfer(&src, &parent, &name, snap.cut)?;
-        let to = if base.is_empty() { name } else { format!("{base}/{name}") };
+        let to = juntar_rel(base, &name);
         Ok(Moved { from: src.display().to_string(), to })
     })
 }
@@ -1021,8 +1061,7 @@ fn paste_plan(project: &Path, dest: &str, snap: &Snapshot) -> Result<(PathBuf, V
         return Err("Não há arquivo ou pasta copiado para colar.".into());
     }
     check_overlap(&snap.paths)?;
-    let parent = plain(project, dest, true)?;
-    let parent_canon = parent.canonicalize().map_err(|e| format!("Não foi possível abrir a pasta de destino: {e}"))?;
+    let (parent, parent_canon) = pasta_destino(project, dest)?;
     let mut taken = HashSet::new();
     let mut plan = Vec::with_capacity(snap.paths.len());
     for src in &snap.paths {
@@ -1034,7 +1073,7 @@ fn paste_plan(project: &Path, dest: &str, snap: &Snapshot) -> Result<(PathBuf, V
 /// Recusa a colagem em que um item aparece de novo ou está dentro de outro item. Compara o caminho do clipboard sem caixa.
 fn check_overlap(paths: &[PathBuf]) -> Result<(), String> {
     let keys: Vec<String> = paths.iter().map(|p| sem_caixa(&p.to_string_lossy()).replace('/', "\\")).collect();
-    let name = |i: usize| paths[i].file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let name = |i: usize| nome_de(&paths[i]);
     // A ordem de recusa é a do item de dentro (ou do primeiro repetido).
     let primeiro = sobreposicoes(&keys, '\\').into_iter().min_by_key(|s| match *s {
         Sobreposicao::Repetido { primeiro, outro } => (primeiro, outro),
@@ -1049,15 +1088,20 @@ fn check_overlap(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
+/// O nome do item no fim de `path`; vazio quando não há.
+fn nome_de(path: &Path) -> String {
+    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
 /// Checa um item copiado antes de colar: ainda existe, não é link, não tem `.git` no caminho nem dentro, não cai dentro de si
 /// mesmo e, se foi recortado, não está já na pasta de destino. Devolve o caminho de origem e o nome que ganha no destino.
 fn check_source(src: &Path, dest: &Path, dest_canon: &Path, cut: bool, taken: &mut HashSet<String>) -> Result<(PathBuf, String), String> {
-    let name = src.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let name = nome_de(src);
     let meta = std::fs::symlink_metadata(src).map_err(|_| format!("“{name}” não existe mais. Nada foi colado."))?;
     if meta.file_type().is_symlink() {
         return Err(format!("“{name}” é um link ou junction. Links não são colados por aqui."));
     }
-    if src.components().any(|c| eh_git(&c.as_os_str().to_string_lossy())) {
+    if src.components().any(componente_git) {
         return Err(format!("“{name}” está dentro de uma pasta .git. Nada foi colado."));
     }
     check_new_name(&name)?;
@@ -1069,7 +1113,7 @@ fn check_source(src: &Path, dest: &Path, dest_canon: &Path, cut: bool, taken: &m
     if dir && dest_canon.starts_with(&src_canon) {
         return Err(format!("Não é possível colar “{name}” dentro dela mesma."));
     }
-    if cut && src.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(dest_canon) {
+    if cut && ja_esta_em(src, dest_canon) {
         return Err(format!("“{name}” já está nesta pasta. Recortar e colar na mesma pasta não faz nada."));
     }
     Ok((src.to_path_buf(), pick_name(dest, &name, dir, taken)))
@@ -1165,10 +1209,11 @@ pub(crate) fn valid_rel(rel: &str) -> Result<(), String> {
 /// (pasta se `dir`, senão arquivo).
 fn inside(project: &Path, rel: &str, dir: bool) -> Result<PathBuf, String> {
     valid_rel(rel)?;
-    inside_em(&canon_project(project)?, rel, dir)
+    inside_em(&base_projeto(project)?, rel, dir)
 }
 
-fn canon_project(project: &Path) -> Result<PathBuf, String> {
+/// O caminho real da pasta do projeto.
+pub(crate) fn base_projeto(project: &Path) -> Result<PathBuf, String> {
     project.canonicalize().map_err(|e| format!("Não foi possível abrir o projeto: {e}"))
 }
 

@@ -47,7 +47,7 @@ pub struct Status {
 }
 
 /// O diff de um arquivo. `patch` é o diff unificado bruto (cabeçalho `diff --git`, `---`, `+++` e os `@@`); vazio quando não há alteração.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Diff {
     pub binary: bool,
@@ -165,14 +165,10 @@ pub fn init(dir: &Path) -> Result<(), String> {
 /// de origem no registro seguinte.
 fn parse_status(out: &str) -> Status {
     let mut st = Status { branch: String::new(), head: String::new(), ahead: 0, behind: 0, files: Vec::new() };
-    let mut detached = false;
     let mut records = out.split('\0');
     while let Some(rec) = records.next() {
         if let Some(head) = rec.strip_prefix("# branch.head ") {
-            detached = head == "(detached)";
-            if !detached {
-                st.branch = head.to_string();
-            }
+            st.branch = head.to_string();
         } else if let Some(oid) = rec.strip_prefix("# branch.oid ") {
             // `(initial)` é o repositório sem commit: o HEAD não tem hash.
             st.head = if oid == "(initial)" { String::new() } else { oid.to_string() };
@@ -182,28 +178,27 @@ fn parse_status(out: &str) -> Status {
             st.behind = counts.next().and_then(|n| n.trim_start_matches('-').parse().ok()).unwrap_or(0);
         } else if let Some(rest) = rec.strip_prefix("1 ") {
             // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-            let f: Vec<&str> = rest.splitn(8, ' ').collect();
-            if let [xy, _, _, _, _, _, _, path] = f.as_slice() {
+            let mut f = rest.splitn(8, ' ');
+            if let (Some(xy), Some(path)) = (f.next(), f.nth(6)) {
                 st.files.push(entry(xy, path, None));
             }
         } else if let Some(rest) = rec.strip_prefix("2 ") {
             // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>, e o caminho de origem no registro seguinte
-            let f: Vec<&str> = rest.splitn(9, ' ').collect();
+            let mut f = rest.splitn(9, ' ');
             let orig = records.next();
-            if let [xy, _, _, _, _, _, _, _, path] = f.as_slice() {
+            if let (Some(xy), Some(path)) = (f.next(), f.nth(7)) {
                 st.files.push(entry(xy, path, orig));
             }
         } else if let Some(rest) = rec.strip_prefix("u ") {
             // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>: conflito
-            let f: Vec<&str> = rest.splitn(10, ' ').collect();
-            if let [_, _, _, _, _, _, _, _, _, path] = f.as_slice() {
+            if let Some(path) = rest.splitn(10, ' ').nth(9) {
                 st.files.push(GitFile { path: path.to_string(), orig_path: None, staged: None, unstaged: Some(Kind::Conflicted) });
             }
         } else if let Some(path) = rec.strip_prefix("? ") {
             st.files.push(GitFile { path: path.to_string(), orig_path: None, staged: None, unstaged: Some(Kind::Untracked) });
         }
     }
-    if detached {
+    if st.branch == "(detached)" {
         // Os 7 primeiros, como o `rev-parse --short` padrão.
         st.branch = st.head.chars().take(7).collect();
     }
@@ -235,11 +230,12 @@ pub fn diff(dir: &Path, rel: &str, staged: bool) -> Result<Diff, String> {
     Ok(snapshot(dir, spec(rel)?, staged)?.diff)
 }
 
-/// O diff de `rel` lido uma vez, com o texto que a revisão cobre. `untracked` diz que o arquivo só existe na pasta:
-/// então o `raw` é o patch sintético que a tela mostra, e não há bloco a tratar.
+/// O diff de `rel` lido uma vez, com a revisão do que ele cobre. `untracked` diz que o arquivo só existe na pasta:
+/// então a revisão é a do patch sintético que a tela mostra, `raw` fica vazio e não há bloco a tratar.
 struct Lido {
     diff: Diff,
     raw: Vec<u8>,
+    revision: String,
     untracked: bool,
 }
 
@@ -257,14 +253,15 @@ fn snapshot(dir: &Path, rel: &str, staged: bool) -> Result<Lido, String> {
     }
     if !staged && !tracked_em(&registros, rel) {
         let diff = untracked(&guarded(dir, rel)?, rel)?;
-        return Ok(Lido { raw: diff.patch.clone().into_bytes(), diff, untracked: true });
+        let revision = files::fingerprint(diff.patch.as_bytes());
+        return Ok(Lido { raw: Vec::new(), revision, diff, untracked: true });
     }
     let raw = juntar(raw, "o diff do Git")?;
-    Ok(Lido { diff: read_diff(&raw), raw, untracked: false })
+    Ok(Lido { diff: read_diff(&raw), revision: revisao(&raw), raw, untracked: false })
 }
 
 /// O resultado de uma thread de leitura; o pânico dela vira "Falha interna ao ler `o_que`.".
-fn juntar<T>(r: std::thread::Result<Result<T, String>>, o_que: &str) -> Result<T, String> {
+pub(crate) fn juntar<T>(r: std::thread::Result<Result<T, String>>, o_que: &str) -> Result<T, String> {
     r.map_err(|_| format!("Falha interna ao ler {o_que}."))?
 }
 
@@ -294,21 +291,26 @@ fn revisao(raw: &[u8]) -> String {
     files::fingerprint(&raw[..raw.len().min(MAX_DIFF + 1)])
 }
 
+/// O `git diff` diz que o arquivo é binário numa linha `Binary files ... differ`.
+fn eh_binario(raw: &[u8]) -> bool {
+    raw.split(|&b| b == b'\n').any(|l| l.starts_with(b"Binary files "))
+}
+
 /// A saída do `git diff`: binário e diff grande viram aviso; o resto segue como patch, com a troca de byte inválido.
 fn read_diff(raw: &[u8]) -> Diff {
+    if eh_binario(raw) {
+        return Diff { binary: true, ..Diff::default() };
+    }
     let text = String::from_utf8_lossy(raw);
-    if text.lines().any(|l| l.starts_with("Binary files ")) {
-        return Diff { binary: true, too_large: false, patch: String::new() };
-    }
     if text.len() > MAX_DIFF {
-        return Diff { binary: false, too_large: true, patch: String::new() };
+        return Diff { too_large: true, ..Diff::default() };
     }
-    Diff { binary: false, too_large: false, patch: text.to_string() }
+    Diff { patch: text.to_string(), ..Diff::default() }
 }
 
 /// Um arquivo que o Git não conhece: um patch de arquivo novo, com todas as linhas acrescentadas. Sem o arquivo no disco, não há diff.
 fn untracked(file: &Path, rel: &str) -> Result<Diff, String> {
-    let empty = Diff { binary: false, too_large: false, patch: String::new() };
+    let empty = Diff::default();
     if !file.is_file() {
         return Ok(empty);
     }
@@ -362,8 +364,13 @@ pub fn unstage(dir: &Path, paths: &[String]) -> Result<(), String> {
     proc::git_saida(dir, &args).map(|_| ())
 }
 
+/// O nome (`HEAD`, `MERGE_HEAD`) aponta para um objeto neste repositório.
+fn ref_existe(dir: &Path, nome: &str) -> bool {
+    proc::git_saida(dir, &["rev-parse", "-q", "--verify", nome]).is_ok()
+}
+
 fn has_head(dir: &Path) -> bool {
-    proc::git_saida(dir, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok()
+    ref_existe(dir, "HEAD")
 }
 
 /// Commita o que está no índice. Os hooks do repositório rodam normalmente.
@@ -373,7 +380,7 @@ pub fn commit(dir: &Path, message: &str) -> Result<(), String> {
         return Err("Escreva a mensagem do commit.".into());
     }
     // No meio de um merge, o commit conclui o merge mesmo com o índice igual ao HEAD (resolvido ficando com o lado atual).
-    let merging = proc::git_saida(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok();
+    let merging = ref_existe(dir, "MERGE_HEAD");
     if !merging && proc::git_saida(dir, &["diff", "--cached", "--name-only", "-z"])?.is_empty() {
         return Err("Não há nada preparado para o commit.".into());
     }
@@ -438,10 +445,15 @@ fn upstream(dir: &Path) -> Option<String> {
 
 /// A branch atual e as branches locais.
 pub fn branches(dir: &Path) -> Result<Branches, String> {
-    let refs = proc::git_saida(dir, &["for-each-ref", "--format=%(refname)", "refs/heads/"])?;
+    let (refs, current) = std::thread::scope(|scope| {
+        let refs = scope.spawn(|| proc::git_saida(dir, &["for-each-ref", "--format=%(refname)", "refs/heads/"]));
+        let current = scope.spawn(|| proc::branch(dir));
+        (refs.join(), current.join())
+    });
+    let refs = juntar(refs, "as branches")?;
     let mut local: Vec<String> = refs.lines().filter_map(|r| r.strip_prefix("refs/heads/")).map(str::to_string).collect();
     local.sort();
-    Ok(Branches { current: proc::branch(dir)?, local })
+    Ok(Branches { current: juntar(current, "a branch atual")?, local })
 }
 
 /// Troca para uma branch local existente. Sem `--no-guess` o Git criaria uma branch a partir de um remoto de mesmo nome.
@@ -601,12 +613,12 @@ pub fn review_diff(dir: &Path, rel: &str, staged: bool) -> Result<ReviewDiff, St
     let rel = spec(rel)?;
     for _ in 0..2 {
         let lido = snapshot(dir, rel, staged)?;
-        let revision = files::fingerprint(&lido.raw);
+        let revision = lido.revision;
         if lido.untracked || lido.diff.binary || lido.diff.too_large {
             return Ok(ReviewDiff { revision, display: lido.diff.clone(), diff: lido.diff, untracked: lido.untracked });
         }
         let display = read_diff(&raw_diff(dir, rel, staged, CONTEXTO_TODO)?);
-        if files::fingerprint(&raw_diff(dir, rel, staged, CONTEXTO_BLOCO)?) == revision {
+        if revisao(&raw_diff(dir, rel, staged, CONTEXTO_BLOCO)?) == revision {
             return Ok(ReviewDiff { revision, display, diff: lido.diff, untracked: false });
         }
     }
@@ -622,7 +634,13 @@ fn index_registros(dir: &Path, rel: &str) -> Result<Vec<Vec<u8>>, String> {
 
 /// O caminho de um registro, depois do TAB.
 fn registro_caminho(registro: &[u8]) -> &[u8] {
-    registro.iter().position(|&b| b == b'\t').map_or(&[][..], |tab| &registro[tab + 1..])
+    partes_registro(registro).map_or(&[][..], |(_, caminho)| caminho)
+}
+
+/// Os campos e o caminho de um registro `campos TAB caminho` (`ls-files` e `ls-tree`), divididos no primeiro TAB.
+fn partes_registro(r: &[u8]) -> Option<(&[u8], &[u8])> {
+    let tab = r.iter().position(|&b| b == b'\t')?;
+    Some((&r[..tab], &r[tab + 1..]))
 }
 
 /// `rel` é um arquivo dos `registros`, pelo nome exato (não pasta, nem prefixo de outro nome).
@@ -649,7 +667,7 @@ fn current_block(dir: &Path, hunk: &HunkRef, staged: bool) -> Result<String, Str
     if lido.untracked {
         return Err(format!("{rel} não está rastreado: prepare ou descarte o arquivo inteiro, não por bloco."));
     }
-    if files::fingerprint(&lido.raw) != hunk.revision {
+    if lido.revision != hunk.revision {
         return Err(stale(rel));
     }
     if lido.diff.binary {
@@ -710,7 +728,7 @@ fn discard_patch(dir: &Path, rel: &str, revision_seen: &str) -> Result<Option<Ve
     if revisao(&raw) != revision_seen {
         return Err(stale(rel));
     }
-    Ok((!read_diff(&raw).binary).then_some(raw))
+    Ok((!eh_binario(&raw)).then_some(raw))
 }
 
 /// Desfaz o patch conferido com `git apply -R`: uma gravação depois da conferência que muda o trecho faz o Git recusar
@@ -936,18 +954,19 @@ fn github_commit_url_from_remote(remote: &str, hash: &str) -> Option<String> {
     if hash.is_empty() || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let path = if let Some(rest) = remote.strip_prefix("https://") {
+    let (host, path) = if let Some(rest) = remote.strip_prefix("https://") {
         let (authority, path) = rest.split_once('/')?;
-        authority.rsplit('@').next()?.eq_ignore_ascii_case("github.com").then_some(path)?
+        (authority.rsplit('@').next()?, path)
     } else if let Some(rest) = remote.strip_prefix("ssh://") {
         let (authority, path) = rest.split_once('/')?;
-        let host = authority.rsplit('@').next()?.split(':').next()?;
-        host.eq_ignore_ascii_case("github.com").then_some(path)?
+        (authority.rsplit('@').next()?.split(':').next()?, path)
     } else {
         let (_, rest) = remote.split_once('@')?;
-        let (host, path) = rest.split_once(':')?;
-        host.eq_ignore_ascii_case("github.com").then_some(path)?
+        rest.split_once(':')?
     };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
     let mut parts = path.trim_end_matches('/').split('/');
     let owner = parts.next()?;
     let raw_repo = parts.next()?;
@@ -956,7 +975,7 @@ fn github_commit_url_from_remote(remote: &str, hash: &str) -> Option<String> {
         !part.is_empty() && part != "." && part != ".."
             && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     };
-    if parts.next().is_some() || !valid_part(owner) || !valid_part(repo) || !valid_part(hash) {
+    if parts.next().is_some() || !valid_part(owner) || !valid_part(repo) {
         return None;
     }
     Some(format!("https://github.com/{owner}/{repo}/commit/{hash}"))
@@ -1004,26 +1023,23 @@ fn unmerged(dir: &Path, rel: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut stages = Vec::new();
     for record in raw.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         // `modo SP hash SP estágio TAB caminho`; o pathspec pode trazer outros caminhos (pasta), que não entram.
-        let Some(tab) = record.iter().position(|&b| b == b'\t') else { continue };
-        if registro_caminho(record) != rel.as_bytes() {
+        let Some((campos, caminho)) = partes_registro(record) else { continue };
+        if caminho != rel.as_bytes() {
             continue;
         }
-        let stage = record[..tab].split(|&b| b == b' ').nth(2).and_then(|s| std::str::from_utf8(s).ok()?.parse::<u8>().ok());
+        let stage = campos.split(|&b| b == b' ').nth(2).and_then(|s| std::str::from_utf8(s).ok()?.parse::<u8>().ok());
         stages.extend(stage);
     }
     Ok((raw, stages))
 }
 
-/// Tamanho máximo de um lado ou da pasta para a tela. Acima disso o conflito se resolve pelo terminal.
-const MAX_CONFLITO: u64 = 1_048_576;
+/// Tamanho máximo de um lado ou da pasta para a tela. Acima disso o conflito se resolve pelo terminal. É o teto de
+/// `files::write_checked`, que grava a resolução.
+const MAX_CONFLITO: u64 = files::MAX_FILE;
 
-/// Nome do lado pelo estágio (1 base, 2 atual, 3 recebido), para as mensagens.
+/// Nome do lado pelo estágio (2 atual, 3 recebido), para as mensagens. O erro da base (1) nunca chega à tela.
 fn nome_do_lado(n: u8) -> &'static str {
-    match n {
-        1 => "base",
-        2 => "atual",
-        _ => "recebido",
-    }
+    if n == 2 { "atual" } else { "recebido" }
 }
 
 fn grande(rel: &str) -> String {
@@ -1050,21 +1066,23 @@ impl Snap {
     }
 
     fn revision(&self) -> String {
-        let mut all = self.index.clone();
         match &self.worktree {
-            Some(bytes) => {
-                all.push(1);
-                all.extend_from_slice(bytes);
-            }
-            None => all.push(0),
+            Some(bytes) => files::fingerprint_partes(&[&self.index, &[1], bytes]),
+            None => files::fingerprint_partes(&[&self.index, &[0]]),
         }
-        files::fingerprint(&all)
     }
 
     /// Os três lados como texto. Lado atual ou de entrada que não é UTF-8 ou grande demais recusa o conflito inteiro: não há
     /// como mostrá-lo. A base, que a tela não mostra, só fica de fora.
     fn sides(&self, dir: &Path, rel: &str) -> Result<[Option<String>; 3], String> {
-        Ok([self.side(dir, rel, 1).ok().flatten(), self.side(dir, rel, 2)?, self.side(dir, rel, 3)?])
+        let (base, atual, recebido) = std::thread::scope(|scope| {
+            let base = scope.spawn(|| self.side(dir, rel, 1));
+            let atual = scope.spawn(|| self.side(dir, rel, 2));
+            let recebido = scope.spawn(|| self.side(dir, rel, 3));
+            (base.join(), atual.join(), recebido.join())
+        });
+        let base = juntar(base, "a base do conflito").ok().flatten();
+        Ok([base, juntar(atual, "o lado atual")?, juntar(recebido, "o lado recebido")?])
     }
 
     fn side(&self, dir: &Path, rel: &str, n: u8) -> Result<Option<String>, String> {
@@ -1124,9 +1142,9 @@ fn sem_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// Os bytes sem o BOM, que é o que a tela mostra.
-fn sem_bom_bytes(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&files::BOM).unwrap_or(bytes)
+/// O texto na forma que a tela mostra: sem BOM e com `\n`.
+fn para_tela(t: &str) -> String {
+    sem_bom(t).replace("\r\n", "\n")
 }
 
 /// Os lados de um conflito e o texto atual da pasta. Sem o estágio, o lado é `None`. Binário, ou texto que não é UTF-8,
@@ -1134,15 +1152,17 @@ fn sem_bom_bytes(bytes: &[u8]) -> &[u8] {
 pub fn conflict(dir: &Path, rel: &str) -> Result<Conflict, String> {
     let rel = spec(rel)?;
     let snap = Snap::read(dir, rel)?;
-    let [_, ours, theirs] = snap.sides(dir, rel)?;
-    // O texto da pasta para a tela: sem BOM e com `\n`. UTF-8 inválido conta como binário: a tela não o edita.
+    // A base não vai para a tela, então nem é lida.
+    let ours = snap.side(dir, rel, 2)?;
+    let theirs = snap.side(dir, rel, 3)?;
+    // UTF-8 inválido conta como binário: a tela não o edita.
     let worktree = match snap.worktree.as_deref().map(|b| files::classificar(b, MAX_CONFLITO)) {
-        Some(files::Texto::Lido { utf8: Some(t), .. }) => Some(sem_bom(t).replace("\r\n", "\n")),
+        Some(files::Texto::Lido { utf8: Some(t), .. }) => Some(para_tela(t)),
         _ => None,
     };
     let binary = snap.worktree.is_some() && worktree.is_none();
-    let sem = |t: Option<String>| t.map(|s| sem_bom(&s).replace("\r\n", "\n"));
-    Ok(Conflict { ours: sem(ours), theirs: sem(theirs), worktree, binary, revision: snap.revision() })
+    let lado = |t: Option<String>| t.map(|s| para_tela(&s));
+    Ok(Conflict { ours: lado(ours), theirs: lado(theirs), worktree, binary, revision: snap.revision() })
 }
 
 /// Linha de abertura (`<<<<<<<`) ou de fechamento (`>>>>>>>`) de conflito, com ou sem o rótulo depois. `=======` e
@@ -1156,12 +1176,17 @@ fn has_markers(text: &str) -> bool {
 
 /// O texto da resolução com as quebras do arquivo (`crlf`). O BOM não entra aqui: a gravação o devolve ao arquivo.
 fn layout(content: &str, crlf: bool) -> String {
-    let body = content.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let body = content.trim_start_matches('\u{feff}');
     if crlf {
-        body.replace('\n', "\r\n")
+        com_crlf(body)
     } else {
-        body
+        body.replace("\r\n", "\n")
     }
+}
+
+/// Todo fim de linha, `\n` ou `\r\n`, vira `\r\n`.
+fn com_crlf(texto: &str) -> String {
+    texto.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 /// Grava o texto de resolução de um conflito. Só grava se o conflito ainda é o que a UI leu (`revision`: pasta e estágios),
@@ -1186,20 +1211,20 @@ pub fn write_resolution(dir: &Path, rel: &str, content: &str, revision: &str, ma
     }
     let (bom, crlf) = estilo(worktree, &refs);
     let body = layout(content, crlf);
+    // O BOM do próprio arquivo volta sozinho na gravação; o BOM que só os lados têm (o arquivo começa pelo marcador, ou
+    // sumiu da pasta) entra no texto.
+    let file_bom = worktree.is_some_and(|b| b.starts_with(&files::BOM));
+    let text = if bom && !file_bom { format!("\u{feff}{body}") } else { body };
     match worktree {
         Some(bytes) => {
             // Binário e texto que não é UTF-8 são recusados por `write_checked` antes de gravar; no UTF-8 a conversão não
-            // troca nada. O BOM do próprio arquivo volta sozinho na gravação; o BOM que só os lados têm (o arquivo começa
-            // pelo marcador) entra no texto.
-            let base = String::from_utf8_lossy(sem_bom_bytes(bytes)).into_owned();
-            let file_bom = bytes.starts_with(&files::BOM);
-            let text = if bom && !file_bom { format!("\u{feff}{body}") } else { body };
+            // troca nada.
+            let base = String::from_utf8_lossy(files::sem_bom_bytes(bytes)).into_owned();
             files::write_checked(dir, rel, &text, &base, file_bom)?;
         }
         None => {
             // A pasta não tem o arquivo: cria sem sobrescrever. Se outro programa o criou depois da leitura, a revisão já não vale.
             // Se a gravação falha, o arquivo que acabou de nascer vazio some de novo (`create_written`).
-            let text = if bom { format!("\u{feff}{body}") } else { body };
             match files::create_written(dir, rel, &text) {
                 Ok(()) => {}
                 Err(files::FalhaNovo::Existe(_)) => return Err(stale(rel)),
@@ -1262,24 +1287,41 @@ pub fn file_base(dir: &Path, rel: &str) -> Result<Option<FileBase>, String> {
     }
     let rel = spec(rel)?;
     guarded(dir, rel)?;
-    let registros = index_registros(dir, rel)?;
+    let (registros, blob) = std::thread::scope(|scope| {
+        let registros = scope.spawn(|| index_registros(dir, rel));
+        let blob = scope.spawn(|| head_blob(dir, rel));
+        (registros.join(), blob.join())
+    });
+    let registros = juntar(registros, "o índice do Git")?;
     if folder_em(dir, &registros, rel) {
         return Ok(None);
     }
-    let no_indice = entry_em(&registros, rel).is_some_and(|(modo, _)| modo != "160000");
+    let no_indice = entry_em(&registros, rel).filter(|(modo, _)| modo != "160000").map(|(_, hash)| hash);
     // Sem commit o `ls-tree` falha: só então confere o HEAD, para o caso comum não gastar um processo a mais.
-    let no_head = match head_blob(dir, rel) {
+    let no_head = match juntar(blob, "o HEAD do Git") {
         Ok(blob) => blob,
-        Err(_) if !has_head(dir) => false,
+        Err(_) if !has_head(dir) => None,
         Err(why) => return Err(why),
     };
-    if !no_indice && !no_head {
+    if no_indice.is_none() && no_head.is_none() {
         return Ok(None);
     }
-    let head = if no_head { texto_base(dir, &format!("HEAD:{rel}"))? } else { None };
-    let index = if no_indice { texto_base(dir, &format!(":{rel}"))? } else { None };
+    let do_head = || texto_base(dir, &format!("HEAD:{rel}"));
+    let do_indice = || texto_base(dir, &format!(":{rel}"));
+    let (head, index) = match (&no_head, &no_indice) {
+        (Some(_), Some(_)) => {
+            let (head, index) = std::thread::scope(|scope| {
+                let head = scope.spawn(do_head);
+                let index = scope.spawn(do_indice);
+                (head.join(), index.join())
+            });
+            (juntar(head, "o texto do HEAD")?, juntar(index, "o texto do índice")?)
+        }
+        (Some(_), None) => (do_head()?, None),
+        (None, _) => (None, do_indice()?),
+    };
     // Lado presente que volta sem texto é binário ou grande demais.
-    if (no_head && head.is_none()) || (no_indice && index.is_none()) {
+    if (no_head.is_some() && head.is_none()) || (no_indice.is_some() && index.is_none()) {
         return Ok(None);
     }
     Ok(Some(FileBase { head, index }))
@@ -1289,19 +1331,23 @@ pub fn file_base(dir: &Path, rel: &str) -> Result<Option<FileBase>, String> {
 /// `120000`; `160000` é submódulo.
 fn entry_em(registros: &[Vec<u8>], rel: &str) -> Option<(String, String)> {
     registros.iter().find_map(|record| {
-        let tab = record.iter().position(|&b| b == b'\t')?;
-        let campos: Vec<&[u8]> = record[..tab].split(|&b| b == b' ').collect();
-        (&record[tab + 1..] == rel.as_bytes() && campos.len() == 3 && campos[2] == b"0")
+        let (campos, caminho) = partes_registro(record)?;
+        let campos: Vec<&[u8]> = campos.split(|&b| b == b' ').collect();
+        (caminho == rel.as_bytes() && campos.len() == 3 && campos[2] == b"0")
             .then(|| (String::from_utf8_lossy(campos[0]).into_owned(), String::from_utf8_lossy(campos[1]).into_owned()))
     })
 }
 
-/// `rel` está no HEAD como blob. Registro de `ls-tree`: `modo SP tipo SP hash TAB caminho`.
-fn head_blob(dir: &Path, rel: &str) -> Result<bool, String> {
+/// O hash do blob de `rel` no HEAD, se `rel` está lá como blob. Registro de `ls-tree`: `modo SP tipo SP hash TAB caminho`.
+fn head_blob(dir: &Path, rel: &str) -> Result<Option<String>, String> {
     let raw = proc::git_bytes(dir, &["ls-tree", "-z", "HEAD", "--", rel])?;
-    Ok(raw.split(|b| *b == 0).any(|record| {
-        let Some(tab) = record.iter().position(|&b| b == b'\t') else { return false };
-        &record[tab + 1..] == rel.as_bytes() && record[..tab].split(|&b| b == b' ').nth(1) == Some(b"blob")
+    Ok(raw.split(|b| *b == 0).find_map(|record| {
+        let (campos, caminho) = partes_registro(record)?;
+        let mut campos = campos.split(|&b| b == b' ');
+        if caminho != rel.as_bytes() || campos.nth(1) != Some(b"blob") {
+            return None;
+        }
+        campos.next().map(|hash| String::from_utf8_lossy(hash).into_owned())
     }))
 }
 
@@ -1364,26 +1410,29 @@ pub fn write_index(dir: &Path, rel: &str, text: &str, expected: &str) -> Result<
     if misto(&atual) {
         return Err(format!("{rel} mistura CRLF e LF no índice: prepare o arquivo inteiro."));
     }
-    let mut novo = if atual.contains("\r\n") { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text.to_string() };
+    let mut novo = if atual.contains("\r\n") { com_crlf(text) } else { text.to_string() };
     let blob = proc::git_bytes(dir, &["cat-file", "blob", &antes])?;
-    if std::str::from_utf8(sem_bom_bytes(&blob)).is_err() {
+    if std::str::from_utf8(files::sem_bom_bytes(&blob)).is_err() {
         return Err(format!("{rel} não está em UTF-8 no índice: prepare o arquivo inteiro."));
     }
     if blob.starts_with(&files::BOM) {
         novo.insert(0, '\u{feff}');
     }
     let caminho = format!("--path={rel}");
-    let mut args = vec!["hash-object", "-w", "--stdin", caminho.as_str()];
+    let normal: (&[&str], &str) = (&[], &caminho);
     // O `git add` não converte o fim de linha quando a conversão é automática e o blob no índice já tem `\r`; o
     // `hash-object --stdin` não lê o índice e converteria o arquivo inteiro. Sem os atributos, desligar o `core.autocrlf`
     // basta; o `text=auto` não se desliga por configuração, então aí o blob vai sem filtro.
-    if blob.contains(&b'\r') {
+    let (globais, filtro) = if blob.contains(&b'\r') {
         match atributos_eol(dir, rel)? {
-            (text, _) if text == "auto" => args[3] = "--no-filters",
-            (text, eol) if text == "unspecified" && eol == "unspecified" => args.splice(0..0, ["-c", "core.autocrlf=false"]).for_each(drop),
-            _ => {}
+            (text, _) if text == "auto" => (normal.0, "--no-filters"),
+            (text, eol) if text == "unspecified" && eol == "unspecified" => (&["-c", "core.autocrlf=false"][..], normal.1),
+            _ => normal,
         }
-    }
+    } else {
+        normal
+    };
+    let args = [globais, &["hash-object", "-w", "--stdin", filtro]].concat();
     let hash = proc::git_entrada_saida(dir, &args, novo.as_bytes())?;
     // Um `git add` de agente entre a leitura e aqui seria desfeito pelo `update-index`: confere o hash de novo.
     // shortcut: sobra a janela entre esta conferência e o `update-index`, um processo só; o Git não tem troca condicional.

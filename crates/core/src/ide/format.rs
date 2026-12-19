@@ -1,4 +1,5 @@
 //! Descoberta e execução dos formatadores do editor, sem depender do projeto aberto pelo app.
+use crate::ide::files;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::env;
@@ -43,9 +44,7 @@ fn engine(path: &Path) -> Option<Engine> {
 }
 
 fn validate_path(path: &Path) -> Result<&Path, String> {
-    if !path.is_absolute() {
-        return Err("O caminho do arquivo precisa ser absoluto.".into());
-    }
+    files::absoluto(path)?;
     let parent = path.parent().filter(|dir| dir.is_dir()).ok_or_else(|| "A pasta do arquivo não existe.".to_string())?;
     if !path.is_file() {
         return Err(format!("Arquivo não encontrado: {}", path.display()));
@@ -81,12 +80,16 @@ const UNSUPPORTED_CONFIGS: [&str; 14] = [
     "prettier.config.mts",
 ];
 
+fn ler_texto(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("Não foi possível ler {}: {e}", path.display()))
+}
+
 /// Mesma ordem do Prettier 3 em cada pasta: `package.json` com a chave `prettier` vence os `.prettierrc*`.
 fn config_file(path: &Path) -> Result<Config, String> {
     for dir in path.ancestors() {
         let package = dir.join("package.json");
         if package.is_file() {
-            let text = std::fs::read_to_string(&package).map_err(|e| format!("Não foi possível ler {}: {e}", package.display()))?;
+            let text = ler_texto(&package)?;
             let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
                 .map_err(|e| format!("{}: {e}", package.display()))?;
             if let Some(config) = value.get("prettier").filter(|config| !config.is_null()) {
@@ -101,9 +104,7 @@ fn config_file(path: &Path) -> Result<Config, String> {
         ] {
             let file = dir.join(name);
             if file.is_file() {
-                let text = std::fs::read_to_string(&file)
-                    .map_err(|e| format!("Não foi possível ler {}: {e}", file.display()))?;
-                return Ok(Config::Found(Some(text), kind, dir.to_path_buf()));
+                return Ok(Config::Found(Some(ler_texto(&file)?), kind, dir.to_path_buf()));
             }
         }
         if let Some(file) = UNSUPPORTED_CONFIGS.iter().map(|name| dir.join(name)).find(|file| file.is_file()) {
@@ -208,10 +209,10 @@ fn glob_matches(pattern: &[char], name: &[char], fold: bool) -> bool {
     }
 }
 
-fn segment_matches(pattern: &str, name: &str) -> bool {
+fn segment_matches(pattern: &str, name: &str, fold: bool) -> bool {
     let mut chars: Vec<char> = pattern.chars().collect();
     chars.dedup_by(|a, b| *a == '*' && *b == '*');
-    glob_matches(&chars, &name.chars().collect::<Vec<_>>(), false)
+    glob_matches(&chars, &name.chars().collect::<Vec<_>>(), fold)
 }
 
 fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
@@ -220,7 +221,7 @@ fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
         Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
         Some((segment, rest)) => path
             .split_first()
-            .is_some_and(|(name, tail)| segment_matches(segment, name) && segments_match(rest, tail)),
+            .is_some_and(|(name, tail)| segment_matches(segment, name, false) && segments_match(rest, tail)),
     }
 }
 
@@ -229,21 +230,17 @@ fn override_matches(pattern: &str, relative: &str) -> bool {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
     expand_braces(pattern).iter().any(|pattern| {
         if !pattern.contains('/') {
-            return segment_matches(pattern, relative.rsplit('/').next().unwrap_or(relative));
+            return segment_matches(pattern, relative.rsplit('/').next().unwrap_or(relative), false);
         }
         segments_match(&pattern.split('/').collect::<Vec<_>>(), &relative.split('/').collect::<Vec<_>>())
     })
 }
 
 fn section_matches(section: &str, name: &str) -> bool {
-    let name: Vec<char> = name.chars().collect();
     expand_braces(section).iter().any(|pattern| {
         let pattern = pattern.strip_prefix("**/").unwrap_or(pattern);
         // Padrões com pasta dependem do caminho relativo ao .editorconfig, que não é comparado aqui.
-        if pattern.contains('/') { return false; }
-        let mut chars: Vec<char> = pattern.chars().collect();
-        chars.dedup_by(|a, b| *a == '*' && *b == '*');
-        glob_matches(&chars, &name, true)
+        !pattern.contains('/') && segment_matches(pattern, name, true)
     })
 }
 
@@ -256,11 +253,7 @@ fn set_editor_option(options: &mut Map<String, Value>, key: &str, value: &str) {
             "unset" => { options.remove("useTabs"); }
             _ => {}
         },
-        "indent_size" if value == "unset" => { options.remove("tabWidth"); }
-        "indent_size" if value == "tab" => {
-            if !options.contains_key("tabWidth") { options.insert("tabWidth".into(), Value::from(4)); }
-        }
-        "indent_size" if value != "tab" => {
+        "indent_size" => {
             if let Ok(width) = value.parse::<u64>() { options.insert("tabWidth".into(), Value::from(width)); }
         }
         "tab_width" => {
@@ -281,7 +274,8 @@ fn set_editor_option(options: &mut Map<String, Value>, key: &str, value: &str) {
 
 fn editorconfig_file(text: &str, file: &Path, options: &mut Map<String, Value>) {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let mut section: Option<String> = None;
+    // `None` no preâmbulo; depois, se a seção atual casa com o nome.
+    let mut section: Option<bool> = None;
     let mut properties = Vec::new();
     let apply = |properties: &[(String, String)], options: &mut Map<String, Value>| {
         for key in ["indent_style", "end_of_line", "max_line_length"] {
@@ -291,34 +285,22 @@ fn editorconfig_file(text: &str, file: &Path, options: &mut Map<String, Value>) 
         }
         let size = properties.iter().rev().find(|(key, _)| key == "indent_size").map(|(_, value)| value.as_str());
         let width = properties.iter().rev().find(|(key, _)| key == "tab_width").map(|(_, value)| value.as_str());
-        match size {
-            Some(size) if size.eq_ignore_ascii_case("tab") => {
-                if let Some(width) = width { set_editor_option(options, "tab_width", width); }
-                else if !options.contains_key("tabWidth") { options.insert("tabWidth".into(), Value::from(4)); }
+        // Um `indent_size` numérico vence; senão vale o `tab_width`, e sem ele o `tab` ou o `unset`.
+        match (size, width) {
+            (Some(size), _) if size.parse::<u64>().is_ok() => set_editor_option(options, "indent_size", size),
+            (_, Some(width)) => set_editor_option(options, "tab_width", width),
+            (Some(size), None) if size.eq_ignore_ascii_case("tab") => {
+                options.entry("tabWidth").or_insert_with(|| Value::from(4));
             }
-            Some(size) if size.eq_ignore_ascii_case("unset") => {
-                if let Some(width) = width { set_editor_option(options, "tab_width", width); }
-                else { options.remove("tabWidth"); }
-            }
-            Some(size) => {
-                if size.parse::<u64>().is_ok() { set_editor_option(options, "indent_size", size); }
-                else if let Some(width) = width { set_editor_option(options, "tab_width", width); }
-            }
-            None => {
-                if let Some(width) = width { set_editor_option(options, "tab_width", width); }
-            }
+            (Some(size), None) if size.eq_ignore_ascii_case("unset") => { options.remove("tabWidth"); }
+            _ => {}
         }
     };
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
+    for line in linhas_ini(text) {
         if line.starts_with('[') && line.ends_with(']') {
-            if let Some(pattern) = section.take() {
-                if section_matches(&pattern, name) { apply(&properties, options); }
-                properties.clear();
-            }
-            section = Some(line[1..line.len() - 1].trim().to_string());
+            if section == Some(true) { apply(&properties, options); }
+            properties.clear();
+            section = Some(section_matches(line[1..line.len() - 1].trim(), name));
         } else if let Some((key, value)) = line.split_once('=') {
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim().to_string();
@@ -327,15 +309,17 @@ fn editorconfig_file(text: &str, file: &Path, options: &mut Map<String, Value>) 
             }
         }
     }
-    if let Some(pattern) = section {
-        if section_matches(&pattern, name) { apply(&properties, options); }
-    }
+    if section == Some(true) { apply(&properties, options); }
+}
+
+/// As linhas de um arquivo INI que dizem algo: aparadas, sem as vazias nem os comentários.
+fn linhas_ini(texto: &str) -> impl Iterator<Item = &str> {
+    texto.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
 }
 
 fn editorconfig_root(text: &str) -> bool {
     let mut preamble = true;
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
+    for line in linhas_ini(text) {
         if line.starts_with('[') && line.ends_with(']') { preamble = false; }
         else if preamble {
             if let Some((key, value)) = line.split_once('=') {
@@ -351,8 +335,7 @@ fn editorconfig_options(directory: &Path, file: &Path) -> Result<Map<String, Val
     for dir in directory.ancestors() {
         let config = dir.join(".editorconfig");
         if config.is_file() {
-            let content = std::fs::read_to_string(&config)
-                .map_err(|e| format!("Não foi possível ler {}: {e}", config.display()))?;
+            let content = ler_texto(&config)?;
             let root = editorconfig_root(&content);
             configs.push(content);
             if root { break; }
@@ -365,16 +348,36 @@ fn editorconfig_options(directory: &Path, file: &Path) -> Result<Map<String, Val
     Ok(options)
 }
 
+#[derive(Clone, Copy)]
+enum Formatter {
+    Ruff,
+    Black,
+    Rustfmt,
+    Gofmt,
+}
+
+impl Formatter {
+    /// O nome do executável.
+    fn nome(self) -> &'static str {
+        match self {
+            Formatter::Ruff => "ruff",
+            Formatter::Black => "black",
+            Formatter::Rustfmt => "rustfmt",
+            Formatter::Gofmt => "gofmt",
+        }
+    }
+}
+
 /// O formatador de linha de comando do motor: o primeiro, na ordem de preferência, que está no PATH; sem nenhum, a
 /// mensagem que diz isso.
-fn cli_formatter(engine: Engine) -> Result<&'static str, &'static str> {
-    let (names, missing): (&[&'static str], _) = match engine {
-        Engine::Python => (&["ruff", "black"], "ruff ou black não encontrado no PATH"),
-        Engine::Rust => (&["rustfmt"], "rustfmt não encontrado no PATH"),
-        Engine::Go => (&["gofmt"], "gofmt não encontrado no PATH"),
+fn cli_formatter(engine: Engine) -> Result<Formatter, &'static str> {
+    let (formatters, missing): (&[Formatter], _) = match engine {
+        Engine::Python => (&[Formatter::Ruff, Formatter::Black], "ruff ou black não encontrado no PATH"),
+        Engine::Rust => (&[Formatter::Rustfmt], "rustfmt não encontrado no PATH"),
+        Engine::Go => (&[Formatter::Gofmt], "gofmt não encontrado no PATH"),
         Engine::Prettier => (&[], NO_CLI),
     };
-    names.iter().copied().find(|name| executable_in_path(name)).ok_or(missing)
+    formatters.iter().copied().find(|formatter| executable_in_path(formatter.nome())).ok_or(missing)
 }
 
 pub fn info(path: &Path) -> Result<Info, String> {
@@ -401,7 +404,7 @@ pub fn info(path: &Path) -> Result<Info, String> {
             }
         }
         Some(engine) => Ok(match cli_formatter(engine) {
-            Ok(formatter) => Info::Cli { formatter },
+            Ok(formatter) => Info::Cli { formatter: formatter.nome() },
             Err(reason) => Info::Unavailable { reason: reason.into() },
         }),
         None => {
@@ -444,8 +447,9 @@ fn workspace_edition(directory: &Path) -> Option<String> {
 }
 
 fn cargo_edition(directory: &Path) -> String {
-    for dir in directory.ancestors() {
-        let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else { continue };
+    // Só o primeiro `Cargo.toml` legível conta.
+    let manifesto = directory.ancestors().find_map(|dir| Some((dir, std::fs::read_to_string(dir.join("Cargo.toml")).ok()?)));
+    if let Some((dir, text)) = manifesto {
         for (key, value) in toml_entries(&text, "[package]") {
             let edition = match key.as_str() {
                 "edition.workspace" => workspace_edition(dir),
@@ -455,7 +459,6 @@ fn cargo_edition(directory: &Path) -> String {
             };
             if let Some(edition) = edition { return edition; }
         }
-        break;
     }
     "2021".into()
 }
@@ -484,12 +487,12 @@ fn run(command: Command, input: &str, timeout: Duration) -> Result<String, Strin
 pub fn format_cli(path: &Path, text: &str) -> Result<String, String> {
     let directory = validate_path(path)?;
     let formatter = engine(path).ok_or(NO_CLI).and_then(cli_formatter)?;
-    let mut command = crate::proc::quiet(formatter);
+    let mut command = crate::proc::quiet(formatter.nome());
     match formatter {
-        "ruff" => command.args(["format", "--stdin-filename"]).arg(path).arg("-"),
-        "black" => command.arg("-q").arg("--stdin-filename").arg(path).arg("-"),
-        "rustfmt" => command.args(["--emit", "stdout", "--edition"]).arg(cargo_edition(directory)),
-        _ => &mut command,
+        Formatter::Ruff => command.args(["format", "--stdin-filename"]).arg(path).arg("-"),
+        Formatter::Black => command.arg("-q").arg("--stdin-filename").arg(path).arg("-"),
+        Formatter::Rustfmt => command.args(["--emit", "stdout", "--edition"]).arg(cargo_edition(directory)),
+        Formatter::Gofmt => &mut command,
     };
     command.current_dir(directory);
     run(command, text, TIMEOUT)

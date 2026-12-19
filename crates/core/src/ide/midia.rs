@@ -35,9 +35,7 @@ fn registro() -> Option<&'static dyn Decodificadores> {
 
 /// A extensão em minúsculas; nome que começa com ponto e não tem outro ponto não tem extensão.
 fn ext(caminho: &Path) -> Option<String> {
-    let nome = caminho.file_name()?.to_string_lossy();
-    let ponto = nome.rfind('.').filter(|&p| p > 0)?;
-    Some(nome[ponto + 1..].to_ascii_lowercase())
+    Some(caminho.extension()?.to_string_lossy().to_ascii_lowercase())
 }
 
 /// Só pelo nome, sem ler o arquivo: imagem que se lê, ou extensão de demuxer (áudio se o MIME dela é de áudio).
