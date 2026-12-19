@@ -1,6 +1,6 @@
 //! O caminho do arquivo embaixo das abas (porte de `src/editor/breadcrumbs.tsx`): 22 px, pastas e arquivo separados por
 //! `›`. Clicar num item abre o seletor com o conteúdo da pasta dele; pasta desce um nível, arquivo abre como prévia.
-use crate::area::AreaEditor;
+use crate::area::{Abertura, AreaEditor};
 use crate::modelo::Grupo;
 use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, MouseButton, SharedString, WeakEntity};
 use orquestrador_core::ide::files::Entry;
@@ -14,14 +14,14 @@ pub struct Seletor {
     pub indice: usize,
     pub pasta: String,
     pub marcado: String,
-    pub entradas: Option<Vec<Entry>>,
-    pub erro: Option<String>,
-    pub ancora: Option<gpui::Point<gpui::Pixels>>,
+    /// As entradas da pasta ou por que não abriu; `None` enquanto lê.
+    pub leitura: Option<Result<Vec<Entry>, String>>,
+    pub ancora: gpui::Point<gpui::Pixels>,
 }
 
 impl Seletor {
-    pub fn new(grupo: Grupo, indice: usize, pasta: String, marcado: String) -> Self {
-        Seletor { grupo, indice, pasta, marcado, entradas: None, erro: None, ancora: None }
+    pub fn new(grupo: Grupo, indice: usize, pasta: String, marcado: String, ancora: gpui::Point<gpui::Pixels>) -> Self {
+        Seletor { grupo, indice, pasta, marcado, leitura: None, ancora }
     }
 }
 
@@ -71,8 +71,7 @@ pub fn barra(caminho: &str, g: Grupo, aberto: Option<&Seletor>, extra: Option<An
                                 if aberto_aqui {
                                     a.fechar_migalha(cx);
                                 } else {
-                                    a.abrir_seletor_migalha(g, i, &caminho, window, cx);
-                                    a.ancorar_migalha(pos);
+                                    a.abrir_seletor_migalha(g, i, &caminho, pos, window, cx);
                                 }
                             });
                             cx.stop_propagation();
@@ -138,12 +137,18 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
         );
     }
     let mut lista = div().id("migalha-lista").flex().flex_col().py(px(2.)).max_h(px(300.)).overflow_y_scroll();
-    if let Some(e) = &s.erro {
-        lista = lista.child(div().px(px(8.)).py(px(4.)).text_size(tema::TEXTO_LABEL).text_color(cor::signal_error()).child(e.clone()));
-    } else if s.entradas.is_none() {
-        lista = lista.child(div().px(px(8.)).py(px(4.)).text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child("Lendo a pasta…"));
-    }
-    for (i, e) in s.entradas.iter().flatten().enumerate() {
+    let entradas: &[Entry] = match &s.leitura {
+        Some(Ok(entradas)) => entradas,
+        Some(Err(e)) => {
+            lista = lista.child(div().px(px(8.)).py(px(4.)).text_size(tema::TEXTO_LABEL).text_color(cor::signal_error()).child(e.clone()));
+            &[]
+        }
+        None => {
+            lista = lista.child(div().px(px(8.)).py(px(4.)).text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child("Lendo a pasta…"));
+            &[]
+        }
+    };
+    for (i, e) in entradas.iter().enumerate() {
         let cheio = orquestrador_ui::caminhos::juntar(&s.pasta, &e.name);
         let marcado = cheio == s.marcado;
         let (ent, c, pasta) = (ent.clone(), cheio.clone(), e.dir);
@@ -167,7 +172,7 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
                             a.ler_pasta_migalha(c.clone(), window, cx);
                         } else {
                             a.fechar_migalha(cx);
-                            a.abrir_do_markdown(c.clone(), window, cx);
+                            a.abrir_arquivo(&c, Abertura::default(), window, cx);
                         }
                     });
                 })
@@ -177,15 +182,5 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
         );
     }
     caixa = caixa.child(lista);
-    let pos = s.ancora.unwrap_or_default();
-    deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(caixa)).with_priority(1).into_any_element()
-}
-
-impl AreaEditor {
-    pub(crate) fn ancorar_migalha(&mut self, p: gpui::Point<gpui::Pixels>) {
-        if let Some(s) = self.migalha_mut() {
-            // Abaixo do item (a barra tem 22 px): o ponteiro está no meio dela.
-            s.ancora = Some(gpui::point(p.x - px(8.), p.y + px(12.)));
-        }
-    }
+    deferred(anchored().position(s.ancora).snap_to_window_with_margin(px(8.)).child(caixa)).with_priority(1).into_any_element()
 }

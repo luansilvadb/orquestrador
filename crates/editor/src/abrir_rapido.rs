@@ -34,7 +34,7 @@ struct Achado {
 pub fn ordenar(termo: &str, caminhos: &mut [String]) {
     let termos: Vec<String> = termo.to_lowercase().split_whitespace().map(str::to_string).collect();
     let fora_do_nome = |p: &str| {
-        let nome = p.rsplit('/').next().unwrap_or(p).to_lowercase();
+        let nome = orquestrador_ui::caminhos::nome_arquivo(p).to_lowercase();
         !termos.iter().all(|t| nome.contains(t.as_str()))
     };
     caminhos.sort_by(|a, b| {
@@ -51,7 +51,6 @@ pub struct AbrirRapido {
     achado: Option<Achado>,
     erro: Option<String>,
     indice: usize,
-    seq: u64,
     rolagem: ScrollHandle,
     _tarefa: Option<Task<()>>,
     _sub: Subscription,
@@ -67,24 +66,24 @@ impl AbrirRapido {
                 a.consultar(cx);
             }
         });
-        AbrirRapido { raiz, campo, achado: None, erro: None, indice: 0, seq: 0, rolagem: ScrollHandle::new(), _tarefa: None, _sub: sub }
+        AbrirRapido { raiz, campo, achado: None, erro: None, indice: 0, rolagem: ScrollHandle::new(), _tarefa: None, _sub: sub }
     }
 
     pub fn focar(&self, window: &mut Window, cx: &mut App) {
         self.campo.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    pub fn campo(&self) -> gpui::Entity<InputState> {
-        self.campo.clone()
-    }
-
     fn termo(&self, cx: &App) -> String {
         self.campo.read(cx).value().trim().to_string()
     }
 
+    /// O achado da consulta igual a `termo`.
+    fn atual(&self, termo: &str) -> Option<&Achado> {
+        self.achado.as_ref().filter(|a| a.consulta == termo)
+    }
+
+    /// Trocar ou zerar `_tarefa` descarta a `Task` anterior, o que cancela a consulta dela.
     fn consultar(&mut self, cx: &mut Context<Self>) {
-        self.seq += 1;
-        let seq = self.seq;
         self.erro = None;
         let texto = self.termo(cx);
         if texto.is_empty() {
@@ -99,9 +98,6 @@ impl AbrirRapido {
             let t = texto.clone();
             let r = cx.background_spawn(async move { search::quick_open(&raiz, &t) }).await;
             let _ = this.update(cx, |a, cx| {
-                if seq != a.seq {
-                    return;
-                }
                 match r {
                     Ok(mut q) => {
                         ordenar(&texto, &mut q.paths);
@@ -139,15 +135,9 @@ impl AbrirRapido {
             "enter" => {
                 // Texto novo ainda sem resposta: abrir aqui seria abrir o arquivo do texto anterior.
                 let termo = self.termo(cx);
-                if self.achado.as_ref().is_some_and(|a| a.consulta == termo) {
+                if self.atual(&termo).is_some() {
                     let i = self.indice;
-                    if k.modifiers.control {
-                        self.abrir(i, true, true, cx);
-                    } else if k.modifiers.shift {
-                        self.abrir(i, true, false, cx);
-                    } else {
-                        self.abrir(i, false, false, cx);
-                    }
+                    self.abrir(i, k.modifiers.control || k.modifiers.shift, k.modifiers.control, cx);
                 }
             }
             _ => return,
@@ -160,10 +150,10 @@ impl AbrirRapido {
 impl Render for AbrirRapido {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let termo = self.termo(cx);
-        let novo = self.achado.as_ref().is_some_and(|a| a.consulta == termo);
-        let pendente = !termo.is_empty() && !novo;
-        let total = if novo { self.achado.as_ref().map_or(0, |a| a.total) } else { 0 };
-        let caminhos = self.achado.as_ref().map(|a| a.caminhos.clone()).unwrap_or_default();
+        let atual = self.atual(&termo);
+        let pendente = !termo.is_empty() && atual.is_none();
+        let total = atual.map_or(0, |a| a.total);
+        let caminhos: &[String] = self.achado.as_ref().map(|a| a.caminhos.as_slice()).unwrap_or_default();
         let resumo: SharedString = if let Some(e) = &self.erro {
             e.clone().into()
         } else if termo.is_empty() {

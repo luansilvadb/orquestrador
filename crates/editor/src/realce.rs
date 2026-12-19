@@ -324,7 +324,7 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
     da_linha
 }
 
-fn acima_do_limite(texto: &Rope) -> bool {
+pub(crate) fn acima_do_limite(texto: &Rope) -> bool {
     texto.len() > LIMITE_COR && (texto.len() > LIMITE_COR * 4 || texto.len_utf16() > LIMITE_COR)
 }
 

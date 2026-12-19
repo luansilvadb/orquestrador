@@ -15,7 +15,7 @@ use crate::{abrir_rapido, formatar, migalhas, minimapa};
 use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, AnyView, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Task,
-    Window,
+    WeakEntity, Window,
 };
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
@@ -47,6 +47,10 @@ const MUDOU_NO_DISCO: &str = "O arquivo mudou no disco e você tem alterações.
 const TENTATIVAS_EM_USO: usize = 10;
 const ESPERA_EM_USO: Duration = Duration::from_millis(100);
 const ESPERA_RECUPERACAO: Duration = Duration::from_millis(400);
+
+/// Marca no `App` que os atalhos do editor e do Preview, que são globais, já foram registrados.
+struct AtalhosRegistrados;
+impl gpui::Global for AtalhosRegistrados {}
 
 /// Avisos para a bancada.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +142,8 @@ struct Comparacao {
     modo: ModoComparacao,
     disco: VersaoDisco,
     rascunho: String,
+    /// Disco contra rascunho, calculado ao abrir.
+    linhas: Vec<(crate::comparar::Linha, String)>,
 }
 
 type Resposta = Box<dyn FnOnce(&mut AreaEditor, Option<&'static str>, &mut Window, &mut Context<AreaEditor>)>;
@@ -156,11 +162,6 @@ struct IrPara {
     _sub: Subscription,
 }
 
-/// Ação de atalho, consumida uma vez.
-type AcaoUnica = Box<dyn FnOnce(&mut AreaEditor, &mut Window, &mut Context<AreaEditor>)>;
-/// Ação de item de menu.
-type AcaoMenu = Box<dyn Fn(&mut AreaEditor, &mut Window, &mut Context<AreaEditor>)>;
-
 /// A coluna central do editor.
 pub struct AreaEditor {
     projeto: String,
@@ -176,14 +177,15 @@ pub struct AreaEditor {
     pre_leituras: HashMap<String, pre::PreLeitura>,
     ao_descartar_conflito: Option<AoDescartarConflito>,
     proporcao: f32,
-    aviso: Option<String>,
+    /// O texto do aviso e se ele é o de falha ao salvar, que um salvamento sem falhas retira.
+    aviso: Option<(String, bool)>,
     layout: Option<String>,
     faixas: [EstadoFaixa; 2],
     listas: [EstadoLista; 2],
     pergunta: Option<Pergunta>,
     comparacao: Option<Comparacao>,
     ir_para: Option<IrPara>,
-    abrir_rapido: Option<Entity<abrir_rapido::AbrirRapido>>,
+    abrir_rapido: Option<(Entity<abrir_rapido::AbrirRapido>, Subscription)>,
     migalha: Option<migalhas::Seletor>,
     arrasto_divisor: Option<(f32, f32, f32)>,
     largura: f32,
@@ -192,13 +194,11 @@ pub struct AreaEditor {
     intocado: bool,
     ultimo_alvo: Option<Option<Alvo>>,
     ultimo_grupos: usize,
-    rascunho_novo: Option<String>,
     revelado: [Option<(String, usize)>; 2],
     arrasto_aba: Option<(Grupo, String)>,
     caixas_faixa: [Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>; 2],
     ponteiro: gpui::Point<gpui::Pixels>,
     pub foco: FocusHandle,
-    _sub_rapido: Option<Subscription>,
     tarefa_recuperacao: Option<Task<()>>,
     _consulta: Task<()>,
 }
@@ -253,12 +253,20 @@ fn nome_de(a: &Alvo) -> String {
     }
 }
 
+fn rotulo_lado(side: m::Lado) -> &'static str {
+    if side == m::Lado::Staged { "preparadas" } else { "alterações" }
+}
+
+fn hash_curto(hash: &str) -> &str {
+    &hash[..hash.len().min(7)]
+}
+
 /// Texto da aba na lista e na dica.
 pub fn rotulo(a: &Alvo) -> String {
     match a {
         Alvo::File { path, .. } => path.clone(),
-        Alvo::Diff { side, path } => format!("{path} ({})", if *side == m::Lado::Staged { "preparadas" } else { "alterações" }),
-        Alvo::Commit { hash, path } => format!("{path} @ {}", &hash[..hash.len().min(7)]),
+        Alvo::Diff { side, path } => format!("{path} ({})", rotulo_lado(*side)),
+        Alvo::Commit { hash, path } => format!("{path} @ {}", hash_curto(hash)),
         Alvo::Conflict { path } => format!("{path} (conflito)"),
         Alvo::Draft { num, .. } => m::nome_rascunho(*num),
     }
@@ -269,10 +277,8 @@ pub fn titulo(a: &Alvo) -> String {
     match a {
         Alvo::Draft { num, .. } => m::nome_rascunho(*num),
         Alvo::File { path, .. } => nome_arquivo(path).to_string(),
-        Alvo::Diff { side, path } => {
-            format!("{} · {}", nome_arquivo(path), if *side == m::Lado::Staged { "preparadas" } else { "alterações" })
-        }
-        Alvo::Commit { hash, path } => format!("{} · {}", &hash[..hash.len().min(7)], nome_arquivo(path)),
+        Alvo::Diff { side, path } => format!("{} · {}", nome_arquivo(path), rotulo_lado(*side)),
+        Alvo::Commit { hash, path } => format!("{} · {}", hash_curto(hash), nome_arquivo(path)),
         Alvo::Conflict { path } => format!("{} · conflito", nome_arquivo(path)),
     }
 }
@@ -311,7 +317,7 @@ fn fechar_ou_modificado(
                     .rounded(tema::RAIO_MENU)
                     .cursor_pointer()
                     .hover(|s| s.bg(cor::fill_hover()))
-                    .when(!(ativa && !modificado), |d| d.opacity(0.))
+                    .when(!ativa || modificado, |d| d.opacity(0.))
                     .group_hover(grupo, |s| s.opacity(1.))
                     .tooltip_texto("Fechar (Ctrl+F4)")
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -333,6 +339,27 @@ fn icone_alvo(a: &Alvo, tamanho: f32) -> AnyElement {
     }
 }
 
+/// Alfinete na aba fixada; senão, o ícone do alvo.
+fn icone_aba(t: &m::Aba) -> AnyElement {
+    if t.pinned { icone("icons/pin.svg", 16., cor::text_secondary()).into_any_element() } else { icone_alvo(&t.alvo, 16.) }
+}
+
+/// O detalhe da aba em [`detalhes`]; vazio quando não há.
+fn detalhe_de(det: &HashMap<String, String>, a: &Alvo) -> String {
+    a.caminho().and_then(|p| det.get(p)).cloned().unwrap_or_default()
+}
+
+/// Item de menu que roda `f` na área; desabilitado, fica sem o atalho.
+fn item_de_menu(
+    ent: &WeakEntity<AreaEditor>, rotulo: &'static str, atalho: &'static str, ok: bool,
+    f: impl Fn(&mut AreaEditor, &mut Window, &mut Context<AreaEditor>) + 'static,
+) -> PopupMenuItem {
+    let e = ent.clone();
+    PopupMenuItem::element(item_menu(rotulo, if ok { atalho } else { "" })).disabled(!ok).on_click(move |_, window, cx| {
+        let _ = e.update(cx, |a, cx| f(a, window, cx));
+    })
+}
+
 impl AreaEditor {
     /// `projeto`: raiz absoluta (vazia sem projeto), chave da recuperação.
     pub fn new(projeto: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -343,9 +370,12 @@ impl AreaEditor {
     pub fn com_armazenamento(
         projeto: impl Into<String>, armazenamento: Rc<RefCell<dyn Chaves>>, window: &mut Window, cx: &mut Context<Self>,
     ) -> Self {
-        documento::registrar_atalhos(cx);
+        if !cx.has_global::<AtalhosRegistrados>() {
+            documento::registrar_atalhos(cx);
+            crate::markdown::registrar_atalhos(cx);
+            cx.set_global(AtalhosRegistrados);
+        }
         crate::markdown::instalar_realce_de_codigo(cx);
-        crate::markdown::registrar_atalhos(cx);
         let projeto = projeto.into();
         let consulta = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(CONSULTA).await;
@@ -380,13 +410,11 @@ impl AreaEditor {
             intocado: false,
             ultimo_alvo: None,
             ultimo_grupos: 1,
-            rascunho_novo: None,
             revelado: [None, None],
             arrasto_aba: None,
             caixas_faixa: [Rc::default(), Rc::default()],
             ponteiro: Default::default(),
             foco: cx.focus_handle(),
-            _sub_rapido: None,
             tarefa_recuperacao: None,
             _consulta: consulta,
         };
@@ -513,8 +541,9 @@ impl AreaEditor {
     }
 
     fn avisar_mudancas(&mut self, cx: &mut Context<Self>) {
-        let alvo = self.ws.aba_focada().map(|t| t.alvo.clone());
-        if self.ultimo_alvo.as_ref() != Some(&alvo) {
+        let alvo = self.ws.aba_focada().map(|t| &t.alvo);
+        if self.ultimo_alvo.as_ref().is_none_or(|u| u.as_ref() != alvo) {
+            let alvo = alvo.cloned();
             self.ultimo_alvo = Some(alvo.clone());
             cx.emit(EventoEditor::AbaAtiva(alvo));
         }
@@ -622,7 +651,6 @@ impl AreaEditor {
     }
 
     fn ao_editar(&mut self, doc_id: &str, cx: &mut Context<Self>) {
-        self.git_ao_editar(doc_id, cx);
         let Some(e) = self.docs.get_mut(doc_id) else { return };
         let Some(d) = e.doc.as_mut() else { return };
         if !d.sincronizar(cx) {
@@ -630,29 +658,30 @@ impl AreaEditor {
         }
         let (l, c) = d.cursor(cx);
         e.cursor = Some(Cursor { line: l, col: c });
+        // Depois de `sincronizar`: o Git lê o `draft`.
+        self.git_ao_editar(doc_id, cx);
         // Editar torna a aba permanente.
-        let mut ws = self.ws.clone();
-        for t in self.ws.abas() {
-            if t.alvo.doc_id() == Some(doc_id) && t.preview {
-                ws = m::marcar_editada(&ws, &t.id);
-            }
-        }
+        let previas: Vec<String> = self.ws.abas().filter(|t| t.alvo.doc_id() == Some(doc_id) && t.preview).map(|t| t.id.clone()).collect();
         self.intocado = false;
-        self.definir_ws(ws, cx);
+        if !previas.is_empty() {
+            let ws = previas.iter().fold(self.ws.clone(), |ws, id| m::marcar_editada(&ws, id));
+            self.definir_ws(ws, cx);
+        }
         self.agendar_recuperacao(cx);
         cx.notify();
     }
 
     fn ao_focar_documento(&mut self, doc_id: &str, cx: &mut Context<Self>) {
-        if let Some((g, _)) = self.ws.groups.iter().find_map(|g| {
-            let t = g.tabs.iter().find(|t| Some(&t.id) == g.active.as_ref())?;
-            (t.alvo.doc_id() == Some(doc_id)).then_some((g.id, ()))
-        }) {
-            if self.ws.focus != g {
-                let mut ws = self.ws.clone();
-                ws.focus = g;
-                self.definir_ws(ws, cx);
-            }
+        if let Some(g) = self.ws.groups.iter().find_map(|g| (g.ativa()?.alvo.doc_id() == Some(doc_id)).then_some(g.id)) {
+            self.focar_grupo(g, cx);
+        }
+    }
+
+    fn focar_grupo(&mut self, g: Grupo, cx: &mut Context<Self>) {
+        if self.ws.focus != g && self.ws.grupo(g).is_some() {
+            let mut ws = self.ws.clone();
+            ws.focus = g;
+            self.definir_ws(ws, cx);
         }
     }
 
@@ -666,11 +695,8 @@ impl AreaEditor {
         let doc_id = novo_doc_id();
         self.instalar_documento(Buffer::vazio(&doc_id), window, cx);
         let base = self.com_grupo(g);
-        self.rascunho_novo = Some(doc_id.clone());
         self.definir_ws(m::abrir_rascunho(&base, g, &doc_id), cx);
-        if let Some(d) = self.doc(&doc_id) {
-            d.editor.update(cx, |s, cx| s.focus(window, cx));
-        }
+        self.focar_doc(&doc_id, window, cx);
     }
 
     // ---- Fechar ----
@@ -731,7 +757,7 @@ impl AreaEditor {
             .map(|t| nome_de(&t.alvo))
             .collect();
         if !pendentes.is_empty() {
-            self.aviso = Some(format!("Ainda há alterações não salvas em {}. Nada foi fechado.", pendentes.join(", ")));
+            self.aviso = Some((format!("Ainda há alterações não salvas em {}. Nada foi fechado.", pendentes.join(", ")), false));
             cx.notify();
             return;
         }
@@ -762,7 +788,14 @@ impl AreaEditor {
     fn podar(&mut self) {
         let vivos = m::docs_vivos(&self.ws);
         let ids: HashSet<String> = self.ws.abas().map(|t| t.id.clone()).collect();
-        let conflitos: HashSet<String> = self.ws.abas().filter(|t| matches!(t.alvo, Alvo::Conflict { .. })).filter_map(|t| t.alvo.caminho().map(chave_conflito)).collect();
+        let conflitos: HashSet<String> = self
+            .ws
+            .abas()
+            .filter_map(|t| match &t.alvo {
+                Alvo::Conflict { path } => Some(chave_conflito(path)),
+                _ => None,
+            })
+            .collect();
         self.podar_docs(|id| vivos.contains(id));
         self.conteudos.retain(|k, _| ids.contains(k));
         self.conflitos.retain(|k, _| conflitos.contains(k));
@@ -791,11 +824,16 @@ impl AreaEditor {
 
     /// O aviso no alto da área.
     pub fn aviso(&self) -> Option<&str> {
-        self.aviso.as_deref()
+        self.aviso.as_ref().map(|(t, _)| t.as_str())
     }
 
     fn aba_focada(&self) -> Option<m::Aba> {
         self.ws.aba_focada().cloned()
+    }
+
+    /// O `doc_id` da aba focada.
+    fn doc_id_focado(&self) -> Option<&str> {
+        self.ws.aba_focada()?.alvo.doc_id()
     }
 
     /// Ctrl+S na aba ativa do grupo focado.
@@ -807,7 +845,7 @@ impl AreaEditor {
 
     /// Salvar como na aba ativa.
     pub fn salvar_ativa_como(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(doc_id) = self.aba_focada().and_then(|t| t.alvo.doc_id().map(str::to_string)) {
+        if let Some(doc_id) = self.doc_id_focado().map(str::to_string) {
             self.salvar_em_novo(doc_id, window, cx, |_, _, _, _| {});
         }
     }
@@ -832,8 +870,8 @@ impl AreaEditor {
         alvos.sort_by_key(|a| matches!(a, Alvo::Draft { .. }));
         self.salvar_fila(alvos.into(), Vec::new(), window, cx, move |a, falhas, window, cx| {
             if !falhas.is_empty() {
-                a.aviso = Some(format!("{FALHA_AO_SALVAR} {}.{nota}", falhas.join(", ")));
-            } else if a.aviso.as_ref().is_some_and(|t| t.starts_with(FALHA_AO_SALVAR)) {
+                a.aviso = Some((format!("{FALHA_AO_SALVAR} {}.{nota}", falhas.join(", ")), true));
+            } else if a.aviso.as_ref().is_some_and(|(_, de_falha)| *de_falha) {
                 a.aviso = None;
             }
             cx.notify();
@@ -1007,8 +1045,9 @@ impl AreaEditor {
         } else {
             std::env::current_dir().unwrap_or_default()
         };
-        let nome = rascunho.clone().unwrap_or_else(|| nome_arquivo(caminho).to_string());
-        if rascunho.is_some() {
+        let eh_rascunho = rascunho.is_some();
+        let nome = rascunho.unwrap_or_else(|| nome_arquivo(caminho).to_string());
+        if eh_rascunho {
             let e = self.estado(&doc_id);
             if e.gravando.is_some() {
                 return ao_fim(self, false, window, cx);
@@ -1020,7 +1059,7 @@ impl AreaEditor {
             let escolhido = escolha.await.ok().and_then(Result::ok).flatten();
             let _ = this.update_in(cx, |a, window, cx| {
                 // Quem pediu para salvar com o diálogo do rascunho aberto recebe o mesmo resultado.
-                let espera = if rascunho.is_some() { a.tirar_espera(&doc_id) } else { Vec::new() };
+                let espera = if eh_rascunho { a.tirar_espera(&doc_id) } else { Vec::new() };
                 let ao_fim = move |a: &mut Self, ok: bool, window: &mut Window, cx: &mut Context<Self>| {
                     ao_fim(a, ok, window, cx);
                     espera.into_iter().for_each(|f| f(a, ok, window, cx));
@@ -1192,8 +1231,18 @@ impl AreaEditor {
         if !self.ativo {
             return;
         }
-        let ativas = self.ws.groups.iter().filter_map(|g| g.tabs.iter().find(|t| Some(&t.id) == g.active.as_ref()));
-        let ativos: Vec<String> = ativas.filter(|t| matches!(t.alvo, Alvo::File { .. })).filter_map(|t| t.alvo.doc_id().map(str::to_string)).collect();
+        // O mesmo documento ativo nos dois grupos é consultado uma vez.
+        let mut vistos = HashSet::new();
+        let ativos: Vec<String> = self
+            .ws
+            .groups
+            .iter()
+            .filter_map(|g| match &g.ativa()?.alvo {
+                Alvo::File { doc_id, .. } => Some(doc_id.clone()),
+                _ => None,
+            })
+            .filter(|d| vistos.insert(d.clone()))
+            .collect();
         for d in ativos {
             self.recarregar_doc(&d, window, cx);
             self.git_carregar(&d, cx);
@@ -1202,7 +1251,14 @@ impl AreaEditor {
 
     /// Atualização explícita dos arquivos abertos, direto do disco.
     pub fn atualizar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.ws.abas().filter(|&t| matches!(t.alvo, Alvo::File { .. })).map(|t| t.alvo.doc_id().unwrap().to_string()).collect();
+        let ids: Vec<String> = self
+            .ws
+            .abas()
+            .filter_map(|t| match &t.alvo {
+                Alvo::File { doc_id, .. } => Some(doc_id.clone()),
+                _ => None,
+            })
+            .collect();
         for d in ids {
             self.recarregar_doc(&d, window, cx);
         }
@@ -1217,12 +1273,14 @@ impl AreaEditor {
             avisos::mostrar(Aviso::erro("Arquivo somente leitura: a edição não pode ser gravada aqui.", 5000), cx);
             return;
         }
+        let rascunho = d.buffer.draft().to_string();
         self.comparacao = Some(Comparacao {
             doc_id: doc_id.into(),
             caminho: d.buffer.path.clone(),
             modo,
+            linhas: crate::comparar::linhas(&v.texto, &rascunho),
             disco: v.clone(),
-            rascunho: d.buffer.draft().to_string(),
+            rascunho,
         });
         cx.notify();
     }
@@ -1320,7 +1378,14 @@ impl AreaEditor {
     }
 
     fn focar_ativo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.ws.aba_focada().and_then(|t| t.alvo.doc_id()).and_then(|d| self.doc(d)) {
+        if let Some(d) = self.doc_id_focado() {
+            self.focar_doc(d, window, cx);
+        }
+    }
+
+    /// Leva o foco ao editor do documento, se ele já tem um.
+    fn focar_doc(&self, doc_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.doc(doc_id) {
             d.editor.update(cx, |s, cx| s.focus(window, cx));
         }
     }
@@ -1392,6 +1457,7 @@ impl AreaEditor {
         // Só quem mudou de caminho tem outra base no Git.
         let mut movidos = Vec::new();
         for (doc_id, e) in &mut self.docs {
+            e.situacao = None;
             let Some(d) = e.doc.as_mut().filter(|d| !d.buffer.path.is_empty()) else { continue };
             if let Some(novo) = trocar_base(de, para, &d.buffer.path) {
                 d.definir_caminho(&novo, cx);
@@ -1408,9 +1474,6 @@ impl AreaEditor {
                     (chave_conflito(&c.path), c)
                 })
                 .collect();
-        }
-        for e in self.docs.values_mut() {
-            e.situacao = None;
         }
         self.definir_ws(ws, cx);
         for d in movidos {
@@ -1460,18 +1523,11 @@ impl AreaEditor {
 
     /// Seleção principal (ou a palavra sob o cursor) no arquivo ativo; vazio se tem quebra de linha ou não há.
     pub fn texto_selecionado(&self, cx: &App) -> String {
-        let Some(d) = self.ws.aba_focada().and_then(|t| t.alvo.doc_id()).and_then(|d| self.doc(d)) else { return String::new() };
+        let Some(d) = self.doc_id_focado().and_then(|d| self.doc(d)) else { return String::new() };
         let s = d.editor.read(cx);
         let t = s.text().to_string();
         let r = s.selected_range();
-        let r = if r.is_empty() {
-            let eh = |c: char| c.is_alphanumeric() || c == '_';
-            let ini = t[..r.start].char_indices().rev().take_while(|(_, c)| eh(*c)).last().map_or(r.start, |(i, _)| i);
-            let fim = t[r.start..].char_indices().find(|(_, c)| !eh(*c)).map_or(t.len(), |(i, _)| r.start + i);
-            ini..fim
-        } else {
-            r
-        };
+        let r = if r.is_empty() { documento::palavra_em(&t, r.start, |c| c.is_alphanumeric() || c == '_') } else { r };
         let sel = t.get(r).unwrap_or("");
         if sel.contains('\n') { String::new() } else { sel.to_string() }
     }
@@ -1480,7 +1536,7 @@ impl AreaEditor {
     pub fn abrir_rapido(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raiz = PathBuf::from(&self.projeto);
         let v = cx.new(|cx| abrir_rapido::AbrirRapido::new(raiz, window, cx));
-        self._sub_rapido = Some(cx.subscribe_in(&v, window, |a, _, ev: &abrir_rapido::Evento, window, cx| {
+        let sub = cx.subscribe_in(&v, window, |a, _, ev: &abrir_rapido::Evento, window, cx| {
             match ev {
                 abrir_rapido::Evento::Fechar => {}
                 abrir_rapido::Evento::Abrir { caminho, permanente, lado } => {
@@ -1493,12 +1549,10 @@ impl AreaEditor {
                 }
             }
             a.abrir_rapido = None;
-            a._sub_rapido = None;
             cx.notify();
-        }));
-        let campo = v.read(cx).campo();
-        campo.update(cx, |s, cx| s.focus(window, cx));
-        self.abrir_rapido = Some(v);
+        });
+        v.update(cx, |v, cx| v.focar(window, cx));
+        self.abrir_rapido = Some((v, sub));
         cx.notify();
     }
 
@@ -1533,7 +1587,6 @@ impl AreaEditor {
         self.conflitos.clear();
         // A pré-leitura é do projeto que saiu: o mesmo caminho relativo é outro arquivo no novo.
         self.pre_leituras.clear();
-        let mut notas = Vec::new();
         let lido = {
             let mut a = self.armazenamento.borrow_mut();
             ler_recuperacao(&mut *a, &self.projeto)
@@ -1547,14 +1600,21 @@ impl AreaEditor {
             return;
         };
         let projeto_rec = self.projeto_rec();
-        let (rec, n) = decodificar_recuperacao(&texto, &projeto_rec);
-        notas.extend(n);
-        let carregado = rec.workspace.as_deref().map(|w| m::carregar(w, true));
-        let ws = carregado.as_ref().map(|c| c.estado.clone()).unwrap_or_default();
-        if let Some(c) = &carregado {
-            notas.extend(c.notas.clone());
-        }
-        let rascunhos: HashSet<String> = ws.abas().filter(|&t| matches!(t.alvo, Alvo::Draft { .. })).map(|t| t.alvo.doc_id().unwrap().to_string()).collect();
+        let (rec, mut notas) = decodificar_recuperacao(&texto, &projeto_rec);
+        let ws = match rec.workspace.as_deref().map(|w| m::carregar(w, true)) {
+            Some(c) => {
+                notas.extend(c.notas);
+                c.estado
+            }
+            None => Workspace::default(),
+        };
+        let rascunhos: HashSet<String> = ws
+            .abas()
+            .filter_map(|t| match &t.alvo {
+                Alvo::Draft { doc_id, .. } => Some(doc_id.clone()),
+                _ => None,
+            })
+            .collect();
         self.ws = ws;
         for d in &rascunhos {
             self.instalar_documento(Buffer::vazio(d), window, cx);
@@ -1575,7 +1635,7 @@ impl AreaEditor {
             self.layout = Some(l.clone());
             cx.emit(EventoEditor::RestaurarLayout(l));
         }
-        self.aviso = (!notas.is_empty()).then(|| notas.join(" "));
+        self.aviso = (!notas.is_empty()).then(|| (notas.join(" "), false));
         self.intocado = true;
         self.ler_faltantes(window, cx);
         self.criar_conteudos(window, cx);
@@ -1640,9 +1700,9 @@ impl AreaEditor {
         let (texto, notas) = codificar_recuperacao(&projeto_rec, &rec);
         if let Err(e) = a.gravar(&chave, &texto) {
             a.apagar(&chave);
-            self.aviso = Some(format!("Não foi possível guardar a recuperação ({e}). A edição continua, mas não será recuperada."));
+            self.aviso = Some((format!("Não foi possível guardar a recuperação ({e}). A edição continua, mas não será recuperada."), false));
         } else if !notas.is_empty() {
-            self.aviso = Some(notas.join(" "));
+            self.aviso = Some((notas.join(" "), false));
         }
         drop(a);
         cx.notify();
@@ -1678,51 +1738,47 @@ impl AreaEditor {
                 return;
             }
         }
-        let acao: Option<AcaoUnica> = if ctrl && !shift && !alt && tecla == "k" {
-            Some(Box::new(|a, _, _| a.acorde = Some(std::time::Instant::now())))
-        } else if ctrl && !shift && !alt && tecla == "n" {
-            Some(Box::new(|a, w, cx| a.novo_arquivo(w, cx)))
-        } else if ctrl && !shift && !alt && (tecla == "w" || tecla == "f4") && focada.is_some() {
-            let id = focada.clone().unwrap().id;
-            Some(Box::new(move |a, w, cx| a.fechar(Escopo::Uma(id), w, cx)))
-        } else if alt && shift && !ctrl && tecla == "c" && focada.is_some() {
-            let alvo = focada.clone().unwrap().alvo;
-            Some(Box::new(move |a, _, cx| a.copiar_caminho(TipoCopia::Absoluto, &alvo, cx)))
-        } else if ctrl && tecla == "tab" {
-            Some(Box::new(move |a, w, cx| {
-                let ws = m::navegar(&a.ws, if shift { -1 } else { 1 });
-                a.definir_ws(ws, cx);
-                a.focar_ativo(w, cx);
-            }))
-        } else if ctrl && shift && tecla == "t" {
-            Some(Box::new(|a, w, cx| a.reabrir_fechada(w, cx)))
-        } else if ctrl && tecla == "\\" && focada.is_some() {
-            let id = focada.clone().unwrap().id;
-            Some(Box::new(move |a, w, cx| a.dividir(&id, w, cx)))
-        } else if ctrl && !shift && !alt && tecla == "p" {
-            Some(Box::new(|a, w, cx| a.abrir_rapido(w, cx)))
-        } else {
-            None
-        };
-        if let Some(f) = acao {
+        if ctrl && !shift && !alt && tecla == "k" {
             cx.stop_propagation();
-            f(self, window, cx);
+            self.acorde = Some(std::time::Instant::now());
+        } else if ctrl && !shift && !alt && tecla == "n" {
+            cx.stop_propagation();
+            self.novo_arquivo(window, cx);
+        } else if let Some(f) = focada.as_ref().filter(|_| ctrl && !shift && !alt && (tecla == "w" || tecla == "f4")) {
+            cx.stop_propagation();
+            self.fechar(Escopo::Uma(f.id.clone()), window, cx);
+        } else if let Some(f) = focada.as_ref().filter(|_| alt && shift && !ctrl && tecla == "c") {
+            cx.stop_propagation();
+            self.copiar_caminho(TipoCopia::Absoluto, &f.alvo, cx);
+        } else if ctrl && tecla == "tab" {
+            cx.stop_propagation();
+            let ws = m::navegar(&self.ws, if shift { -1 } else { 1 });
+            self.definir_ws(ws, cx);
+            self.focar_ativo(window, cx);
+        } else if ctrl && shift && tecla == "t" {
+            cx.stop_propagation();
+            self.reabrir_fechada(window, cx);
+        } else if let Some(f) = focada.as_ref().filter(|_| ctrl && tecla == "\\") {
+            cx.stop_propagation();
+            self.dividir(&f.id, window, cx);
+        } else if ctrl && !shift && !alt && tecla == "p" {
+            cx.stop_propagation();
+            self.abrir_rapido(window, cx);
         }
     }
 
     fn comando(&mut self, cmd: Comando, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(d) = self.ws.aba_focada().and_then(|t| t.alvo.doc_id()).and_then(|d| self.doc(d)) else { return };
+        let Some(d) = self.doc_id_focado().and_then(|d| self.doc(d)) else { return };
         let caminho = d.buffer.path.clone();
         d.editor.update(cx, |s, cx| documento::executar(s, cmd, &caminho, window, cx));
     }
 
     fn abrir_ir_para(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc_id) = self.ws.aba_focada().and_then(|t| t.alvo.doc_id()).map(str::to_string) else { return };
+        let Some(doc_id) = self.doc_id_focado().map(str::to_string) else { return };
         let campo = cx.new(|cx| InputState::new(window, cx).placeholder("ex.: 42:3"));
-        let sub = cx.subscribe_in(&campo, window, |a, campo, ev: &InputEvent, window, cx| match ev {
+        let sub = cx.subscribe_in(&campo, window, |a, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => a.confirmar_ir_para(window, cx),
             InputEvent::Change => {
-                let _ = campo;
                 if let Some(i) = a.ir_para.as_mut() {
                     i.erro = None;
                 }
@@ -1739,8 +1795,8 @@ impl AreaEditor {
         let Some(i) = &self.ir_para else { return };
         let Some(d) = self.doc(&i.doc_id) else { return };
         let valor = i.campo.read(cx).value().to_string();
-        let t = d.editor.read(cx).text().clone();
-        let linhas: Vec<String> = t.to_string().split('\n').map(str::to_string).collect();
+        let texto = d.editor.read(cx).text().to_string();
+        let linhas: Vec<&str> = texto.split('\n').collect();
         match documento::ler_ir_para(&valor, linhas.len(), |l| linhas[l - 1].encode_utf16().count()) {
             Ok((l, c)) => {
                 d.revelar(l, c, window, cx);
@@ -1841,12 +1897,10 @@ fn cor_primaria() -> gpui::Hsla {
 }
 
 impl AreaEditor {
-    fn faixa(&mut self, g: Grupo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(grupo) = self.ws.grupo(g).cloned() else { return div().into_any_element() };
+    fn faixa(&mut self, g: Grupo, det: &HashMap<String, String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(grupo) = self.ws.grupo(g) else { return div().into_any_element() };
         let ent = cx.entity().downgrade();
         let focado = self.ws.focus == g;
-        let caminhos: Vec<String> = self.ws.abas().filter_map(|t| t.alvo.caminho().map(str::to_string)).collect();
-        let det = detalhes(&caminhos.iter().map(String::as_str).collect::<Vec<_>>());
         let ativa = grupo.active.clone();
         // A faixa só rola até a ativa depois de medida: na primeira vez, revela de novo no quadro seguinte.
         let chave = ativa.clone().map(|a| (a, grupo.tabs.len()));
@@ -1860,10 +1914,10 @@ impl AreaEditor {
             });
         }
         let mut abas = Vec::new();
-        for (i, t) in grupo.tabs.iter().enumerate() {
+        for t in &grupo.tabs {
             let e_ativa = Some(&t.id) == ativa.as_ref();
             let suja = self.sujo(&t.alvo);
-            let detalhe = t.alvo.caminho().and_then(|p| det.get(p)).cloned().unwrap_or_default();
+            let detalhe = detalhe_de(det, &t.alvo);
             let gid = SharedString::from(format!("aba-{}", t.id));
             let (id1, id2, ent1, ent2) = (t.id.clone(), t.id.clone(), ent.clone(), ent.clone());
             let seletor = gid.to_string();
@@ -1888,15 +1942,14 @@ impl AreaEditor {
                 .cursor_pointer()
                 .when(!e_ativa, |d| d.hover(|s| s.bg(fundo_container())))
                 .tooltip_texto(rotulo(&t.alvo))
-                .on_click(move |ev: &ClickEvent, window, cx| {
-                    let _ = ev;
+                .on_click(move |_, window, cx| {
                     let _ = ent1.update(cx, |a, cx| a.ativar(&id1, window, cx));
                 })
                 .when(e_ativa, |d| {
                     d.child(div().absolute().left_0().right_0().top_0().h(px(1.)).bg(if focado { cor_primaria() } else { cor::text_tertiary() }))
                         .child(div().absolute().left_0().right_0().bottom(px(-1.)).h(px(1.)).bg(fundo_container()))
                 })
-                .child(if t.pinned { icone("icons/pin.svg", 16., cor::text_secondary()).into_any_element() } else { icone_alvo(&t.alvo, 16.) })
+                .child(icone_aba(t))
                 .child(div().min_w_0().truncate().child(titulo(&t.alvo)))
                 .when(!detalhe.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(detalhe)))
                 .child(fechar_ou_modificado(SharedString::from(format!("fechar-{}", t.id)), gid, e_ativa, suja, move |_, window, cx| {
@@ -1913,12 +1966,11 @@ impl AreaEditor {
                         e.update(cx, |a, cx| a.menu_aba(menu, &menu_aba, window, cx))
                     }),
             );
-            let _ = i;
         }
         let ent_mover = ent.clone();
         let ent_iniciar = ent.clone();
-        let fixadas: Vec<String> = grupo.tabs.iter().map(|t| t.id.clone()).collect();
-        let ids_iniciar = fixadas.clone();
+        let ids: Vec<String> = grupo.tabs.iter().map(|t| t.id.clone()).collect();
+        let ids_iniciar = ids.clone();
         let faixa = FaixaAbas::new(SharedString::from(format!("faixa-{g:?}")), &self.faixas[idx(g)])
             .flex()
             .flex_1()
@@ -1928,7 +1980,7 @@ impl AreaEditor {
             .abas(abas)
             .ativa(ativa.clone())
             .ao_mover(move |mv: &MoverAba, _window, cx| {
-                let id = fixadas[mv.de].clone();
+                let id = ids[mv.de].clone();
                 let _ = ent_mover.update(cx, |a, cx| {
                     // Solta sobre a faixa do outro grupo: quem move é o soltar da área.
                     if a.destino_arrasto().is_some() {
@@ -1960,7 +2012,7 @@ impl AreaEditor {
                 }
             })
             .child(faixa);
-        let ferramentas = self.ferramentas(g, &grupo, window, cx);
+        let ferramentas = self.ferramentas(g, grupo, det, window, cx);
         let caixa = self.caixas_faixa[idx(g)].clone();
         let alvo_arrasto = self.destino_arrasto() == Some(g);
         div()
@@ -1976,17 +2028,17 @@ impl AreaEditor {
             .into_any_element()
     }
 
-    fn ferramentas(&mut self, g: Grupo, grupo: &m::GrupoAbas, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn ferramentas(
+        &self, g: Grupo, grupo: &m::GrupoAbas, det: &HashMap<String, String>, _window: &mut Window, cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ent = cx.entity().downgrade();
-        let caminhos: Vec<String> = self.ws.abas().filter_map(|t| t.alvo.caminho().map(str::to_string)).collect();
-        let det = detalhes(&caminhos.iter().map(String::as_str).collect::<Vec<_>>());
         let itens: Vec<ItemLista> = grupo
             .tabs
             .iter()
             .map(|t| {
                 let (id1, id2, e1, e2) = (t.id.clone(), t.id.clone(), ent.clone(), ent.clone());
-                let detalhe = t.alvo.caminho().and_then(|p| det.get(p)).cloned().unwrap_or_default();
-                let icone_el = if t.pinned { icone("icons/pin.svg", 16., cor::text_secondary()).into_any_element() } else { icone_alvo(&t.alvo, 16.) };
+                let detalhe = detalhe_de(det, &t.alvo);
+                let icone_el = icone_aba(t);
                 let rotulo_el = div()
                     .flex()
                     .items_center()
@@ -2045,34 +2097,26 @@ impl AreaEditor {
         let ent = cx.entity().downgrade();
         let livres: Vec<&m::Aba> = self.ws.grupo(g).map(|x| x.tabs.iter().filter(|t| !t.pinned).collect()).unwrap_or_default();
         let salvas = livres.iter().any(|t| !self.sujo(&t.alvo));
-        let item = |rotulo: &'static str, atalho: &'static str, ok: bool, f: AcaoMenu| {
-            let e = ent.clone();
-            let f = Rc::new(f);
-            PopupMenuItem::element(item_menu(rotulo, if ok { atalho } else { "" })).disabled(!ok).on_click(move |_, window, cx| {
-                let f = f.clone();
-                let _ = e.update(cx, |a, cx| f(a, window, cx));
-            })
-        };
-        menu.item(item("Fechar Todas", "Ctrl+K W", !livres.is_empty(), Box::new(move |a, w, cx| a.fechar(Escopo::Todas(g), w, cx))))
-            .item(item("Fechar Salvas", "", salvas, Box::new(move |a, w, cx| a.fechar(Escopo::Salvas(g), w, cx))))
+        menu.item(item_de_menu(&ent, "Fechar Todas", "Ctrl+K W", !livres.is_empty(), move |a, w, cx| a.fechar(Escopo::Todas(g), w, cx)))
+            .item(item_de_menu(&ent, "Fechar Salvas", "", salvas, move |a, w, cx| a.fechar(Escopo::Salvas(g), w, cx)))
             .separator()
-            .item(item("Salvar Tudo", "", true, Box::new(|a, w, cx| a.salvar_tudo(w, cx, |_, _, _, _| {}))))
-            .item(item("Reabrir Fechada", "Ctrl+Shift+T", !self.ws.closed.is_empty(), Box::new(|a, w, cx| a.reabrir_fechada(w, cx))))
-            .item(item("Unir Grupos", "", self.ws.groups.len() == 2, Box::new(|a, _, cx| a.unir_grupos(cx))))
+            .item(item_de_menu(&ent, "Salvar Tudo", "", true, |a, w, cx| a.salvar_tudo(w, cx, |_, _, _, _| {})))
+            .item(item_de_menu(&ent, "Reabrir Fechada", "Ctrl+Shift+T", !self.ws.closed.is_empty(), |a, w, cx| a.reabrir_fechada(w, cx)))
+            .item(item_de_menu(&ent, "Unir Grupos", "", self.ws.groups.len() == 2, |a, _, cx| a.unir_grupos(cx)))
     }
 
     fn menu_aba(&mut self, menu: PopupMenu, aba: &m::Aba, _window: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
         let ent = cx.entity().downgrade();
         let alvo = aba.alvo.clone();
         let suja = self.sujo(&alvo);
-        let grupo = self.ws.localizar(&aba.id).map(|(g, _)| g.clone());
-        let (outras, direita, salvas, todas) = grupo.as_ref().map_or((0, 0, 0, 0), |g| {
+        let grupo = self.ws.localizar(&aba.id).map(|(g, _)| g);
+        let (outras, direita, salvas, todas) = grupo.map_or((false, false, false, false), |g| {
             let at = g.tabs.iter().position(|t| t.id == aba.id).unwrap_or(0);
             (
-                g.tabs.iter().filter(|t| t.id != aba.id && !t.pinned).count(),
-                g.tabs[at + 1..].iter().filter(|t| !t.pinned).count(),
-                g.tabs.iter().filter(|t| !t.pinned && !self.sujo(&t.alvo)).count(),
-                g.tabs.iter().filter(|t| !t.pinned).count(),
+                g.tabs.iter().any(|t| t.id != aba.id && !t.pinned),
+                g.tabs[at + 1..].iter().any(|t| !t.pinned),
+                g.tabs.iter().any(|t| !t.pinned && !self.sujo(&t.alvo)),
+                g.tabs.iter().any(|t| !t.pinned),
             )
         });
         let gid = grupo.map(|g| g.id).unwrap_or(Grupo::A);
@@ -2083,48 +2127,40 @@ impl AreaEditor {
         let fora = matches!(&alvo, Alvo::File { path, .. } if eh_absoluto(path) && relativo_a(&self.projeto, path).is_none());
         let tem_cursor = matches!(&alvo, Alvo::File { doc_id, .. } if self.docs.get(doc_id).is_some_and(|e| e.cursor.is_some() || e.doc.is_some()));
         let id = aba.id.clone();
-        let item = |rotulo: &'static str, atalho: &'static str, ok: bool, f: AcaoMenu| {
-            let e = ent.clone();
-            let f = Rc::new(f);
-            PopupMenuItem::element(item_menu(rotulo, if ok { atalho } else { "" })).disabled(!ok).on_click(move |_, window, cx| {
-                let f = f.clone();
-                let _ = e.update(cx, |a, cx| f(a, window, cx));
-            })
-        };
         let (a1, a2, a3, a4, a5) = (alvo.clone(), alvo.clone(), alvo.clone(), alvo.clone(), alvo.clone());
         let (i1, i2, i3, i4, i5, i6) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
         menu.min_w(px(320.))
-            .item(item("Salvar", "Ctrl+S", pode_salvar, Box::new(move |a, w, cx| a.salvar_alvo(a1.clone(), w, cx, |_, _, _, _| {}))))
-            .item(item("Salvar Tudo", "", true, Box::new(|a, w, cx| a.salvar_tudo(w, cx, |_, _, _, _| {}))))
+            .item(item_de_menu(&ent, "Salvar", "Ctrl+S", pode_salvar, move |a, w, cx| a.salvar_alvo(a1.clone(), w, cx, |_, _, _, _| {})))
+            .item(item_de_menu(&ent, "Salvar Tudo", "", true, |a, w, cx| a.salvar_tudo(w, cx, |_, _, _, _| {})))
             .separator()
-            .item(item("Fechar", "Ctrl+F4", true, Box::new(move |a, w, cx| a.fechar(Escopo::Uma(i1.clone()), w, cx))))
-            .item(item("Fechar Outras", "", outras > 0, Box::new(move |a, w, cx| a.fechar(Escopo::Outras(i2.clone()), w, cx))))
-            .item(item("Fechar à Direita", "", direita > 0, Box::new(move |a, w, cx| a.fechar(Escopo::Direita(i3.clone()), w, cx))))
-            .item(item("Fechar Salvas", "", salvas > 0, Box::new(move |a, w, cx| a.fechar(Escopo::Salvas(gid), w, cx))))
-            .item(item("Fechar Todas", "Ctrl+K W", todas > 0, Box::new(move |a, w, cx| a.fechar(Escopo::Todas(gid), w, cx))))
+            .item(item_de_menu(&ent, "Fechar", "Ctrl+F4", true, move |a, w, cx| a.fechar(Escopo::Uma(i1.clone()), w, cx)))
+            .item(item_de_menu(&ent, "Fechar Outras", "", outras, move |a, w, cx| a.fechar(Escopo::Outras(i2.clone()), w, cx)))
+            .item(item_de_menu(&ent, "Fechar à Direita", "", direita, move |a, w, cx| a.fechar(Escopo::Direita(i3.clone()), w, cx)))
+            .item(item_de_menu(&ent, "Fechar Salvas", "", salvas, move |a, w, cx| a.fechar(Escopo::Salvas(gid), w, cx)))
+            .item(item_de_menu(&ent, "Fechar Todas", "Ctrl+K W", todas, move |a, w, cx| a.fechar(Escopo::Todas(gid), w, cx)))
             .separator()
-            .item(item("Copiar Caminho Relativo", "Ctrl+K Ctrl+Shift+C", !rascunho, Box::new(move |a, _, cx| a.copiar_caminho(TipoCopia::Relativo, &a2, cx))))
-            .item(item("Copiar o Caminho", "Shift+Alt+C", !rascunho, Box::new(move |a, _, cx| a.copiar_caminho(TipoCopia::Absoluto, &a3, cx))))
-            .item(item("Copiar Caminho de Navegação", "", tem_cursor, Box::new(move |a, _, cx| a.copiar_caminho(TipoCopia::Navegacao, &a4, cx))))
+            .item(item_de_menu(&ent, "Copiar Caminho Relativo", "Ctrl+K Ctrl+Shift+C", !rascunho, move |a, _, cx| a.copiar_caminho(TipoCopia::Relativo, &a2, cx)))
+            .item(item_de_menu(&ent, "Copiar o Caminho", "Shift+Alt+C", !rascunho, move |a, _, cx| a.copiar_caminho(TipoCopia::Absoluto, &a3, cx)))
+            .item(item_de_menu(&ent, "Copiar Caminho de Navegação", "", tem_cursor, move |a, _, cx| a.copiar_caminho(TipoCopia::Navegacao, &a4, cx)))
             .separator()
-            .item(item("Dividir à Direita", "Ctrl+\\", true, Box::new(move |a, w, cx| a.dividir(&i4, w, cx))))
-            .item(item("Mover para o Outro Grupo", "", true, Box::new(move |a, _, cx| a.mover_para_outro(&i5, cx))))
-            .item(item("Unir Grupos", "", self.ws.groups.len() == 2, Box::new(|a, _, cx| a.unir_grupos(cx))))
-            .item(item("Reabrir Fechada", "Ctrl+Shift+T", !self.ws.closed.is_empty(), Box::new(|a, w, cx| a.reabrir_fechada(w, cx))))
+            .item(item_de_menu(&ent, "Dividir à Direita", "Ctrl+\\", true, move |a, w, cx| a.dividir(&i4, w, cx)))
+            .item(item_de_menu(&ent, "Mover para o Outro Grupo", "", true, move |a, _, cx| a.mover_para_outro(&i5, cx)))
+            .item(item_de_menu(&ent, "Unir Grupos", "", self.ws.groups.len() == 2, |a, _, cx| a.unir_grupos(cx)))
+            .item(item_de_menu(&ent, "Reabrir Fechada", "Ctrl+Shift+T", !self.ws.closed.is_empty(), |a, w, cx| a.reabrir_fechada(w, cx)))
             .separator()
-            .item(item(if aba.pinned { "Desafixar" } else { "Fixar" }, "Ctrl+K Shift+Enter", true, Box::new(move |a, _, cx| {
+            .item(item_de_menu(&ent, if aba.pinned { "Desafixar" } else { "Fixar" }, "Ctrl+K Shift+Enter", true, move |a, _, cx| {
                 let ws = m::alternar_fixa(&a.ws, &i6);
                 a.definir_ws(ws, cx);
-            })))
-            .item(item("Revelar no Explorer", "", !rascunho && !fora, Box::new(move |_, _, cx| {
+            }))
+            .item(item_de_menu(&ent, "Revelar no Explorer", "", !rascunho && !fora, move |_, _, cx| {
                 if let Some(p) = a5.caminho() {
                     cx.emit(EventoEditor::RevelarNoExplorer(p.to_string()));
                 }
-            })))
+            }))
     }
 
     fn ir_para_alteracao(&mut self, passo: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.ws.aba_focada().and_then(|t| t.alvo.doc_id()).filter(|d| self.com_alteracoes(d)) {
+        if let Some(d) = self.doc_id_focado().filter(|d| self.com_alteracoes(d)) {
             let d = d.to_string();
             self.git_ir(&d, passo, window, cx);
         }
@@ -2139,28 +2175,29 @@ impl AreaEditor {
         let sem_caminho = d.buffer.path.is_empty();
         let foco = d.editor.read(cx).focus_handle(cx);
         let alteracoes = self.com_alteracoes(doc_id);
-        let it = |m: PopupMenu, rotulo: &'static str, atalho: &'static str, acao: Box<dyn gpui::Action>, ok: bool| {
-            m.menu_element_with_disabled(acao, !ok, item_menu(rotulo, if ok || rotulo == "Formatar Documento" { atalho } else { "" }))
+        // `sempre`: o atalho aparece mesmo com o item desabilitado.
+        let it = |m: PopupMenu, rotulo: &'static str, atalho: &'static str, acao: Box<dyn gpui::Action>, ok: bool, sempre: bool| {
+            m.menu_element_with_disabled(acao, !ok, item_menu(rotulo, if ok || sempre { atalho } else { "" }))
         };
         let m = menu.action_context(foco).min_w(px(300.));
-        let m = it(m, "Desfazer", "Ctrl+Z", Box::new(kit::Undo), !leitura);
-        let m = it(m, "Refazer", "Ctrl+Y", Box::new(kit::Redo), !leitura).separator();
-        let m = it(m, "Cortar", "Ctrl+X", Box::new(kit::Cut), !leitura && selecao);
-        let m = it(m, "Copiar", "Ctrl+C", Box::new(kit::Copy), selecao);
-        let m = it(m, "Colar", "Ctrl+V", Box::new(kit::Paste), !leitura);
-        let m = it(m, "Selecionar Tudo", "Ctrl+A", Box::new(kit::SelectAll), true);
-        let m = it(m, "Selecionar Próxima Ocorrência", "Ctrl+D", Box::new(documento::SelecionarProxima), true).separator();
-        let m = it(m, "Comentar", "Ctrl+/", Box::new(documento::Comentar), !leitura);
-        let m = it(m, "Mover Linha para Cima", "Alt+↑", Box::new(documento::MoverLinhaAcima), !leitura);
-        let m = it(m, "Mover Linha para Baixo", "Alt+↓", Box::new(documento::MoverLinhaAbaixo), !leitura);
-        let m = it(m, "Duplicar Linha", "Shift+Alt+↓", Box::new(documento::CopiarLinhaAbaixo), !leitura);
-        let m = it(m, "Excluir Linha", "Ctrl+Shift+K", Box::new(documento::ExcluirLinha), !leitura);
-        let m = it(m, "Formatar Documento", "Shift+Alt+F", Box::new(documento::Formatar), !leitura && !sem_caminho).separator();
-        let m = it(m, "Localizar", "Ctrl+F", Box::new(kit::Search), true);
-        let m = it(m, "Substituir", "Ctrl+H", Box::new(kit::Replace), !leitura);
-        let m = it(m, "Ir para a Linha", "Ctrl+G", Box::new(documento::IrParaLinha), true).separator();
-        let m = it(m, "Próxima Alteração", "Alt+F5", Box::new(documento::ProximaAlteracao), alteracoes);
-        it(m, "Alteração Anterior", "Shift+Alt+F5", Box::new(documento::AlteracaoAnterior), alteracoes)
+        let m = it(m, "Desfazer", "Ctrl+Z", Box::new(kit::Undo), !leitura, false);
+        let m = it(m, "Refazer", "Ctrl+Y", Box::new(kit::Redo), !leitura, false).separator();
+        let m = it(m, "Cortar", "Ctrl+X", Box::new(kit::Cut), !leitura && selecao, false);
+        let m = it(m, "Copiar", "Ctrl+C", Box::new(kit::Copy), selecao, false);
+        let m = it(m, "Colar", "Ctrl+V", Box::new(kit::Paste), !leitura, false);
+        let m = it(m, "Selecionar Tudo", "Ctrl+A", Box::new(kit::SelectAll), true, false);
+        let m = it(m, "Selecionar Próxima Ocorrência", "Ctrl+D", Box::new(documento::SelecionarProxima), true, false).separator();
+        let m = it(m, "Comentar", "Ctrl+/", Box::new(documento::Comentar), !leitura, false);
+        let m = it(m, "Mover Linha para Cima", "Alt+↑", Box::new(documento::MoverLinhaAcima), !leitura, false);
+        let m = it(m, "Mover Linha para Baixo", "Alt+↓", Box::new(documento::MoverLinhaAbaixo), !leitura, false);
+        let m = it(m, "Duplicar Linha", "Shift+Alt+↓", Box::new(documento::CopiarLinhaAbaixo), !leitura, false);
+        let m = it(m, "Excluir Linha", "Ctrl+Shift+K", Box::new(documento::ExcluirLinha), !leitura, false);
+        let m = it(m, "Formatar Documento", "Shift+Alt+F", Box::new(documento::Formatar), !leitura && !sem_caminho, true).separator();
+        let m = it(m, "Localizar", "Ctrl+F", Box::new(kit::Search), true, false);
+        let m = it(m, "Substituir", "Ctrl+H", Box::new(kit::Replace), !leitura, false);
+        let m = it(m, "Ir para a Linha", "Ctrl+G", Box::new(documento::IrParaLinha), true, false).separator();
+        let m = it(m, "Próxima Alteração", "Alt+F5", Box::new(documento::ProximaAlteracao), alteracoes, false);
+        it(m, "Alteração Anterior", "Shift+Alt+F5", Box::new(documento::AlteracaoAnterior), alteracoes, false)
     }
 
     /// O Preview da aba `id`, criado na primeira vez.
@@ -2176,9 +2213,9 @@ impl AreaEditor {
     }
 
     fn corpo(&mut self, g: Grupo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(grupo) = self.ws.grupo(g).cloned() else { return div().into_any_element() };
+        let Some(grupo) = self.ws.grupo(g) else { return div().into_any_element() };
         let ent = cx.entity().downgrade();
-        let Some(aba) = grupo.tabs.iter().find(|t| Some(&t.id) == grupo.active.as_ref()).cloned() else {
+        let Some(aba) = grupo.ativa().cloned() else {
             return div()
                 .id(SharedString::from(format!("vazio-{g:?}")))
                 .flex()
@@ -2275,10 +2312,11 @@ impl AreaEditor {
             );
         }
         if previa {
-            let texto: SharedString = d.buffer.draft().to_string().into();
-            let caminho = d.buffer.path.clone();
             let p = self.previa_de(&aba.id, cx);
-            p.update(cx, |p, cx| p.definir(texto, caminho, cx));
+            // `previa_de` pede `&mut self`: o documento é buscado de novo para emprestar o texto.
+            if let Some(d) = self.doc(&doc_id) {
+                p.update(cx, |p, cx| p.definir(d.buffer.draft(), d.buffer.path.clone(), cx));
+            }
             return col.child(p).into_any_element();
         }
         let camada_git = self.git_camada(&doc_id, &editor, cx);
@@ -2288,7 +2326,7 @@ impl AreaEditor {
             .key_context(documento::CONTEXTO)
             .on_action(cx.listener(|a, _: &documento::Salvar, w, cx| a.salvar_ativa(w, cx)))
             .on_action(cx.listener(move |a, _: &documento::Formatar, w, cx| {
-                if let Some(d) = a.ws.aba_focada().and_then(|t| t.alvo.doc_id()).map(str::to_string) {
+                if let Some(d) = a.doc_id_focado().map(str::to_string) {
                     a.formatar_documento(&d, w, cx);
                 }
             }))
@@ -2354,10 +2392,10 @@ impl AreaEditor {
         col.child(editor_el).into_any_element()
     }
 
-    fn grupo(&mut self, g: Grupo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn grupo(&mut self, g: Grupo, det: &HashMap<String, String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ent = cx.entity().downgrade();
-        let ativa = self.ws.grupo(g).and_then(|gr| gr.tabs.iter().find(|t| Some(&t.id) == gr.active.as_ref()).cloned());
-        let faixa = self.faixa(g, window, cx);
+        let ativa = self.ws.grupo(g).and_then(|gr| gr.ativa().cloned());
+        let faixa = self.faixa(g, det, window, cx);
         let migalha = match &ativa {
             Some(t) if matches!(t.alvo, Alvo::File { .. }) => {
                 let caminho = t.alvo.caminho().unwrap_or("").to_string();
@@ -2391,13 +2429,7 @@ impl AreaEditor {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _: &MouseDownEvent, _, cx| {
-                if a.ws.focus != g && a.ws.grupo(g).is_some() {
-                    let mut ws = a.ws.clone();
-                    ws.focus = g;
-                    a.definir_ws(ws, cx);
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _: &MouseDownEvent, _, cx| a.focar_grupo(g, cx)))
             .child(faixa)
             .children(migalha)
             .child(div().relative().flex().flex_col().flex_1().min_h_0().child(corpo))
@@ -2435,11 +2467,16 @@ impl AreaEditor {
         self.definir_ws(ws, cx);
     }
 
-    pub(crate) fn abrir_seletor_migalha(&mut self, g: Grupo, indice: usize, caminho: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn abrir_seletor_migalha(
+        &mut self, g: Grupo, indice: usize, caminho: &str, clique: gpui::Point<gpui::Pixels>, window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let partes: Vec<&str> = caminho.split('/').filter(|s| !s.is_empty()).collect();
         let pasta = partes[..indice].join("/");
         let marcado = partes[..=indice].join("/");
-        self.migalha = Some(migalhas::Seletor::new(g, indice, pasta.clone(), marcado));
+        // Abaixo do item (a barra tem 22 px): o ponteiro está no meio dela.
+        let ancora = gpui::point(clique.x - px(8.), clique.y + px(12.));
+        self.migalha = Some(migalhas::Seletor::new(g, indice, pasta.clone(), marcado, ancora));
         self.ler_pasta_migalha(pasta, window, cx);
         cx.notify();
     }
@@ -2447,24 +2484,16 @@ impl AreaEditor {
     pub(crate) fn ler_pasta_migalha(&mut self, pasta: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.migalha.as_mut() {
             s.pasta = pasta.clone();
-            s.entradas = None;
-            s.erro = None;
+            s.leitura = None;
         }
         let raiz = PathBuf::from(&self.projeto);
         let p = pasta.clone();
-        let t = cx.background_spawn(async move { files::list_many(&raiz, &[p]) });
+        let t = cx.background_spawn(async move { files::list(&raiz, &p) });
         cx.spawn_in(window, async move |this, cx| {
             let r = t.await;
             let _ = this.update(cx, |a, cx| {
                 if let Some(s) = a.migalha.as_mut().filter(|s| s.pasta == pasta) {
-                    match r {
-                        Ok(mut v) if !v.is_empty() => match v.remove(0) {
-                            files::DirListing::Ok { entries } => s.entradas = Some(entries),
-                            files::DirListing::Error { message } => s.erro = Some(message),
-                        },
-                        Ok(_) => s.erro = Some(format!("Pasta não encontrada: {pasta}")),
-                        Err(e) => s.erro = Some(e),
-                    }
+                    s.leitura = Some(r);
                 }
                 cx.notify();
             });
@@ -2475,15 +2504,6 @@ impl AreaEditor {
     pub(crate) fn fechar_migalha(&mut self, cx: &mut Context<Self>) {
         self.migalha = None;
         cx.notify();
-    }
-
-    /// Link relativo do Preview de Markdown: abre no editor.
-    pub(crate) fn abrir_do_markdown(&mut self, caminho: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.abrir_arquivo(&caminho, Abertura::default(), window, cx);
-    }
-
-    pub(crate) fn migalha_mut(&mut self) -> Option<&mut migalhas::Seletor> {
-        self.migalha.as_mut()
     }
 
     fn modal_pergunta(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2520,15 +2540,12 @@ impl AreaEditor {
         let c = self.comparacao.as_ref()?;
         let usar = c.modo == ModoComparacao::Usar;
         let titulo_m = if usar { "Usar a versão do disco?" } else { "Salvar sua edição sobre o disco?" };
-        let corpo = crate::comparar::vista(&c.caminho, &c.disco.texto, &c.rascunho, usar);
+        let corpo = crate::comparar::vista(&c.caminho, &c.linhas, usar);
         let rodape = div()
             .flex()
             .justify_end()
             .gap(px(8.))
-            .child(orquestrador_ui::widgets::botao("cmp-cancelar", "Cancelar", orquestrador_ui::widgets::Variante::Padrao, false).on_click(cx.listener(|a, _, _, cx| {
-                a.comparacao = None;
-                cx.notify();
-            })))
+            .child(orquestrador_ui::widgets::botao("cmp-cancelar", "Cancelar", orquestrador_ui::widgets::Variante::Padrao, false).on_click(cx.listener(|a, _, _, cx| a.fechar_comparacao(cx))))
             .child(
                 orquestrador_ui::widgets::botao(
                     "cmp-confirmar",
@@ -2540,10 +2557,12 @@ impl AreaEditor {
                 .on_click(cx.listener(|a, _, w, cx| a.confirmar_comparacao(w, cx)))
                 .test_support(),
             );
-        Some(modal("comparacao", 960., titulo_m.into(), corpo, rodape.into_any_element(), window, cx.listener(|a, _: &MouseDownEvent, _, cx| {
-            a.comparacao = None;
-            cx.notify();
-        })))
+        Some(modal("comparacao", 960., titulo_m.into(), corpo, rodape.into_any_element(), window, cx.listener(|a, _: &MouseDownEvent, _, cx| a.fechar_comparacao(cx))))
+    }
+
+    fn fechar_comparacao(&mut self, cx: &mut Context<Self>) {
+        self.comparacao = None;
+        cx.notify();
     }
 
     fn painel_ir_para(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2641,7 +2660,7 @@ impl Render for AreaEditor {
         self.conferir_arrasto_cancelado();
         if !self.previas.is_empty() {
             let ws = &self.ws;
-            self.previas.retain(|id, _| ws.groups.iter().any(|g| g.tabs.iter().any(|t| &t.id == id)));
+            self.previas.retain(|id, _| ws.localizar(id).is_some());
         }
         let dois = self.ws.groups.len() == 2;
         let mostrar_inicio = self.projeto.is_empty() && self.ws.groups.iter().all(|g| g.tabs.is_empty());
@@ -2664,6 +2683,9 @@ impl Render for AreaEditor {
                     .child(marca_dagua()),
             );
         } else {
+            // O detalhe depende de todas as abas do workspace: um só para os dois grupos.
+            let caminhos: Vec<&str> = self.ws.abas().filter_map(|t| t.alvo.caminho()).collect();
+            let det = detalhes(&caminhos);
             for (i, g) in grupos.iter().enumerate() {
                 if i == 1 {
                     linha = linha.child(
@@ -2681,7 +2703,7 @@ impl Render for AreaEditor {
                     );
                 }
                 let fr = if dois { if i == 0 { self.proporcao } else { 1. - self.proporcao } } else { 1. };
-                let el = self.grupo(*g, window, cx);
+                let el = self.grupo(*g, &det, window, cx);
                 linha = linha.child(div().flex().min_w_0().min_h_0().h_full().flex_grow(1.).flex_shrink(1.).flex_basis(gpui::relative(fr)).child(el));
             }
         }
@@ -2727,7 +2749,7 @@ impl Render for AreaEditor {
             .absolute()
             .size_full(),
         );
-        let aviso = self.aviso.clone().map(|t| {
+        let aviso = self.aviso.clone().map(|(t, _)| {
             div()
                 .flex()
                 .flex_none()
@@ -2749,7 +2771,8 @@ impl Render for AreaEditor {
         let ir_para = self.painel_ir_para(cx);
         let migalha = self.migalha.as_ref().map(|s| migalhas::seletor(s, cx.entity().downgrade()));
         for alvo in crate::markdown::pedidos() {
-            cx.defer_in(window, move |a, w, cx| a.abrir_do_markdown(alvo, w, cx));
+            // Link relativo clicado no Preview.
+            cx.defer_in(window, move |a, w, cx| a.abrir_arquivo(&alvo, Abertura::default(), w, cx));
         }
         div()
             .id("area-editor")
@@ -2767,7 +2790,7 @@ impl Render for AreaEditor {
             .children(aviso)
             .child(linha)
             .children(ir_para)
-            .children(self.abrir_rapido.clone().map(|v| deferred(v).with_priority(2)))
+            .children(self.abrir_rapido.as_ref().map(|(v, _)| deferred(v.clone()).with_priority(2)))
             .children(migalha)
             .children(pergunta)
             .children(comparacao)

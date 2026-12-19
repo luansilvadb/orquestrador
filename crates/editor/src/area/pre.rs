@@ -109,11 +109,11 @@ impl AreaEditor {
             self.pre_leituras.remove(&k);
             return false;
         };
-        if e.pronta.is_none() {
+        let Some((_, r)) = e.pronta.take() else {
             e.esperando.push((doc_id.to_string(), revelar));
             return true;
-        }
-        let Some(PreLeitura { pronta: Some((_, r)), .. }) = self.pre_leituras.remove(&k) else { return false };
+        };
+        self.pre_leituras.remove(&k);
         self.aplicar_leitura(doc_id, (caminho, r), None, revelar, window, cx);
         true
     }

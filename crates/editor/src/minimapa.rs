@@ -137,6 +137,15 @@ struct Estado {
     /// Arraste da sobreposição: o último y do ponteiro e o topo que ela tem enquanto isso.
     arrasto: Option<(f32, f32)>,
     caixa: Bounds<Pixels>,
+    /// Ponteiro sobre a sobreposição, como a última pintura a desenhou.
+    ponteiro_sobre: bool,
+}
+
+impl Estado {
+    /// Ponteiro em `y` sobre a sobreposição (`topo` e altura `h`) de um minimapa que começa em `origem`.
+    fn sobre_sobreposicao(&self, y: Pixels, origem: Pixels, topo: f32, h: f32) -> bool {
+        self.sobre_janela && y >= origem + px(topo) && y < origem + px(topo + h)
+    }
 }
 
 fn rolar(editor: &Entity<EditorState>, topo: f32, cx: &mut App) {
@@ -148,9 +157,7 @@ fn rolar(editor: &Entity<EditorState>, topo: f32, cx: &mut App) {
 
 impl RenderOnce for Minimapa {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let s = self.editor.read(cx);
-        let n = s.text().len();
-        if n > realce::LIMITE_COR && crate::armazem::tamanho_js(&s.text().to_string()) > realce::LIMITE_COR {
+        if realce::acima_do_limite(self.editor.read(cx).text()) {
             return div().into_any_element();
         }
         let id = self.editor.entity_id();
@@ -161,6 +168,7 @@ impl RenderOnce for Minimapa {
                     sobre_janela: false,
                     arrasto: None,
                     caixa: Bounds::default(),
+                    ponteiro_sobre: false,
                 }))
             })
             .read(cx)
@@ -222,8 +230,13 @@ fn pintar(editor: &Entity<EditorState>, b: Bounds<Pixels>, estado: &Rc<RefCell<E
             let mut e = est.borrow_mut();
             let y = f32::from(ev.position.y);
             let Some((ultimo, topo)) = e.arrasto else {
-                // A sobreposição fica mais clara com o ponteiro sobre ela.
-                if e.sobre_janela {
+                // A sobreposição fica mais clara com o ponteiro sobre ela: só redesenha quando isso muda.
+                let sobre = e.sobre_janela
+                    && Rolagem::de(ed.read(cx)).is_some_and(|r| {
+                        let (h, topo) = r.sobreposicao();
+                        e.sobre_sobreposicao(ev.position.y, e.caixa.origin.y, topo, h)
+                    });
+                if sobre != e.ponteiro_sobre {
                     window.refresh();
                 }
                 return;
@@ -260,7 +273,7 @@ fn pintar(editor: &Entity<EditorState>, b: Bounds<Pixels>, estado: &Rc<RefCell<E
     let (inicio, cabem) = faixa_linhas(linhas, linha, alt, r.fracao());
     let fim = (inicio + cabem).min(linhas);
     let cor_texto = crate::documento::cor::texto();
-    let selecao_cor: Hsla = gpui::rgb(0x3a3d41).into();
+    let selecao_cor = crate::documento::cor::selecao_inativa();
     let sel = s.selected_range();
     let x0 = b.origin.x + px(if git.is_some() { TEXTO_X } else { 0. });
     let fonte = gpui::font(crate::documento::FONTE_EDITOR);
@@ -270,22 +283,22 @@ fn pintar(editor: &Entity<EditorState>, b: Bounds<Pixels>, estado: &Rc<RefCell<E
     // `charWidth` do pacote: a largura de "_".
     let ch = ts.advance(ts.resolve_font(&fonte), tamanho, '_').map(|s| f32::from(s.width)).unwrap_or(linha * 0.55);
     let agora = Instant::now();
-    let (sobre_sobreposicao, arrastando, opacidade) = {
+    let (h, topo, sobre_sobreposicao, arrastando, opacidade) = {
         let mut e = estado.borrow_mut();
         let (h, topo) = r.sobreposicao();
         let topo = e.arrasto.map_or(topo, |(_, t)| t);
-        let m = window.mouse_position();
-        let sobre = e.sobre_janela && m.y >= b.origin.y + px(topo) && m.y < b.origin.y + px(topo + h);
+        let sobre = e.sobre_sobreposicao(window.mouse_position().y, b.origin.y, topo, h);
+        e.ponteiro_sobre = sobre;
         let alvo = if e.sobre_janela || e.arrasto.is_some() { 1. } else { 0. };
         e.fade.mirar(alvo, agora);
-        (sobre, e.arrasto.is_some(), e.fade.valor(agora))
+        (h, topo, sobre, e.arrasto.is_some(), e.fade.valor(agora))
     };
     window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
         for l in inicio..fim {
             let y = b.origin.y + px((l - inicio) as f32 * linha);
             // `fillText` troca tabulação e quebras por espaço.
-            let t: String = texto.slice_line(l).to_string().chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
-            let t = t.trim_end().to_string();
+            let mut t: String = texto.slice_line(l).to_string().chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+            t.truncate(t.trim_end().len());
             if !t.is_empty() {
                 let run = TextRun { len: t.len(), font: fonte.clone(), color: cor_texto, background_color: None, underline: None, strikethrough: None };
                 let moldada = window.text_system().shape_line(SharedString::from(t), tamanho, &[run], None);
@@ -316,15 +329,14 @@ fn pintar(editor: &Entity<EditorState>, b: Bounds<Pixels>, estado: &Rc<RefCell<E
             window.paint_quad(fill(Bounds::new(point(b.origin.x + px(GIT_X), y), size(px(GIT_LARGURA), px(linha))), cor));
         }
         if r.rola() && opacidade > 0. {
-            let (h, topo) = r.sobreposicao();
-            let topo = estado.borrow().arrasto.map_or(topo, |(_, t)| t);
             let base = if arrastando { 0.4 } else if sobre_sobreposicao { 0.3 } else { 0.2 };
             let cor: Hsla = gpui::rgb(0x797979).into();
             let caixa = Bounds::new(point(b.origin.x, b.origin.y + px(topo)), size(b.size.width, px(h)));
             window.paint_quad(fill(caixa, cor.opacity(base * opacidade)));
         }
     });
-    if opacidade > 0. && opacidade < 1. || estado.borrow().fade.valor(agora) != estado.borrow().fade.para {
+    // Transição em curso: o alvo é 0 ou 1.
+    if opacidade != estado.borrow().fade.para {
         window.request_animation_frame();
     }
 }

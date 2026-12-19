@@ -370,6 +370,13 @@ fn fim_da_linha(t: &Rope, l: usize) -> usize {
     t.line_end_offset(l)
 }
 
+/// Bordas da palavra em torno de `pos`; faixa vazia se não há palavra ali.
+pub(crate) fn palavra_em(texto: &str, pos: usize, eh_de_palavra: impl Fn(char) -> bool) -> Range<usize> {
+    let ini = texto[..pos].char_indices().rev().take_while(|(_, c)| eh_de_palavra(*c)).last().map_or(pos, |(i, _)| i);
+    let fim = texto[pos..].char_indices().find(|(_, c)| !eh_de_palavra(*c)).map_or(texto.len(), |(i, _)| pos + i);
+    ini..fim
+}
+
 /// Comandos de edição sobre o estado do Kit. Cada um vira uma edição só no histórico.
 pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut Window, cx: &mut Context<EditorState>) {
     if !s.is_editable() && !matches!(cmd, Comando::SelecionarProxima | Comando::SelecionarLinha | Comando::IrParaPar) {
@@ -489,11 +496,9 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
             let texto = t.to_string();
             if sel.is_empty() {
                 // Sem seleção: seleciona a palavra sob o cursor, como `selectNextOccurrence`.
-                let eh = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-                let ini = texto[..sel.start].char_indices().rev().take_while(|(_, c)| eh(*c)).last().map_or(sel.start, |(i, _)| i);
-                let fim = texto[sel.start..].char_indices().find(|(_, c)| !eh(*c)).map_or(texto.len(), |(i, _)| sel.start + i);
-                if ini < fim {
-                    s.set_selected_range(ini..fim, cx);
+                let palavra = palavra_em(&texto, sel.start, |c| c.is_alphanumeric() || c == '_' || c == '$');
+                if !palavra.is_empty() {
+                    s.set_selected_range(palavra, cx);
                 }
                 return;
             }

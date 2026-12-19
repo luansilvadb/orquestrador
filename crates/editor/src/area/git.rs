@@ -73,15 +73,17 @@ impl AreaEditor {
         if e.base.is_none() {
             return;
         }
-        e.editar(&d.texto(cx));
+        // `ao_editar` já sincronizou o `draft` com o editor.
+        e.editar(d.buffer.draft());
         self.git_aplicar(doc_id, cx);
     }
 
     /// Régua, fundo das linhas novas, altura reservada do bloco aberto e o menu de navegação.
     fn git_aplicar(&mut self, doc_id: &str, cx: &mut Context<Self>) {
         let Some(EstadoDoc { doc: Some(d), git: e, .. }) = self.docs.get(doc_id) else { return };
-        let texto = d.texto(cx);
-        d.trechos.set(gg::linhas_novas(e, &texto), cx);
+        // Sem bloco aberto não há linha nova a pintar, e o texto nem é montado.
+        let novas = e.aberto().map(|_| gg::linhas_novas(e, &d.texto(cx))).unwrap_or_default();
+        d.trechos.set(novas, cx);
         let linhas = d.editor.read(cx).text().lines_len();
         let reservado = e.bloco_reservado(linhas, tema::LINHA_CODIGO);
         d.editor.update(cx, |s, cx| s.set_blocks(reservado.map(|(l, h)| vec![(l, px(h))]).unwrap_or_default(), cx));
@@ -102,9 +104,7 @@ impl AreaEditor {
         let Some(e) = self.docs.get_mut(doc_id) else { return };
         e.git.alternar(bloco);
         // O foco vai para o texto, para o Esc fechar.
-        if let Some(d) = &e.doc {
-            d.editor.update(cx, |s, cx| s.focus(window, cx));
-        }
+        self.focar_doc(doc_id, window, cx);
         self.git_aplicar(doc_id, cx);
     }
 
@@ -176,9 +176,7 @@ impl AreaEditor {
             restaurar: acao(|a, id, w, cx| a.git_restaurar(id, w, cx)),
             fechar: acao(|a, id, w, cx| {
                 a.git_fechar(id, cx);
-                if let Some(d) = a.doc(id) {
-                    d.editor.update(cx, |s, cx| s.focus(w, cx));
-                }
+                a.focar_doc(id, w, cx);
             }),
             ir: {
                 let (ent, id) = (ent.clone(), id.clone());

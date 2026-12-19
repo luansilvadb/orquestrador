@@ -52,9 +52,13 @@ fn fundo(l: Linha) -> Option<Hsla> {
     }
 }
 
-pub fn vista(caminho: &str, disco: &str, rascunho: &str, usar: bool) -> AnyElement {
+/// As linhas que a comparação mostra: o disco, com as quebras normalizadas, contra o rascunho.
+pub fn linhas(disco: &str, rascunho: &str) -> Vec<(Linha, String)> {
     let disco = crate::armazem::normalizar_quebras(disco);
-    let linhas = diferenca(&disco, rascunho);
+    diferenca(&disco, rascunho).into_iter().map(|(l, t)| (l, t.to_string())).collect()
+}
+
+pub fn vista(caminho: &str, linhas: &[(Linha, String)], usar: bool) -> AnyElement {
     let rotulo: SharedString = if usar { "Disco (fica) ← sua edição (sai)".into() } else { "Disco (sai) → sua edição (fica)".into() };
     let mut corpo = div().id("comparacao-linhas").flex().flex_col().max_h(px(480.)).overflow_y_scroll().font_family(crate::documento::FONTE_EDITOR).text_size(tema::TEXTO_MONO);
     for (i, (tipo, texto)) in linhas.iter().enumerate() {

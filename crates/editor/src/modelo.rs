@@ -134,6 +134,13 @@ pub struct GrupoAbas {
     pub active: Option<String>,
 }
 
+impl GrupoAbas {
+    /// A aba de id `active`.
+    pub fn ativa(&self) -> Option<&Aba> {
+        self.tabs.iter().find(|t| Some(&t.id) == self.active.as_ref())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fechada {
     pub group: Grupo,
@@ -183,8 +190,7 @@ impl Workspace {
 
     /// Aba ativa do grupo com o foco.
     pub fn aba_focada(&self) -> Option<&Aba> {
-        let g = self.grupo(self.focus)?;
-        g.tabs.iter().find(|t| Some(&t.id) == g.active.as_ref())
+        self.grupo(self.focus)?.ativa()
     }
 }
 

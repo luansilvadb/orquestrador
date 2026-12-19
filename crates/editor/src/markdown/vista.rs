@@ -91,12 +91,12 @@ impl Previa {
     }
 
     /// O texto atual do buffer e o caminho do `.md` (para links e imagens relativos).
-    pub fn definir(&mut self, fonte: SharedString, caminho: String, cx: &mut Context<Self>) {
+    pub fn definir(&mut self, fonte: &str, caminho: String, cx: &mut Context<Self>) {
         self.caminho = caminho;
-        if fonte == self.fonte {
+        if fonte == &*self.fonte {
             return;
         }
-        self.fonte = fonte;
+        self.fonte = fonte.to_string().into();
         self.texto = navegacao::fonte_para_previa(&self.fonte).into();
         self.titulos = navegacao::titulos(&self.texto);
         let texto = self.texto.clone();
