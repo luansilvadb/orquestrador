@@ -38,28 +38,24 @@ fn casar_em(t: &Rope, pos: usize, dir: i8, contado: &dyn Fn(usize) -> bool) -> O
     }
     let classe = contado(ini);
     let mut nivel = 0usize;
+    // Os bytes do documento a partir do inicial, no sentido da busca.
+    let bytes = if dir > 0 { t.bytes_at(ini) } else { t.bytes_at(ini + 1).reversed() };
     let mut i = ini as isize;
-    let fim_doc = t.len() as isize;
-    let mut andado = 0usize;
-    while i >= 0 && i < fim_doc {
-        if andado > DISTANCIA {
+    for b in bytes {
+        if ini.abs_diff(i as usize) > DISTANCIA {
             return None;
         }
-        let b = t.byte(i as usize);
-        if let Some(f) = COLCHETES.iter().position(|x| *x == b) {
-            if contado(i as usize) == classe {
-                if (f % 2 == 0) == (dir > 0) {
-                    nivel += 1;
-                } else if nivel == 1 {
-                    let p = i as usize;
-                    return Some(Casamento { inicio: ini..ini + 1, fim: Some(p..p + 1), casado: f / 2 == k / 2 });
-                } else {
-                    nivel = nivel.saturating_sub(1);
-                }
+        if let Some(f) = COLCHETES.iter().position(|x| *x == b).filter(|_| contado(i as usize) == classe) {
+            if (f % 2 == 0) == (dir > 0) {
+                nivel += 1;
+            } else if nivel == 1 {
+                let p = i as usize;
+                return Some(Casamento { inicio: ini..ini + 1, fim: Some(p..p + 1), casado: f / 2 == k / 2 });
+            } else {
+                nivel = nivel.saturating_sub(1);
             }
         }
         i += dir as isize;
-        andado += 1;
     }
     Some(Casamento { inicio: ini..ini + 1, fim: None, casado: false })
 }
@@ -70,7 +66,7 @@ pub fn casar(t: &Rope, cursor: usize, contado: &dyn Fn(usize) -> bool) -> Option
     casar_em(t, cursor, -1, contado)
         .or_else(|| cursor.checked_sub(1).and_then(|c| casar_em(t, c, 1, contado)))
         .or_else(|| casar_em(t, cursor, 1, contado))
-        .or_else(|| (cursor < t.len()).then(|| casar_em(t, cursor + 1, -1, contado)).flatten())
+        .or_else(|| casar_em(t, cursor + 1, -1, contado))
 }
 
 /// As caixas do par casado; o par sem casamento só muda de cor (as faixas de `sem_par`).

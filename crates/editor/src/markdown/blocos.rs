@@ -3,15 +3,16 @@
 //! tabela na largura do conteúdo, uma linha por célula, com barra de rolagem horizontal visível quando não cabe.
 use super::navegacao;
 use super::texto::{Marca, TextoRico};
-use gpui::{div, prelude::*, px, AnyElement, App, ClipboardItem, FontWeight, Hsla, ScrollHandle, SharedString, Window};
+use crate::realce::{hsla, tema_de};
+use gpui::{div, prelude::*, px, AnyElement, App, ClipboardItem, FontWeight, ScrollHandle, SharedString, Window};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::{markdown_ast as md, MarkdownNode};
 use orquestrador_ui::tema;
+use std::collections::HashMap;
 use std::ops::Range;
-use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use syntect::highlighting::{Color, FontStyle as Estilo, Highlighter, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings};
+use syntect::highlighting::{FontStyle as Estilo, Highlighter, Theme};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 
 pub const NOME_CODIGO: &str = "orq-md-codigo";
@@ -74,7 +75,7 @@ pub mod paleta {
     }
     /// Fundo do Preview (`panel_black`), para os degradês das bordas da tabela.
     pub fn fundo() -> Hsla {
-        rgb(0x0d0d0d).into()
+        orquestrador_ui::tema::cor::panel_black()
     }
     /// Achado da busca e o achado atual.
     pub fn busca() -> Hsla {
@@ -146,29 +147,31 @@ pub struct Tabela {
     pub linhas: Vec<Vec<Celula>>,
 }
 
+/// O nó de um bloco de código, que [`desenhar_codigo`] desenha.
+pub fn no_codigo(lang: &str, codigo: &str) -> MarkdownNode {
+    let d = Codigo { lang: lang.into(), codigo: codigo.into() };
+    MarkdownNode::new(NOME_CODIGO, d.clone()).text(d.codigo)
+}
+
 /// Converte os nós de bloco que o Preview desenha por conta própria.
 pub fn analisar(no: &md::Node) -> Option<MarkdownNode> {
     match no {
         md::Node::Code(c) => {
-            let d = Codigo { lang: c.lang.clone().unwrap_or_default(), codigo: c.value.clone() };
-            let fonte = format!("```{}\n{}\n```", d.lang, d.codigo);
-            Some(MarkdownNode::new(NOME_CODIGO, d.clone()).text(d.codigo).markdown(fonte))
+            let lang = c.lang.as_deref().unwrap_or_default();
+            Some(no_codigo(lang, &c.value).markdown(format!("```{lang}\n{}\n```", c.value)))
         }
-        md::Node::List(l)
-            if !l.children.is_empty()
-                && l.children.iter().all(|i| match i {
-                    md::Node::ListItem(i) => i.checked.is_some() && i.children.len() <= 1 && i.children.iter().all(|c| matches!(c, md::Node::Paragraph(_))),
-                    _ => false,
-                }) =>
-        {
+        md::Node::List(l) if !l.children.is_empty() => {
+            // Só se todos os itens forem tarefas de até um parágrafo.
             let itens: Vec<(bool, Celula)> = l
                 .children
                 .iter()
-                .filter_map(|i| match i {
-                    md::Node::ListItem(i) => Some((i.checked == Some(true), i.children.first().and_then(|p| p.children()).map(|c| celula(c)).unwrap_or_default())),
+                .map(|i| match i {
+                    md::Node::ListItem(i) if i.children.len() <= 1 && i.children.iter().all(|c| matches!(c, md::Node::Paragraph(_))) => {
+                        Some((i.checked?, i.children.first().and_then(|p| p.children()).map(|c| celula(c)).unwrap_or_default()))
+                    }
                     _ => None,
                 })
-                .collect();
+                .collect::<Option<_>>()?;
             let texto = itens.iter().map(|(m, c)| format!("- [{}] {}", if *m { 'x' } else { ' ' }, c.texto)).collect::<Vec<_>>().join("
 ");
             Some(MarkdownNode::new(NOME_TAREFAS, Tarefas(itens)).text(texto.clone()).markdown(texto))
@@ -265,94 +268,38 @@ static SINTAXES: LazyLock<SyntaxSet> = LazyLock::new(|| {
     b.build()
 });
 
-#[derive(serde::Deserialize)]
-struct TemaJson {
-    #[serde(rename = "tokenColors")]
-    token_colors: Vec<Regra>,
-}
-
-#[derive(serde::Deserialize)]
-struct Regra {
-    scope: Option<Escopos>,
-    settings: Ajustes,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum Escopos {
-    Um(String),
-    Varios(Vec<String>),
-}
-
-#[derive(serde::Deserialize)]
-struct Ajustes {
-    foreground: Option<String>,
-    #[serde(rename = "fontStyle")]
-    font_style: Option<String>,
-}
-
-fn cor_hex(h: &str) -> Option<Color> {
-    let h = h.trim_start_matches('#');
-    let v = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
-    match h.len() {
-        6 => Some(Color { r: v(0)?, g: v(2)?, b: v(4)?, a: 255 }),
-        8 => Some(Color { r: v(0)?, g: v(2)?, b: v(4)?, a: v(6)? }),
-        _ => None,
-    }
-}
-
 /// O `lobe-theme` do `Highlighter` do Lobe UI com os tokens escuros resolvidos (`assets/lobe-theme.json`).
-static TEMA: LazyLock<Theme> = LazyLock::new(|| {
-    let json: TemaJson = serde_json::from_str(include_str!("../../assets/lobe-theme.json")).expect("lobe-theme.json válido");
-    let mut tema = Theme { settings: ThemeSettings { foreground: cor_hex("#ffffff"), ..Default::default() }, ..Default::default() };
-    for r in json.token_colors {
-        let estilo = r.settings.font_style.as_deref().map(|f| {
-            let mut e = Estilo::empty();
-            for p in f.split_whitespace() {
-                match p {
-                    "italic" => e |= Estilo::ITALIC,
-                    "bold" => e |= Estilo::BOLD,
-                    "underline" => e |= Estilo::UNDERLINE,
-                    _ => {}
-                }
-            }
-            e
-        });
-        let modificador = StyleModifier { foreground: r.settings.foreground.as_deref().and_then(cor_hex), background: None, font_style: estilo };
-        let escopos = match r.scope {
-            None => {
-                if let Some(c) = modificador.foreground {
-                    tema.settings.foreground = Some(c);
-                }
-                continue;
-            }
-            Some(Escopos::Um(s)) => vec![s],
-            Some(Escopos::Varios(v)) => v,
-        };
-        for e in escopos {
-            if let Ok(scope) = ScopeSelectors::from_str(&e) {
-                tema.scopes.push(ThemeItem { scope, style: modificador });
-            }
-        }
-    }
-    // No VS Code/Shiki vence a última regra de mesma especificidade; no `syntect`, a primeira.
-    tema.scopes.reverse();
-    tema
-});
+static TEMA: LazyLock<Theme> = LazyLock::new(|| tema_de(include_str!("../../assets/lobe-theme.json"), "#ffffff"));
 
-fn hsla(c: Color) -> Hsla {
-    gpui::Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: c.a as f32 / 255. }.into()
-}
+static REALCADOR: LazyLock<Highlighter<'static>> = LazyLock::new(|| Highlighter::new(&TEMA));
+
+type Cores = Vec<(Range<usize>, Marca)>;
+
+/// Realces já feitos, por linguagem e código: o `TextView` desenha todos os blocos a cada quadro.
+static REALCADOS: LazyLock<std::sync::Mutex<HashMap<(String, String), Cores>>> = LazyLock::new(Default::default);
 
 /// Trechos coloridos do código com o lobe-theme; sem gramática, texto na cor padrão.
 pub fn realcar(lang: &str, codigo: &str) -> Vec<(Range<usize>, Marca)> {
-    let falso = format!("bloco.{lang}");
-    let lingua = crate::linguagem::linguagem(&falso).or_else(|| (!lang.is_empty()).then(|| lang.to_lowercase()));
+    let chave = (lang.to_string(), codigo.to_string());
+    if let Some(r) = REALCADOS.lock().ok().and_then(|m| m.get(&chave).cloned()) {
+        return r;
+    }
+    let r = realcar_agora(lang, codigo);
+    if let Ok(mut m) = REALCADOS.lock() {
+        if m.len() > 400 {
+            m.clear();
+        }
+        m.insert(chave, r.clone());
+    }
+    r
+}
+
+fn realcar_agora(lang: &str, codigo: &str) -> Cores {
+    let (falso, lingua) = super::linguagem_de_bloco(lang, || (!lang.is_empty()).then(|| lang.to_lowercase()));
     let Some(nome) = lingua.as_deref().and_then(|l| crate::realce::sintaxe(l, &falso)).map(|s| s.name.clone()) else { return Vec::new() };
     let Some(sintaxe) = SINTAXES.find_syntax_by_name(&nome) else { return Vec::new() };
-    let hl = Highlighter::new(&TEMA);
     let mut parse = ParseState::new(sintaxe);
-    let mut estado = syntect::highlighting::HighlightState::new(&hl, ScopeStack::new());
+    let mut estado = syntect::highlighting::HighlightState::new(&REALCADOR, ScopeStack::new());
     let mut out: Vec<(Range<usize>, Marca)> = Vec::new();
     let mut offset = 0;
     for bruta in syntect::util::LinesWithEndings::from(codigo) {
@@ -367,7 +314,7 @@ pub fn realcar(lang: &str, codigo: &str) -> Vec<(Range<usize>, Marca)> {
         };
         let Ok(ops) = parse.parse_line(linha, &SINTAXES) else { break };
         let mut pos = 0;
-        for (st, pedaco) in syntect::highlighting::HighlightIterator::new(&mut estado, &ops, linha, &hl) {
+        for (st, pedaco) in syntect::highlighting::HighlightIterator::new(&mut estado, &ops, linha, &REALCADOR) {
             let r = offset + pos..offset + pos + pedaco.trim_end_matches(['\n', '\r']).len();
             pos += pedaco.len();
             if r.is_empty() {
@@ -392,9 +339,10 @@ pub fn realcar(lang: &str, codigo: &str) -> Vec<(Range<usize>, Marca)> {
 // ---- desenho ----
 
 /// O `CopyButton` do Lobe: ícone de copiar, e o de confirmação por 2 s depois do clique (`useCopied`).
-fn botao_copiar(id: SharedString, conteudo: String, bloco: f32, icone: f32, window: &mut Window, cx: &mut App) -> impl IntoElement {
+fn botao_copiar(id: SharedString, conteudo: SharedString, bloco: f32, icone: f32, window: &mut Window, cx: &mut App) -> impl IntoElement {
     let quando = window.use_keyed_state(SharedString::from(format!("{id}-copiado")), cx, |_, _| std::rc::Rc::new(std::cell::Cell::new(None::<Instant>))).read(cx).clone();
     let copiado = quando.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+    let cor = if copiado { paleta::texto() } else { paleta::texto_terciario() };
     div()
         .id(id)
         .flex()
@@ -404,17 +352,17 @@ fn botao_copiar(id: SharedString, conteudo: String, bloco: f32, icone: f32, wind
         .size(px(bloco))
         .rounded(px((bloco / 6.).floor()))
         .cursor_pointer()
-        .text_color(if copiado { paleta::texto() } else { paleta::texto_terciario() })
+        .text_color(cor)
         .when(copiado, |d| d.bg(paleta::fill_secundario()))
         .hover(|s| s.text_color(paleta::texto_secundario()).bg(paleta::fill_terciario()))
         .child(
             gpui::svg()
                 .path(if copiado { "icons/check.svg" } else { "icons/copy.svg" })
                 .size(px(icone))
-                .text_color(if copiado { paleta::texto() } else { paleta::texto_terciario() }),
+                .text_color(cor),
         )
         .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(conteudo.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(conteudo.to_string()));
             quando.set(Some(Instant::now()));
             window.refresh();
             window
@@ -431,15 +379,14 @@ fn nome_linguagem(lang: &str) -> String {
     if lang.is_empty() {
         return "Plaintext".into();
     }
-    let falso = format!("bloco.{lang}");
-    crate::linguagem::linguagem(&falso)
-        .or_else(|| Some(lang.to_lowercase()))
+    super::linguagem_de_bloco(lang, || Some(lang.to_lowercase()))
+        .1
         .and_then(|l| crate::linguagem::info_shiki(&l).map(|i| i.name.clone()))
         .unwrap_or_else(|| "Plaintext".into())
 }
 
 /// Rótulo da linguagem e botão copiar que aparecem no hover dos blocos.
-fn acoes_no_hover(id: &SharedString, grupo: &SharedString, rotulo: String, conteudo: String, window: &mut Window, cx: &mut App) -> [AnyElement; 2] {
+fn acoes_no_hover(id: &SharedString, grupo: &SharedString, rotulo: String, conteudo: SharedString, window: &mut Window, cx: &mut App) -> [AnyElement; 2] {
     let mono: SharedString = tema::FONTE_MONO.into();
     [
         div()
@@ -472,37 +419,56 @@ fn acoes_no_hover(id: &SharedString, grupo: &SharedString, rotulo: String, conte
     ]
 }
 
+/// A caixa preenchida dos blocos: o conteúdo e, no hover, o copiar e o rótulo.
+fn caixa_preenchida(id: SharedString, grupo: SharedString, conteudo: impl IntoElement, [copiar, rotulo]: [AnyElement; 2]) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .group(grupo)
+        .relative()
+        .w_full()
+        .rounded(px(8.))
+        .bg(paleta::fill_quaternario())
+        .overflow_hidden()
+        .child(conteudo)
+        .child(copiar)
+        .child(rotulo)
+}
+
+/// O código de um bloco em mono, sem quebrar linhas e rolável para o lado.
+fn codigo_rolavel(id: &SharedString, texto: SharedString, marcas: Cores, realces: Vec<Range<usize>>) -> gpui::Stateful<gpui::Div> {
+    let mono: SharedString = tema::FONTE_MONO.into();
+    div()
+        .id(SharedString::from(format!("{id}-rolagem")))
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .whitespace_nowrap()
+        .font_family(mono.clone())
+        .text_size(px(FONTE_CODIGO))
+        .text_color(paleta::texto())
+        .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto, marcas, mono).realces(realces))
+}
+
 pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
     let Some(c) = no.data::<Codigo>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
     let id = SharedString::from(format!("md-codigo-{previa}-{chave}"));
-    let mono: SharedString = tema::FONTE_MONO.into();
-    let texto = c.codigo.trim().to_string();
+    let texto = SharedString::from(c.codigo.trim().to_string());
     let grupo = SharedString::from(format!("{id}-grupo"));
     let mut erro_diagrama = None;
     if c.lang.eq_ignore_ascii_case("mermaid") {
         match super::extras::mermaid(&texto) {
             Ok(svg) => {
-                let [copiar, rotulo] = acoes_no_hover(&id, &grupo, "Mermaid".into(), texto, window, cx);
-                return div()
-                    .id(id.clone())
-                    .group(grupo.clone())
-                    .relative()
-                    .w_full()
-                    .rounded(px(8.))
-                    .bg(paleta::fill_quaternario())
-                    .overflow_hidden()
-                    // Como o `max-width: 100%` do GitHub: o diagrama largo encolhe para caber, sem cortar.
-                    .child(div().w_full().flex().justify_center().p(px(16.)).child(super::extras::imagem_ajustada(&svg)))
-                    .child(copiar)
-                    .child(rotulo)
-                    .into_any_element();
+                let acoes = acoes_no_hover(&id, &grupo, "Mermaid".into(), texto, window, cx);
+                // Como o `max-width: 100%` do GitHub: o diagrama largo encolhe para caber, sem cortar.
+                let diagrama = div().w_full().flex().justify_center().p(px(16.)).child(super::extras::imagem_ajustada(&svg));
+                return caixa_preenchida(id, grupo, diagrama, acoes).into_any_element();
             }
             Err(e) => erro_diagrama = Some(e),
         }
     }
     let marcas = realcar(&c.lang, &texto);
     let realces = achados(&texto, termo);
+    let codigo = codigo_rolavel(&id, texto.clone(), marcas, realces);
     if c.linha_unica() && erro_diagrama.is_none() {
         // `Snippet`: 38 px de altura, 12/8 px nas laterais, copiar sempre visível.
         return div()
@@ -515,54 +481,17 @@ pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
             .rounded(px(8.))
             .bg(paleta::fill_terciario())
             .overflow_hidden()
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id}-rolagem")))
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .whitespace_nowrap()
-                    .font_family(mono.clone())
-                    .text_size(px(FONTE_CODIGO))
-                    .text_color(paleta::texto())
-                    .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto.clone(), marcas, mono).realces(realces)),
-            )
+            .child(codigo.flex_1().min_w_0())
             .child(botao_copiar(SharedString::from(format!("{id}-copiar")), texto, 24., 14., window, cx))
             .into_any_element();
     }
     // `Highlighter` preenchido: 16 px de respiro; ações e linguagem no hover.
-    let [copiar, rotulo] = acoes_no_hover(&id, &grupo, nome_linguagem(&c.lang), texto.clone(), window, cx);
+    let acoes = acoes_no_hover(&id, &grupo, nome_linguagem(&c.lang), texto, window, cx);
     div()
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(
-            div()
-                .id(id.clone())
-                .group(grupo.clone())
-                .relative()
-                .w_full()
-                .rounded(px(8.))
-                .bg(paleta::fill_quaternario())
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id}-rolagem")))
-                        .w_full()
-                        .overflow_x_scroll()
-                        .restrict_scroll_to_axis()
-                        .p(px(16.))
-                        .whitespace_nowrap()
-                        .font_family(mono.clone())
-                        .text_size(px(FONTE_CODIGO))
-                        .line_height(px(FONTE_CODIGO * 1.65))
-                        .text_color(paleta::texto())
-                        .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto, marcas, mono).realces(realces)),
-                )
-                .child(copiar)
-                .child(rotulo),
-        )
+        .child(caixa_preenchida(id, grupo, codigo.w_full().p(px(16.)).line_height(px(FONTE_CODIGO * 1.65)), acoes))
         .children(erro_diagrama.map(|e| {
             div().text_size(px(12.)).line_height(px(18.)).text_color(paleta::texto_terciario()).child(format!("Diagrama não desenhado: {e}"))
         }))
@@ -571,7 +500,7 @@ pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
 
 /// Imagens com `max-width: 100%`, raio de 8 px e o contorno `--lobe-markdown-border-color`; a que não carrega fica
 /// como a caixa vazia de 32 px do navegador.
-pub fn desenhar_imagens(no: &MarkdownNode, fonte: &dyn Fn(&str) -> Option<gpui::ImageSource>) -> AnyElement {
+pub fn desenhar_imagens(no: &MarkdownNode, fonte: &dyn Fn(&str) -> gpui::ImageSource) -> AnyElement {
     let Some(Imagens(itens)) = no.data::<Imagens>() else { return div().into_any_element() };
     // Caixa de 32 px com o contorno de `box-shadow` (1 px por fora): 34 px visíveis.
     let caixa = || div().size(px(34.)).my(px(1.)).rounded(px(9.)).border_1().border_color(paleta::fill_secundario()).into_any_element();
@@ -580,16 +509,13 @@ pub fn desenhar_imagens(no: &MarkdownNode, fonte: &dyn Fn(&str) -> Option<gpui::
         .flex()
         .flex_wrap()
         .items_end()
-        .children(itens.iter().map(|(url, _)| match fonte(url) {
-            Some(f) => gpui::img(f).max_w_full().rounded(px(8.)).with_fallback(caixa).with_loading(caixa).into_any_element(),
-            None => caixa(),
-        }))
+        .children(itens.iter().map(|(url, _)| gpui::img(fonte(url)).max_w_full().rounded(px(8.)).with_fallback(caixa).with_loading(caixa)))
         .into_any_element()
 }
 
 /// Lista de tarefas: texto a 2 em da margem, itens a 0,66 em um do outro e a caixa desabilitada (13 px, cinza;
 /// marcada em #757575 com o visto em #3b3b3b). O Preview é só leitura: a caixa não muda.
-pub fn desenhar_tarefas(previa: &str, termo: &Termo, no: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> AnyElement {
+pub fn desenhar_tarefas(previa: &str, termo: &Termo, no: &MarkdownNode) -> AnyElement {
     let Some(Tarefas(itens)) = no.data::<Tarefas>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
     let mono: SharedString = tema::FONTE_MONO.into();
@@ -622,6 +548,20 @@ pub fn desenhar_tarefas(previa: &str, termo: &Termo, no: &MarkdownNode, _window:
                 )
         }))
         .into_any_element()
+}
+
+/// A roda sobre uma tabela que não cabe a rola para o lado.
+fn rolar_de_lado(rolagem: &ScrollHandle, ev: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
+    let d = ev.delta.pixel_delta(px(FONTE * LINHA));
+    let passo = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+    let o = rolagem.offset();
+    let max = rolagem.max_offset().x;
+    let novo = (o.x + passo).clamp(-max, px(0.));
+    if novo != o.x {
+        rolagem.set_offset(gpui::point(novo, o.y));
+        window.refresh();
+    }
+    cx.stop_propagation();
 }
 
 /// Tabela na largura do conteúdo, uma linha por célula. Quando não cabe na coluna: barra de rolagem horizontal sempre
@@ -662,11 +602,8 @@ pub fn desenhar_tabela(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
     let degrade = |direita: bool| {
         let (de, para) = (paleta::fundo().opacity(0.), paleta::fundo().opacity(0.85));
         let d = div().absolute().top_0().bottom(px(barra)).w(px(36.));
-        if direita {
-            d.right_0().bg(gpui::linear_gradient(90., gpui::linear_color_stop(de, 0.), gpui::linear_color_stop(para, 1.)))
-        } else {
-            d.left_0().bg(gpui::linear_gradient(270., gpui::linear_color_stop(de, 0.), gpui::linear_color_stop(para, 1.)))
-        }
+        let (d, angulo) = if direita { (d.right_0(), 90.) } else { (d.left_0(), 270.) };
+        d.bg(gpui::linear_gradient(angulo, gpui::linear_color_stop(de, 0.), gpui::linear_color_stop(para, 1.)))
     };
     let r_roda = rolagem.clone();
     let r_shift = rolagem.clone();
@@ -676,19 +613,9 @@ pub fn desenhar_tabela(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
         // Shift+roda em qualquer ponto da tabela rola para o lado (o GPUI não troca o eixo sozinho no Windows).
         .when(transborda, |d| {
             d.on_scroll(move |ev: &gpui::ScrollEvent, window, cx| {
-                if !ev.modifiers.shift {
-                    return;
+                if ev.modifiers.shift {
+                    rolar_de_lado(&r_shift, ev, window, cx);
                 }
-                let d = ev.delta.pixel_delta(px(FONTE * LINHA));
-                let passo = if d.x.abs() > d.y.abs() { d.x } else { d.y };
-                let o = r_shift.offset();
-                let max = r_shift.max_offset().x;
-                let novo = (o.x + passo).clamp(-max, px(0.));
-                if novo != o.x {
-                    r_shift.set_offset(gpui::point(novo, o.y));
-                    window.refresh();
-                }
-                cx.stop_propagation();
             })
         })
         .flex_none()
@@ -724,19 +651,9 @@ pub fn desenhar_tabela(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
                     .h(px(barra))
                     .bg(paleta::fill_quaternario())
                     .on_scroll(move |ev: &gpui::ScrollEvent, window, cx| {
-                        if pagina_rolando() {
-                            return;
+                        if !pagina_rolando() {
+                            rolar_de_lado(&r_roda, ev, window, cx);
                         }
-                        let d = ev.delta.pixel_delta(px(FONTE * LINHA));
-                        let passo = if d.x.abs() > d.y.abs() { d.x } else { d.y };
-                        let o = r_roda.offset();
-                        let max = r_roda.max_offset().x;
-                        let novo = (o.x + passo).clamp(-max, px(0.));
-                        if novo != o.x {
-                            r_roda.set_offset(gpui::point(novo, o.y));
-                            window.refresh();
-                        }
-                        cx.stop_propagation();
                     }),
             )
             .child(Scrollbar::horizontal(&rolagem).id(SharedString::from(format!("{id}-barra"))).mode(ScrollbarMode::Always))

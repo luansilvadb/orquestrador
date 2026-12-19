@@ -73,10 +73,8 @@ pub fn corridas(texto: &str, marcas: &[(Range<usize>, Marca)], base: &gpui::Text
         }
         if b > a {
             out.push(corrida(b - a, *m));
-            pos = b;
-        } else {
-            pos = a;
         }
+        pos = a.max(b);
     }
     if pos < texto.len() || out.is_empty() {
         out.push(corrida(texto.len() - pos, Marca::default()));
@@ -152,18 +150,15 @@ fn pintar_selecao(layout: &gpui::TextLayout, r: Range<usize>, cor: Hsla, window:
     let (Some(a), Some(b)) = (layout.position_for_index(r.start), layout.position_for_index(r.end)) else { return };
     let caixa = layout.bounds();
     let lh = layout.line_height();
-    let mut quads = Vec::new();
+    let mut pintar = |de, ate| window.paint_quad(gpui::fill(Bounds::from_corners(de, ate), cor));
     if a.y == b.y {
-        quads.push(Bounds::from_corners(a, gpui::point(b.x, b.y + lh)));
+        pintar(a, gpui::point(b.x, b.y + lh));
     } else {
-        quads.push(Bounds::from_corners(a, gpui::point(caixa.right(), a.y + lh)));
+        pintar(a, gpui::point(caixa.right(), a.y + lh));
         if b.y > a.y + lh {
-            quads.push(Bounds::from_corners(gpui::point(caixa.left(), a.y + lh), gpui::point(caixa.right(), b.y)));
+            pintar(gpui::point(caixa.left(), a.y + lh), gpui::point(caixa.right(), b.y));
         }
-        quads.push(Bounds::from_corners(gpui::point(caixa.left(), b.y), gpui::point(b.x, b.y + lh)));
-    }
-    for q in quads {
-        window.paint_quad(gpui::fill(q, cor));
+        pintar(gpui::point(caixa.left(), b.y), gpui::point(b.x, b.y + lh));
     }
 }
 

@@ -194,15 +194,12 @@ fn html(texto: &str, ext: &str, o: &Opcoes) -> Result<String, String> {
     opcoes.layout.print_width = o.largura as usize;
     opcoes.layout.indent_width = o.tab as usize;
     opcoes.layout.use_tabs = o.tabs;
-    let o2 = o.clone();
-    markup_fmt::format_text(texto, lingua, &opcoes, move |codigo: &str, dicas: markup_fmt::Hints| -> Result<Cow<'_, str>, anyhow::Error> {
-        let mut oi = o2.clone();
+    markup_fmt::format_text(texto, lingua, &opcoes, |codigo: &str, dicas: markup_fmt::Hints| -> Result<Cow<'_, str>, anyhow::Error> {
+        let mut oi = o.clone();
         oi.largura = dicas.print_width as u32;
         let falso = Path::new("embutido").with_extension(dicas.ext);
         let r = match dicas.ext {
-            "css" | "scss" | "less" => css(codigo, dicas.ext, &oi),
-            "json" | "jsonc" => json(&falso, codigo, &oi),
-            "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => typescript(&falso, codigo, &oi),
+            "css" | "scss" | "less" | "json" | "jsonc" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => prettier(&falso, codigo, &oi),
             _ => Ok(codigo.to_string()),
         };
         r.map(Cow::Owned).map_err(anyhow::Error::msg)
@@ -219,9 +216,8 @@ fn markdown(texto: &str, o: &Opcoes) -> Result<String, String> {
         _ => TextWrap::Maintain,
     });
     let config = b.build();
-    let o2 = o.clone();
-    let r = dprint_plugin_markdown::format_text(texto, &config, move |tag: &str, codigo: &str, largura: u32| {
-        let mut oi = o2.clone();
+    let r = dprint_plugin_markdown::format_text(texto, &config, |tag: &str, codigo: &str, largura: u32| {
+        let mut oi = o.clone();
         oi.largura = largura;
         let ext = match tag {
             "ts" | "typescript" => "ts",

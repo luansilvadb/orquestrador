@@ -1,12 +1,13 @@
 //! Funções puras do Preview: os títulos do sumário e das âncoras, a busca (sem caixa e sem acento), as notas de rodapé
 //! e a fonte que o Preview desenha (HTML em linha e `<details>` convertidos para o que o `TextView` sabe desenhar).
+use std::cell::RefCell;
 use std::ops::Range;
 
 /// Início do marcador de HTML em linha convertido para código em linha: `\u{E000}tag\u{E001}conteúdo`.
 pub const MARCA_HTML: char = '\u{E000}';
 const FIM_MARCA_HTML: char = '\u{E001}';
 /// Tags em linha que o Preview desenha (`<kbd>`, `<sup>`, `<sub>`).
-const TAGS_EM_LINHA: [&str; 3] = ["kbd", "sup", "sub"];
+const TAGS_EM_LINHA: [(&str, &str, &str); 3] = [("kbd", "<kbd>", "</kbd>"), ("sup", "<sup>", "</sup>"), ("sub", "<sub>", "</sub>")];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Titulo {
@@ -40,20 +41,43 @@ fn linhas_de_texto(fonte: &str) -> Vec<(usize, &str)> {
             }
             continue;
         }
-        let t = linha.trim_start();
-        if let Some(c) = cerca {
-            if t.starts_with(c) {
-                cerca = None;
-            }
-            continue;
-        }
-        if t.starts_with("```") || t.starts_with("~~~") {
-            cerca = Some(&t[..3]);
+        if consome_cerca(&mut cerca, linha.trim_start()) {
             continue;
         }
         out.push((ini, linha));
     }
     out
+}
+
+/// A linha (sem o recuo) abre ou fecha um bloco cercado.
+fn eh_cerca(t: &str) -> bool {
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+/// Acompanha os blocos cercados linha a linha (`t` sem o recuo): `true` se ela abre, fecha ou está dentro de um.
+fn consome_cerca<'a>(cerca: &mut Option<&'a str>, t: &'a str) -> bool {
+    if let Some(c) = *cerca {
+        if t.starts_with(c) {
+            *cerca = None;
+        }
+        return true;
+    }
+    let abre = eh_cerca(t);
+    if abre {
+        *cerca = Some(&t[..3]);
+    }
+    abre
+}
+
+/// A linha sem o recuo, se ele tiver até 3 espaços (com mais, é código).
+fn sem_recuo(linha: &str) -> Option<&str> {
+    let t = linha.trim_start_matches(' ');
+    (linha.len() - t.len() <= 3).then_some(t)
+}
+
+/// `texto` começa com `prefixo` (ASCII), sem diferenciar caixa.
+pub fn comeca_com(texto: &str, prefixo: &str) -> bool {
+    texto.get(..prefixo.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefixo))
 }
 
 /// Texto do título como o Preview o mostra: sem as marcas de ênfase, de código e de link.
@@ -100,11 +124,7 @@ pub fn titulos(fonte: &str) -> Vec<Titulo> {
     let mut out: Vec<Titulo> = Vec::new();
     let mut vistos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (ini, linha) in linhas_de_texto(fonte) {
-        let recuo = linha.len() - linha.trim_start_matches(' ').len();
-        if recuo > 3 {
-            continue;
-        }
-        let t = &linha[recuo..];
+        let Some(t) = sem_recuo(linha) else { continue };
         let n = t.bytes().take_while(|b| *b == b'#').count();
         if !(1..=6).contains(&n) || !(t.len() == n || t[n..].starts_with([' ', '\t'])) {
             continue;
@@ -123,10 +143,16 @@ pub fn titulos(fonte: &str) -> Vec<Titulo> {
     out
 }
 
-/// Faixa da fonte do título cujo texto ou âncora é `alvo`.
+/// [`titulo_em`] lendo os títulos de `fonte`.
+#[cfg(test)]
 pub fn titulo(fonte: &str, alvo: &str) -> Option<Range<usize>> {
+    titulo_em(&titulos(fonte), alvo)
+}
+
+/// Faixa da fonte do título (entre os de [`titulos`]) cujo texto ou âncora é `alvo`.
+pub fn titulo_em(titulos: &[Titulo], alvo: &str) -> Option<Range<usize>> {
     let alvo_slug = slug(alvo);
-    titulos(fonte).into_iter().find(|t| t.texto == alvo || t.ancora == alvo || t.ancora == alvo_slug).map(|t| t.faixa)
+    titulos.iter().find(|t| t.texto == alvo || t.ancora == alvo || t.ancora == alvo_slug).map(|t| t.faixa.clone())
 }
 
 /// Caixa baixa e sem acento, para a busca.
@@ -169,11 +195,7 @@ pub fn ocorrencias(texto: &str, termo: &str) -> Vec<Range<usize>> {
 
 /// A linha é a definição de uma nota (`[^id]:` com até 3 espaços antes)? Devolve o id.
 fn definicao_na_linha(linha: &str) -> Option<&str> {
-    let recuo = linha.len() - linha.trim_start_matches(' ').len();
-    if recuo > 3 {
-        return None;
-    }
-    let resto = linha[recuo..].strip_prefix("[^")?;
+    let resto = sem_recuo(linha)?.strip_prefix("[^")?;
     let fim = resto.find(']')?;
     let id = &resto[..fim];
     (!id.is_empty() && !id.contains(char::is_whitespace) && resto[fim + 1..].starts_with(':')).then_some(id)
@@ -237,20 +259,31 @@ pub fn ordem_rodapes(fonte: &str) -> Vec<String> {
 
 /// Número da nota `id` (1, 2...) pela ordem da primeira referência; sem referência, depois das referenciadas.
 pub fn numero_rodape(fonte: &str, id: &str) -> usize {
-    let ordem = ordem_rodapes(fonte);
-    let id = id.to_lowercase();
-    if let Some(p) = ordem.iter().position(|i| *i == id) {
-        return p + 1;
+    thread_local! {
+        /// A última fonte vista e a numeração dela: cada nota e referência do documento pergunta por um número.
+        static ULTIMA: RefCell<Option<(String, Vec<String>)>> = const { RefCell::new(None) };
     }
-    let mut extras: Vec<String> = Vec::new();
+    let id = id.to_lowercase();
+    ULTIMA.with_borrow_mut(|ultima| {
+        if ultima.as_ref().is_some_and(|(f, _)| f != fonte) {
+            *ultima = None;
+        }
+        let (_, ordem) = ultima.get_or_insert_with(|| (fonte.to_string(), numeracao(fonte)));
+        ordem.iter().position(|i| *i == id).unwrap_or(ordem.len()) + 1
+    })
+}
+
+/// [`ordem_rodapes`] seguida das definições sem referência.
+fn numeracao(fonte: &str) -> Vec<String> {
+    let mut ordem = ordem_rodapes(fonte);
     for (_, linha) in linhas_de_texto(fonte) {
         if let Some(d) = definicao_na_linha(linha).map(str::to_lowercase) {
-            if !ordem.contains(&d) && !extras.contains(&d) {
-                extras.push(d);
+            if !ordem.contains(&d) {
+                ordem.push(d);
             }
         }
     }
-    ordem.len() + extras.iter().position(|i| *i == id).unwrap_or(extras.len()) + 1
+    ordem
 }
 
 /// Linha da definição da nota `id`.
@@ -286,7 +319,7 @@ pub fn parece_formula(fonte: &str) -> bool {
         return false;
     }
     let dentro = &fonte[n..fonte.len() - n];
-    !dentro.trim().is_empty() && !dentro.starts_with(char::is_whitespace) && !dentro.ends_with(char::is_whitespace)
+    !dentro.starts_with(char::is_whitespace) && !dentro.ends_with(char::is_whitespace)
 }
 
 /// Fonte que o Preview desenha: `<kbd>`, `<sup>` e `<sub>` em linha viram código em linha marcado ([`MARCA_HTML`]),
@@ -301,17 +334,7 @@ pub fn fonte_para_previa(fonte: &str) -> String {
         let bruta = linhas[i];
         let linha = bruta.trim_end_matches(['\n', '\r']);
         let fim = &bruta[linha.len()..];
-        let t = linha.trim_start();
-        if let Some(c) = cerca {
-            if t.starts_with(c) {
-                cerca = None;
-            }
-            out.push_str(bruta);
-            i += 1;
-            continue;
-        }
-        if t.starts_with("```") || t.starts_with("~~~") {
-            cerca = Some(&t[..3]);
+        if consome_cerca(&mut cerca, linha.trim_start()) {
             out.push_str(bruta);
             i += 1;
             continue;
@@ -337,39 +360,37 @@ struct Detalhes {
 /// `<details>` (com ou sem `open`) na coluna 0 até o `</details>` também na coluna 0.
 fn detalhes(linhas: &[&str], i: usize) -> Option<Detalhes> {
     let primeira = linhas[i].trim_end();
-    let abre = primeira.to_ascii_lowercase();
-    if !(abre.starts_with("<details>") || abre.starts_with("<details ")) {
+    if !(comeca_com(primeira, "<details>") || comeca_com(primeira, "<details ")) {
         return None;
     }
-    let fecha = (i..linhas.len()).find(|&j| linhas[j].trim_start().to_ascii_lowercase().starts_with("</details>"))?;
+    let fecha = (i..linhas.len()).find(|&j| comeca_com(linhas[j].trim_start(), "</details>"))?;
     // O resumo pode estar na mesma linha do `<details>` ou nas seguintes, até antes do conteúdo.
     let corpo: String = linhas[i..fecha].concat();
     let corpo = corpo.trim_start_matches(|c: char| c != '>').trim_start_matches('>');
-    let (resumo, resto) = match corpo.to_ascii_lowercase().find("<summary>") {
-        Some(a) => {
+    let (resumo, resto) = corpo
+        .to_ascii_lowercase()
+        .find("<summary>")
+        .and_then(|a| {
             let depois = &corpo[a + "<summary>".len()..];
-            match depois.to_ascii_lowercase().find("</summary>") {
-                Some(f) => (depois[..f].trim().to_string(), depois[f + "</summary>".len()..].to_string()),
-                None => (String::new(), corpo.to_string()),
-            }
-        }
-        None => (String::new(), corpo.to_string()),
-    };
+            let f = depois.to_ascii_lowercase().find("</summary>")?;
+            Some((depois[..f].trim().to_string(), depois[f + "</summary>".len()..].to_string()))
+        })
+        .unwrap_or_else(|| (String::new(), corpo.to_string()));
     let resumo = if resumo.is_empty() { "Detalhes".to_string() } else { resumo };
     let mut texto = String::from("> [!detalhes]\n");
     texto.push_str(&format!("> **{}**\n>\n", resumo.replace('\n', " ")));
     let mut cerca = false;
     for l in resto.trim_matches('\n').split('\n') {
         let l = l.trim_end_matches('\r');
-        let t = l.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
+        let delimita = eh_cerca(l.trim_start());
+        if delimita {
             cerca = !cerca;
         }
         if l.trim().is_empty() && !cerca {
             texto.push_str(">\n");
         } else {
             texto.push_str("> ");
-            texto.push_str(&if cerca || t.starts_with("```") || t.starts_with("~~~") { l.to_string() } else { em_linha(l, true) });
+            texto.push_str(&if cerca || delimita { l.to_string() } else { em_linha(l, true) });
             texto.push('\n');
         }
     }
@@ -403,29 +424,23 @@ fn em_linha(linha: &str, proxima_com_texto: bool) -> String {
 }
 
 fn tags_em_linha(s: &str) -> String {
+    if !s.contains('<') {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len());
     let baixa = s.to_ascii_lowercase();
     let mut i = 0;
-    'fora: while i < s.len() {
+    while i < s.len() {
         if s.as_bytes()[i] == b'<' {
-            for tag in TAGS_EM_LINHA {
-                let abre = format!("<{tag}>");
-                let fecha = format!("</{tag}>");
-                if baixa[i..].starts_with(&abre) {
-                    if let Some(f) = baixa[i + abre.len()..].find(&fecha) {
-                        let dentro = &s[i + abre.len()..i + abre.len() + f];
-                        if !dentro.is_empty() && !dentro.contains(['`', '<', '\n']) {
-                            out.push('`');
-                            out.push(MARCA_HTML);
-                            out.push_str(tag);
-                            out.push(FIM_MARCA_HTML);
-                            out.push_str(dentro);
-                            out.push('`');
-                            i += abre.len() + f + fecha.len();
-                            continue 'fora;
-                        }
-                    }
-                }
+            if let Some((tag, dentro, tamanho)) = casar_tag(&s[i..], &baixa[i..]) {
+                out.push('`');
+                out.push(MARCA_HTML);
+                out.push_str(tag);
+                out.push(FIM_MARCA_HTML);
+                out.push_str(dentro);
+                out.push('`');
+                i += tamanho;
+                continue;
             }
         }
         let c = s[i..].chars().next().unwrap_or(' ');
@@ -433,6 +448,14 @@ fn tags_em_linha(s: &str) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+/// `<tag>dentro</tag>` no começo de `s` (`baixa` é `s` em caixa baixa): a tag, o conteúdo e o tamanho do trecho todo.
+fn casar_tag<'a>(s: &'a str, baixa: &str) -> Option<(&'static str, &'a str, usize)> {
+    let (tag, abre, fecha) = TAGS_EM_LINHA.into_iter().find(|(_, abre, _)| baixa.starts_with(abre))?;
+    let f = baixa[abre.len()..].find(fecha)?;
+    let dentro = &s[abre.len()..abre.len() + f];
+    (!dentro.is_empty() && !dentro.contains(['`', '<', '\n'])).then_some((tag, dentro, abre.len() + f + fecha.len()))
 }
 
 /// Separa o código em linha marcado por [`fonte_para_previa`]: a tag e o conteúdo.

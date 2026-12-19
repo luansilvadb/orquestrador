@@ -1,12 +1,15 @@
 //! Construções além do básico do `TextView`: alertas do GitHub (`> [!NOTE]`...), o bloco de `<details>`, notas de
 //! rodapé, frontmatter YAML, fórmulas (RaTeX, KaTeX em Rust puro), diagramas Mermaid (merman) e o HTML em linha que
 //! [`navegacao::fonte_para_previa`] marca (`<kbd>`, `<sup>`, `<sub>`).
-use super::blocos::{paleta, Codigo, FONTE, LINHA, NOME_CODIGO};
+use super::blocos::{no_codigo, paleta, FONTE, LINHA};
+#[cfg(test)]
+use super::blocos::NOME_CODIGO;
 use super::navegacao;
 use gpui::{div, prelude::*, px, AnyElement, App, Div, FontWeight, Hsla, SharedString, Window};
 use gpui_kit::component::text::{markdown_ast as md, InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
 use orquestrador_ui::tema;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 pub const NOME_NOTA: &str = "orq-md-nota";
@@ -87,9 +90,8 @@ pub fn analisar(no: &md::Node, cx: &MarkdownParseContext<'_>) -> Option<Markdown
 fn analisar_na_fonte(no: &md::Node, fonte: &str) -> Option<MarkdownNode> {
     match no {
         md::Node::FootnoteDefinition(d) => {
-            let (Some(a), Some(b)) = (d.children.first().and_then(|c| c.position()), d.children.last().and_then(|c| c.position())) else {
-                return None;
-            };
+            let a = d.children.first()?.position()?;
+            let b = d.children.last()?.position()?;
             let bruto = fonte.get(a.start.offset..b.end.offset).unwrap_or_default();
             // As linhas de continuação vêm recuadas em até 4 espaços.
             let markdown = bruto
@@ -114,17 +116,13 @@ fn analisar_na_fonte(no: &md::Node, fonte: &str) -> Option<MarkdownNode> {
                 let texto = pares.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
                 Some(MarkdownNode::new(NOME_PROPRIEDADES, Propriedades(pares)).text(texto.clone()).markdown(format!("---\n{}\n---", y.value)))
             }
-            _ => {
-                let d = Codigo { lang: "yaml".into(), codigo: y.value.clone() };
-                Some(MarkdownNode::new(NOME_CODIGO, d.clone()).text(d.codigo))
-            }
+            _ => Some(no_codigo("yaml", &y.value)),
         },
         md::Node::Math(m) => {
             if ratex_parser::parse(&m.value).is_ok() {
                 Some(MarkdownNode::new(NOME_FORMULA_BLOCO, FormulaBloco(m.value.clone())).text(m.value.clone()))
             } else {
-                let d = Codigo { lang: "latex".into(), codigo: m.value.clone() };
-                Some(MarkdownNode::new(NOME_CODIGO, d.clone()).text(d.codigo))
+                Some(no_codigo("latex", &m.value))
             }
         }
         _ => None,
@@ -210,7 +208,7 @@ pub fn desenhar_propriedades(no: &MarkdownNode, _: &mut Window, _: &mut App) -> 
 }
 
 /// Fórmula em bloco, centrada; a larga rola para o lado.
-pub fn desenhar_formula_bloco(previa: &str, no: &MarkdownNode, _: &mut Window, _: &mut App) -> AnyElement {
+pub fn desenhar_formula_bloco(previa: &str, no: &MarkdownNode) -> AnyElement {
     let Some(FormulaBloco(latex)) = no.data::<FormulaBloco>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
     match formula(latex, true, FONTE * 1.15) {
@@ -260,11 +258,16 @@ impl MarkdownPlugin for RefNota {
     }
 }
 
+/// Tamanho e altura de linha do texto de `<sup>`, `<sub>` e das referências a notas, numa fonte `f`.
+fn pequeno(f: f32) -> (f32, f32) {
+    let tam = (f * 0.72).round();
+    (tam, (tam * 1.2).round())
+}
+
 /// Texto pequeno acima da linha: o elemento e a linha de base que o eleva.
 fn sobrescrito(ctx: &InlineRenderContext, texto: String) -> (Div, gpui::Pixels) {
     let f = f32::from(ctx.font_size());
-    let tam = (f * 0.72).round();
-    let alto = (tam * 1.2).round();
+    let (tam, alto) = pequeno(f);
     // A linha de base fica no pé da caixa; o espaço vazio embaixo eleva o texto.
     let elevar = (f * 0.4).round();
     let el = div().pl(px(1.)).pb(px(elevar)).text_size(px(tam)).line_height(px(alto)).font_weight(FontWeight::MEDIUM).child(texto);
@@ -339,8 +342,7 @@ impl MarkdownPlugin for HtmlEmLinha {
                 Some(InlineElement::new(el).with_baseline(base))
             }
             _ => {
-                let tam = (f * 0.72).round();
-                let alto = (tam * 1.2).round();
+                let (tam, alto) = pequeno(f);
                 let el = div().pl(px(1.)).text_size(px(tam)).line_height(px(alto)).child(texto);
                 Some(InlineElement::new(el).with_baseline(px(alto * 0.45)))
             }
@@ -387,10 +389,15 @@ pub fn imagem_ajustada(svg: &Svg) -> impl IntoElement {
     gpui::img(gpui::ImageSource::Image(svg.imagem.clone())).w_full().max_w(px(svg.largura)).aspect_ratio(svg.largura / svg.altura)
 }
 
+/// Faixa da tag `<svg>` raiz, sem o `>`.
+fn tag_raiz(svg: &str) -> Option<Range<usize>> {
+    let ini = svg.find("<svg")?;
+    Some(ini..ini + svg[ini..].find('>')?)
+}
+
 /// Largura e altura do elemento `<svg>` raiz (atributos em px ou o `viewBox`).
 fn tamanho_svg(svg: &str) -> Option<(f32, f32)> {
-    let ini = svg.find("<svg")?;
-    let tag = &svg[ini..ini + svg[ini..].find('>')?];
+    let tag = &svg[tag_raiz(svg)?];
     let attr = |nome: &str| -> Option<&str> {
         let p = tag.find(&format!(" {nome}=\""))? + nome.len() + 3;
         let f = tag[p..].find('"')?;
@@ -406,8 +413,7 @@ fn tamanho_svg(svg: &str) -> Option<(f32, f32)> {
 
 /// Troca `width`/`height` do `<svg>` raiz por valores em px (o Mermaid usa `100%`, que o usvg não resolve).
 fn fixar_tamanho(svg: &str, largura: f32, altura: f32) -> String {
-    let Some(ini) = svg.find("<svg") else { return svg.to_string() };
-    let Some(fim) = svg[ini..].find('>').map(|f| f + ini) else { return svg.to_string() };
+    let Some(Range { start: ini, end: fim }) = tag_raiz(svg) else { return svg.to_string() };
     let mut tag = svg[ini..fim].to_string();
     for nome in ["width", "height"] {
         let chave = format!(" {nome}=\"");

@@ -20,6 +20,11 @@ pub fn diferenca<'a>(a: &'a str, b: &'a str) -> Vec<(Linha, &'a str)> {
         v.extend(y.iter().map(|l| (Linha::Inserida, *l)));
         return v;
     }
+    // O começo comum sai direto: o retrocesso abaixo sempre o casaria, e a tabela fica menor.
+    let iguais = x.iter().zip(&y).take_while(|(a, b)| a == b).count();
+    let mut out: Vec<(Linha, &str)> = x[..iguais].iter().map(|l| (Linha::Igual, *l)).collect();
+    let (x, y) = (&x[iguais..], &y[iguais..]);
+    let (n, m) = (x.len(), y.len());
     let mut t = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
@@ -27,7 +32,6 @@ pub fn diferenca<'a>(a: &'a str, b: &'a str) -> Vec<(Linha, &'a str)> {
         }
     }
     let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
     while i < n || j < m {
         if i < n && j < m && x[i] == y[j] {
             out.push((Linha::Igual, x[i]));
@@ -53,13 +57,13 @@ fn fundo(l: Linha) -> Option<Hsla> {
 }
 
 /// As linhas que a comparação mostra: o disco, com as quebras normalizadas, contra o rascunho.
-pub fn linhas(disco: &str, rascunho: &str) -> Vec<(Linha, String)> {
+pub fn linhas(disco: &str, rascunho: &str) -> Vec<(Linha, SharedString)> {
     let disco = crate::armazem::normalizar_quebras(disco);
-    diferenca(&disco, rascunho).into_iter().map(|(l, t)| (l, t.to_string())).collect()
+    diferenca(&disco, rascunho).into_iter().map(|(l, t)| (l, t.to_string().into())).collect()
 }
 
-pub fn vista(caminho: &str, linhas: &[(Linha, String)], usar: bool) -> AnyElement {
-    let rotulo: SharedString = if usar { "Disco (fica) ← sua edição (sai)".into() } else { "Disco (sai) → sua edição (fica)".into() };
+pub fn vista(caminho: &str, linhas: &[(Linha, SharedString)], usar: bool) -> AnyElement {
+    let rotulo: &str = if usar { "Disco (fica) ← sua edição (sai)" } else { "Disco (sai) → sua edição (fica)" };
     let mut corpo = div().id("comparacao-linhas").flex().flex_col().max_h(px(480.)).overflow_y_scroll().font_family(crate::documento::FONTE_EDITOR).text_size(tema::TEXTO_MONO);
     for (i, (tipo, texto)) in linhas.iter().enumerate() {
         let sinal = match tipo {
@@ -74,7 +78,7 @@ pub fn vista(caminho: &str, linhas: &[(Linha, String)], usar: bool) -> AnyElemen
                 .px(px(8.))
                 .when_some(fundo(*tipo), |d, c| d.bg(c))
                 .child(div().w(px(16.)).flex_none().text_color(cor::text_tertiary()).child(sinal))
-                .child(div().whitespace_nowrap().child(texto.to_string())),
+                .child(div().whitespace_nowrap().child(texto.clone())),
         );
     }
     div()

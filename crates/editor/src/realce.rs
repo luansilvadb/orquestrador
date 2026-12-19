@@ -63,10 +63,10 @@ fn cor_hex(h: &str) -> Option<Color> {
     }
 }
 
-/// O dark-plus do Shiki como tema do `syntect`.
-static TEMA: LazyLock<Theme> = LazyLock::new(|| {
-    let json: TemaJson = serde_json::from_str(include_str!("../assets/dark-plus.json")).expect("dark-plus.json válido");
-    let mut tema = Theme { settings: ThemeSettings { foreground: cor_hex("#D4D4D4"), ..Default::default() }, ..Default::default() };
+/// Um tema do VS Code/Shiki (os `tokenColors` do JSON) como tema do `syntect`; `cor_padrao` vale sem uma regra geral.
+pub(crate) fn tema_de(json: &str, cor_padrao: &str) -> Theme {
+    let json: TemaJson = serde_json::from_str(json).expect("JSON de tema válido");
+    let mut tema = Theme { settings: ThemeSettings { foreground: cor_hex(cor_padrao), ..Default::default() }, ..Default::default() };
     for r in json.token_colors {
         let estilo = r.settings.font_style.as_deref().map(|f| {
             let mut e = Estilo::empty();
@@ -97,10 +97,13 @@ static TEMA: LazyLock<Theme> = LazyLock::new(|| {
             }
         }
     }
-    // No VS Code, entre regras de mesma especificidade vence a última; no `syntect`, a primeira.
+    // No VS Code/Shiki, entre regras de mesma especificidade vence a última; no `syntect`, a primeira.
     tema.scopes.reverse();
     tema
-});
+}
+
+/// O dark-plus do Shiki como tema do `syntect`.
+static TEMA: LazyLock<Theme> = LazyLock::new(|| tema_de(include_str!("../assets/dark-plus.json"), "#D4D4D4"));
 
 /// Cor padrão do texto colorido (o `editor.foreground` do dark-plus) e do texto sem linguagem (`#CCCCCC` do editor).
 pub fn cor_texto() -> Hsla {
@@ -115,7 +118,7 @@ fn cor_lista() -> Hsla {
     gpui::rgb(0x6796e6).into()
 }
 
-fn hsla(c: Color) -> Hsla {
+pub(crate) fn hsla(c: Color) -> Hsla {
     Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: c.a as f32 / 255. }.into()
 }
 

@@ -79,8 +79,7 @@ pub fn linguagem(caminho: &str) -> Option<String> {
         .find(|(_, r)| r.as_ref().is_some_and(|r| r.is_match(nome)))
         .map(|(d, _)| d)
         .or_else(|| {
-            let ext = nome.rsplit_once('.')?.1;
-            (!ext.is_empty()).then_some(())?;
+            let ext = nome.rsplit_once('.').filter(|(_, e)| !e.is_empty())?.1;
             t.dados.codemirror.iter().find(|d| d.extensions.iter().any(|e| e == ext))
         })?;
     std::iter::once(&desc.name).chain(&desc.alias).find_map(|c| t.dados.names.get(&c.to_lowercase()).cloned())

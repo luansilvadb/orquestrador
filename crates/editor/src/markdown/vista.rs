@@ -135,23 +135,19 @@ impl Previa {
         let selecionado = self.estado.read(cx).selected_text();
         let selecionado = selecionado.trim();
         let semente = (!selecionado.is_empty() && !selecionado.contains('\n') && selecionado.len() <= 200).then(|| selecionado.to_string());
-        if let Some(b) = &self.busca {
-            let campo = b.campo.clone();
-            campo.update(cx, |s, cx| {
-                if let Some(t) = &semente {
-                    s.set_value(t.clone(), window, cx);
-                }
-                s.focus(window, cx);
-                s.select_all(window, cx);
-            });
-            return;
-        }
-        let campo = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar no documento"));
-        let sub = cx.subscribe_in(&campo, window, |p, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Change => p.procurar(cx),
-            InputEvent::PressEnter { shift, .. } => p.andar(if *shift { -1 } else { 1 }, window, cx),
-            _ => {}
-        });
+        // A assinatura só vem com um campo novo.
+        let (campo, novo) = match &self.busca {
+            Some(b) => (b.campo.clone(), None),
+            None => {
+                let campo = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar no documento"));
+                let sub = cx.subscribe_in(&campo, window, |p, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => p.procurar(cx),
+                    InputEvent::PressEnter { shift, .. } => p.andar(if *shift { -1 } else { 1 }, window, cx),
+                    _ => {}
+                });
+                (campo, Some(sub))
+            }
+        };
         campo.update(cx, |s, cx| {
             if let Some(t) = &semente {
                 s.set_value(t.clone(), window, cx);
@@ -159,8 +155,10 @@ impl Previa {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
-        self.busca = Some(Busca { campo, termo: String::new(), achados: Vec::new(), atual: None, base: None, _sub: sub });
-        self.procurar(cx);
+        if let Some(sub) = novo {
+            self.busca = Some(Busca { campo, termo: String::new(), achados: Vec::new(), atual: None, base: None, _sub: sub });
+            self.procurar(cx);
+        }
     }
 
     /// Abre a busca já com `termo`.
@@ -186,11 +184,10 @@ impl Previa {
         let Some(b) = self.busca.as_mut() else { return };
         let termo = b.campo.read(cx).value().to_string();
         let texto = self.estado.read(cx).rendered_text();
-        let mesmo_texto = b.base.as_ref() == Some(&texto);
-        if termo == b.termo && mesmo_texto {
+        let termo_novo = termo != b.termo;
+        if !termo_novo && b.base.as_ref() == Some(&texto) {
             return;
         }
-        let termo_novo = termo != b.termo;
         b.achados = navegacao::ocorrencias(texto.as_str(), &termo);
         b.termo = termo;
         b.base = Some(texto);
@@ -279,7 +276,7 @@ impl Previa {
         for d in tirar(&self.id) {
             let texto = self.texto.clone();
             let faixa = match &d {
-                Destino::Ancora(a) => navegacao::titulo(&texto, a),
+                Destino::Ancora(a) => navegacao::titulo_em(&self.titulos, a),
                 Destino::Nota(id) => navegacao::faixa_definicao(&texto, id),
                 Destino::Referencia(id) => navegacao::faixa_referencia(&texto, id),
             };
@@ -304,16 +301,15 @@ impl Previa {
             .block_parser(|no, cx| blocos::analisar(no).or_else(|| extras::analisar(no, cx)))
             .block_renderer(blocos::NOME_CODIGO, move |no, w, cx| blocos::desenhar_codigo(&i1, &t1, no, w, cx))
             .block_renderer(blocos::NOME_TABELA, move |no, w, cx| blocos::desenhar_tabela(&i2, &t2, no, w, cx))
-            .block_renderer(blocos::NOME_TAREFAS, move |no, w, cx| blocos::desenhar_tarefas(&i3, &t3, no, w, cx))
+            .block_renderer(blocos::NOME_TAREFAS, move |no, _, _| blocos::desenhar_tarefas(&i3, &t3, no))
             .block_renderer(blocos::NOME_IMAGENS, move |no, _, _| {
-                blocos::desenhar_imagens(no, &|url| Some(fonte_imagem_viva(ent_img.clone(), base_img.clone(), url.to_string())))
+                blocos::desenhar_imagens(no, &|url| fonte_imagem_viva(ent_img.clone(), base_img.clone(), url.to_string()))
             })
             .block_renderer(extras::NOME_NOTA, move |no, w, cx| {
-                let (i, b) = (i4.clone(), b4.clone());
-                extras::desenhar_nota(&i4, no, &move |chave, md, w, cx| conteudo_aninhado(&i, &b, chave, md, w, cx), w, cx)
+                extras::desenhar_nota(&i4, no, &|chave, md, w, cx| conteudo_aninhado(&i4, &b4, chave, md, w, cx), w, cx)
             })
             .block_renderer(extras::NOME_PROPRIEDADES, extras::desenhar_propriedades)
-            .block_renderer(extras::NOME_FORMULA_BLOCO, move |no, w, cx| extras::desenhar_formula_bloco(&i5, no, w, cx))
+            .block_renderer(extras::NOME_FORMULA_BLOCO, move |no, _, _| extras::desenhar_formula_bloco(&i5, no))
             .block_surface("detalhes", extras::detalhes);
         for (nome, titulo, icone, c) in extras::ALERTAS {
             ext = ext.block_surface(nome, extras::alerta(titulo, icone, c));
@@ -448,12 +444,7 @@ impl Previa {
 /// O Markdown de dentro de uma nota de rodapé, num `TextView` próprio (links clicáveis, código, ênfase).
 fn conteudo_aninhado(previa: &str, base: &str, chave: &str, markdown: &str, window: &mut Window, cx: &mut App) -> AnyElement {
     let estado = window.use_keyed_state(SharedString::from(format!("{chave}-estado")), cx, |_, cx| TextViewState::markdown(markdown, cx));
-    let ultimo =
-        window.use_keyed_state(SharedString::from(format!("{chave}-ultimo")), cx, |_, _| Rc::new(std::cell::RefCell::new(markdown.to_string()))).read(cx).clone();
-    if *ultimo.borrow() != markdown {
-        *ultimo.borrow_mut() = markdown.to_string();
-        estado.update(cx, |s, cx| s.set_text(markdown, cx));
-    }
+    estado.update(cx, |s, cx| s.set_text(markdown, cx));
     let (id, b) = (previa.to_string(), base.to_string());
     let ext = MarkdownExtensions::default()
         .parser_revision(2)

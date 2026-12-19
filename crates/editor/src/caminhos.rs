@@ -31,10 +31,11 @@ pub fn absoluto_no_projeto(projeto: &str, caminho: &str) -> String {
     if caminho.is_empty() {
         return String::new();
     }
+    let com_barra = caminho.replace('/', "\\");
     if eh_absoluto(caminho) {
-        return caminho.replace('/', "\\");
+        return com_barra;
     }
-    format!("{}\\{}", projeto.trim_end_matches(['\\', '/']), caminho.replace('/', "\\"))
+    format!("{}\\{com_barra}", projeto.trim_end_matches(['\\', '/']))
 }
 
 #[cfg(test)]

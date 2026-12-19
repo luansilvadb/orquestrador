@@ -18,6 +18,7 @@ pub use vista::Previa;
 use crate::caminhos::normalizar_segmentos;
 use orquestrador_ui::caminhos::dividir;
 use blocos::paleta;
+use navegacao::comeca_com;
 use gpui::{div, prelude::*, px, App, ImageSource, SharedString, WeakEntity, Window};
 use gpui_kit::base::text::{markdown_ast, InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextViewStyle};
 use gpui_kit::TestSupportExt as _;
@@ -26,8 +27,9 @@ use orquestrador_ui::tema::{self, cor};
 /// O seletor: dois botões de 18 px; o ligado com fundo.
 pub(crate) fn seletor(previa: bool, ao_mudar: impl Fn(bool, &mut Window, &mut App) + 'static) -> impl IntoElement {
     let ao_mudar = std::rc::Rc::new(ao_mudar);
-    let botao = |id: &'static str, rotulo: &'static str, ligado: bool, valor: bool| {
+    let botao = |id: &'static str, rotulo: &'static str, valor: bool| {
         let f = ao_mudar.clone();
+        let ligado = previa == valor;
         div()
             .id(id)
             .flex()
@@ -49,8 +51,8 @@ pub(crate) fn seletor(previa: bool, ao_mudar: impl Fn(bool, &mut Window, &mut Ap
         .items_center()
         .gap(px(2.))
         .h(px(18.))
-        .child(botao("md-preview", "Preview", previa, true))
-        .child(botao("md-codigo", "Markdown", !previa, false))
+        .child(botao("md-preview", "Preview", true))
+        .child(botao("md-codigo", "Markdown", false))
 }
 
 /// Caminho relativo ao projeto a partir da pasta do `.md`; `None` se sair da raiz.
@@ -81,8 +83,12 @@ fn decodificar(s: &str) -> String {
 }
 
 fn eh_web(url: &str) -> bool {
-    let l = url.to_lowercase();
-    l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:")
+    ["http://", "https://", "mailto:"].iter().any(|p| comeca_com(url, p))
+}
+
+/// Vem pela URL, e não do disco: web, `data:` ou `blob:`.
+fn vem_pela_url(url: &str) -> bool {
+    eh_web(url) || comeca_com(url, "data:") || comeca_com(url, "blob:")
 }
 
 /// Links relativos clicados no Preview, à espera da área (o clique do `TextView` exige `Send`).
@@ -117,11 +123,7 @@ pub(crate) fn pedir(previa: &str, destino: Destino, window: &mut Window) {
 pub(crate) fn tirar(previa: &str) -> Vec<Destino> {
     NAVEGACAO
         .lock()
-        .map(|mut v| {
-            let (meus, outros): (Vec<_>, Vec<_>) = std::mem::take(&mut *v).into_iter().partition(|(i, _)| i == previa);
-            *v = outros;
-            meus.into_iter().map(|(_, d)| d).collect()
-        })
+        .map(|mut v| v.extract_if(.., |(i, _)| i == previa).map(|(_, d)| d).collect())
         .unwrap_or_default()
 }
 
@@ -187,6 +189,14 @@ pub(crate) fn estilo(cx: &App) -> TextViewStyle {
         .with_list_style(gpui::StyleRefinement::default().text_color(paleta::texto().opacity(0.5)))
 }
 
+/// Linguagem de um bloco cercado: a de um arquivo `bloco.<lang>` ou, sem ela, a `reserva`. Devolve também esse caminho
+/// falso, que o realce usa para achar a gramática.
+fn linguagem_de_bloco(lang: &str, reserva: impl FnOnce() -> Option<String>) -> (String, Option<String>) {
+    let falso = format!("bloco.{lang}");
+    let lingua = crate::linguagem::linguagem(&falso).or_else(reserva);
+    (falso, lingua)
+}
+
 /// Realce dos blocos de código do `TextView` padrão do app com o `syntect`/dark-plus do editor. O Preview desenha os
 /// próprios blocos com o lobe-theme ([`blocos`]).
 pub(crate) fn instalar_realce_de_codigo(cx: &mut App) {
@@ -194,8 +204,7 @@ pub(crate) fn instalar_realce_de_codigo(cx: &mut App) {
     let base = cx.try_global::<TextViewDefaults>().cloned().unwrap_or_default();
     base.with_code_block_highlighter(|bloco| {
         let lang = bloco.lang().map(|l| l.to_string()).unwrap_or_default();
-        let falso = format!("bloco.{lang}");
-        let lingua = crate::linguagem::linguagem(&falso).or_else(|| (!lang.is_empty()).then(|| lang.clone()));
+        let (falso, lingua) = linguagem_de_bloco(&lang, || (!lang.is_empty()).then(|| lang.clone()));
         let sintaxe = lingua.as_deref().and_then(|l| crate::realce::sintaxe(l, &falso));
         if sintaxe.is_none() {
             return Vec::new();
@@ -208,8 +217,7 @@ pub(crate) fn instalar_realce_de_codigo(cx: &mut App) {
 /// Imagem relativa ao `.md` (sem sair do projeto) lida do disco; http(s), `data:` e
 /// `blob:` pela URL.
 fn fonte_imagem(projeto: &str, base: &str, url: &str) -> Option<ImageSource> {
-    let l = url.to_lowercase();
-    if eh_web(url) || l.starts_with("data:") || l.starts_with("blob:") {
+    if vem_pela_url(url) {
         return Some(ImageSource::from(url.to_string()));
     }
     let rel = resolver(base, url)?;
@@ -220,8 +228,7 @@ fn fonte_imagem(projeto: &str, base: &str, url: &str) -> Option<ImageSource> {
 /// A imagem relativa resolvida só ao carregar (fora do render da área, que não pode ser lida no meio do próprio
 /// render): já aparece no primeiro quadro.
 fn fonte_imagem_viva(ent: WeakEntity<crate::area::AreaEditor>, base: String, url: String) -> ImageSource {
-    let l = url.to_lowercase();
-    if eh_web(&url) || l.starts_with("data:") || l.starts_with("blob:") {
+    if vem_pela_url(&url) {
         return ImageSource::from(url);
     }
     ImageSource::Custom(std::sync::Arc::new(move |window: &mut Window, cx: &mut App| {

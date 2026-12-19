@@ -143,7 +143,7 @@ struct Comparacao {
     disco: VersaoDisco,
     rascunho: String,
     /// Disco contra rascunho, calculado ao abrir.
-    linhas: Vec<(crate::comparar::Linha, String)>,
+    linhas: Vec<(crate::comparar::Linha, SharedString)>,
 }
 
 type Resposta = Box<dyn FnOnce(&mut AreaEditor, Option<&'static str>, &mut Window, &mut Context<AreaEditor>)>;
