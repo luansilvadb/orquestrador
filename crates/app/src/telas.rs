@@ -132,59 +132,68 @@ fn na_janela(janela: AnyWindowHandle, cx: &mut App, f: impl FnOnce(&mut Window, 
     });
 }
 
-/// A fábrica das abas que não são texto: diff, commit, conflito e mídia.
-#[allow(clippy::too_many_arguments)]
-fn fabrica(
-    raiz: String, fonte: Fonte, guarda: GuardaGit, editor: WeakEntity<AreaEditor>, git: WeakEntity<TelaGit>,
-    conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>, travado: Rc<Cell<bool>>, bancada: WeakEntity<Bancada>,
+/// O que a fábrica das abas guarda do projeto.
+struct ContextoFabrica {
+    raiz: String,
+    fonte: Fonte,
+    guarda: GuardaGit,
+    editor: WeakEntity<AreaEditor>,
+    git: WeakEntity<TelaGit>,
+    conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>,
+    travado: Rc<Cell<bool>>,
+    bancada: WeakEntity<Bancada>,
     projeto: String,
-) -> FabricaConteudo {
+}
+
+/// A fábrica das abas que não são texto: diff, commit, conflito e mídia.
+fn fabrica(ctx: ContextoFabrica) -> FabricaConteudo {
+    let ctx = Rc::new(ctx);
     Rc::new(move |alvo: &Alvo, window: &mut Window, cx: &mut App| -> Option<AnyView> {
         let janela = window.window_handle();
         // A vista nasce depois do aviso de aba ativa: a visibilidade é reaplicada em seguida.
         {
-            let (b, p) = (bancada.clone(), projeto.clone());
+            let c = ctx.clone();
             na_janela(janela, cx, move |window, cx| {
-                let _ = b.update(cx, |b, cx| b.atualizar_visiveis(Some(&p), window, cx));
+                let _ = c.bancada.update(cx, |b, cx| b.atualizar_visiveis(Some(&c.projeto), window, cx));
             });
         }
         // Clonável: a aba de conflito leva a sua para depois do `defer`.
         let cutucar = {
-            let git = git.clone();
+            let c = ctx.clone();
             move |cx: &mut App| {
-                if let Some(g) = git.upgrade() {
+                if let Some(g) = c.git.upgrade() {
                     g.read(cx).cutucar();
                 }
             }
         };
         match alvo {
             Alvo::File { path, .. } => {
-                let abs = absoluto(&raiz, path);
+                let abs = absoluto(&ctx.raiz, path);
                 orquestrador_midia::midia_de(&abs)?;
                 let v = cx.new(|cx| VisaoMidia::new(abs, window, cx));
-                let (b, p, ed, a) = (bancada.clone(), projeto.clone(), editor.clone(), alvo.clone());
+                let (c, a) = (ctx.clone(), alvo.clone());
                 cx.subscribe(&v, move |_, e: &EventoMidia, cx| {
                     if let EventoMidia::VoltarParaAba = e {
-                        let (b, p, ed, a) = (b.clone(), p.clone(), ed.clone(), a.clone());
+                        let (c, a) = (c.clone(), a.clone());
                         na_janela(janela, cx, move |window, cx| {
-                            let _ = b.update(cx, |b, cx| b.voltar_para_aba(&p, &ed, &a, window, cx));
+                            let _ = c.bancada.update(cx, |b, cx| b.voltar_para_aba(&c.projeto, &c.editor, &a, window, cx));
                         });
                     }
                 })
                 .detach();
-                conteudos.borrow_mut().push((alvo.clone(), Conteudo::Midia(v.downgrade())));
+                ctx.conteudos.borrow_mut().push((alvo.clone(), Conteudo::Midia(v.downgrade())));
                 Some(v.into())
             }
             Alvo::Diff { .. } | Alvo::Commit { .. } => {
                 let g = para_git(alvo)?;
-                let v = cx.new(|cx| VisaoDiff::new(fonte.clone(), guarda.clone(), g, window, cx));
-                let trav = travado.get();
+                let v = cx.new(|cx| VisaoDiff::new(ctx.fonte.clone(), ctx.guarda.clone(), g, window, cx));
+                let trav = ctx.travado.get();
                 v.update(cx, |v, cx| v.definir_travado(trav, cx));
-                let editor = editor.clone();
+                let c = ctx.clone();
                 cx.subscribe(&v, move |_, e: &EventoDiff, cx| match e {
                     EventoDiff::AtualizarGit => cutucar(cx),
                     EventoDiff::AbrirLinha { caminho, linha } => {
-                        let (editor, caminho, linha) = (editor.clone(), caminho.clone(), *linha as u64);
+                        let (editor, caminho, linha) = (c.editor.clone(), caminho.clone(), *linha as u64);
                         na_janela(janela, cx, move |window, cx| {
                             let op = Abertura { permanente: true, linha: Some(linha), ..Default::default() };
                             let _ = editor.update(cx, |ed, cx| ed.abrir_arquivo(&caminho, op, window, cx));
@@ -192,38 +201,30 @@ fn fabrica(
                     }
                 })
                 .detach();
-                conteudos.borrow_mut().push((alvo.clone(), Conteudo::Diff(v.downgrade())));
+                ctx.conteudos.borrow_mut().push((alvo.clone(), Conteudo::Diff(v.downgrade())));
                 Some(v.into())
             }
             Alvo::Conflict { path } => {
                 // A fábrica roda dentro do `update` do editor, que guarda o rascunho (da recuperação ou da sessão): a vista
                 // nasce logo depois, numa casca, já com ele.
                 let casca = cx.new(|_| CascaConflito(None));
-                let (fonte, guarda, editor, cutucar, conteudos, travado, bancada, projeto, alvo, caminho) = (
-                    fonte.clone(),
-                    guarda.clone(),
-                    editor.clone(),
-                    cutucar.clone(),
-                    conteudos.clone(),
-                    travado.clone(),
-                    bancada.clone(),
-                    projeto.clone(),
-                    alvo.clone(),
-                    path.clone(),
-                );
-                let c = casca.downgrade();
+                let (c, cutucar, alvo, caminho) = (ctx.clone(), cutucar.clone(), alvo.clone(), path.clone());
+                let fraca = casca.downgrade();
                 na_janela(janela, cx, move |window, cx| {
-                    let Some(casca) = c.upgrade() else { return };
-                    let guardado = editor.upgrade().and_then(|ed| ed.read(cx).rascunho_conflito(&caminho)).map(|r| {
+                    let Some(casca) = fraca.upgrade() else { return };
+                    let guardado = c.editor.upgrade().and_then(|ed| ed.read(cx).rascunho_conflito(&caminho)).map(|r| {
                         orquestrador_git::RascunhoConflito { caminho: r.path, origem: r.origin, texto: r.draft, revisao: r.revision }
                     });
-                    let v = cx.new(|cx| VisaoConflito::new(fonte, guarda, caminho.clone(), guardado, window, cx));
-                    let trav = travado.get();
+                    let v = cx.new(|cx| {
+                        VisaoConflito::new(c.fonte.clone(), c.guarda.clone(), caminho.clone(), guardado, window, cx)
+                    });
+                    let trav = c.travado.get();
                     v.update(cx, |v, cx| v.definir_travado(trav, window, cx));
+                    let ctx = c.clone();
                     cx.subscribe(&v, move |_, e: &EventoConflito, cx| match e {
                         EventoConflito::AtualizarGit => cutucar(cx),
                         EventoConflito::Rascunho(r) => {
-                            let (editor, r) = (editor.clone(), r.clone());
+                            let (editor, r) = (ctx.editor.clone(), r.clone());
                             na_janela(janela, cx, move |_, cx| {
                                 let _ = editor.update(cx, |ed, cx| {
                                     ed.definir_rascunho_conflito(&r.caminho, &r.origem, &r.texto, &r.revisao, cx)
@@ -231,7 +232,7 @@ fn fabrica(
                             });
                         }
                         EventoConflito::Fechar => {
-                            let (editor, caminho) = (editor.clone(), caminho.clone());
+                            let (editor, caminho) = (ctx.editor.clone(), caminho.clone());
                             na_janela(janela, cx, move |window, cx| {
                                 let _ = editor.update(cx, |ed, cx| {
                                     let id = ed
@@ -247,12 +248,12 @@ fn fabrica(
                         }
                     })
                     .detach();
-                    conteudos.borrow_mut().push((alvo, Conteudo::Conflito(v.downgrade())));
+                    c.conteudos.borrow_mut().push((alvo, Conteudo::Conflito(v.downgrade())));
                     casca.update(cx, |c, cx| {
                         c.0 = Some(v);
                         cx.notify();
                     });
-                    let _ = bancada.update(cx, |b, cx| b.atualizar_visiveis(Some(&projeto), window, cx));
+                    let _ = c.bancada.update(cx, |b, cx| b.atualizar_visiveis(Some(&c.projeto), window, cx));
                 });
                 Some(casca.into())
             }
@@ -266,13 +267,14 @@ impl Bancada {
     pub(crate) fn garantir_telas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.solto.is_none() {
             let ed = cx.new(|cx| AreaEditor::new("", window, cx));
-            self.ligar_editor(None, &ed, window, cx);
+            let subs = self.ligar_editor(None, &ed, window, cx);
+            self.assinaturas_editor.extend(subs);
             self.solto = Some(ed);
         }
-        let Some(aba) = self.aba_ativa().cloned() else { return };
-        if self.telas.contains_key(&aba.id) {
+        if self.ativa.as_ref().is_some_and(|id| self.telas.contains_key(id)) {
             return;
         }
+        let Some(aba) = self.aba_ativa().cloned() else { return };
         let core = match self.backend.projetos.core(&aba.id) {
             Ok(c) => c,
             Err(_) => return,
@@ -293,17 +295,17 @@ impl Bancada {
         // Descartar o rascunho de um conflito relê a vista do zero.
         let cs = conteudos.clone();
         editor.update(cx, |ed, _| {
-            ed.definir_fabrica_conteudo(fabrica(
-                raiz.clone(),
-                fonte.clone(),
-                guarda.clone(),
-                editor.downgrade(),
-                git.downgrade(),
-                conteudos.clone(),
-                travado.clone(),
-                eu,
-                id.clone(),
-            ));
+            ed.definir_fabrica_conteudo(fabrica(ContextoFabrica {
+                raiz: raiz.clone(),
+                fonte: fonte.clone(),
+                guarda: guarda.clone(),
+                editor: editor.downgrade(),
+                git: git.downgrade(),
+                conteudos: conteudos.clone(),
+                travado: travado.clone(),
+                bancada: eu,
+                projeto: id.clone(),
+            }));
             ed.ao_descartar_conflito(Rc::new(move |caminho: &str, window: &mut Window, cx: &mut App| {
                 let vista = cs.borrow().iter().find_map(|(a, c)| match (a, c) {
                     (Alvo::Conflict { path }, Conteudo::Conflito(v)) if path == caminho => v.upgrade(),
@@ -327,8 +329,9 @@ impl Bancada {
         subs.push(cx.subscribe_in(&git, window, move |this, _, e: &EventoGit, window, cx| {
             this.evento_git(&p, e, window, cx)
         }));
+        subs.extend(self.ligar_editor(Some(id.clone()), &editor, window, cx));
         self.telas.insert(
-            id.clone(),
+            id,
             Telas {
                 raiz,
                 arvore,
@@ -348,13 +351,14 @@ impl Bancada {
                 _subs: subs,
             },
         );
-        self.ligar_editor(Some(id.clone()), &editor, window, cx);
-        let r = self.telas[&id].raiz.clone();
-        editor.update(cx, |ed, cx| ed.definir_projeto(r, window, cx));
+        editor.update(cx, |ed, cx| ed.definir_projeto(aba.caminho, window, cx));
         self.enviar_layout(cx);
     }
 
-    fn ligar_editor(&mut self, projeto: Option<String>, editor: &Entity<AreaEditor>, window: &mut Window, cx: &mut Context<Self>) {
+    /// As assinaturas do editor, para quem o guarda: as telas do projeto ou a bancada (o editor sem projeto).
+    fn ligar_editor(
+        &mut self, projeto: Option<String>, editor: &Entity<AreaEditor>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
         let p = projeto.clone();
         let s = cx.subscribe_in(editor, window, move |this, _, e: &EventoEditor, window, cx| {
             this.evento_editor(p.as_deref(), e, window, cx)
@@ -362,8 +366,7 @@ impl Bancada {
         // Abas e sujos mudam a cada edição: árvore e pesquisa leem a lista atual.
         let p = projeto.clone();
         let o = cx.observe(editor, move |this, _, cx| this.repassar_abas(p.as_deref(), cx));
-        self.assinaturas_editor.push(s);
-        self.assinaturas_editor.push(o);
+        [s, o]
     }
 
     /// O editor do projeto (ou o solto, sem projeto).
@@ -502,12 +505,12 @@ impl Bancada {
             EventoGit::Estado(estado) => {
                 t.estado_git = estado.clone();
                 let arquivos = match estado {
-                    Some(Estado::Repo { status }) => Some(status.files.clone()),
+                    Some(Estado::Repo { status }) => Some(status.files.as_slice()),
                     _ => None,
                 };
                 let repo = arquivos.is_some();
                 t.arvore.update(cx, |a, cx| {
-                    a.definir_git(arquivos.as_deref(), cx);
+                    a.definir_git(arquivos, cx);
                     a.definir_historico(repo);
                 });
                 cx.notify();
@@ -538,14 +541,7 @@ impl Bancada {
                     t.git.read(cx).cutucar();
                 }
             }
-            EventoEditor::RevelarNoExplorer(caminho) => {
-                if let Some(t) = self.telas_de(p) {
-                    let c = caminho.clone();
-                    t.arvore.update(cx, |a, cx| a.revelar(c, window, cx));
-                    self.vista.rota = Rota::Arquivos;
-                    cx.notify();
-                }
-            }
+            EventoEditor::RevelarNoExplorer(caminho) => self.revelar_na_arvore(p, caminho.clone(), window, cx),
             EventoEditor::Grupos(n) => {
                 if let Some(t) = self.telas_de_mut(p) {
                     t.grupos = *n;
@@ -554,6 +550,14 @@ impl Bancada {
             }
             EventoEditor::RestaurarLayout(texto) => self.restaurar_layout(texto, cx),
         }
+    }
+
+    /// Revela o caminho na árvore do projeto e traz a tela Arquivos.
+    fn revelar_na_arvore(&mut self, projeto: Option<&str>, caminho: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.telas_de(projeto) else { return };
+        t.arvore.update(cx, |a, cx| a.revelar(caminho, window, cx));
+        self.vista.rota = Rota::Arquivos;
+        cx.notify();
     }
 
     /// Abas abertas e arquivos sujos do editor para a árvore (colisões, aviso de excluir) e a pesquisa.
@@ -584,7 +588,7 @@ impl Bancada {
         let visiveis: Vec<Alvo> = ws
             .groups
             .iter()
-            .filter_map(|g| g.active.as_ref().and_then(|a| g.tabs.iter().find(|x| &x.id == a)).map(|x| x.alvo.clone()))
+            .filter_map(|g| g.ativa().map(|x| x.alvo.clone()))
             .collect();
         let projeto_ativo = self.ativa.as_deref() == p;
         let mut lista = t.conteudos.borrow_mut();
@@ -618,16 +622,14 @@ impl Bancada {
 
     /// Repassa às telas o que depende da bancada: projeto à vista, tela da lateral, executores e orquestrador.
     pub(crate) fn aplicar_telas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.telas.keys().cloned().collect();
-        for id in ids {
+        // Cada um mexe só nas vistas do próprio projeto: fica para depois do laço, que segura `telas`.
+        let mut trocaram = Vec::new();
+        for (id, t) in self.telas.iter_mut() {
             let projeto_ativo = self.ativa.as_deref() == Some(id.as_str());
             let (travado, chat) = {
-                let t = self.terminais.read(cx);
-                let p = t.projetos.get(&Some(id.clone()));
-                (
-                    p.is_some_and(|p| !p.executores.is_empty()),
-                    p.is_some_and(|p| p.orquestrador.as_ref().is_some_and(|o| o.escolha.is_some())),
-                )
+                let terminais = self.terminais.read(cx);
+                let p = Some(id.clone());
+                (terminais.tem_executores(&p), terminais.orquestrador_aberto(&p))
             };
             let novo = Aplicado {
                 projeto_ativo,
@@ -636,22 +638,22 @@ impl Bancada {
                 travado,
                 chat,
             };
-            let Some(t) = self.telas.get_mut(&id) else { continue };
             let antes = t.aplicado.replace(novo);
             if antes == Some(novo) {
                 continue;
             }
-            let antes = antes.unwrap_or(Aplicado { projeto_ativo: !novo.projeto_ativo, arquivos: !novo.arquivos, git: !novo.git, travado: !novo.travado, chat: !novo.chat });
-            if antes.arquivos != novo.arquivos || antes.chat != novo.chat {
+            // Na primeira vez, tudo conta como mudança.
+            let mudou = |campo: fn(Aplicado) -> bool| antes.is_none_or(|a| campo(a) != campo(novo));
+            if mudou(|a| a.arquivos) || mudou(|a| a.chat) {
                 t.arvore.update(cx, |a, cx| {
                     a.definir_ativa(novo.arquivos, cx);
                     a.definir_chat(novo.chat);
                 });
             }
-            if antes.git != novo.git {
+            if mudou(|a| a.git) {
                 t.git.update(cx, |g, cx| g.definir_ativa(novo.git, cx));
             }
-            if antes.travado != novo.travado {
+            if mudou(|a| a.travado) {
                 t.git.update(cx, |g, cx| g.definir_travado(novo.travado, cx));
                 t.travado.set(novo.travado);
                 for (_, c) in t.conteudos.borrow().iter() {
@@ -670,11 +672,13 @@ impl Bancada {
                     }
                 }
             }
-            if antes.projeto_ativo != novo.projeto_ativo {
+            if mudou(|a| a.projeto_ativo) {
                 t.editor.update(cx, |ed, _| ed.definir_ativo(novo.projeto_ativo));
-                let p = id.clone();
-                self.atualizar_visiveis(Some(&p), window, cx);
+                trocaram.push(id.clone());
             }
+        }
+        for id in trocaram {
+            self.atualizar_visiveis(Some(&id), window, cx);
         }
         if let Some(s) = &self.solto {
             let ativo = self.ativa.is_none();
@@ -755,12 +759,8 @@ impl Bancada {
                 self.abrir_no_editor(p.as_deref(), caminho, op, window, cx);
             }
             L::Pasta(rel) => {
-                if let Some(t) = self.telas_ativas() {
-                    let c = rel.clone();
-                    t.arvore.update(cx, |a, cx| a.revelar(c, window, cx));
-                    self.vista.rota = Rota::Arquivos;
-                    cx.notify();
-                }
+                let p = self.ativa.clone();
+                self.revelar_na_arvore(p.as_deref(), rel.clone(), window, cx);
             }
         }
     }
@@ -768,7 +768,7 @@ impl Bancada {
     /// Sincronizar da barra de status: recebe e, havendo commits a enviar, envia (o `sync` do App.tsx).
     pub(crate) fn sincronizar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.ativa.clone() else { return };
-        let ocupado = self.terminais.read(cx).projetos.get(&Some(id.clone())).is_some_and(|p| !p.executores.is_empty());
+        let ocupado = self.terminais.read(cx).tem_executores(&Some(id.clone()));
         if ocupado {
             avisos::mostrar(Aviso::alerta("Há executores trabalhando. Espere o lote terminar.", 4000), cx);
             return;

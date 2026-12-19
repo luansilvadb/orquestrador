@@ -49,17 +49,18 @@ fn main() {
             };
             migracao::executar();
             let paths = orquestrador_core::open_paths::extract_paths(&args, &cwd);
-            abrir_janela(paths);
+            abrir_janela(paths, _guarda.is_some());
         }
     }
 }
 
-fn abrir_janela(iniciais: Vec<std::path::PathBuf>) {
+/// `atender_pipe`: a janela recebe os caminhos repassados por outras instâncias.
+fn abrir_janela(iniciais: Vec<std::path::PathBuf>, atender_pipe: bool) {
     gpui_kit::application().with_assets(recursos::Recursos).run(move |cx| {
         gpui_kit::init(cx);
         tema::aplicar(cx);
         let (backend, remetente, eventos) = backend::Backend::real();
-        if !cfg!(debug_assertions) {
+        if atender_pipe {
             instancia::escutar(remetente);
         }
         let backend = Rc::new(backend);

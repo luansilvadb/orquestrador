@@ -85,10 +85,9 @@ pub struct Bancada {
     /// O editor sem projeto.
     pub solto: Option<Entity<AreaEditor>>,
     pub assinaturas_editor: Vec<Subscription>,
-    /// Arquivos pedidos (linha de comando, outra instância) para projetos que ainda não têm telas.
-    pub pendentes: HashMap<String, Vec<String>>,
-    /// Arquivos soltos pedidos antes de existir o editor sem projeto.
-    pub soltos_pendentes: Vec<String>,
+    /// Arquivos pedidos (linha de comando, outra instância) cujo editor ainda não existe, por projeto (`None` é o editor
+    /// sem projeto).
+    pub pendentes: HashMap<Option<String>, Vec<String>>,
     /// A confirmação de fechamento na tela (fechamento.rs).
     pub fechamento: Option<Fechamento>,
     /// O fechamento da janela já foi liberado (salvo, descartado ou confirmado).
@@ -102,7 +101,10 @@ pub struct Bancada {
     /// A vista da dica, mantida enquanto ela está à vista: escondida por um menu ou modal, só volta num novo hover.
     pub dica_vista: Option<gpui_kit::AnyView>,
     pub dica_tarefa: Option<Task<()>>,
-    _tarefas: Vec<Task<()>>,
+    /// O título da janela aplicado por último (moldura.rs).
+    pub titulo_aplicado: String,
+    /// O laço que lê os eventos do core e das outras instâncias.
+    _tarefa: Task<()>,
 }
 
 impl Focusable for Bancada {
@@ -128,15 +130,15 @@ impl Bancada {
             ]);
             cx.set_global(GitIniciado);
         }
-        let salvas: Projetos = backend.estado.borrow().ler();
+        let Projetos { abertas, ativa, recentes } = backend.estado.borrow().ler();
         let paineis: Paineis = backend.estado.borrow().ler();
-        let tarefas = vec![cx.spawn(async move |this: WeakEntity<Self>, cx| {
+        let tarefa = cx.spawn(async move |this: WeakEntity<Self>, cx| {
             while let Ok(evento) = eventos.recv().await {
                 if this.update(cx, |this, cx| this.receber(evento, cx)).is_err() {
                     break;
                 }
             }
-        })];
+        });
         let terminais = cx.new(|cx| Terminais::new(backend.clone(), cx));
         // O estado dos painéis de terminal vive em `Terminais`; mudou, a janela redesenha.
         cx.observe(&terminais, |_, _, cx| cx.notify()).detach();
@@ -169,7 +171,7 @@ impl Bancada {
             backend,
             abas: Vec::new(),
             ativa: None,
-            recentes: salvas.recentes.clone(),
+            recentes,
             vista: vista_inicial,
             vistas: HashMap::new(),
             vista_inicial,
@@ -180,7 +182,6 @@ impl Bancada {
             solto: None,
             assinaturas_editor: Vec::new(),
             pendentes: HashMap::new(),
-            soltos_pendentes: Vec::new(),
             fechamento: None,
             janela_liberada: false,
             fechando: None,
@@ -188,14 +189,20 @@ impl Bancada {
             dica_janela: None,
             dica_vista: None,
             dica_tarefa: None,
-            _tarefas: tarefas,
+            titulo_aplicado: String::new(),
+            _tarefa: tarefa,
         };
-        bancada.restaurar(salvas, iniciais, cx);
+        bancada.restaurar(abertas, ativa, iniciais, cx);
         bancada
     }
 
     pub fn aba_ativa(&self) -> Option<&Aba> {
         self.ativa.as_ref().and_then(|id| self.abas.iter().find(|a| &a.id == id))
+    }
+
+    /// O projeto ativo e a pasta dele, como os terminais pedem.
+    pub(crate) fn ativa_e_raiz(&self) -> (Option<String>, Option<String>) {
+        (self.ativa.clone(), self.aba_ativa().map(|a| a.caminho.clone()))
     }
 
     /// A faixa lateral aparece com projeto aberto ou quando a navegação a abriu.
@@ -212,10 +219,8 @@ impl Bancada {
             .map_or(0, |p| p.executores.iter().filter(|e| !finalizado(&e.estado)).count())
     }
 
-    fn restaurar(&mut self, salvas: Projetos, iniciais: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn restaurar(&mut self, abertas: Vec<String>, ativa: Option<String>, iniciais: Vec<PathBuf>, cx: &mut Context<Self>) {
         let projetos = self.backend.projetos.clone();
-        let abertas = salvas.abertas.clone();
-        let ativa = salvas.ativa.clone();
         if abertas.is_empty() && iniciais.is_empty() {
             return;
         }
@@ -253,14 +258,14 @@ impl Bancada {
         match evento {
             Evento::Core { nome, payload } => {
                 self.terminais.update(cx, |t, cx| t.receber(&nome, &payload, cx));
-                let projeto = payload.get("project").and_then(|v| v.as_str()).map(str::to_string);
+                let projeto = payload.get("project").and_then(|v| v.as_str());
                 // Executor que terminou e orquestrador que saiu podem ter mexido no repositório.
                 let terminou = match nome.as_str() {
                     "node-state" => payload.get("state").and_then(|v| v.as_str()).is_some_and(finalizado),
                     "orchestrator-exit" => true,
                     _ => false,
                 };
-                if let (true, Some(p)) = (terminou, projeto.as_deref()) {
+                if let (true, Some(p)) = (terminou, projeto) {
                     self.cutucar_git(p, cx);
                 }
                 cx.notify();
@@ -298,28 +303,24 @@ impl Bancada {
         };
         match id {
             Some(id) => {
-                self.pendentes.entry(id.clone()).or_default().push(rel);
+                self.pendentes.entry(Some(id.clone())).or_default().push(rel);
                 self.selecionar(&id, cx);
                 self.vista.rota = Rota::Arquivos;
             }
-            None => self.soltos_pendentes.push(texto),
+            None => self.pendentes.entry(None).or_default().push(texto),
         }
         cx.notify();
     }
 
     /// Arquivos pedidos que já podem abrir (o editor do projeto existe).
     pub(crate) fn drenar_pendentes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pendentes.is_empty() || self.editor_ativo().is_none() {
+            return;
+        }
         let op = Abertura { permanente: true, ..Default::default() };
-        if let Some(id) = self.ativa.clone() {
-            if self.telas.contains_key(&id) {
-                for c in self.pendentes.remove(&id).unwrap_or_default() {
-                    self.abrir_no_editor(Some(&id), &c, op, window, cx);
-                }
-            }
-        } else if self.solto.is_some() {
-            for c in std::mem::take(&mut self.soltos_pendentes) {
-                self.abrir_no_editor(None, &c, op, window, cx);
-            }
+        let projeto = self.ativa.clone();
+        for c in self.pendentes.remove(&projeto).unwrap_or_default() {
+            self.abrir_no_editor(projeto.as_deref(), &c, op, window, cx);
         }
     }
 
@@ -382,7 +383,6 @@ impl Bancada {
         self.recentes.retain(|c| !Path::new(c).eq(Path::new(caminho)));
         self.recentes.insert(0, caminho.to_string());
         self.recentes.truncate(RECENTES_MAX);
-        self.salvar();
     }
 
     /// Troca a aba ativa guardando a vista da anterior; as telas e os terminais dela seguem montados.
@@ -450,11 +450,7 @@ impl Bancada {
         self.vistas.remove(&Some(id.to_string()));
         if self.ativa.as_deref() == Some(id) {
             let proxima = self.abas.get(indice.saturating_sub(1)).map(|a| a.id.clone());
-            let nova = self.vistas.remove(&proxima).unwrap_or(match proxima {
-                Some(_) => self.vista_inicial,
-                None => Vista { lateral_aberta: false, ..self.vista_inicial },
-            });
-            self.vista = nova;
+            self.vista = self.vistas.remove(&proxima).unwrap_or(self.vista_inicial);
             self.ativa = proxima;
         }
         // A recuperação do editor já foi gravada.
@@ -502,8 +498,7 @@ impl Bancada {
     pub fn alternar_terminal(&mut self, cx: &mut Context<Self>) {
         self.vista.terminal_aberto = !self.vista.terminal_aberto;
         if self.vista.terminal_aberto {
-            let raiz = self.aba_ativa().map(|a| a.caminho.clone());
-            let ativa = self.ativa.clone();
+            let (ativa, raiz) = self.ativa_e_raiz();
             self.terminais.update(cx, |t, cx| t.painel_aberto(ativa, raiz, cx));
         }
         self.salvar_paineis();

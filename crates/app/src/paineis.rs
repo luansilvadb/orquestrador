@@ -233,7 +233,7 @@ impl Bancada {
     }
 
     fn conteudo_terminal(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (ativa, raiz) = (self.ativa.clone(), self.aba_ativa().map(|a| a.caminho.clone()));
+        let (ativa, raiz) = self.ativa_e_raiz();
         let el = self.terminais.update(cx, |t, cx| {
             // Painel aberto sem shell (reaberto da sessão anterior): nasce o primeiro.
             if t.projeto(&ativa).shells.is_empty() {
@@ -249,7 +249,7 @@ impl Bancada {
     }
 
     fn conteudo_orquestrador(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (ativa, raiz) = (self.ativa.clone(), self.aba_ativa().map(|a| a.caminho.clone()));
+        let (ativa, raiz) = self.ativa_e_raiz();
         let el = self.terminais.update(cx, |t, cx| t.painel_orquestrador(ativa, raiz, window, cx));
         self.ajustar_terminais(cx);
         el

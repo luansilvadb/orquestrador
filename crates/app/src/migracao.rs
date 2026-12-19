@@ -1,7 +1,7 @@
 //! Migração única do `localStorage` do WebView2 (versão React, até a 0.1.48) para os arquivos do GPUI.
 //! Lê uma cópia do LevelDB em %TEMP%; só preenche o que o GPUI ainda não tem; marca `migracaoReact` no `interface.json`.
 use crate::estado::{Estado, Projetos, Secao, RECENTES_MAX};
-use orquestrador_editor::armazem::{chave_recuperacao, ArquivoChaves, Chaves, SEM_PROJETO};
+use orquestrador_editor::armazem::{chave_recuperacao, ArquivoChaves, Chaves};
 use orquestrador_pesquisa::PreferenciaPesquisa;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -125,7 +125,7 @@ pub fn converter(
     }
     for (k, texto) in itens {
         let Some(projeto) = k.strip_prefix(PREFIXO_EDITOR) else { continue };
-        let chave = if projeto == SEM_PROJETO { chave_recuperacao("") } else { chave_recuperacao(projeto) };
+        let chave = chave_recuperacao(projeto);
         if editor.ler(&chave).is_some() {
             r.mantidas.push(chave);
         } else {
@@ -172,12 +172,8 @@ fn ler_copia(pasta: &Path) -> Result<(Option<String>, BTreeMap<String, String>),
     }
     drop(it);
     let _ = db.close();
-    let escolhida = por_origem.keys().find(|o| o.contains("tauri.localhost")).cloned();
-    Ok(match escolhida {
-        Some(o) => {
-            let itens = por_origem.remove(&o).unwrap_or_default();
-            (Some(o), itens)
-        }
+    Ok(match por_origem.into_iter().find(|(o, _)| o.contains("tauri.localhost")) {
+        Some((o, itens)) => (Some(o), itens),
         None => (None, BTreeMap::new()),
     })
 }

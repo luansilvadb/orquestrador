@@ -253,6 +253,16 @@ impl Terminais {
         self.projetos.entry(p.clone()).or_default()
     }
 
+    /// O projeto tem executores, rodando ou não.
+    pub fn tem_executores(&self, projeto: &Option<String>) -> bool {
+        self.projetos.get(projeto).is_some_and(|p| !p.executores.is_empty())
+    }
+
+    /// O orquestrador do projeto está aberto, com a CLI já escolhida.
+    pub fn orquestrador_aberto(&self, projeto: &Option<String>) -> bool {
+        self.projetos.get(projeto).and_then(|p| p.orquestrador.as_ref()).is_some_and(|o| o.escolha.is_some())
+    }
+
     fn vista(&mut self, k: &Chave, escrevivel: bool, raiz: Option<String>, cx: &mut Context<Self>) -> Entity<VistaTerminal> {
         if let Some(v) = self.vistas.get(k) {
             return v.clone();
@@ -610,7 +620,7 @@ impl Terminais {
     /// orquestrador aberto.
     pub fn colar_no_orquestrador(&mut self, projeto: Option<String>, caminho: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let k = chave(projeto.as_deref(), ORCHESTRATOR);
-        let aberto = self.projeto(&projeto).orquestrador.as_ref().is_some_and(|o| o.escolha.is_some());
+        let aberto = self.orquestrador_aberto(&projeto);
         match self.vistas.get(&k).cloned() {
             Some(v) if aberto => {
                 v.update(cx, |v, cx| v.colar_caminhos(vec![caminho], window, cx));

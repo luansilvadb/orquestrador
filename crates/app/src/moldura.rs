@@ -19,7 +19,8 @@ use gpui_kit::{
 // Itens do menu Arquivo que vão ao editor do projeto ativo.
 actions!(orquestrador, [NovoArquivo, AbrirArquivo, Salvar, SalvarComo]);
 
-use orquestrador_ui::widgets::{icone, item_menu, TooltipTexto as _};
+use orquestrador_editor::AreaEditor;
+use orquestrador_ui::widgets::{botao_icone, icone, item_menu, Medida, TooltipTexto as _};
 use orquestrador_ui::{Aba, FaixaAbas, MoverAba};
 
 fn menu_arquivo(
@@ -58,7 +59,11 @@ fn menu_arquivo(
 
 impl Render for Bancada {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_window_title(&self.titulo());
+        let titulo = self.titulo();
+        if titulo != self.titulo_aplicado {
+            window.set_window_title(&titulo);
+            self.titulo_aplicado = titulo;
+        }
         crate::medir::quadro(window, cx);
         self.garantir_telas(window, cx);
         self.drenar_pendentes(window, cx);
@@ -74,10 +79,10 @@ impl Render for Bancada {
             .on_action(cx.listener(|this, _: &AbrirPasta, _, cx| this.escolher_pasta(cx)))
             .on_action(cx.listener(|this, _: &FecharPasta, window, cx| this.fechar_ativa(window, cx)))
             .on_action(cx.listener(|this, _: &AlternarTerminal, _, cx| this.alternar_terminal(cx)))
-            .on_action(cx.listener(|this, _: &NovoArquivo, window, cx| this.no_editor(window, cx, |e, w, cx| e.novo_arquivo(w, cx))))
+            .on_action(cx.listener(|this, _: &NovoArquivo, window, cx| this.no_editor(window, cx, AreaEditor::novo_arquivo)))
             .on_action(cx.listener(|this, _: &AbrirArquivo, _, cx| this.escolher_arquivo(cx)))
-            .on_action(cx.listener(|this, _: &Salvar, window, cx| this.no_editor(window, cx, |e, w, cx| e.salvar_ativa(w, cx))))
-            .on_action(cx.listener(|this, _: &SalvarComo, window, cx| this.no_editor(window, cx, |e, w, cx| e.salvar_ativa_como(w, cx))))
+            .on_action(cx.listener(|this, _: &Salvar, window, cx| this.no_editor(window, cx, AreaEditor::salvar_ativa)))
+            .on_action(cx.listener(|this, _: &SalvarComo, window, cx| this.no_editor(window, cx, AreaEditor::salvar_ativa_como)))
             .on_action(cx.listener(|this, a: &AbrirRecente, _, cx| this.abrir(std::path::PathBuf::from(&a.0), cx)))
             .on_action(cx.listener(|this, _: &Sair, window, cx| this.sair(window, cx)))
             .on_mouse_move(cx.listener(|this, e: &gpui_kit::MouseMoveEvent, window, cx| {
@@ -122,7 +127,7 @@ impl Bancada {
     /// Uma operação no editor à vista (o do projeto ativo ou o sem projeto).
     fn no_editor(
         &mut self, window: &mut Window, cx: &mut Context<Self>,
-        f: impl FnOnce(&mut orquestrador_editor::AreaEditor, &mut Window, &mut Context<orquestrador_editor::AreaEditor>),
+        f: impl FnOnce(&mut AreaEditor, &mut Window, &mut Context<AreaEditor>),
     ) {
         if let Some(ed) = self.editor_ativo() {
             ed.update(cx, |e, cx| f(e, window, cx));
@@ -142,11 +147,10 @@ impl Bancada {
         let no_terminal = self.terminais.read(cx).foco_em_terminal(window, cx);
         let pronto = self.terminais.read(cx).pronto(cx);
         let projeto = self.ativa.is_some() && pronto;
-        let consumir = |cx: &mut Context<Self>| cx.stop_propagation();
         if pronto && !no_terminal {
             if let Some(t) = self.acorde_k.take() {
                 if t.elapsed() < std::time::Duration::from_millis(1500) && so_ctrl && tecla == "o" {
-                    consumir(cx);
+                    cx.stop_propagation();
                     self.escolher_pasta(cx);
                     return;
                 }
@@ -155,23 +159,23 @@ impl Bancada {
             }
             match (so_ctrl, ctrl && m.shift, tecla) {
                 (true, _, "n") => {
-                    consumir(cx);
-                    self.no_editor(window, cx, |e, w, cx| e.novo_arquivo(w, cx));
+                    cx.stop_propagation();
+                    self.no_editor(window, cx, AreaEditor::novo_arquivo);
                     return;
                 }
                 (true, _, "o") => {
-                    consumir(cx);
+                    cx.stop_propagation();
                     self.escolher_arquivo(cx);
                     return;
                 }
                 (true, _, "s") => {
-                    consumir(cx);
-                    self.no_editor(window, cx, |e, w, cx| e.salvar_ativa(w, cx));
+                    cx.stop_propagation();
+                    self.no_editor(window, cx, AreaEditor::salvar_ativa);
                     return;
                 }
                 (_, true, "s") => {
-                    consumir(cx);
-                    self.no_editor(window, cx, |e, w, cx| e.salvar_ativa_como(w, cx));
+                    cx.stop_propagation();
+                    self.no_editor(window, cx, AreaEditor::salvar_ativa_como);
                     return;
                 }
                 _ => {}
@@ -179,28 +183,28 @@ impl Bancada {
         }
         // Ctrl+R e F5 são consumidos sem efeito.
         if (ctrl && tecla == "r") || (tecla == "f5" && !m.alt && !m.platform) {
-            consumir(cx);
+            cx.stop_propagation();
             return;
         }
         if ctrl && tecla_crase(k) {
-            consumir(cx);
+            cx.stop_propagation();
             self.alternar_terminal(cx);
             return;
         }
         if ctrl && m.shift && tecla == "f" && projeto {
-            consumir(cx);
+            cx.stop_propagation();
             self.abrir_pesquisa(window, cx);
             return;
         }
         if tecla == "f4" && !m.control && !m.alt && !m.platform && projeto && !no_terminal {
-            consumir(cx);
+            cx.stop_propagation();
             self.passo_pesquisa(if m.shift { -1 } else { 1 }, cx);
             return;
         }
         // Num campo de texto a tecla segue adiante.
         if so_ctrl && tecla == "p" && projeto && !no_terminal && !gpui_kit::component::WindowExt::has_focused_input(window, cx) {
-            consumir(cx);
-            self.no_editor(window, cx, |e, w, cx| e.abrir_rapido(w, cx));
+            cx.stop_propagation();
+            self.no_editor(window, cx, AreaEditor::abrir_rapido);
         }
     }
 
@@ -211,6 +215,7 @@ impl Bancada {
         let projeto_aberto = self.ativa.is_some();
         let recentes = self.recentes.clone();
         let foco = self.foco.clone();
+        let (dica, icone_max) = controle_maximizar(maximizada);
         div()
             .id("titlebar")
             .flex()
@@ -275,13 +280,8 @@ impl Bancada {
                     ))
                     .child(self.botao_com_dica(
                         1,
-                        controle_maximizar(maximizada).0,
-                        orquestrador_ui::widgets::botao_janela(
-                            "janela-maximizar",
-                            controle_maximizar(maximizada).1,
-                            WindowControlArea::Max,
-                            false,
-                        ),
+                        dica,
+                        orquestrador_ui::widgets::botao_janela("janela-maximizar", icone_max, WindowControlArea::Max, false),
                         cx,
                     ))
                     .child(self.botao_com_dica(
@@ -319,11 +319,9 @@ impl Bancada {
                 .pr(px(4.))
                 .rounded(tema::RAIO_SM)
                 .text_size(tema::TEXTO_LABEL)
-                .when(selecionada, |d| d.bg(cor::fill_hover()).text_color(cor::aba_ativa_texto()))
-                .when(!selecionada, |d| {
-                    d.text_color(cor::aba_inativa_texto())
-                        .hover(|s| s.bg(cor::fill_muted()).text_color(cor::titlebar_text()))
-                })
+                .text_color(texto)
+                .when(selecionada, |d| d.bg(cor::fill_hover()))
+                .when(!selecionada, |d| d.hover(|s| s.bg(cor::fill_muted()).text_color(cor::titlebar_text())))
                 .occlude()
                 .cursor_pointer()
                 .on_scroll(move |e, window, cx| rolar_faixa(&rolagem, e, window, cx))
@@ -345,25 +343,21 @@ impl Bancada {
                     )
                 })
                 .child(
-                    div()
-                        .id(SharedString::from(format!("fechar-aba-{}", aba.id)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_none()
-                        .size(px(18.))
-                        .rounded(tema::RAIO_XS)
-                        .hover(|s| s.bg(cor::fill_hover()))
-                        .cursor_pointer()
-                        .tooltip_texto("Fechar pasta")
-                        .when(!selecionada, |d| d.opacity(0.).group_hover(grupo.clone(), |s| s.opacity(1.)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.fechar(&id_fechar, window, cx);
-                        }))
-                        .child(icone(icone::FECHAR, 12., cor::titlebar_text()))
-                        .test_support(),
+                    botao_icone(
+                        SharedString::from(format!("fechar-aba-{}", aba.id)),
+                        icone(icone::FECHAR, 12., cor::titlebar_text()),
+                        Medida::Secao,
+                        true,
+                    )
+                    .size(px(18.))
+                    .tooltip_texto("Fechar pasta")
+                    .when(!selecionada, |d| d.opacity(0.).group_hover(grupo.clone(), |s| s.opacity(1.)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.fechar(&id_fechar, window, cx);
+                    }))
+                    .test_support(),
                 )
                 .test_support();
             Aba::new(aba.id.clone(), elemento)
@@ -382,20 +376,11 @@ impl Bancada {
             .estilo_arrastada(|s| s.opacity(0.8))
             .ao_mover(cx.listener(|this, m: &MoverAba, _, _| this.mover_aba(m.de, m.para)))
             .extra(
-                div()
-                    .id("abrir-pasta")
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_none()
+                botao_icone("abrir-pasta", icone(icone::MAIS, 16., cor::titlebar_text()), Medida::Pequena, true)
                     .size(px(26.))
-                    .rounded(tema::RAIO_SM)
-                    .hover(|s| s.bg(cor::fill_hover()))
-                    .cursor_pointer()
+                    .occlude()
                     .tooltip_texto("Abrir pasta")
                     .on_click(cx.listener(|this, _, _, cx| this.escolher_pasta(cx)))
-                    .child(icone(icone::MAIS, 16., cor::titlebar_text()))
                     .test_support(),
             )
     }

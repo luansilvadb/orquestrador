@@ -400,7 +400,7 @@ impl Render for FormEscolha {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(crate::fechamento::MASCARA)
+                    .bg(cor::mascara())
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancelar(cx)))
                     .child(caixa),
             ),

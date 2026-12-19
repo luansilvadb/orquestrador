@@ -14,10 +14,10 @@ fn pasta() -> Option<PathBuf> {
 /// Chamado em todo `render` da bancada; só age no primeiro.
 pub fn quadro(window: &mut Window, cx: &mut Context<Bancada>) {
     static FEITO: AtomicBool = AtomicBool::new(false);
-    let Some(dir) = pasta() else { return };
     if FEITO.swap(true, Ordering::AcqRel) {
         return;
     }
+    let Some(dir) = pasta() else { return };
     let d = dir.clone();
     window.on_next_frame(move |_, _| {
         let us = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
@@ -40,7 +40,7 @@ pub fn quadro(window: &mut Window, cx: &mut Context<Bancada>) {
                 if !b.vista.terminal_aberto {
                     b.alternar_terminal(cx);
                 }
-                let (ativa, raiz) = (b.ativa.clone(), b.aba_ativa().map(|a| a.caminho.clone()));
+                let (ativa, raiz) = b.ativa_e_raiz();
                 b.terminais.update(cx, |t, cx| {
                     let ultimo = t.projeto(&ativa).shells.last().map(|s| crate::terminal::motor::chave(ativa.as_deref(), &s.id));
                     let ultimo_vivo = ultimo.is_none_or(|k| t.vistas.get(&k).is_some_and(|v| v.read(cx).vivo));
