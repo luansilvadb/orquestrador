@@ -17,31 +17,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - id: datas
+        uses: ./.github/actions/datas-fixas
+
       - uses: dtolnay/rust-toolchain@stable
 
-      # Media Foundation do orquestrador-midia, opcional no Windows Server. Os formatos que exigem extensão da
-      # Microsoft Store (Ogg, Opus, VP8) pulam nos testes.
-      - name: Media Foundation
-        shell: pwsh
-        run: |
-          if ((Get-WindowsFeature Server-Media-Foundation).InstallState -ne 'Installed') {
-            $r = Install-WindowsFeature Server-Media-Foundation
-            if (-not $r.Success) { throw "Server-Media-Foundation não instalou: $($r.ExitCode)" }
-          }
-
-      # Só main salva: o cache de main é lido por PRs, o de um PR só pelo próprio PR. Os crates locais (vendor/gpui-*) entram
-      # no cache; o cargo recompila só o que mudou.
+      # Só main salva: o cache de main é lido por PRs, o de um PR só pelo próprio PR. O assinador, com data fixa (datas-fixas),
+      # vem do cache; os crates do projeto e o vendor/ recompilam.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v0-rust-${{ steps.datas.outputs.hash }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-workspace-crates: 'true'
           workspaces: |
             . -> target
             crates/app/empacotamento/assinador -> target
 
+      # O Media Foundation (media-foundation.ps1) instala em segundo plano enquanto os testes compilam: só a execução precisa dele.
       - name: Testes Rust
         shell: bash
         run: |
+          pwsh -NoProfile -NonInteractive -File .github/scripts/media-foundation.ps1 < /dev/null &
+          mf=$!
+          cargo test --workspace --no-run
+          wait "$mf"
           cargo test --workspace
           cargo build --locked --manifest-path crates/app/empacotamento/assinador/Cargo.toml
 

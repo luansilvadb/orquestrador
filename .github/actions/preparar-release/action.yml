@@ -1,6 +1,7 @@
 # Cache e ferramentas da release, os mesmos no release.yml e no aquecer-release.yml, que aquece em main o cache que a release
-# restaura: um lado diferente do outro inutiliza o aquecimento sem erro. Rust-cache do target de cada workspace, cargo-packager
-# e os binários do assinador e do compat-tauri. A toolchain fica no workflow: a release roda o xtask antes deste passo.
+# restaura: um lado diferente do outro inutiliza o aquecimento sem erro. Data fixa nos fontes que não mudam a cada versão
+# (datas-fixas), rust-cache do target de cada workspace, cargo-packager e os binários do assinador e do compat-tauri. A toolchain
+# fica no workflow.
 name: preparar-release
 description: Cache do target, cargo-packager e build do assinador e do compat-tauri, iguais na release e no aquecimento.
 
@@ -12,9 +13,13 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: datas
+      uses: ./.github/actions/datas-fixas
+
     # Cada workspace tem target próprio: a limpeza do rust-cache apaga do target o que não é dependência do seu workspace.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
+        prefix-key: v0-rust-${{ steps.datas.outputs.hash }}
         shared-key: release
         cache-bin: 'false'
         cache-workspace-crates: 'true'

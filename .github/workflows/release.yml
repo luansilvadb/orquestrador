@@ -31,7 +31,14 @@ jobs:
         with:
           toolchain: stable
 
-      # Antes de qualquer build: tag, manifests, notas e ordem de versão. Native do PowerShell não para sozinho: cada código de saída é conferido.
+      # Cache do target aquecido em main por aquecer-release.yml (cache criado numa tag não é lido por outras tags), cargo-packager
+      # e os binários do assinador e do compat-tauri. Antes da conferência, para as dependências do xtask virem do cache. Cache salvo mesmo se
+      # um passo posterior falhar, para o rerun da mesma tag reaproveitar.
+      - uses: ./.github/actions/preparar-release
+        with:
+          cache-on-failure: 'true'
+
+      # Antes do build do app: tag, manifests, notas e ordem de versão. Native do PowerShell não para sozinho: cada código de saída é conferido.
       # A versão e o nome do instalador seguem para os passos seguintes em VERSAO e INSTALADOR.
       - name: Conferir a tag, as versões, as notas e a release existente
         shell: pwsh
@@ -65,12 +72,6 @@ jobs:
 
           cargo xtask release check-notes $version $previous
           if ($LASTEXITCODE -ne 0) { throw "As notas de releases/v$version.md não servem para publicar." }
-
-      # Cache do target aquecido em main por aquecer-release.yml (cache criado numa tag não é lido por outras tags), cargo-packager
-      # e os binários do assinador e do compat-tauri. Cache salvo mesmo se um passo posterior falhar, para o rerun da mesma tag reaproveitar.
-      - uses: ./.github/actions/preparar-release
-        with:
-          cache-on-failure: 'true'
 
       # Instalador NSIS por usuário (cargo-packager), .sig com a versão assinada e latest.json com as notas completas (com o H1),
       # pela chave TAURI_SIGNING_PRIVATE_KEY (conteúdo da chave privada, secret do repositório; sem senha). Sobe tudo num rascunho.
