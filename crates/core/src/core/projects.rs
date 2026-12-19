@@ -5,15 +5,13 @@ use crate::config::{self, Choice, Options};
 use crate::core::capacity::{Global, Resources};
 use crate::core::{update_config, Core, Emit, TermOut};
 use crate::proc;
-use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const UNKNOWN: &str = "Este projeto não está aberto. Abra a pasta novamente.";
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
     pub id: String,
     pub project: String,
@@ -89,13 +87,17 @@ impl Projects {
         self
     }
 
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn open_project(&self, folder: &Path) -> Result<Opened, String> {
         let resolved = Core::resolve_project(folder)?;
-        if let Some(existing) = already_open(&self.registry.lock().unwrap_or_else(|e| e.into_inner()), &resolved.project) {
+        if let Some(existing) = already_open(&self.registry(), &resolved.project) {
             return Ok(existing);
         }
         let id = {
-            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut registry = self.registry();
             registry.next += 1;
             format!("project-{}", registry.next)
         };
@@ -106,20 +108,20 @@ impl Projects {
         if let Some(sink) = &self.term_sink {
             core.term_out = scoped_term(sink, Some(&id));
         }
-        let opened = core.set_project(folder)?;
-        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = already_open(&registry, &opened.project) {
+        core.gravar_projeto(&resolved)?;
+        let mut registry = self.registry();
+        if let Some(existing) = already_open(&registry, &resolved.project) {
             core.shutdown();
             return Ok(existing);
         }
-        let result = Opened { id, project: opened.project, subfolder: opened.subfolder, existing: false };
+        let result = Opened { id, project: resolved.project, subfolder: resolved.subfolder, existing: false };
         registry.entries.push(Entry { opened: result.clone(), core });
         Ok(result)
     }
 
     pub fn close_project(&self, id: &str) -> Result<(), String> {
         let core = {
-            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut registry = self.registry();
             let Some(index) = registry.entries.iter().position(|entry| entry.opened.id == id) else {
                 return Err(UNKNOWN.into());
             };
@@ -130,7 +132,7 @@ impl Projects {
     }
 
     pub fn core(&self, id: &str) -> Result<Core, String> {
-        self.registry.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
+        self.registry().entries.iter()
             .find(|entry| entry.opened.id == id).map(|entry| entry.core.clone()).ok_or_else(|| UNKNOWN.into())
     }
 
@@ -167,15 +169,20 @@ impl Projects {
     }
 
     pub fn has_running(&self) -> bool {
-        let cores: Vec<Core> = self.registry.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
+        let cores: Vec<Core> = self.registry().entries.iter()
             .map(|entry| entry.core.clone()).collect();
         cores.into_iter().any(|core| core.has_running().unwrap_or(true))
     }
 
     pub fn shutdown(&self) {
-        let cores: Vec<Core> = self.registry.lock().unwrap_or_else(|e| e.into_inner()).entries.drain(..)
+        let cores: Vec<Core> = self.registry().entries.drain(..)
             .map(|entry| entry.core).collect();
-        for core in cores { core.shutdown(); }
+        // Juntos: cada um pode esperar uns 2 s pela pasta da sessão dele.
+        std::thread::scope(|s| {
+            for core in &cores {
+                s.spawn(|| core.shutdown());
+            }
+        });
         self.no_project.shutdown();
     }
 

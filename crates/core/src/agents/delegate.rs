@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Quanto uma chamada espera o lote antes de devolver `--- EM ANDAMENTO ---`.
 pub const WINDOW: Duration = Duration::from_secs(840);
-const POLL: Duration = Duration::from_millis(250);
+pub(super) const POLL: Duration = Duration::from_millis(250);
 const NOT_ACTIVE: &str = "A pasta não é uma sessão ativa do orquestrador.";
 const DEAD: &str = "A sessão do orquestrador terminou antes do fim do lote.";
 const NONE_PENDING: &str = "Nenhum lote aguardando entrega.";
@@ -84,9 +84,10 @@ pub fn result_file(session: &Path, id: &str) -> PathBuf {
     session.join("results").join(format!("{id}.txt"))
 }
 
-/// Os lotes publicados na sessão, em ordem (o nome é cronológico). O temporário de uma publicação não termina em `.json`.
-pub fn requests(session: &Path) -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(session.join("requests"))
+/// O `<id>` de cada `<id>.json` de `pasta`, em ordem (o nome é cronológico). O temporário de uma publicação não termina
+/// em `.json`.
+pub(super) fn ids_json(pasta: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = std::fs::read_dir(pasta)
         .into_iter()
         .flatten()
         .flatten()
@@ -94,6 +95,11 @@ pub fn requests(session: &Path) -> Vec<String> {
         .collect();
     ids.sort();
     ids
+}
+
+/// Os lotes publicados na sessão, em ordem.
+pub fn requests(session: &Path) -> Vec<String> {
+    ids_json(&session.join("requests"))
 }
 
 pub(super) const MAX_TASKS_PER_BATCH: usize = 1_000;

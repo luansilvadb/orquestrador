@@ -114,7 +114,7 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
             continue;
         }
         falhou = true;
-        let texto = String::from_utf8_lossy(&saida.out).into_owned() + &String::from_utf8_lossy(&saida.err);
+        let texto = saida.texto();
         let motivo = if saida.estourou {
             format!("prazo de {} estourado, encerrado pelo app", duracao(prazo))
         } else {

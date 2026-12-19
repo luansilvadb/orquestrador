@@ -56,6 +56,21 @@ fn marker(name: &str) -> String {
 }
 
 impl Session {
+    /// O `--mcp-config` do orquestrador Claude.
+    pub fn mcp_json(&self) -> PathBuf {
+        self.dir.join("mcp.json")
+    }
+
+    /// O `--settings` do orquestrador Claude.
+    pub fn claude_settings(&self) -> PathBuf {
+        self.dir.join("claude-settings.json")
+    }
+
+    /// O papel do orquestrador.
+    pub fn agents_md(&self) -> PathBuf {
+        self.dir.join("AGENTS.md")
+    }
+
     /// Cria a pasta e tudo o que a sessão usa. `app` é o caminho do próprio app, que a sessão põe como servidor
     /// MCP do orquestrador. O que falhar no meio é desfeito por quem chamou, com `remove_dir`: por isso `dir` é
     /// devolvido mesmo no erro.
@@ -77,13 +92,13 @@ impl Session {
         }
         let pid = std::process::id();
         std::fs::write(d.join("owner"), format!("{pid} {} {name}", start_time(pid).unwrap_or(0)))?;
-        std::fs::write(d.join("AGENTS.md"), roles::orchestrator(project))?;
+        std::fs::write(self.agents_md(), roles::orchestrator(project))?;
         // O Codex não leva nada além disso: o servidor dele vai na linha de comando, em `cli.rs`, e sem sandbox não
         // há regra de comando a escrever (a regra é global em CODEX_HOME e liberaria o mesmo a qualquer codex).
         if cfg.orchestrator.tool != "codex" {
             let mcp = json!({ "mcpServers": { "orquestrador": { "command": app, "args": ["--mcp", d.to_string_lossy()] } } });
-            std::fs::write(d.join("mcp.json"), serde_json::to_string_pretty(&mcp).unwrap())?;
-            std::fs::write(d.join("claude-settings.json"), cli::orchestrator_settings(app))?;
+            std::fs::write(self.mcp_json(), serde_json::to_string_pretty(&mcp).unwrap())?;
+            std::fs::write(self.claude_settings(), cli::orchestrator_settings(app))?;
         }
         Ok(())
     }
@@ -93,13 +108,15 @@ impl Session {
 /// é um. Tenta de novo por um instante, porque um processo recém-morto ainda pode segurar um arquivo.
 pub fn remove_dir(dir: &Path) -> Option<String> {
     let mut last = None;
-    for _ in 0..10 {
+    for tentativa in 0..10 {
+        if tentativa > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         match std::fs::remove_dir_all(dir) {
             Ok(()) => return None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => last = Some(e),
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
     }
     Some(format!("Aviso: a pasta de sessão {} não foi removida por inteiro e ficou no lugar: {}", dir.display(), last.unwrap()))
 }

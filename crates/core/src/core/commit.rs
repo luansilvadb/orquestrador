@@ -8,14 +8,15 @@ use std::time::Duration;
 
 /// O prazo do `git add` e do `git commit`, que rodam os hooks do projeto.
 const PRAZO: Duration = Duration::from_secs(5 * 60);
-const MAX_LINHAS: usize = 200;
 
 /// Faz o commit das mudanças desta sessão em `dir` com `mensagem`, gravada em `arquivo_msg` para o `-F`. Devolve o texto
 /// para o orquestrador e a foto depois do commit; `Err` diz por que não houve commit.
 pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) -> Result<(String, Git), String> {
-    let Git::Repo(antes) = sessao else {
-        let Git::Sem(motivo) = sessao else { unreachable!() };
-        return Err(format!("Sem a foto da abertura da sessão {motivo}, o app não sabe o que é desta sessão; nada foi commitado."));
+    let antes = match sessao {
+        Git::Repo(antes) => antes,
+        Git::Sem(motivo) => {
+            return Err(format!("Sem a foto da abertura da sessão {motivo}, o app não sabe o que é desta sessão; nada foi commitado."))
+        }
     };
     let agora = match foto::fotografar(dir, foto_prazo()) {
         Git::Repo(agora) => agora,
@@ -33,16 +34,16 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
     }
     let mut nota = String::new();
     if !pendentes.is_empty() {
-        nota += &format!("não incluídos, pendentes de antes da sessão e mexidos nela: {}\n", resumo(&pendentes));
+        nota += &format!("não incluídos, pendentes de antes da sessão e mexidos nela: {}\n", foto::resumo(pendentes.iter()));
     }
     if !pastas.is_empty() {
-        nota += &format!("não incluídos, repositórios dentro do projeto: {}\n", resumo(&pastas));
+        nota += &format!("não incluídos, repositórios dentro do projeto: {}\n", foto::resumo(pastas.iter()));
     }
     if incluir.is_empty() {
         return Err(format!("Nada desta sessão para commitar.\n{nota}").trim_end().to_string());
     }
     std::fs::write(arquivo_msg, mensagem.as_bytes()).map_err(|e| format!("A mensagem não pôde ser gravada em {}: {e}", arquivo_msg.display()))?;
-    let caminhos: Vec<u8> = incluir.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let caminhos = proc::nul_separados(&incluir);
     let msg = arquivo_msg.to_string_lossy();
     // `add -A` também registra o apagado; o `commit` com caminhos leva só eles, e o que mais estiver no índice fica lá.
     for args in [
@@ -60,19 +61,14 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
         Git::Repo(f) => f.head.chars().take(7).collect(),
         Git::Sem(_) => "(desconhecido)".to_string(),
     };
-    let lista: String = incluir.iter().take(MAX_LINHAS).map(|p| format!("{} {p}\n", agora.sujos[p].xy)).collect();
-    let resto = if incluir.len() > MAX_LINHAS { format!("(… e mais {})\n", incluir.len() - MAX_LINHAS) } else { String::new() };
+    let lista: String = incluir.iter().take(foto::MAX_LINHAS).map(|p| foto::linha(&agora, p)).collect();
+    let excedente = incluir.len().saturating_sub(foto::MAX_LINHAS);
+    let resto = if excedente > 0 { format!("(… e mais {excedente})\n") } else { String::new() };
     Ok((format!("Commit {head} com {} arquivo(s):\n{lista}{resto}{nota}", incluir.len()), depois))
 }
 
-fn resumo(paths: &[String]) -> String {
-    let nomes: Vec<&str> = paths.iter().take(MAX_LINHAS).map(String::as_str).collect();
-    let resto = paths.len().saturating_sub(MAX_LINHAS);
-    if resto > 0 { format!("{} (e mais {resto})", nomes.join(", ")) } else { nomes.join(", ") }
-}
-
 fn foto_prazo() -> Duration {
-    Duration::from_secs(60)
+    super::GIT_PRAZO
 }
 
 #[cfg(test)]

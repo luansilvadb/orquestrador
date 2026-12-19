@@ -1,14 +1,13 @@
 //! O `commitar` do lado do servidor MCP (`mcp.rs`): publica `commits\<pedido>.json` com a mensagem e espera
 //! `commits\<pedido>.resposta.json`, que só o app grava (`core/mod.rs`). Quem decide o que entra no commit é o app,
 //! pela foto da abertura da sessão (`core/commit.rs`).
+use crate::agents::delegate::{self, POLL};
 use crate::agents::hook;
 use crate::agents::session::owner_gone;
 use crate::publicar::publicar;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-const POLL: Duration = Duration::from_millis(250);
 
 /// O pedido: a mensagem do commit.
 #[derive(Debug, Deserialize, Serialize)]
@@ -37,16 +36,8 @@ pub fn resposta_file(session: &Path, id: &str) -> PathBuf {
 
 /// Os pedidos publicados na sessão, em ordem. O temporário de uma publicação e as respostas não contam.
 pub fn pedidos(session: &Path) -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(pasta(session))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let nome = e.file_name().to_string_lossy().into_owned();
-            nome.strip_suffix(".json").filter(|id| !id.is_empty() && !id.ends_with(".resposta")).map(String::from)
-        })
-        .collect();
-    ids.sort();
+    let mut ids = delegate::ids_json(&pasta(session));
+    ids.retain(|id| !id.ends_with(".resposta"));
     ids
 }
 

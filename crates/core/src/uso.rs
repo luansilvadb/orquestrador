@@ -95,7 +95,7 @@ pub enum Resultado {
 }
 
 /// O tom do que resta de uma cota.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tom {
     Normal,
     Aviso,

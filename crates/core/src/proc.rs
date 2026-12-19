@@ -24,6 +24,13 @@ pub struct Saida {
     pub estourou: bool,
 }
 
+impl Saida {
+    /// `out` seguido de `err`, em UTF-8 com troca de byte inválido.
+    pub fn texto(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned() + &String::from_utf8_lossy(&self.err)
+    }
+}
+
 /// Por que o comando com prazo não deixou saída: ele não iniciou, não pôde ser aguardado (ou encerrado), ou a saída
 /// não pôde ser lida. Quem chama põe o nome do programa na mensagem.
 #[derive(Debug)]
@@ -266,10 +273,15 @@ pub fn git_entrada_saida(dir: &Path, args: &[&str], entrada: &[u8]) -> Result<St
     run(dir, args, Some(entrada)).map(|(out, _)| String::from_utf8_lossy(&out).into_owned()).map_err(String::from)
 }
 
+/// Os caminhos, cada um terminado por NUL, como a entrada padrão que o Git lê com `-z`.
+pub fn nul_separados(paths: &[String]) -> Vec<u8> {
+    paths.iter().flat_map(|p| p.bytes().chain([0])).collect()
+}
+
 /// Dos caminhos dados (relativos a `dir`, com "/"), os que o `.gitignore` ignora, num `git check-ignore` só. O Git sai
 /// com 1 quando nenhum é ignorado: isso não é falha. Fora de um repositório, o erro é o do Git.
 pub fn git_ignorados(dir: &Path, paths: &[String]) -> Result<HashSet<String>, String> {
-    let entrada: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let entrada = nul_separados(paths);
     match run_as(dir, &[], &["check-ignore", "-z", "--stdin"], Some(&entrada)) {
         Ok((out, _)) => Ok(out.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()),
         Err(Falha::Erro(why)) if why == "código 1" => Ok(HashSet::new()),

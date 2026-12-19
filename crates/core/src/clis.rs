@@ -123,7 +123,7 @@ impl Maquina for Real {
         match crate::proc::saida_com_prazo(cmd, b"", prazo) {
             Err(falha) => Execucao::NaoIniciou(format!("{falha:?}")),
             Ok(s) => {
-                let saida = format!("{}{}", String::from_utf8_lossy(&s.out), String::from_utf8_lossy(&s.err));
+                let saida = s.texto();
                 if s.estourou {
                     Execucao::Estourou(saida)
                 } else {

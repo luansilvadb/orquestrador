@@ -64,13 +64,8 @@ impl Recursos {
     }
 }
 
-/// A gravidade de um percentual de uso.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tom {
-    Normal,
-    Aviso,
-    Critico,
-}
+/// A gravidade de um percentual de uso: o mesmo tom das cotas (`uso.rs`).
+pub use crate::uso::Tom;
 
 /// Aviso a partir de 75%, crítico a partir de 90%.
 pub fn tom_uso(pct: f32) -> Tom {

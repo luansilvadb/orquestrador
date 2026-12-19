@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Quantas linhas cada lista de arquivos mostra; o resto vira uma linha de contagem.
-const MAX_LINHAS: usize = 200;
+pub(super) const MAX_LINHAS: usize = 200;
 const SEM_RESPOSTA: &str = "(o Git não respondeu a tempo)";
 
 /// Um arquivo alterado na pasta de trabalho: o `XY` do `git status --porcelain` e o hash do conteúdo, que é vazio
@@ -140,12 +140,27 @@ fn parse_indice(out: &str) -> BTreeMap<String, String> {
 
 /// Os caminhos cujo conteúdo é diferente nas duas fotos, inclusive os que só estão alterados numa delas.
 fn mudados(antes: &Foto, depois: &Foto) -> BTreeSet<String> {
-    let conteudo = |foto: &Foto, path: &str| foto.sujos.get(path).map(|s| s.conteudo.clone());
-    antes.sujos.keys().chain(depois.sujos.keys()).filter(|p| conteudo(antes, p) != conteudo(depois, p)).cloned().collect()
+    antes.sujos.keys().chain(depois.sujos.keys())
+        .filter(|p| antes.sujos.get(*p).map(|s| &s.conteudo) != depois.sujos.get(*p).map(|s| &s.conteudo))
+        .cloned()
+        .collect()
+}
+
+/// As chaves cujo valor difere entre os dois mapas, inclusive as que só estão num deles.
+fn diferentes<'a>(a: &'a BTreeMap<String, String>, b: &'a BTreeMap<String, String>) -> BTreeSet<&'a String> {
+    a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).collect()
+}
+
+/// Até `MAX_LINHAS` caminhos numa linha (`a, b`), depois a contagem do que ficou de fora.
+pub(super) fn resumo<'a>(paths: impl Iterator<Item = &'a String>) -> String {
+    let paths: Vec<&str> = paths.map(String::as_str).collect();
+    let nomes = paths[..paths.len().min(MAX_LINHAS)].join(", ");
+    let resto = paths.len().saturating_sub(MAX_LINHAS);
+    if resto > 0 { format!("{nomes} (e mais {resto})") } else { nomes }
 }
 
 /// A linha de um arquivo: o `XY` de agora, ou a marca de que ele já não tem alteração.
-fn linha(agora: &Foto, path: &str) -> String {
+pub(super) fn linha(agora: &Foto, path: &str) -> String {
     match agora.sujos.get(path) {
         Some(sujo) => format!("{} {path}\n", sujo.xy),
         None => format!("-- {path} (sem alteração agora)\n"),
@@ -176,9 +191,7 @@ pub fn fora_de_lote(antes: &Git, agora: &Git) -> Option<String> {
 /// Os arquivos cujo conteúdo mudou entre as duas fotos, numa linha (`a, b`); `None` sem mudança ou sem uma das fotos.
 pub fn alterados_entre(antes: &Git, depois: &Git) -> Option<String> {
     let paths = mudados(antes.foto()?, depois.foto()?);
-    let nomes: Vec<&str> = paths.iter().take(MAX_LINHAS).map(String::as_str).collect();
-    let resto = paths.len().saturating_sub(MAX_LINHAS);
-    (!paths.is_empty()).then(|| if resto > 0 { format!("{} (e mais {resto})", nomes.join(", ")) } else { nomes.join(", ") })
+    (!paths.is_empty()).then(|| resumo(paths.iter()))
 }
 
 /// Se o lote alterou alguma coisa entre as fotos do começo e do fim: um arquivo ou o HEAD. Sem uma das fotos não dá
@@ -214,14 +227,16 @@ fn arquivos(n: usize) -> String {
 /// `fim` dizem o que o lote mudou. `fora` é o que `fora_de_lote` achou quando o lote começou.
 pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> String {
     let mut out = String::from("--- GIT ---\n");
-    let Git::Repo(depois) = fim else {
-        let Git::Sem(motivo) = fim else { unreachable!() };
-        return out + motivo + "\n";
+    let depois = match fim {
+        Git::Repo(depois) => depois,
+        Git::Sem(motivo) => return out + motivo + "\n",
     };
-    let Some(antes) = inicio.foto() else {
-        let Git::Sem(motivo) = inicio else { unreachable!() };
-        out += &format!("git status agora (sem a foto do começo do lote: {motivo}):\n");
-        return out + &lista(depois, depois.sujos.keys());
+    let antes = match inicio {
+        Git::Repo(antes) => antes,
+        Git::Sem(motivo) => {
+            out += &format!("git status agora (sem a foto do começo do lote: {motivo}):\n");
+            return out + &lista(depois, depois.sujos.keys());
+        }
     };
     // Sem a foto da sessão (o projeto virou repositório no meio dela), nada conta como anterior à sessão.
     let vazia = Foto::default();
@@ -248,8 +263,7 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
     if antes.head == depois.head {
         out += "HEAD: inalterado\n";
         // Com o HEAD parado, o índice só muda por stage ou unstage.
-        let indice: BTreeSet<&String> =
-            antes.indice.keys().chain(depois.indice.keys()).filter(|p| antes.indice.get(*p) != depois.indice.get(*p)).collect();
+        let indice = diferentes(&antes.indice, &depois.indice);
         if !indice.is_empty() {
             let nomes: Vec<&str> = indice.iter().take(MAX_LINHAS).map(|p| p.as_str()).collect();
             out += &format!("índice: mudou durante o lote em {}\n", nomes.join(", "));
@@ -257,13 +271,8 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
     } else {
         out += &format!("HEAD: mudou durante o lote, de {} para {}\n", curto(&antes.head), curto(&depois.head));
     }
-    let remotos: Vec<String> = antes
-        .remotos
-        .keys()
-        .chain(depois.remotos.keys())
-        .collect::<BTreeSet<_>>()
+    let remotos: Vec<String> = diferentes(&antes.remotos, &depois.remotos)
         .into_iter()
-        .filter(|r| antes.remotos.get(*r) != depois.remotos.get(*r))
         .map(|r| {
             let nome = r.strip_prefix("refs/remotes/").unwrap_or(r);
             let hash = |f: &Foto| f.remotos.get(r).map_or("(nenhum)", |h| curto(h)).to_string();

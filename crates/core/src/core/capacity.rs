@@ -3,7 +3,7 @@
 //! sistema e o app ficam com 2 GiB antes disso. Recém-aberto ainda não alocou: durante a partida, conta como já alocado.
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -62,10 +62,8 @@ pub struct Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         if let Some(global) = self.global.upgrade() {
-            let (queue, wake) = &global.queue;
-            queue.lock().unwrap_or_else(|e| e.into_inner()).active
-                .retain(|(executor, _)| !Arc::ptr_eq(executor, &self.executor));
-            wake.notify_one();
+            global.fila().active.retain(|(executor, _)| !Arc::ptr_eq(executor, &self.executor));
+            global.queue.1.notify_one();
         }
     }
 }
@@ -93,10 +91,13 @@ impl Global {
         global
     }
 
+    fn fila(&self) -> MutexGuard<'_, Queue> {
+        self.queue.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Põe um executor no fim da fila global; chamadas repetidas para o mesmo nó não duplicam a vaga.
     pub fn request(&self, owner: &str, batch: &str, id: &str, start: impl FnOnce(Grant) + Send + 'static) {
-        let (queue, wake) = &self.queue;
-        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.fila();
         if queue.waiting.iter().any(|job| job.executor.matches(owner, id))
             || queue.active.iter().any(|(executor, _)| executor.matches(owner, id))
         {
@@ -104,7 +105,7 @@ impl Global {
         }
         let executor = Executor { owner: owner.into(), id: id.into(), batch: batch.into() };
         queue.waiting.push_back(Request { executor, start: Box::new(start) });
-        wake.notify_one();
+        self.queue.1.notify_one();
     }
 
     pub fn cancel(&self, owner: &str, id: &str) {
@@ -116,10 +117,9 @@ impl Global {
     }
 
     fn cancel_matching(&self, matches: impl Fn(&Executor) -> bool) {
-        let (queue, wake) = &self.queue;
-        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.fila();
         queue.waiting.retain(|job| !matches(&job.executor));
-        wake.notify_one();
+        self.queue.1.notify_one();
     }
 }
 
@@ -133,8 +133,7 @@ fn schedule(weak: Weak<Global>) {
         let memory = (global.resources.memory)();
         let cpus = global.resources.cpus;
         let limit = batch_limit(cpus);
-        let (queue, wake) = &global.queue;
-        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = global.fila();
         let live = queue.active.len();
         let starting = || {
             queue.active.iter().filter(|(_, since)| since.elapsed() < PARTIDA).count()
@@ -160,13 +159,13 @@ fn schedule(weak: Weak<Global>) {
             let _ = catch_unwind(AssertUnwindSafe(|| (job.start)(grant)));
             // O `start` é síncrono: ao voltar, o processo já abriu (ou a concessão caiu e o executor saiu de `active`).
             // A partida conta daqui; até aqui o agendador não avaliou a fila, então ninguém leu o horário provisório.
-            let mut queue = global.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = global.fila();
             if let Some((_, since)) = queue.active.iter_mut().find(|(active, _)| Arc::ptr_eq(active, &executor)) {
                 *since = Instant::now();
             }
             continue;
         }
-        let _ = wake.wait_timeout(queue, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+        let _ = global.queue.1.wait_timeout(queue, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
     }
 }
 

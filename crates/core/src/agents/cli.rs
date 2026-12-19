@@ -1,13 +1,18 @@
 //! As linhas de comando dos dois CLIs nos dois papéis, e o único lugar das permissões deles: flags, settings e env.
 //! O único bloqueio do app são as ferramentas de edição do orquestrador Claude (`CLAUDE_SEM_EDICAO`). No resto não há
 //! sandbox, `deny` nem hook `PreToolUse`: o que cada papel faz vem dos textos de `roles.rs`.
+use crate::agents::delegate;
 use crate::agents::roles::{self, EXECUTOR};
 use crate::agents::session::Session;
 use crate::config::Choice;
 use serde_json::{json, Value};
 use crate::clis::{self, Caminhos};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+
+/// O prazo, em segundos, de uma chamada ao servidor MCP do orquestrador, nos dois CLIs: a espera do lote
+/// (`delegate::WINDOW`) e uma folga.
+const PRAZO_MCP_S: u64 = delegate::WINDOW.as_secs() + 60;
 
 /// Os executáveis: os dois CLIs e o próprio app, que serve de servidor MCP do orquestrador (`--mcp`) e de
 /// manipulador dos hooks. Os caminhos dos CLIs são compartilhados entre as cópias: a etapa da abertura
@@ -29,7 +34,7 @@ impl Exes {
     pub fn real() -> Exes {
         let me = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
         if !cfg!(debug_assertions) {
-            return Exes::new("claude.exe", "codex.exe", me);
+            return Exes::new(clis::Cli::Claude.exe(), clis::Cli::Codex.exe(), me);
         }
         // Só no debug: o `cargo xtask medir` troca o CLI pelo falso, já que o portable-pty refaz o Path do filho pelo registro.
         let var = |k: &str| std::env::var(k).ok();
@@ -120,7 +125,8 @@ fn claude_settings(app: &str, mut extra: Value) -> String {
 /// cobrem a espera de 14 minutos de uma chamada. As duas entram só por este arquivo: o ambiente do usuário e o dos
 /// executores não mudam.
 pub fn orchestrator_settings(app: &str) -> String {
-    claude_settings(app, json!({ "env": { "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "MCP_TOOL_TIMEOUT": "900000" } }))
+    let prazo_ms = (PRAZO_MCP_S * 1000).to_string();
+    claude_settings(app, json!({ "env": { "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "MCP_TOOL_TIMEOUT": prazo_ms } }))
 }
 
 /// O servidor MCP do orquestrador pela configuração do Codex, só para este processo: o app em modo `--mcp`, com a
@@ -133,7 +139,7 @@ fn codex_mcp(app: &str, dir: &str) -> Vec<String> {
         format!("{server}.command={}", toml(app)),
         format!("{server}.args=[{},{}]", toml("--mcp"), toml(dir)),
         format!("{server}.default_tools_approval_mode={}", toml("approve")),
-        format!("{server}.tool_timeout_sec=900"),
+        format!("{server}.tool_timeout_sec={PRAZO_MCP_S}"),
     ]
     .into_iter()
     .flat_map(|setting| ["-c".to_string(), setting])
@@ -166,13 +172,13 @@ pub fn orchestrator(exes: &Exes, choice: &Choice, project: &str, session: &Sessi
         // --mcp-config soma o servidor do orquestrador. (Medido no 2.1.300: com --restricted, nenhum MCP de usuário ou
         // de projeto conecta, e com --setting-sources também não.)
         let mut args = strs(&["--mcp-config"]);
-        args.push(session.dir.join("mcp.json").to_string_lossy().to_string());
+        args.push(session.mcp_json().to_string_lossy().to_string());
         args.push("--settings".to_string());
-        args.push(session.dir.join("claude-settings.json").to_string_lossy().to_string());
+        args.push(session.claude_settings().to_string_lossy().to_string());
         args.extend(strs(&CLAUDE_BYPASS));
         args.extend(strs(&CLAUDE_SEM_EDICAO));
         args.push("--append-system-prompt-file".to_string());
-        args.push(session.dir.join("AGENTS.md").to_string_lossy().to_string());
+        args.push(session.agents_md().to_string_lossy().to_string());
         (exes.claude(), args, claude_env())
     };
     args.extend(choice.cli_args());
@@ -190,6 +196,16 @@ pub fn executor_prompt(task: &str, outros: usize) -> String {
     format!("{}\n{}", EXECUTOR.replace("{{OUTROS}}", &roles::outros(outros)).trim_end(), task.trim())
 }
 
+/// Onde o hook do executor de pasta `node_dir` grava o sinal de fim de rodada.
+pub fn hook_dir(node_dir: &Path) -> PathBuf {
+    node_dir.join("hook")
+}
+
+/// O arquivo de settings que o executor Claude de pasta `node_dir` lê.
+pub fn settings_file(node_dir: &Path) -> PathBuf {
+    node_dir.join("settings.json")
+}
+
 /// O executor: o CLI interativo com permissão total, sem diálogo de início e com o sinal de fim de rodada
 /// entregue em `node_dir\hook`. Devolve também o conteúdo do arquivo de settings que o Claude lê
 /// (`node_dir\settings.json`), quando há.
@@ -204,12 +220,12 @@ pub fn executor_prompt(task: &str, outros: usize) -> String {
 /// `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` volta ao renderizador clássico, na tela principal, como o `--no-alt-screen`
 /// do Codex. O orquestrador fica no de tela cheia: lá a roda chega ao Claude.
 pub fn executor(exes: &Exes, choice: &Choice, project: &str, node_dir: &Path, prompt: &str) -> (Spawn, Option<String>) {
-    let hook_dir = node_dir.join("hook").to_string_lossy().to_string();
+    let hook = hook_dir(node_dir).to_string_lossy().to_string();
     let mut spawn = Spawn { program: String::new(), args: vec![], cwd: project.to_string(), env: vec![] };
     let settings = if choice.tool == "codex" {
         spawn.program = exes.codex();
         spawn.args = codex_base(project);
-        let notify = [exes.app.as_str(), "--hook", &hook_dir].map(toml).join(",");
+        let notify = [exes.app.as_str(), "--hook", &hook].map(toml).join(",");
         spawn.args.extend(["-c".to_string(), format!("notify=[{notify}]")]);
         // Sem hook `PermissionRequest`: medido no 0.162.1, com o bypass um `Remove-Item` fora do projeto roda sem
         // confirmação e o evento não dispara.
@@ -217,10 +233,10 @@ pub fn executor(exes: &Exes, choice: &Choice, project: &str, node_dir: &Path, pr
     } else {
         spawn.program = exes.claude();
         spawn.args = strs(&CLAUDE_BYPASS);
-        spawn.args.extend(["--settings".to_string(), node_dir.join("settings.json").to_string_lossy().to_string()]);
+        spawn.args.extend(["--settings".to_string(), settings_file(node_dir).to_string_lossy().to_string()]);
         spawn.env.extend(claude_env());
         spawn.env.push(("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".into(), "1".into()));
-        Some(claude_settings(&exes.app, json!({ "hooks": { "Stop": [app_hook(&exes.app, &["--hook", &hook_dir])] } })))
+        Some(claude_settings(&exes.app, json!({ "hooks": { "Stop": [app_hook(&exes.app, &["--hook", &hook])] } })))
     };
     spawn.args.extend(choice.cli_args());
     spawn.args.push(prompt.to_string());

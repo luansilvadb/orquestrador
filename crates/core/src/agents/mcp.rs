@@ -4,6 +4,7 @@
 //! app o commit do que é desta sessão (`commit.rs`).
 use crate::agents::commit;
 use crate::agents::delegate::{self, Claims, Waited};
+use crate::core::{RELATO_MAX, TENTATIVAS};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -119,7 +120,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "delegar",
-            "description": "Delega um lote de tarefas aos executores e espera o resultado dele. Cada tarefa roda num executor novo, sem o contexto desta conversa, que recebe o texto da tarefa literalmente; as tarefas de um lote rodam em paralelo, na mesma pasta, conforme as vagas da fila. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor (inteiro até 3.000 caracteres; acima disso, o começo e o caminho do relato completo) e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote. Quando o lote altera arquivos, o app roda a validação que o manifesto da raiz do projeto sugere e, se ela falha, abre um executor corretor, até 2 vezes, que conserta só o que o lote causou, sem alterar testes: a seção CORREÇÃO traz o relato e o que cada corretor alterou, e a seção VALIDAÇÃO, o estado final. Depois o app abre um executor revisor, que recebe as tarefas e o resultado e tenta refutar o trabalho sem alterar nada; o veredito vem na seção REVISÃO. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.",
+            "description": format!("Delega um lote de tarefas aos executores e espera o resultado dele. Cada tarefa roda num executor novo, sem o contexto desta conversa, que recebe o texto da tarefa literalmente; as tarefas de um lote rodam em paralelo, na mesma pasta, conforme as vagas da fila. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor (inteiro até {}.{:03} caracteres; acima disso, o começo e o caminho do relato completo) e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote. Quando o lote altera arquivos, o app roda a validação que o manifesto da raiz do projeto sugere e, se ela falha, abre um executor corretor, até {TENTATIVAS} vezes, que conserta só o que o lote causou, sem alterar testes: a seção CORREÇÃO traz o relato e o que cada corretor alterou, e a seção VALIDAÇÃO, o estado final. Depois o app abre um executor revisor, que recebe as tarefas e o resultado e tenta refutar o trabalho sem alterar nada; o veredito vem na seção REVISÃO. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.", RELATO_MAX / 1000, RELATO_MAX % 1000),
             "inputSchema": {
                 "type": "object",
                 "properties": {
