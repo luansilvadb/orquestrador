@@ -2,21 +2,17 @@
 //! linhas `\n`, como o texto que o backend devolve.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BlocoConflito {
-    pub nossas: Vec<String>,
-    pub base: Option<Vec<String>>,
-    pub deles: Vec<String>,
-    // Linhas de marcador como estavam, para devolver um bloco pendente sem perder o texto.
-    pub cabeca: String,
-    pub cabeca_base: Option<String>,
-    pub meio: String,
-    pub cauda: String,
+pub(crate) struct BlocoConflito<'a> {
+    pub nossas: Vec<&'a str>,
+    pub deles: Vec<&'a str>,
+    /// As linhas do bloco como estavam, com os marcadores, para devolver um bloco pendente sem perder o texto.
+    pub original: Vec<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Peca {
-    Linha(String),
-    Bloco(BlocoConflito),
+pub(crate) enum Peca<'a> {
+    Linha(&'a str),
+    Bloco(BlocoConflito<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,68 +44,50 @@ fn marcador(linha: &str) -> Option<char> {
     if b.len() < 7 || b[..7].iter().any(|&x| x != c as u8) {
         return None;
     }
-    match linha[7..].chars().next() {
-        None => Some(c),
-        Some(x) if x.is_whitespace() => Some(c),
-        _ => None,
-    }
+    linha[7..].chars().next().is_none_or(char::is_whitespace).then_some(c)
 }
 
 fn e(linha: &str, c: char) -> bool {
     marcador(linha) == Some(c)
 }
 
+/// As linhas a partir de `j` até a primeira em que `parar` vale; `j` fica nela (ou no fim).
+fn coletar<'a>(linhas: &[&'a str], j: &mut usize, parar: impl Fn(&str) -> bool) -> Vec<&'a str> {
+    let inicio = *j;
+    while *j < linhas.len() && !parar(linhas[*j]) {
+        *j += 1;
+    }
+    linhas[inicio..*j].to_vec()
+}
+
 /// Quebra o texto em linhas e blocos; `malformado` quando um bloco não fecha (sem ação por trecho).
-pub(crate) fn ler_conflito(texto: &str) -> (Vec<Peca>, bool) {
+pub(crate) fn ler_conflito<'a>(texto: &'a str) -> (Vec<Peca<'a>>, bool) {
     let linhas: Vec<&str> = texto.split('\n').collect();
     let mut pecas = Vec::new();
     let mut i = 0;
     while i < linhas.len() {
         let linha = linhas[i];
         if !e(linha, '<') {
-            pecas.push(Peca::Linha(linha.to_string()));
+            pecas.push(Peca::Linha(linha));
             i += 1;
             continue;
         }
-        let mut nossas = Vec::new();
         let mut j = i + 1;
-        while j < linhas.len() && !e(linhas[j], '=') && !e(linhas[j], '|') {
-            nossas.push(linhas[j].to_string());
-            j += 1;
-        }
-        let (mut cabeca_base, mut base) = (None, None);
+        let nossas = coletar(&linhas, &mut j, |l| e(l, '=') || e(l, '|'));
         if j < linhas.len() && e(linhas[j], '|') {
-            cabeca_base = Some(linhas[j].to_string());
             j += 1;
-            let mut b = Vec::new();
-            while j < linhas.len() && !e(linhas[j], '=') {
-                b.push(linhas[j].to_string());
-                j += 1;
-            }
-            base = Some(b);
+            // A base (diff3) só é pulada: ela volta junto com o `original`.
+            coletar(&linhas, &mut j, |l| e(l, '='));
         }
         if j >= linhas.len() {
             return (pecas, true);
         }
-        let meio = linhas[j].to_string();
         j += 1;
-        let mut deles = Vec::new();
-        while j < linhas.len() && !e(linhas[j], '>') {
-            deles.push(linhas[j].to_string());
-            j += 1;
-        }
+        let deles = coletar(&linhas, &mut j, |l| e(l, '>'));
         if j >= linhas.len() {
             return (pecas, true);
         }
-        pecas.push(Peca::Bloco(BlocoConflito {
-            nossas,
-            base,
-            deles,
-            cabeca: linha.to_string(),
-            cabeca_base,
-            meio,
-            cauda: linhas[j].to_string(),
-        }));
+        pecas.push(Peca::Bloco(BlocoConflito { nossas, deles, original: linhas[i..=j].to_vec() }));
         i = j + 1;
     }
     (pecas, false)
@@ -126,20 +104,10 @@ pub(crate) fn montar_conflito(pecas: &[Peca], escolhas: &[Escolha]) -> String {
                 let escolha = escolhas.get(n).copied().unwrap_or(Escolha::Pendente);
                 n += 1;
                 match escolha {
-                    Escolha::Atual => saida.extend(b.nossas.iter().map(String::as_str)),
-                    Escolha::Recebida => saida.extend(b.deles.iter().map(String::as_str)),
-                    Escolha::Ambas => saida.extend(b.nossas.iter().chain(&b.deles).map(String::as_str)),
-                    Escolha::Pendente => {
-                        saida.push(&b.cabeca);
-                        saida.extend(b.nossas.iter().map(String::as_str));
-                        if let Some(cb) = &b.cabeca_base {
-                            saida.push(cb);
-                            saida.extend(b.base.iter().flatten().map(String::as_str));
-                        }
-                        saida.push(&b.meio);
-                        saida.extend(b.deles.iter().map(String::as_str));
-                        saida.push(&b.cauda);
-                    }
+                    Escolha::Atual => saida.extend_from_slice(&b.nossas),
+                    Escolha::Recebida => saida.extend_from_slice(&b.deles),
+                    Escolha::Ambas => saida.extend(b.nossas.iter().chain(&b.deles)),
+                    Escolha::Pendente => saida.extend_from_slice(&b.original),
                 }
             }
         }

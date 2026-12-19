@@ -24,61 +24,65 @@ pub struct LinhaGrafo {
     pub largura: usize,
 }
 
+/// A faixa `k` passa a esperar `hash`; o vetor cresce se preciso.
+fn ocupar<'a>(faixas: &mut Vec<Option<(&'a str, usize)>>, k: usize, hash: &'a str, cor: usize) {
+    if k >= faixas.len() {
+        faixas.resize(k + 1, None);
+    }
+    faixas[k] = Some((hash, cor));
+}
+
+fn nova_cor(proxima: &mut usize) -> usize {
+    *proxima += 1;
+    *proxima - 1
+}
+
 /// Commits do mais novo para o mais antigo, filhos antes dos pais. Pais fora da lista seguem até a borda de baixo.
 pub fn montar_grafo<'a>(commits: impl IntoIterator<Item = (&'a str, &'a [String])>) -> Vec<LinhaGrafo> {
     // Faixa ocupada: o hash que ela espera e a cor que carrega desde que nasceu.
-    let mut faixas: Vec<Option<(String, usize)>> = Vec::new();
+    let mut faixas: Vec<Option<(&'a str, usize)>> = Vec::new();
     let mut proxima_cor = 0;
-    let livre = |faixas: &Vec<Option<(String, usize)>>| faixas.iter().position(Option::is_none).unwrap_or(faixas.len());
+    let livre = |faixas: &Vec<Option<(&'a str, usize)>>| faixas.iter().position(Option::is_none).unwrap_or(faixas.len());
     let mut saida = Vec::new();
     for (hash, pais) in commits {
-        let esperando: Vec<usize> =
-            faixas.iter().enumerate().filter(|(_, f)| f.as_ref().is_some_and(|f| f.0 == hash)).map(|(k, _)| k).collect();
-        let coluna = esperando.first().copied().unwrap_or_else(|| livre(&faixas));
+        let esperando: Vec<(usize, usize)> =
+            faixas.iter().enumerate().filter_map(|(k, f)| f.filter(|f| f.0 == hash).map(|f| (k, f.1))).collect();
+        let coluna = esperando.first().map(|e| e.0).unwrap_or_else(|| livre(&faixas));
         let cor = match esperando.first() {
-            Some(&k) => faixas[k].as_ref().map(|f| f.1).unwrap_or(0),
-            None => {
-                proxima_cor += 1;
-                proxima_cor - 1
-            }
+            Some(&(_, c)) => c,
+            None => nova_cor(&mut proxima_cor),
         };
         let mut segmentos = Vec::new();
-        for &k in &esperando {
-            let c = faixas[k].as_ref().map(|f| f.1).unwrap_or(0);
+        for &(k, c) in &esperando {
             segmentos.push(Segmento { de: k, para: coluna, metade: Metade::Cima, cor: c });
         }
         for (k, faixa) in faixas.iter().enumerate() {
             let Some((h, c)) = faixa else { continue };
-            if h == hash {
+            if *h == hash {
                 continue;
             }
             segmentos.push(Segmento { de: k, para: k, metade: Metade::Cima, cor: *c });
             segmentos.push(Segmento { de: k, para: k, metade: Metade::Baixo, cor: *c });
         }
-        for &k in &esperando {
+        for &(k, _) in &esperando {
             faixas[k] = None;
         }
-        for (i, pai) in pais.iter().enumerate() {
-            if i == 0 {
-                if coluna >= faixas.len() {
-                    faixas.resize(coluna + 1, None);
-                }
-                faixas[coluna] = Some((pai.clone(), cor));
-                segmentos.push(Segmento { de: coluna, para: coluna, metade: Metade::Baixo, cor });
-                continue;
+        // O primeiro pai herda a faixa e a cor do commit; os demais vão à faixa que já os espera ou abrem uma nova.
+        if let Some((primeiro, outros)) = pais.split_first() {
+            ocupar(&mut faixas, coluna, primeiro, cor);
+            segmentos.push(Segmento { de: coluna, para: coluna, metade: Metade::Baixo, cor });
+            for pai in outros {
+                let (para, c) = match faixas.iter().position(|f| f.is_some_and(|f| f.0 == pai.as_str())) {
+                    Some(existente) => (existente, cor),
+                    None => {
+                        let j = livre(&faixas);
+                        let nova = nova_cor(&mut proxima_cor);
+                        ocupar(&mut faixas, j, pai, nova);
+                        (j, nova)
+                    }
+                };
+                segmentos.push(Segmento { de: coluna, para, metade: Metade::Baixo, cor: c });
             }
-            if let Some(existente) = faixas.iter().position(|f| f.as_ref().is_some_and(|f| &f.0 == pai)) {
-                segmentos.push(Segmento { de: coluna, para: existente, metade: Metade::Baixo, cor });
-                continue;
-            }
-            let j = livre(&faixas);
-            let nova = proxima_cor;
-            proxima_cor += 1;
-            if j >= faixas.len() {
-                faixas.resize(j + 1, None);
-            }
-            faixas[j] = Some((pai.clone(), nova));
-            segmentos.push(Segmento { de: coluna, para: j, metade: Metade::Baixo, cor: nova });
         }
         while faixas.last().is_some_and(Option::is_none) {
             faixas.pop();

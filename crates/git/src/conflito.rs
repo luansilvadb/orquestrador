@@ -1,18 +1,18 @@
 //! Aba de conflito de merge: escolha por trecho
 //! (marcadores normais e diff3), restauração de um lado, aceite de remoção e o texto final editável. O rascunho é a fonte:
 //! os trechos são lidos do texto dele a cada render, e a edição à mão vale junto com as escolhas.
-use crate::comum::{self, botao};
+use crate::comum::{self, botao, texto};
 use crate::conflito_texto::{contar_blocos, ler_conflito, montar_conflito, tem_marcadores, Escolha};
 use crate::fonte::{Conflict, Fonte};
 use crate::guarda::GuardaGit;
 use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, InputEvent};
 use gpui_kit::component::{Sizable as _, WindowExt as _};
 use orquestrador_editor::armazem::Buffer;
 use orquestrador_editor::documento::{self, ComTemaDoEditor, Documento};
 use orquestrador_editor::minimapa::Minimapa;
 use gpui_kit::{
-    actions, div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, Subscription,
+    actions, div, prelude::*, px, App, Context, EventEmitter, FocusHandle, Focusable, KeyBinding, Subscription,
     Task, Window,
 };
 use orquestrador_ui::tema::{self, cor};
@@ -56,13 +56,11 @@ pub struct VisaoConflito {
     conflito: Option<Conflict>,
     rascunho: Option<RascunhoConflito>,
     erro: String,
-    velho: bool,
     ocupado: bool,
     marcando: bool,
     travado: bool,
     arquivo_sujo: bool,
-    editor: Entity<EditorState>,
-    _documento: Documento,
+    documento: Documento,
     foco: FocusHandle,
     _editor: Subscription,
     _tarefas: Vec<Task<()>>,
@@ -87,11 +85,10 @@ impl VisaoConflito {
         cx: &mut Context<Self>,
     ) -> Self {
         // O texto final no editor do app, com a mesma configuração do de arquivo (realce, calha, quebra, guias).
-        let doc = Documento::novo(Buffer::do_disco(&format!("conflito:{caminho}"), &caminho, String::new(), false, false), window, cx);
-        let editor = doc.editor.clone();
-        let sub = cx.subscribe(&editor, |this: &mut Self, editor, ev: &InputEvent, cx| {
+        let documento = Documento::novo(Buffer::do_disco(&format!("conflito:{caminho}"), &caminho, String::new(), false, false), window, cx);
+        let sub = cx.subscribe(&documento.editor, |this: &mut Self, editor, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                let texto = editor.read(cx).value().to_string();
+                let texto = editor.read(cx).text().to_string();
                 if let Some(r) = this.rascunho.as_mut() {
                     if r.texto != texto {
                         r.texto = texto;
@@ -108,13 +105,11 @@ impl VisaoConflito {
             conflito: None,
             rascunho,
             erro: String::new(),
-            velho: false,
             ocupado: false,
             marcando: false,
             travado: false,
             arquivo_sujo: false,
-            editor,
-            _documento: doc,
+            documento,
             foco: cx.focus_handle(),
             _editor: sub,
             _tarefas: Vec::new(),
@@ -136,7 +131,7 @@ impl VisaoConflito {
 
     /// A pasta mudou desde o rascunho (a revisão lida não é a dele).
     pub fn velho(&self) -> bool {
-        self.velho
+        matches!((&self.conflito, &self.rascunho), (Some(c), Some(r)) if r.revisao != c.revision)
     }
 
     /// A revisão do conflito como a tela leu por último.
@@ -144,7 +139,7 @@ impl VisaoConflito {
         self.conflito.as_ref().map(|c| c.revision.clone())
     }
 
-    pub fn definir_travado(&mut self, travado: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn definir_travado(&mut self, travado: bool, cx: &mut Context<Self>) {
         self.travado = travado;
         self.aplicar_somente_leitura(cx);
         cx.notify();
@@ -161,14 +156,25 @@ impl VisaoConflito {
         self.carregar(false, window, cx);
     }
 
+    /// Executores vivos ou uma gravação em andamento: nada mexe no rascunho nem na pasta.
+    fn bloqueado(&self) -> bool {
+        self.travado || self.ocupado
+    }
+
+    /// Guarda uma tarefa viva e solta as que já terminaram.
+    fn guardar(&mut self, tarefa: Task<()>) {
+        self._tarefas.retain(|t| !t.is_ready());
+        self._tarefas.push(tarefa);
+    }
+
     fn aplicar_somente_leitura(&mut self, cx: &mut Context<Self>) {
         let ro = self.travado || self.marcando;
-        self.editor.update(cx, |e, cx| e.set_readonly(ro, cx));
+        self.documento.editor.update(cx, |e, cx| e.set_readonly(ro, cx));
     }
 
     fn por_texto(&mut self, texto: &str, window: &mut Window, cx: &mut Context<Self>) {
         let texto = texto.to_string();
-        self.editor.update(cx, |e, cx| {
+        self.documento.editor.update(cx, |e, cx| {
             if e.value().as_ref() != texto {
                 e.set_value(texto, window, cx);
             }
@@ -187,26 +193,22 @@ impl VisaoConflito {
         let fonte = self.fonte.clone();
         let caminho = self.caminho.clone();
         let tarefa = cx.background_spawn(async move { fonte.conflict(&caminho) });
-        self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
+        self.guardar(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match r {
                     Err(e) => this.erro = e,
                     Ok(c) => {
                         this.erro.clear();
-                        match this.rascunho.clone() {
-                            Some(r) if !reset => this.velho = r.revisao != c.revision,
-                            _ => {
-                                let texto = c.worktree.clone().unwrap_or_default();
-                                let r = RascunhoConflito {
-                                    caminho: this.caminho.clone(),
-                                    origem: texto.clone(),
-                                    texto,
-                                    revisao: c.revision.clone(),
-                                };
-                                this.velho = false;
-                                this.trocar_rascunho(r, window, cx);
-                            }
+                        if reset || this.rascunho.is_none() {
+                            let texto = c.worktree.clone().unwrap_or_default();
+                            let r = RascunhoConflito {
+                                caminho: this.caminho.clone(),
+                                origem: texto.clone(),
+                                texto,
+                                revisao: c.revision.clone(),
+                            };
+                            this.trocar_rascunho(r, window, cx);
                         }
                         this.conflito = Some(c);
                     }
@@ -218,6 +220,9 @@ impl VisaoConflito {
 
     /// Escolhe o lado de um trecho do rascunho atual; os demais ficam com marcadores.
     pub fn escolher(&mut self, indice: usize, escolha: Escolha, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bloqueado() {
+            return;
+        }
         let Some(r) = self.rascunho.clone() else { return };
         let (pecas, malformado) = ler_conflito(&r.texto);
         if malformado || self.conflito.is_none() {
@@ -230,15 +235,19 @@ impl VisaoConflito {
 
     /// Restaura a versão de um lado no rascunho. Não grava.
     pub fn restaurar_lado(&mut self, texto: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(r) = self.rascunho.clone() {
-            self.trocar_rascunho(RascunhoConflito { texto, ..r }, window, cx);
+        if self.bloqueado() {
+            return;
+        }
+        if let Some(r) = &self.rascunho {
+            let novo = RascunhoConflito { caminho: r.caminho.clone(), origem: r.origem.clone(), texto, revisao: r.revisao.clone() };
+            self.trocar_rascunho(novo, window, cx);
         }
     }
 
     /// Grava a resolução; `marcar` tira do conflito (sem marcadores no texto).
     pub fn salvar(&mut self, marcar: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.rascunho.clone() else { return };
-        if self.ocupado || self.travado || (!r.sujo() && !marcar) {
+        let Some(r) = &self.rascunho else { return };
+        if self.bloqueado() || (!r.sujo() && !marcar) {
             return;
         }
         if marcar && tem_marcadores(&r.texto) {
@@ -252,22 +261,23 @@ impl VisaoConflito {
         if !self.guarda.entrar(window, cx) {
             return;
         }
+        // Uma cópia do texto vai para a gravação; a outra vira a base do rascunho quando ela volta.
+        let (texto, enviado, revisao) = (r.texto.clone(), r.texto.clone(), r.revisao.clone());
         self.ocupado = true;
         self.marcando = marcar;
         self.aplicar_somente_leitura(cx);
         cx.notify();
         let fonte = self.fonte.clone();
-        let (caminho, enviado, revisao) = (self.caminho.clone(), r.texto.clone(), r.revisao.clone());
+        let caminho = self.caminho.clone();
         let tarefa = cx.background_spawn(async move {
-            fonte.write_resolution(&caminho, &enviado, &revisao, marcar)?;
+            fonte.write_resolution(&caminho, &texto, &revisao, marcar)?;
             if marcar {
                 Ok(None)
             } else {
                 fonte.conflict(&caminho).map(Some)
             }
         });
-        let enviado = r.texto.clone();
-        self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
+        self.guardar(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.guarda.sair();
@@ -287,7 +297,6 @@ impl VisaoConflito {
                             this.rascunho = Some(novo.clone());
                             cx.emit(EventoConflito::Rascunho(novo));
                         }
-                        this.velho = false;
                         this.conflito = Some(fresco);
                         cx.emit(EventoConflito::AtualizarGit);
                     }
@@ -298,6 +307,9 @@ impl VisaoConflito {
     }
 
     pub fn aceitar_remocao(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bloqueado() {
+            return;
+        }
         let Some(c) = &self.conflito else { return };
         let revisao = c.revision.clone();
         let caminho = self.caminho.clone();
@@ -322,14 +334,14 @@ impl VisaoConflito {
 
     /// Aceita a remoção depois da confirmação, com a revisão de quando a tela leu; pasta mudada é recusada pelo Git.
     pub fn remover_confirmado(&mut self, revisao: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ocupado || self.travado {
+        if self.bloqueado() {
             return;
         }
         self.ocupado = true;
         let fonte = self.fonte.clone();
         let caminho = self.caminho.clone();
         let tarefa = cx.background_spawn(async move { fonte.accept_deletion(&caminho, &revisao) });
-        self._tarefas.push(cx.spawn_in(window, async move |this, cx| {
+        self.guardar(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.ocupado = false;
@@ -346,7 +358,7 @@ impl VisaoConflito {
     }
 
     fn atualizar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.velho {
+        if !self.velho() {
             self.carregar(false, window, cx);
             return;
         }
@@ -371,10 +383,6 @@ fn faixa() -> gpui_kit::Div {
     div().flex().flex_none().border_b_1().border_color(cor::hairline()).px(px(12.))
 }
 
-fn texto(t: impl Into<gpui_kit::SharedString>, c: gpui_kit::Hsla) -> gpui_kit::Div {
-    div().text_size(tema::TEXTO_LABEL).text_color(c).child(t.into())
-}
-
 impl Render for VisaoConflito {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let raiz = div()
@@ -389,7 +397,7 @@ impl Render for VisaoConflito {
             .text_color(cor::text_primary())
             .font_family(tema::FONTE);
         let (Some(c), Some(r)) = (&self.conflito, &self.rascunho) else {
-            return raiz.child(if !self.erro.is_empty() && self.conflito.is_none() {
+            return raiz.child(if !self.erro.is_empty() {
                 comum::aviso_da_aba(self.erro.clone(), true)
             } else {
                 comum::aviso_da_aba("Lendo o conflito…", false)
@@ -406,7 +414,7 @@ impl Render for VisaoConflito {
         let marcadores = tem_marcadores(&r.texto);
         let remocao = c.ours.is_none() || c.theirs.is_none();
         let ausente = c.worktree.is_none();
-        let bloq = self.travado || self.ocupado;
+        let bloq = self.bloqueado();
         let pode_marcar = !malformado && !marcadores && !bloq && !self.arquivo_sujo;
         let pode_salvar = r.sujo() && !bloq && !self.arquivo_sujo;
         let topo = faixa()
@@ -424,7 +432,7 @@ impl Render for VisaoConflito {
                     .child(self.caminho.clone()),
             )
             .child(texto("conflito", cor::text_tertiary()))
-            .when(self.velho, |d| d.child(texto("A pasta mudou desde o seu rascunho.", cor::signal_error())))
+            .when(self.velho(), |d| d.child(texto("A pasta mudou desde o seu rascunho.", cor::signal_error())))
             .when(!self.erro.is_empty(), |d| d.child(texto(self.erro.clone(), cor::signal_error())))
             .child(
                 div()
@@ -434,7 +442,7 @@ impl Render for VisaoConflito {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        botao("atualizar", if self.velho { "Recarregar do Git" } else { "Atualizar" }, !self.ocupado)
+                        botao("atualizar", if self.velho() { "Recarregar do Git" } else { "Atualizar" }, !self.ocupado)
                             .on_click(cx.listener(|this, _, w, cx| this.atualizar(w, cx))),
                     )
                     .child(botao("salvar", "Salvar", pode_salvar).on_click(cx.listener(move |this, _, w, cx| {
@@ -467,30 +475,18 @@ impl Render for VisaoConflito {
                     .gap(px(6.))
                     .py(px(6.))
                     .child(texto(format!("O arquivo não existe na pasta. {frase}"), cor::text_tertiary()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .when_some(c.ours.clone(), |d, t| {
-                                d.child(botao("restaurar-atual", "Restaurar versão atual", !bloq).on_click(cx.listener(
-                                    move |this, _, w, cx| {
-                                        if !this.travado && !this.ocupado {
-                                            this.restaurar_lado(t.clone(), w, cx)
-                                        }
-                                    },
-                                )))
-                            })
-                            .when_some(c.theirs.clone(), |d, t| {
-                                d.child(botao("restaurar-recebida", "Restaurar versão recebida", !bloq).on_click(cx.listener(
-                                    move |this, _, w, cx| {
-                                        if !this.travado && !this.ocupado {
-                                            this.restaurar_lado(t.clone(), w, cx)
-                                        }
-                                    },
-                                )))
-                            }),
-                    ),
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(
+                        [
+                            ("restaurar-atual", "Restaurar versão atual", c.ours.clone()),
+                            ("restaurar-recebida", "Restaurar versão recebida", c.theirs.clone()),
+                        ]
+                        .into_iter()
+                        .filter_map(|(id, rotulo, lado)| {
+                            let t = lado?;
+                            let restaurar = cx.listener(move |this: &mut Self, _, w, cx| this.restaurar_lado(t.clone(), w, cx));
+                            Some(botao(id, rotulo, !bloq).on_click(restaurar))
+                        }),
+                    )),
             );
         }
         if remocao && !ausente {
@@ -504,11 +500,7 @@ impl Render for VisaoConflito {
                 faixa().items_center().py(px(4.)).child(
                     botao("aceitar-remocao", "Aceitar a remoção", !bloq)
                         .text_color(cor::signal_error())
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if !this.travado && !this.ocupado {
-                                this.aceitar_remocao(w, cx)
-                            }
-                        })),
+                        .on_click(cx.listener(|this, _, w, cx| this.aceitar_remocao(w, cx))),
                 ),
             );
         }
@@ -542,13 +534,10 @@ impl Render for VisaoConflito {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().text_size(tema::TEXTO_LABEL).child(format!("Trecho {}", i + 1)));
                 for e in [Escolha::Atual, Escolha::Recebida, Escolha::Ambas] {
-                    linha = linha.child(botao(("escolha", i * 3 + e as usize), e.rotulo(), !bloq).on_click(cx.listener(
-                        move |this, _, w, cx| {
-                            if !this.travado && !this.ocupado {
-                                this.escolher(i, e, w, cx)
-                            }
-                        },
-                    )));
+                    linha = linha.child(
+                        botao(("escolha", i * 3 + e as usize), e.rotulo(), !bloq)
+                            .on_click(cx.listener(move |this, _, w, cx| this.escolher(i, e, w, cx))),
+                    );
                 }
                 lista = lista.child(linha);
             }
@@ -564,7 +553,7 @@ impl Render for VisaoConflito {
                 .child(
                     div().flex_1().min_w_0().h_full().child(ComTemaDoEditor(Some(
                         // Sem o recuo vertical do Kit: a primeira linha encosta no topo.
-                        Editor::new(&self.editor)
+                        Editor::new(&self.documento.editor)
                             .appearance(false)
                             .bordered(false)
                             .xsmall()
@@ -575,7 +564,7 @@ impl Render for VisaoConflito {
                             .into_any_element(),
                     ))),
                 )
-                .child(Minimapa::new(self.editor.clone())),
+                .child(Minimapa::new(self.documento.editor.clone())),
         )
     }
 }

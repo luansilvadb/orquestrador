@@ -219,7 +219,7 @@ fn fabrica(ctx: ContextoFabrica) -> FabricaConteudo {
                         VisaoConflito::new(c.fonte.clone(), c.guarda.clone(), caminho.clone(), guardado, window, cx)
                     });
                     let trav = c.travado.get();
-                    v.update(cx, |v, cx| v.definir_travado(trav, window, cx));
+                    v.update(cx, |v, cx| v.definir_travado(trav, cx));
                     let ctx = c.clone();
                     cx.subscribe(&v, move |_, e: &EventoConflito, cx| match e {
                         EventoConflito::AtualizarGit => cutucar(cx),
@@ -665,7 +665,7 @@ impl Bancada {
                         }
                         Conteudo::Conflito(w) => {
                             if let Some(v) = w.upgrade() {
-                                v.update(cx, |v, cx| v.definir_travado(novo.travado, window, cx));
+                                v.update(cx, |v, cx| v.definir_travado(novo.travado, cx));
                             }
                         }
                         Conteudo::Midia(_) => {}

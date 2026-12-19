@@ -4,8 +4,12 @@ use crate::fonte::{GitRef, Kind, RefKind};
 use crate::tela::Paginada;
 use chrono::{DateTime, Datelike, Local, Timelike};
 use orquestrador_ui::avisos::{self, Aviso};
-use gpui_kit::{div, img, prelude::*, px, rgb, AnyElement, App, ClickEvent, Div, Hsla, MouseDownEvent, SharedString, Stateful, Window};
+use gpui_kit::{
+    canvas, div, img, prelude::*, px, rgb, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla, MouseDownEvent, Pixels,
+    SharedString, Stateful, Window,
+};
 use std::collections::HashMap;
+use orquestrador_ui::caminhos::dividir;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{botao_icone, icone, Medida};
 
@@ -201,6 +205,62 @@ pub fn acao_secao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, hab
 /// Ação pequena sem borda (`ActionIcon size="small"`): 24 px, ícone de 14 px em cinza terciário.
 pub fn acao(id: impl Into<gpui_kit::ElementId>, caminho: &'static str, habilitada: bool) -> Stateful<Div> {
     botao_icone(id, icone(caminho, 14., cor::text_tertiary()), Medida::Pequena, habilitada)
+}
+
+/// Texto pequeno numa cor.
+pub fn texto(t: impl Into<SharedString>, c: Hsla) -> Div {
+    div().text_size(tema::TEXTO_LABEL).text_color(c).child(t.into())
+}
+
+/// O caminho inteiro; renomeado diz o nome antigo.
+pub fn caminho_completo(path: &str, orig: Option<&str>) -> String {
+    match orig {
+        Some(o) => format!("{path} (renomeado de {o})"),
+        None => path.to_string(),
+    }
+}
+
+/// O começo de uma linha de arquivo: ícone, nome na cor do tipo e a pasta esmaecida.
+pub fn nome_e_pasta(caminho: &str, cor: Hsla) -> Vec<AnyElement> {
+    let (pasta, nome) = dividir(caminho);
+    let mut v = vec![
+        icone_arquivo(caminho, 16.).into_any_element(),
+        div().flex_shrink_0().max_w(gpui_kit::relative(0.7)).truncate().text_color(cor).child(nome.to_string()).into_any_element(),
+    ];
+    if !pasta.is_empty() {
+        v.push(div().flex_1().min_w_0().truncate().text_size(px(11.7)).opacity(0.7).child(pasta.to_string()).into_any_element());
+    }
+    v
+}
+
+/// Marca da linha aberta no editor: fundo e barra de 2 px à esquerda.
+pub fn marca_aberta<E: Styled + ParentElement>(linha: E) -> E {
+    linha.bg(cor::fill_muted()).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(cor::ink_white()))
+}
+
+/// Título de seção com o chevron; quem chama acrescenta o contador e o clique.
+pub fn titulo_secao(id: impl Into<ElementId>, rotulo: &'static str, aberta: bool) -> Stateful<Div> {
+    let seta = if aberta { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" };
+    div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .items_center()
+        .cursor_pointer()
+        .child(div().mx(px(2.)).child(icone(seta, 16., cor::text_primary())))
+        .child(div().min_w_0().truncate().text_size(tema::TEXTO_LABEL).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(rotulo))
+}
+
+/// Caixa que flutua sobre a tela (popup, menu, cartão).
+pub fn flutuante(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).rounded(tema::RAIO_MD).bg(cor::raised_black()).border_1().border_color(cor::hairline()).occlude()
+}
+
+/// Um `canvas` do tamanho do pai, só para ler os limites dele no prepaint.
+pub fn medir(f: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static) -> impl IntoElement {
+    canvas(f, |_, _, _, _| {}).absolute().size_full()
 }
 
 /// Linha de status no lugar de uma lista (lendo, vazio, erro).
