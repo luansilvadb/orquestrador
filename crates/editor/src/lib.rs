@@ -5,6 +5,8 @@ extern crate gpui_kit as gpui;
 pub mod abrir_rapido;
 pub mod area;
 pub mod armazem;
+mod barra_rolagem;
+pub use barra_rolagem::BarraDoEditor;
 pub mod caminhos;
 pub mod comparar;
 pub mod documento;

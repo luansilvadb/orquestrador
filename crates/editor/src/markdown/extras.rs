@@ -5,8 +5,9 @@ use super::blocos::{no_codigo, paleta, FONTE, LINHA};
 #[cfg(test)]
 use super::blocos::NOME_CODIGO;
 use super::navegacao;
-use gpui::{div, prelude::*, px, AnyElement, App, Div, FontWeight, Hsla, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, Div, FontWeight, Hsla, ScrollHandle, SharedString, Window};
 use gpui_kit::component::text::{markdown_ast as md, InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
+use orquestrador_ui::barra;
 use orquestrador_ui::tema;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -208,19 +209,30 @@ pub fn desenhar_propriedades(no: &MarkdownNode, _: &mut Window, _: &mut App) -> 
 }
 
 /// Fórmula em bloco, centrada; a larga rola para o lado.
-pub fn desenhar_formula_bloco(previa: &str, no: &MarkdownNode) -> AnyElement {
+pub fn desenhar_formula_bloco(previa: &str, no: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
     let Some(FormulaBloco(latex)) = no.data::<FormulaBloco>() else { return div().into_any_element() };
     let chave = no.source_range().map_or(0, |r| r.start);
     match formula(latex, true, FONTE * 1.15) {
-        Ok(svg) => div()
-            .id(SharedString::from(format!("md-formula-{previa}-{chave}")))
-            .w_full()
-            .flex()
-            .overflow_x_scroll()
-            .restrict_scroll_to_axis()
-            .py(px(4.))
-            .child(div().mx_auto().flex_none().child(imagem_svg(&svg)))
-            .into_any_element(),
+        Ok(svg) => {
+            let id = format!("md-formula-{previa}-{chave}");
+            let rolagem = window.use_keyed_state(SharedString::from(format!("{id}-posicao")), cx, |_, _| ScrollHandle::new()).read(cx).clone();
+            div()
+                .relative()
+                .w_full()
+                .child(
+                    div()
+                        .id(SharedString::from(id.clone()))
+                        .w_full()
+                        .flex()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&rolagem)
+                        .py(px(4.))
+                        .child(div().mx_auto().flex_none().child(imagem_svg(&svg))),
+                )
+                .child(barra::lista_horizontal(&rolagem).id(SharedString::from(format!("{id}-barra"))))
+                .into_any_element()
+        }
         Err(_) => div().font_family(tema::FONTE_MONO).text_color(paleta::texto_secundario()).child(latex.clone()).into_any_element(),
     }
 }

@@ -40,6 +40,14 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 `AbaAtiva(Option<Alvo>)`, `Salvo`, `AtualizarGit` (também depois de preparar um bloco), `RevelarNoExplorer(caminho)`,
 `Grupos(n)`, `RestaurarLayout(texto)`.
 
+## Barras de rolagem
+
+No estilo de `orquestrador_ui::barra`. A do editor (14 px) é o último filho da área, por cima do minimapa e das marcas
+do Git (`BarraDoEditor`, que o conflito do `orquestrador-git` também usa). A embutida do Kit não serve: no editor central
+ela ficaria escondida sob o minimapa. Preview, sumário, listas suspensas,
+diálogos, blocos de código e fórmulas largas do Markdown têm a sua; a da tabela larga fica sempre à vista, na faixa
+reservada embaixo dela.
+
 ## Git gutter (`gutter_git`)
 
 Porte de `git-gutter.ts`, `git-hunk.ts` e `git-stage.ts`, com o cálculo do `orquestrador-hunks`. Buffer × HEAD dá os

@@ -9,6 +9,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable;
 use orquestrador_core::ide::search;
 use orquestrador_ui::icone_arquivo;
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -242,7 +243,7 @@ impl Render for AbrirRapido {
                                 .child(Input::new(&campo).appearance(false).large().text_size(tema::TEXTO_TITLE)),
                         )
                         .child(div().text_size(tema::TEXTO_LABEL).text_color(if self.erro.is_some() { cor::signal_error() } else { cor::text_secondary() }).child(resumo))
-                        .child(lista),
+                        .child(div().relative().flex().flex_col().min_h_0().child(lista).child(barra::lista_vertical(&self.rolagem))),
                 ),
         )
     }

@@ -1,25 +1,28 @@
 //! Testes dos painéis de terminal numa janela sem tela, com PTY real: porte de check-shell-tabs-ui, check-term-links-ui,
 //! check-terminal-webgl-ui (no que vale sem WebGL), check-update-clis-ui e do fluxo do orquestrador com o CLI falso
 //! (crates/app/examples/fake_cli.rs).
-use super::motor::chave;
+use super::motor::{chave, Registro};
 use super::painel::Terminais;
 use super::vista::{AbrirLinks, AbrirUrl, Alvo, VistaTerminal};
 use crate::apoio_testes::{desenhar, montar, montar_com, Tmp};
 use crate::bancada::Bancada;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as TPoint};
-use gpui_kit::base::Root;
+use gpui_kit::base::{Root, ScrollbarHandle};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    point, px, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, TestAppContext,
+    point, px, size, AppContext, Bounds, Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, SharedString, TestAppContext,
     WindowHandle,
 };
 use orquestrador_core::agents::cli;
 use orquestrador_core::config::Choice;
 use orquestrador_core::core::ORCHESTRATOR;
+use orquestrador_ui::tema::{cor, tema_barra};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// O CLI falso e o executável do app que atende `--hook` e `--mcp` compilados pelo
@@ -696,4 +699,299 @@ fn abrir_terminal_fica_ocupado_ate_o_formulario_e_ignora_o_segundo_clique(cx: &m
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(cx.update(|cx| t.read(cx).form_aberto()), form, "um formulário só");
+}
+
+// Barra de rolagem.
+
+/// Um shell aberto cuja vista passa a um motor sem PTY, o `rolagem`: só chega à tela o que o teste manda.
+fn vista_sem_pty(cx: &mut TestAppContext, tmp: &Tmp) -> (WindowHandle<Root>, Entity<VistaTerminal>, Arc<Registro>) {
+    let (janela, b) = montar(cx, tmp);
+    let ids = abrir_shells(cx, janela, &b, 1);
+    let t = terminais(cx, &b);
+    let v = vista(cx, &t, &ids[0]);
+    let registro = cx.update(|cx| b.read(cx).backend.terminais.clone());
+    let motor = registro.recriar(&chave(None, "rolagem"), 80, 24);
+    v.update(cx, |v, cx| v.trocar_motor(motor, cx));
+    desenhar(cx, janela);
+    (janela, v, registro)
+}
+
+fn saida(cx: &mut TestAppContext, janela: WindowHandle<Root>, v: &Entity<VistaTerminal>, registro: &Registro, texto: &str) {
+    registro.receber(None, "rolagem", texto.as_bytes());
+    v.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    desenhar(cx, janela);
+}
+
+fn linhas(n: usize) -> String {
+    (0..n).map(|i| format!("linha {i}\r\n")).collect()
+}
+
+/// Linhas no histórico e quantas delas estão abaixo da vista.
+fn historico(cx: &mut TestAppContext, v: &Entity<VistaTerminal>) -> (usize, usize) {
+    cx.update(|cx| {
+        let e = v.read(cx).motor.travar();
+        (e.term.grid().history_size(), e.term.grid().display_offset())
+    })
+}
+
+/// O terminal inteiro na tela.
+fn area(cx: &mut TestAppContext, janela: WindowHandle<Root>, v: &Entity<VistaTerminal>) -> Bounds<Pixels> {
+    let id = SharedString::from(format!("term-{}", cx.update(|cx| v.read(cx).chave.1.clone())));
+    cx.update_window(janela.into(), |_, window, _| window.find(id).bounds()).expect("janela")
+}
+
+/// O polegador da barra deste terminal, se está pintado: na faixa de 14 px da borda direita.
+fn polegador(cx: &mut TestAppContext, janela: WindowHandle<Root>, v: &Entity<VistaTerminal>) -> Option<Bounds<Pixels>> {
+    let area = area(cx, janela, v);
+    cx.update_window(janela.into(), |_, window, _| {
+        let escala = window.scale_factor();
+        let cores = [cor::barra_polegador(), cor::barra_polegador_hover(), cor::barra_polegador_arrastando()];
+        let logico = |v: f32| px(v / escala);
+        window.painted_quads().into_iter().find_map(|q| {
+            let pintada = q.background.as_solid()?;
+            let do_polegador = pintada.a > 0. && cores.iter().any(|c| (c.h, c.s, c.l) == (pintada.h, pintada.s, pintada.l));
+            let b = Bounds::new(
+                point(logico(q.bounds.origin.x.as_f32()), logico(q.bounds.origin.y.as_f32())),
+                size(logico(q.bounds.size.width.as_f32()), logico(q.bounds.size.height.as_f32())),
+            );
+            let na_faixa = (b.origin.x - (area.right() - px(14.))).abs() < px(1.)
+                && b.origin.y > area.origin.y - px(1.)
+                && b.bottom() < area.bottom() + px(1.);
+            (do_polegador && na_faixa).then_some(b)
+        })
+    })
+    .expect("janela")
+}
+
+fn mover(cx: &mut TestAppContext, janela: WindowHandle<Root>, position: Point<Pixels>, pressed_button: Option<MouseButton>) {
+    evento(cx, janela, PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, ..Default::default() }));
+}
+
+fn apertar(cx: &mut TestAppContext, janela: WindowHandle<Root>, position: Point<Pixels>) {
+    mover(cx, janela, position, None);
+    let e = MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+    evento(cx, janela, PlatformInput::MouseDown(e));
+}
+
+fn soltar(cx: &mut TestAppContext, janela: WindowHandle<Root>, position: Point<Pixels>) {
+    let e = MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+    evento(cx, janela, PlatformInput::MouseUp(e));
+}
+
+/// Roda do mouse; `linhas` positivas sobem no histórico.
+fn roda(cx: &mut TestAppContext, janela: WindowHandle<Root>, position: Point<Pixels>, linhas: f32) {
+    mover(cx, janela, position, None);
+    let e = ScrollEvent { position, delta: ScrollDelta::Lines(point(0., linhas)), ..Default::default() };
+    evento(cx, janela, PlatformInput::Scroll(e));
+}
+
+/// Um ponto dentro da grade.
+fn na_grade(cx: &mut TestAppContext, v: &Entity<VistaTerminal>) -> Point<Pixels> {
+    let (origem, _) = cx.update(|cx| v.read(cx).geometria());
+    point(origem.x + px(40.), origem.y + px(40.))
+}
+
+#[gpui_kit::test]
+fn faixa_da_barra_reservada_nao_muda_as_colunas(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "barra-colunas");
+    let (janela, v, registro) = vista_sem_pty(cx, &tmp);
+    let area = area(cx, janela, &v);
+    let (_, celula) = cx.update(|cx| v.read(cx).geometria());
+    let tamanho = cx.update(|cx| v.read(cx).tamanho());
+    // 12 px de recuo à esquerda e os 14 px da barra à direita.
+    assert_eq!(tamanho.0, ((area.size.width - px(26.)) / celula.width).floor() as u16);
+    assert!(polegador(cx, janela, &v).is_none(), "sem histórico não há barra");
+    saida(cx, janela, &v, &registro, &linhas(100));
+    assert!(polegador(cx, janela, &v).is_some());
+    assert_eq!(cx.update(|cx| v.read(cx).tamanho()), tamanho, "a barra não muda as colunas");
+    // A tela alternativa não tem histórico: a barra some, a faixa fica.
+    saida(cx, janela, &v, &registro, "\x1b[?1049h");
+    assert!(polegador(cx, janela, &v).is_none());
+    assert_eq!(cx.update(|cx| v.read(cx).tamanho()), tamanho);
+    saida(cx, janela, &v, &registro, "\x1b[?1049l");
+    assert!(polegador(cx, janela, &v).is_some());
+}
+
+#[gpui_kit::test]
+fn historico_vira_offset_e_tamanho_e_o_offset_volta_em_linhas(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "barra-offset");
+    let (janela, v, registro) = vista_sem_pty(cx, &tmp);
+    saida(cx, janela, &v, &registro, &linhas(100));
+    let area = area(cx, janela, &v);
+    let ch = cx.update(|cx| v.read(cx).geometria().1.height);
+    let barra = cx.update(|cx| v.read(cx).rolagem_barra());
+    let (h, abaixo) = historico(cx, &v);
+    assert!(h > 50 && abaixo == 0);
+    let viewport = barra.viewport_bounds();
+    assert!((viewport.origin.x - area.origin.x).abs() < px(0.5) && (viewport.origin.y - area.origin.y).abs() < px(0.5));
+    assert!((viewport.size.width - area.size.width).abs() < px(0.5));
+    assert!((viewport.size.height - area.size.height).abs() < px(0.5));
+    // O intervalo de rolagem é o histórico, e no fim o offset é o mais negativo.
+    assert_eq!(barra.content_size().height, viewport.size.height + ch * h as f32);
+    let fim = point(px(0.), -(ch * h as f32));
+    assert_eq!(barra.offset(), fim);
+
+    barra.set_offset(point(px(0.), px(0.)));
+    assert_eq!(historico(cx, &v), (h, h), "topo");
+    assert_eq!(barra.offset().y, px(0.));
+    barra.set_offset(point(px(0.), -(ch * (h - 3) as f32) - ch * 0.4));
+    assert_eq!(historico(cx, &v), (h, 3), "linhas inteiras");
+    assert_eq!(barra.offset().y, -(ch * (h - 3) as f32));
+    // Saída entre o desenho e o arrasto: o fim do trilho continua sendo o fim.
+    registro.receber(None, "rolagem", linhas(5).as_bytes());
+    barra.set_offset(fim);
+    assert_eq!(historico(cx, &v), (h + 5, 0));
+}
+
+#[gpui_kit::test]
+fn saida_nova_nao_revela_a_barra_e_a_volta_ao_fim_revela(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "barra-atividade");
+    let (janela, v, registro) = vista_sem_pty(cx, &tmp);
+    saida(cx, janela, &v, &registro, &linhas(100));
+    // A plataforma de teste pede barras sempre visíveis; o esconde-e-mostra é o do Windows padrão.
+    cx.update(|cx| gpui_kit::base::Theme::global_mut(cx).scrollbar = tema_barra(true));
+    mover(cx, janela, point(px(1.), px(1.)), None);
+    let passar = |cx: &mut TestAppContext, ms| {
+        desenhar(cx, janela);
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        desenhar(cx, janela);
+    };
+    passar(cx, 2000);
+    passar(cx, 1000);
+    assert!(polegador(cx, janela, &v).is_none());
+    let barra = cx.update(|cx| v.read(cx).rolagem_barra());
+    let antes = barra.scroll_activity();
+    let digitar = |cx: &mut TestAppContext| {
+        cx.update_window(janela.into(), |_, window, cx| v.update(cx, |v, cx| v.replace_text_in_range(None, "x", window, cx)))
+            .expect("janela");
+    };
+    saida(cx, janela, &v, &registro, &linhas(10));
+    digitar(cx);
+    passar(cx, 200);
+    assert_eq!(barra.scroll_activity(), antes, "saída nova e tecla no fim não são rolagem");
+    assert!(polegador(cx, janela, &v).is_none());
+    // Rolado para cima, a saída nova também não conta.
+    let (h, _) = historico(cx, &v);
+    let ch = cx.update(|cx| v.read(cx).geometria().1.height);
+    barra.content_size();
+    barra.set_offset(point(px(0.), -(ch * (h / 2) as f32)));
+    saida(cx, janela, &v, &registro, &linhas(10));
+    assert!(historico(cx, &v).1 > 0);
+    assert_eq!(barra.scroll_activity(), antes);
+    digitar(cx);
+    assert_eq!(historico(cx, &v).1, 0, "digitar volta ao fim");
+    assert_ne!(barra.scroll_activity(), antes);
+    passar(cx, 200);
+    assert!(polegador(cx, janela, &v).is_some(), "a volta ao fim revela a barra");
+    passar(cx, 500);
+    passar(cx, 1000);
+    assert!(polegador(cx, janela, &v).is_none(), "e ela some sozinha");
+}
+
+#[gpui_kit::test]
+fn roda_e_selecao_no_historico_contam_e_roda_do_programa_nao(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "barra-roda");
+    let (janela, v, registro) = vista_sem_pty(cx, &tmp);
+    saida(cx, janela, &v, &registro, &linhas(100));
+    let area = area(cx, janela, &v);
+    let p = na_grade(cx, &v);
+    let barra = cx.update(|cx| v.read(cx).rolagem_barra());
+    let mut antes = barra.scroll_activity();
+    let mut contou = || {
+        let agora = barra.scroll_activity();
+        std::mem::replace(&mut antes, agora) != agora
+    };
+    roda(cx, janela, p, -3.);
+    assert!(!contou(), "no fim, a roda para baixo não rola");
+    roda(cx, janela, p, 3.);
+    assert_eq!(historico(cx, &v).1, 3);
+    assert!(contou());
+    // Sobre a faixa da barra a roda também rola.
+    roda(cx, janela, point(area.right() - px(5.), p.y), 2.);
+    assert_eq!(historico(cx, &v).1, 5);
+    assert!(contou());
+    // Arrastar a seleção para cima da grade rola uma linha.
+    apertar(cx, janela, p);
+    mover(cx, janela, point(p.x, area.origin.y + px(2.)), Some(MouseButton::Left));
+    assert_eq!(historico(cx, &v).1, 6);
+    assert!(contou());
+    soltar(cx, janela, p);
+    // O programa que pede o mouse recebe a roda: o histórico fica onde está.
+    saida(cx, janela, &v, &registro, "\x1b[?1000h\x1b[?1006h");
+    roda(cx, janela, p, 3.);
+    assert_eq!(historico(cx, &v).1, 6);
+    assert!(!contou());
+}
+
+#[gpui_kit::test]
+fn polegador_e_trilho_rolam_e_a_faixa_nao_seleciona_nem_vai_ao_programa(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "barra-arrasto");
+    let (janela, v, registro) = vista_sem_pty(cx, &tmp);
+    saida(cx, janela, &v, &registro, &linhas(200));
+    let area = area(cx, janela, &v);
+    let (h, _) = historico(cx, &v);
+    let p = na_grade(cx, &v);
+    let livre = |cx: &mut TestAppContext| {
+        cx.update(|cx| !v.read(cx).relatando_mouse() && v.read(cx).motor.travar().term.selection.is_none())
+    };
+    // Com o programa pedindo o mouse, o clique na grade vai para ele; o da faixa, não.
+    saida(cx, janela, &v, &registro, "\x1b[?1000h");
+    apertar(cx, janela, p);
+    assert!(cx.update(|cx| v.read(cx).relatando_mouse()));
+    soltar(cx, janela, p);
+
+    let pol = polegador(cx, janela, &v).expect("barra");
+    assert!((pol.bottom() - area.bottom()).abs() < px(1.), "no fim do histórico o polegador encosta embaixo");
+    apertar(cx, janela, pol.center());
+    assert!(livre(cx));
+    let topo = point(pol.center().x, area.origin.y - px(40.));
+    mover(cx, janela, topo, Some(MouseButton::Left));
+    soltar(cx, janela, topo);
+    assert_eq!(historico(cx, &v).1, h, "arrastado até o topo");
+
+    // Clique no trilho: vai para o ponto clicado.
+    let meio = point(topo.x, area.center().y);
+    apertar(cx, janela, meio);
+    assert!(livre(cx));
+    soltar(cx, janela, meio);
+    let abaixo = historico(cx, &v).1;
+    assert!(abaixo > h / 4 && abaixo < h * 3 / 4, "{abaixo} de {h}");
+
+    // Sem o programa: o clique na faixa não começa seleção.
+    saida(cx, janela, &v, &registro, "\x1b[?1000l");
+    apertar(cx, janela, meio);
+    mover(cx, janela, point(meio.x, meio.y + px(30.)), Some(MouseButton::Left));
+    assert!(livre(cx));
+    soltar(cx, janela, meio);
+}
+
+#[gpui_kit::test]
+fn clique_na_faixa_da_barra_foca_o_terminal(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "barra-foco");
+    let (janela, v, registro) = vista_sem_pty(cx, &tmp);
+    let foco = cx.update(|cx| v.read(cx).foco.clone());
+    // Com o programa pedindo o mouse: o clique da faixa não pode ir para ele.
+    saida(cx, janela, &v, &registro, "\x1b[?1000h");
+    let area = area(cx, janela, &v);
+    let clicar_sem_foco = |cx: &mut TestAppContext, ponto: Point<Pixels>| {
+        cx.update_window(janela.into(), |_, window, cx| window.blur(cx)).expect("janela");
+        desenhar(cx, janela);
+        let focado = |cx: &mut TestAppContext| {
+            cx.update_window(janela.into(), |_, window, _| foco.is_focused(window)).expect("janela")
+        };
+        assert!(!focado(cx));
+        apertar(cx, janela, ponto);
+        assert!(focado(cx), "clique em {ponto:?}");
+        assert!(cx.update(|cx| !v.read(cx).relatando_mouse() && v.read(cx).motor.travar().term.selection.is_none()));
+        soltar(cx, janela, ponto);
+    };
+    // A faixa reservada, ainda sem histórico nem barra.
+    clicar_sem_foco(cx, point(area.right() - px(7.), area.center().y));
+    saida(cx, janela, &v, &registro, &linhas(200));
+    let pol = polegador(cx, janela, &v).expect("barra");
+    // O polegador e o trilho: a barra consome o clique.
+    clicar_sem_foco(cx, pol.center());
+    clicar_sem_foco(cx, point(pol.center().x, area.center().y));
 }

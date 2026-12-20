@@ -3,6 +3,7 @@
 use crate::{EventoArvore, Explorador};
 use gpui_kit::base::Root;
 use orquestrador_core::ide::files::{Exclusao, Falha};
+use orquestrador_ui::tema::cor;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     px, size, AppContext, Bounds, Entity, Point, SharedString, TestAppContext, VisualTestContext, WindowBounds,
@@ -381,6 +382,32 @@ fn excluir_delete_e_menu_abrem_o_dialogo_com_foco_e_enter_confirma(cx: &mut Test
         assert!(!m.tem(nome));
         assert!(m.eventos().contains(&EventoArvore::Excluidos(vec![nome.into()])));
     }
+}
+
+#[gpui_kit::test]
+fn a_lista_do_dialogo_de_excluir_tem_barra(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("barra-excluir");
+    for i in 0..15 {
+        arquivo(&tmp.0, &format!("a{i:02}.txt"), "x");
+    }
+    let mut m = montar(cx, &tmp.0);
+    let barras = |m: &mut Mesa| {
+        m.janela(|w, cx| {
+            w.render_frame(cx);
+            w.render_frame(cx);
+            let (escala, cor) = (w.scale_factor(), cor::barra_polegador());
+            w.painted_quads()
+                .into_iter()
+                .filter(|q| q.background.as_solid().is_some_and(|c| (c.h, c.s, c.l, c.a) == (cor.h, cor.s, cor.l, cor.a)))
+                .filter(|q| q.bounds.size.width.as_f32() / escala == 10.)
+                .count()
+        })
+    };
+    assert_eq!(barras(&mut m), 0, "os 15 cabem no Explorer");
+    m.clicar("a00.txt");
+    m.tecla("ctrl-a");
+    m.tecla("delete");
+    assert_eq!(barras(&mut m), 1, "a lista dos 15 itens do diálogo rola");
 }
 
 /// Ctrl+A sem cursor, com pasta aberta e uma pasta com `.git` dentro: tudo sai, e a pergunta conta só os itens de fora.

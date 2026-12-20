@@ -70,6 +70,53 @@ fn imagem_abre_decodifica_e_alterna_ajustar_e_tamanho_real(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn imagem_grande_em_tamanho_real_tem_barra_nos_dois_eixos(cx: &mut TestAppContext) {
+    let _s = comum::serial();
+    let tmp = Tmp::new("barras");
+    let caminho = tmp.caminho("grande.png");
+    let mut png = png::Encoder::new(std::fs::File::create(&caminho).unwrap(), 3000, 2000);
+    png.set_color(png::ColorType::Grayscale);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header().unwrap().write_image_data(&vec![0; 3000 * 2000]).unwrap();
+    let (v, cx) = abrir(cx, caminho);
+    esperar(cx, &v, |v| v.tamanho().is_some());
+    let botao = cx.debug_bounds("alternar-tamanho").expect("botão").center();
+    cx.simulate_click(botao, Default::default());
+    cx.run_until_parked();
+
+    // Os polegadores à vista, como `(x, y, largura, altura)`.
+    let polegadores = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let (escala, cor) = (window.scale_factor(), orquestrador_ui::tema::cor::barra_polegador());
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| q.background.as_solid().is_some_and(|c| (c.h, c.s, c.l) == (cor.h, cor.s, cor.l) && c.a > 0.))
+                .map(|q| {
+                    let b = q.bounds;
+                    [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.as_f32() / escala)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let barras = polegadores(cx);
+    let vertical = barras.iter().find(|b| b[2] == 10.).expect("barra vertical");
+    assert!(barras.iter().any(|b| b[3] == 10.), "barra horizontal: {barras:?}");
+
+    let antes = cx.debug_bounds("midia-imagem").expect("imagem").origin.y;
+    let de = gpui_kit::point(px(vertical[0] + 5.), px(vertical[1] + 5.));
+    let ate = gpui_kit::point(de.x, de.y + px(100.));
+    cx.simulate_mouse_down(de, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(ate, Some(gpui_kit::MouseButton::Left), Default::default());
+    cx.simulate_mouse_up(ate, gpui_kit::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    polegadores(cx);
+    let depois = cx.debug_bounds("midia-imagem").expect("imagem").origin.y;
+    assert!(depois < antes - px(100.), "arrastar o polegador rola a imagem: {antes:?} → {depois:?}");
+}
+
+#[gpui_kit::test]
 fn audio_nao_toca_sozinho_e_toca_e_pausa_pelo_gesto(cx: &mut TestAppContext) {
     let _s = comum::serial();
     let tmp = Tmp::new("audio");

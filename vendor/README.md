@@ -35,9 +35,20 @@ Alterações:
 - Colar (`insert_clipboard`): CRLF e CR solto do clipboard viram LF antes de entrar no buffer, que só usa LF; o fim de
   linha do arquivo é aplicado ao gravar. Sem isso, texto copiado no Windows era gravado com CRCRLF e a aba ficava suja
   para sempre. Coberto por `colar_crlf_grava_com_o_fim_de_linha_do_arquivo` em `crates/editor/tests/ui.rs`.
+- Barra de rolagem como a do VS Code (`scrollbar.rs`): `ScrollbarMode::HoverArea` aparece com o mouse em qualquer ponto
+  da área que a barra cobre (não só na faixa) ou com rolagem; ao sair da área apaga na hora e, sem o mouse nela, depois
+  do `idle` sem rolagem; não some com o polegador arrastado, e só esmaece, sem deslizar para a borda. A saída da janela
+  conta como saída da área. `Scrolling`, `Hover` e `Always` continuam como eram.
+- Fade linear em `HoverArea` (`scrollbar.rs`, `VisibilityAnimation::linear`): a barra aparece e apaga em linha reta, como
+  no VS Code. A curva do Kit para apagar (`ease_in_cubic`) acelera no fim, e o começo quase não se vê; os outros modos
+  continuam com ela. Coberto por `barra_do_editor_fica_por_cima_do_minimapa` em `crates/editor/tests/ui.rs`.
+- `ScrollbarHandle::scroll_activity` (padrão `None`: qualquer mudança de offset revela): quem muda o offset sozinho
+  devolve um contador e só a mudança dele revela; o arrasto e o clique no trilho a própria barra já conta.
+- A barra lê o relógio do GPUI (`background_executor().now()`, e o `Instant` passa a ser o do `web_time`), para a
+  espera e o fade poderem ser testados com o relógio simulado.
 
-Os testes do próprio crate não fazem parte do workspace; os do editor (`crates/editor/tests/git_gutter.rs`) cobrem as
-alterações.
+Os testes do próprio crate não fazem parte do workspace; os do editor (`crates/editor/tests/git_gutter.rs`) e os da
+barra (`crates/ui/tests/barra.rs`) cobrem as alterações.
 
 ## gpui-component 0.9.1
 
@@ -57,6 +68,8 @@ Alterações:
   nasce escondida (`registrar_clique`). Escondida, só volta num novo hover.
 - Cursor (`button/button.rs`, `menu/menu_item.rs`): mão em todo `Button` interativo (antes só link e texto) e no item
   de menu habilitado com clique.
+- Barra de rolagem (`theme/mod.rs`, `scrollbar_motion`): o `match` cobre o `ScrollbarMode::HoverArea` do `gpui-base`
+  (entrada só esmaecendo).
 
 ## syntect 5.3.0
 

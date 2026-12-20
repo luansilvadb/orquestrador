@@ -8,9 +8,10 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::{
     anchored, deferred, div, point, prelude::*, px, rgba, img, uniform_list, AnyElement, App, ClipboardItem, Context,
     Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton,
-    ScrollStrategy, SharedString, StrikethroughStyle, StyledText, Task, UniformListScrollHandle, WeakEntity, Window,
+    ScrollHandle, ScrollStrategy, SharedString, StrikethroughStyle, StyledText, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use orquestrador_core::ide::search::{self, ApplyRequest, Pick, Preview, Query, Results};
+use orquestrador_ui::barra;
 use orquestrador_ui::estado::{self, Secao};
 use orquestrador_ui::recursos::icone::FECHAR;
 use orquestrador_ui::tema::{self, cor};
@@ -187,6 +188,8 @@ pub struct TelaPesquisa {
     substitutos: HashMap<String, SubstitutosArquivo>,
 
     rolagem: UniformListScrollHandle,
+    // Lista de arquivos do diálogo de confirmação.
+    rolagem_confirmar: ScrollHandle,
     // Só a resposta mais nova vale; a tarefa largada é cancelada (o resultado de quem já rodava é descartado).
     geracao: u64,
     geracao_previa: u64,
@@ -274,6 +277,7 @@ impl TelaPesquisa {
             total: 0,
             substitutos: HashMap::new(),
             rolagem: UniformListScrollHandle::new(),
+            rolagem_confirmar: ScrollHandle::new(),
             geracao: 0,
             geracao_previa: 0,
             espera: None,
@@ -709,6 +713,8 @@ impl TelaPesquisa {
         }
         self.com_previa(
             Box::new(|this, p, cx| {
+                // O diálogo reaberto começa no topo da lista.
+                this.rolagem_confirmar = ScrollHandle::new();
                 this.confirmando = Some(p);
                 cx.notify();
             }),
@@ -1456,6 +1462,7 @@ impl TelaPesquisa {
             .gap(px(2.))
             .max_h(px(180.))
             .overflow_y_scroll()
+            .track_scroll(&self.rolagem_confirmar)
             .font_family(tema::FONTE_MONO)
             .font_weight(FontWeight::BOLD)
             .text_size(tema::TEXTO_LABEL)
@@ -1463,11 +1470,13 @@ impl TelaPesquisa {
                 arquivos
                     .iter()
                     .take(logica::LISTA_CONFIRMAR)
-                    .map(|f| div().truncate().child(format!("{} ({})", f.path, f.count))),
+                    // `flex_none`: sem ele as linhas cortadas encolhem até caber e a lista não rola.
+                    .map(|f| div().flex_none().truncate().child(format!("{} ({})", f.path, f.count))),
             )
             .when(arquivos.len() > logica::LISTA_CONFIRMAR, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .font_family(tema::FONTE)
                         .font_weight(FontWeight::NORMAL)
                         .text_color(cor::text_secondary())
@@ -1532,7 +1541,7 @@ impl TelaPesquisa {
                             .line_height(px(22.))
                             .child(widgets::texto_pretty("confirmar-corpo", corpo, tema::TEXTO_BODY, FontWeight::NORMAL, window, cx)),
                     )
-                    .child(lista),
+                    .child(div().relative().flex().flex_col().child(lista).child(barra::lista_vertical(&self.rolagem_confirmar))),
             )
             .child(
                 div()
@@ -1693,6 +1702,7 @@ impl Render for TelaPesquisa {
         let resultados = div()
             .id("resultados")
             .track_focus(&self.foco_lista)
+            .relative()
             .flex_1()
             .min_h_0()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.tecla_lista(ev, w, cx)))
@@ -1708,7 +1718,8 @@ impl Render for TelaPesquisa {
                 )
                 .size_full()
                 .track_scroll(&self.rolagem),
-            );
+            )
+            .child(barra::lista_vertical(&self.rolagem));
         let campos = self.render_campos(cx);
         let mensagens = self.render_mensagens(window, cx);
         div()
@@ -1738,7 +1749,7 @@ impl Render for TelaPesquisa {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gpui_kit::{size, Bounds, Pixels, TestAppContext, VisualTestContext};
 
     fn pasta(tag: &str) -> PathBuf {
         let raiz = std::env::temp_dir().join(format!("orq-pesquisa-{tag}-{}", std::process::id()));
@@ -1767,6 +1778,47 @@ mod testes {
             vcx.run_until_parked();
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Os polegadores à vista das barras de lista (10 px, numa das cores do tema), em pixels lógicos. Na plataforma de
+    /// teste o modo é o `Always`: a barra aparece sempre que o conteúdo não cabe.
+    fn polegadores(vcx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let escala = w.scale_factor();
+            let cores = [cor::barra_polegador(), cor::barra_polegador_hover(), cor::barra_polegador_arrastando()];
+            w.painted_quads()
+                .into_iter()
+                .filter(|q| {
+                    q.background.as_solid().is_some_and(|p| p.a > 0. && cores.iter().any(|c| (c.h, c.s, c.l) == (p.h, p.s, p.l)))
+                })
+                .map(|q| {
+                    let logico = |v: gpui_kit::ScaledPixels| px(v.as_f32() / escala);
+                    Bounds::new(point(logico(q.bounds.origin.x), logico(q.bounds.origin.y)), size(logico(q.bounds.size.width), logico(q.bounds.size.height)))
+                })
+                .filter(|b| b.size.width == barra::LARGURA_LISTA)
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn barras_nos_resultados_e_na_confirmacao(cx: &mut TestAppContext) {
+        let raiz = pasta("barras");
+        for i in 0..60 {
+            std::fs::write(raiz.join(format!("src/muitos-{i:02}.ts")), "termo\n").unwrap();
+        }
+        let (tela, vcx) = montar(raiz.clone(), cx);
+        assert_eq!(polegadores(vcx), [], "sem resultados, sem barra");
+        vcx.update(|w, cx| tela.update(cx, |t, cx| t.semear("termo", w, cx)));
+        esperar(vcx);
+        assert_eq!(polegadores(vcx).len(), 1, "resultados");
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.substituir_tudo(cx)));
+        esperar(vcx);
+        let barras = polegadores(vcx);
+        assert_eq!(barras.len(), 2, "resultados e lista do diálogo: {barras:?}");
+        assert!(barras.iter().any(|b| b.size.height < px(180.)));
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     #[gpui_kit::test]

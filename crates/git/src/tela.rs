@@ -7,15 +7,17 @@ use crate::fonte::{Branches, CommitDetail, CommitHoverDetail, Estado, Fonte, Git
 use crate::grafo::LinhaGrafo;
 use crate::guarda::GuardaGit;
 use crate::sondagem::{Sondagem, RITMO};
+use gpui_kit::base::ScrollbarHandle;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    anchored, deferred, div, prelude::*, px, list, ListAlignment, ListState, App, Bounds, ClickEvent, Context, Div, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, Pixels, ScrollHandle, SharedString, Stateful, Subscription,
-    Task, Window,
+    anchored, deferred, div, point, prelude::*, px, list, size, ListAlignment, ListOffset, ListState, App, Bounds, ClickEvent,
+    Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, Pixels, Point, ScrollHandle, SharedString,
+    Size, Stateful, Subscription, Task, Window,
 };
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{self, icone, Medida, TooltipTexto as _};
 use std::cell::{Cell, RefCell};
@@ -140,6 +142,8 @@ pub(crate) struct Hover {
     pub abrir: Option<Task<()>>,
     pub fechar: Option<Task<()>>,
     pub vizinhas: Option<Task<()>>,
+    /// Rolagem da mensagem no cartão; volta ao topo quando ele fecha.
+    pub rolagem: ScrollHandle,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -167,6 +171,56 @@ enum Item {
     Vazio,
 }
 
+/// Altura do texto de "Nenhuma alteração." (um parágrafo de 12 px), sem os 4 px de cima e de baixo.
+const TEXTO_VAZIO: f32 = 12. * 1.5715;
+
+/// A rolagem da lista de arquivos para a barra. A lista virtual só mede as linhas que desenha e soma zero pelas outras: a
+/// barra calculada pelo `ListState` sairia grande demais numa lista longa. As alturas são conhecidas, então saem daqui.
+#[derive(Clone)]
+struct RolagemArquivos {
+    lista: ListState,
+    /// Posição do "Nenhuma alteração.", a única linha com outra altura.
+    vazio: Option<usize>,
+}
+
+impl RolagemArquivos {
+    /// Onde começa a linha `n`: a altura das `n` primeiras.
+    fn topo(&self, n: usize) -> Pixels {
+        let sobra = if self.vazio.is_some_and(|v| v < n) { TEXTO_VAZIO + 8. - LINHA } else { 0. };
+        px(n as f32 * LINHA + sobra)
+    }
+}
+
+impl ScrollbarHandle for RolagemArquivos {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.lista.viewport_bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        let topo = self.lista.logical_scroll_top();
+        point(px(0.), -(self.topo(topo.item_ix) + topo.offset_in_item))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let y = (-offset.y).max(px(0.));
+        // No fim, a própria lista encosta a última linha embaixo: a soma daqui não conta o arredondamento de cada linha
+        // à grade de pixels.
+        if y >= self.content_size().height - self.viewport_bounds().size.height {
+            self.lista.scroll_to_end();
+            return;
+        }
+        let mut item_ix = (f32::from(y) / LINHA) as usize;
+        if self.topo(item_ix) > y {
+            item_ix -= 1;
+        }
+        self.lista.scroll_to(ListOffset { item_ix, offset_in_item: y - self.topo(item_ix) });
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        size(self.viewport_bounds().size.width, self.topo(self.lista.item_count()))
+    }
+}
+
 pub struct TelaGit {
     pub(crate) fonte: Fonte,
     pub(crate) guarda: GuardaGit,
@@ -189,10 +243,11 @@ pub struct TelaGit {
     lista: ListState,
     /// Itens da última lista desenhada: mudando, as alturas são medidas de novo sem perder a rolagem.
     itens_lista: RefCell<Vec<Item>>,
-    branch_aberto: bool,
+    pub(crate) branch_aberto: bool,
     sobre_branch: orquestrador_ui::Gatilho,
     sobre_modo: orquestrador_ui::Gatilho,
-    branches: Option<Branches>,
+    pub(crate) branches: Option<Branches>,
+    rolagem_branches: ScrollHandle,
     erro_branch: String,
     nome_branch: Entity<InputState>,
     iniciando: bool,
@@ -292,6 +347,7 @@ impl TelaGit {
             sobre_branch: Default::default(),
             sobre_modo: Default::default(),
             branches: None,
+            rolagem_branches: ScrollHandle::new(),
             erro_branch: String::new(),
             nome_branch,
             iniciando: false,
@@ -694,6 +750,8 @@ impl TelaGit {
     fn abrir_branches(&mut self, abrir: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.branch_aberto = abrir;
         if abrir {
+            // A lista reaberta começa no topo.
+            self.rolagem_branches = ScrollHandle::new();
             self.branches = None;
             self.erro_branch.clear();
             self.nome_branch.update(cx, |i, cx| i.set_value("", window, cx));
@@ -937,7 +995,14 @@ impl TelaGit {
             None if self.erro_branch.is_empty() => corpo = corpo.child(texto("Lendo as branches…".into(), cor::text_tertiary())),
             None => {}
             Some(b) => {
-                let mut lista = div().id("lista-branches").flex().flex_col().gap(px(2.)).max_h(px(240.)).overflow_y_scroll();
+                let mut lista = div()
+                    .id("lista-branches")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.rolagem_branches);
                 for (i, nome) in b.local.iter().enumerate() {
                     let atual = *nome == b.current;
                     let nome2 = nome.clone();
@@ -945,6 +1010,8 @@ impl TelaGit {
                         div()
                             .id(("branch-item", i))
                             .flex()
+                            // Sem isto as linhas encolhem antes de a lista rolar.
+                            .flex_none()
                             .items_center()
                             .gap(px(8.))
                             .h(px(24.))
@@ -964,7 +1031,7 @@ impl TelaGit {
                             .on_click(cx.listener(move |this, _, w, cx| this.trocar_branch(nome2.clone(), w, cx))),
                     );
                 }
-                corpo = corpo.child(lista);
+                corpo = corpo.child(div().relative().child(lista).child(barra::lista_vertical(&self.rolagem_branches)));
             }
         }
         let pode_criar = !desligado && !self.nome_branch.read(cx).value().trim().is_empty();
@@ -1379,6 +1446,7 @@ impl TelaGit {
             (do_lado(s, lado).count(), marcados)
         });
         let medidas = self.medidas.clone();
+        let rolagem = RolagemArquivos { lista: self.lista.clone(), vazio: itens.iter().position(|i| *i == Item::Vazio) };
         div()
             .relative()
             .flex()
@@ -1402,7 +1470,7 @@ impl TelaGit {
                                 .px(px(20.))
                                 .py(px(4.))
                                 .text_size(tema::TEXTO_LABEL)
-                                .line_height(px(12. * 1.5715))
+                                .line_height(px(TEXTO_VAZIO))
                                 .text_color(cor::text_tertiary())
                                 .child("Nenhuma alteração.")
                                 .into_any_element(),
@@ -1416,6 +1484,7 @@ impl TelaGit {
                 let (_, g) = medidas.get();
                 medidas.set((f32::from(b.size.height), g));
             }))
+            .child(barra::lista_vertical(&rolagem))
     }
 }
 

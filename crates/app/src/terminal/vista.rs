@@ -1,10 +1,12 @@
 //! Um terminal na tela: a grade do motor desenhada por um elemento próprio, com teclado (IME incluso), seleção, cópia,
 //! colagem, rolagem, eventos de mouse para os programas que pedem e Ctrl+clique em links (porte de term.ts e
-//! term-links.ts). Só os terminais visíveis passam pelo desenho; os escondidos seguem só no motor.
+//! term-links.ts) e barra de rolagem pelo histórico. Só os terminais visíveis passam pelo desenho; os escondidos seguem
+//! só no motor.
 use super::colar::{self, Cli, Colagem};
 use super::cores;
 use super::links::{self, Link};
 use super::motor::{Chave, Motor, Registro};
+use super::rolagem::{Medidas, RolagemTerminal};
 use super::teclas;
 use orquestrador_ui::widgets as ui;
 use gpui_kit::TestSupportExt;
@@ -24,6 +26,7 @@ use gpui_kit::{
     UnderlineStyle, Window,
 };
 use orquestrador_core::core::projects::Projects;
+use orquestrador_ui::barra;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
@@ -36,6 +39,12 @@ pub const FONTE: &str = "Cascadia Mono";
 const RESERVAS: [&str; 3] = ["Cascadia Code", "Consolas", "Courier New"];
 pub const TAMANHO_FONTE: f32 = 13.;
 const ALTURA_LINHA: f32 = 1.15;
+/// Recuos do terminal em volta da grade. O da direita é a faixa da barra de rolagem, reservada mesmo com ela escondida:
+/// assim as colunas não mudam quando ela aparece (mudar redimensionaria o PTY e o programa redesenharia a tela).
+const RECUO_TOPO: Pixels = px(8.);
+const RECUO_DIREITA: Pixels = barra::LARGURA_CODIGO;
+const RECUO_BASE: Pixels = px(4.);
+const RECUO_ESQUERDA: Pixels = px(12.);
 /// Intervalo do piscar do xterm.
 const PISCAR: Duration = Duration::from_millis(600);
 /// Quanto tempo a existência de um caminho fica guardada (o hover pede a mesma linha várias vezes).
@@ -184,7 +193,9 @@ pub struct VistaTerminal {
     botao: Option<MouseButton>,
     ctrl: bool,
     pub(crate) link: Option<LinkSob>,
+    /// Fração de linha que sobrou da roda.
     rolagem: f32,
+    medidas_barra: Rc<Medidas>,
     mouse: gpui_kit::Point<Pixels>,
     marcado: Option<String>,
     /// Foco pedido sem a janela à mão (abrir o painel, trocar de aba): aplicado no próximo desenho.
@@ -248,6 +259,7 @@ impl VistaTerminal {
             ctrl: false,
             link: None,
             rolagem: 0.,
+            medidas_barra: Rc::default(),
             mouse: Default::default(),
             marcado: None,
             pedir_foco: false,
@@ -274,6 +286,12 @@ impl VistaTerminal {
     #[cfg(test)]
     pub fn geometria(&self) -> (gpui_kit::Point<Pixels>, Size<Pixels>) {
         (self.geo.origem, self.geo.celula)
+    }
+
+    /// Há um botão do mouse repassado ao programa.
+    #[cfg(test)]
+    pub fn relatando_mouse(&self) -> bool {
+        self.botao.is_some()
     }
 
     pub fn tamanho(&self) -> (u16, u16) {
@@ -316,6 +334,22 @@ impl VistaTerminal {
         }
     }
 
+    /// O histórico deste terminal como área rolável da barra.
+    pub(crate) fn rolagem_barra(&self) -> RolagemTerminal {
+        RolagemTerminal { motor: self.motor.clone(), medidas: self.medidas_barra.clone() }
+    }
+
+    /// Rolagem do usuário pelo histórico. Só conta para a barra aparecer quando a posição muda.
+    fn rolar_historico(&self, rolar: Scroll) {
+        let mut e = self.motor.travar();
+        let antes = e.term.grid().display_offset();
+        e.term.scroll_display(rolar);
+        if e.term.grid().display_offset() != antes {
+            let rolagens = &self.medidas_barra.rolagens;
+            rolagens.set(rolagens.get() + 1);
+        }
+    }
+
     /// Entrada do usuário: volta ao fim do histórico e o cursor acende, como no xterm.
     fn digitar(&mut self, texto: &str, cx: &mut Context<Self>) {
         if !self.escrevivel {
@@ -324,12 +358,7 @@ impl VistaTerminal {
         if medir::ligado() {
             self.tecla_em = Some((Instant::now(), self.motor.assinatura_cursor()));
         }
-        {
-            let mut e = self.motor.travar();
-            if e.term.grid().display_offset() != 0 {
-                e.term.scroll_display(Scroll::Bottom);
-            }
-        }
+        self.rolar_historico(Scroll::Bottom);
         self.cursor_aceso = true;
         self.motor.esperar_eco();
         self.escrever(texto);
@@ -551,10 +580,10 @@ impl VistaTerminal {
             // Arrastar para fora rola o histórico, como no xterm.
             let rolar = if e.position.y < origem.y { 1 } else if e.position.y > fundo { -1 } else { 0 };
             let (p, lado) = self.celula(e.position);
-            let mut est = self.motor.travar();
             if rolar != 0 {
-                est.term.scroll_display(Scroll::Delta(rolar));
+                self.rolar_historico(Scroll::Delta(rolar));
             }
+            let mut est = self.motor.travar();
             if let Some(sel) = est.term.selection.as_mut() {
                 sel.update(p, lado);
             }
@@ -624,7 +653,7 @@ impl VistaTerminal {
             self.escrever(&seta.repeat(linhas.unsigned_abs() as usize));
             return;
         }
-        self.motor.travar().term.scroll_display(Scroll::Delta(linhas));
+        self.rolar_historico(Scroll::Delta(linhas));
         self.atualizar_link(cx);
         cx.notify();
     }
@@ -828,17 +857,18 @@ impl Render for VistaTerminal {
             let foco = self.foco.clone();
             window.defer(cx, move |window, cx| window.focus(&foco, cx));
         }
-        // 12 px à esquerda: o texto começa na coluna dos cabeçalhos dos painéis (`top-2 right-0.5 bottom-1 left-3`).
+        // 12 px à esquerda: o texto começa na coluna dos cabeçalhos dos painéis.
         div()
             .id(SharedString::from(format!("term-{}", self.chave.1)))
+            .test_support()
             .key_context("Terminal")
             .track_focus(&self.foco)
             .on_key_down(cx.listener(Self::tecla))
             .size_full()
-            .pt(px(8.))
-            .pr(px(2.))
-            .pb(px(4.))
-            .pl(px(12.))
+            .pt(RECUO_TOPO)
+            .pr(RECUO_DIREITA)
+            .pb(RECUO_BASE)
+            .pl(RECUO_ESQUERDA)
             .bg(cores::hsla(cores::FUNDO))
             .relative()
             .child(GradeTerminal { vista: cx.entity() })
@@ -863,6 +893,8 @@ impl Render for VistaTerminal {
                         .test_support(),
                 )
             })
+            // Por último, por cima: na faixa reservada à direita.
+            .child(barra::codigo_vertical(&self.rolagem_barra()))
     }
 }
 
@@ -883,6 +915,8 @@ type Cursor = (Bounds<Pixels>, CursorShape, bool, Option<(gpui_kit::Point<Pixels
 
 pub struct Pintura {
     hitbox: Hitbox,
+    /// A faixa da barra, fora da grade: recebe a roda e o clique só foca (sem seleção nem relato ao programa).
+    faixa: Hitbox,
     fundos: Vec<(Bounds<Pixels>, Hsla)>,
     linhas: Vec<(gpui_kit::Point<Pixels>, ShapedLine)>,
     cursor: Option<Cursor>,
@@ -987,11 +1021,18 @@ impl Element for GradeTerminal {
         window: &mut Window, cx: &mut App,
     ) -> Pintura {
         let (fonte, celula) = medir_celula(window);
+        // O terminal inteiro: a grade com os recuos.
+        let area = Bounds::new(
+            point(bounds.origin.x - RECUO_ESQUERDA, bounds.origin.y - RECUO_TOPO),
+            size(bounds.size.width + RECUO_ESQUERDA + RECUO_DIREITA, bounds.size.height + RECUO_TOPO + RECUO_BASE),
+        );
         let colunas = ((f32::from(bounds.size.width) / f32::from(celula.width)).floor() as u16).max(2);
         let linhas = ((f32::from(bounds.size.height) / f32::from(celula.height)).floor() as u16).max(1);
         let focado_agora = self.vista.read(cx).foco.is_focused(window);
         self.vista.update(cx, |v, cx| {
             v.geo = Geometria { origem: bounds.origin, celula };
+            v.medidas_barra.area.set(area);
+            v.medidas_barra.linha.set(celula.height);
             v.pinturas += 1;
             if v.motor.redimensionar(colunas, linhas) {
                 v.mandar_tamanho(cx);
@@ -1018,6 +1059,8 @@ impl Element for GradeTerminal {
         let motor = v.motor.clone();
         let tecla_em = v.tecla_em;
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let faixa = Bounds::new(point(bounds.right(), area.origin.y), size(RECUO_DIREITA, area.size.height));
+        let faixa = window.insert_hitbox(faixa, HitboxBehavior::Normal);
 
         motor.limpar();
         // Tecla → eco no quadro: a primeira preparação de desenho com saída nova depois da tecla.
@@ -1208,6 +1251,7 @@ impl Element for GradeTerminal {
             .collect();
         Pintura {
             hitbox,
+            faixa,
             fundos,
             linhas,
             cursor,
@@ -1299,10 +1343,18 @@ impl Element for GradeTerminal {
                 v.update(cx, |v, cx| v.mouse_up(e, cx));
             }
         });
-        let hitbox = p.hitbox.clone();
+        // O clique na faixa foca, como o da grade. Na captura e sem consumir: a barra, que vem depois, engole o evento
+        // antes do foco do `div`.
+        let faixa = p.faixa.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, fase, window, cx| {
+            if fase.capture() && faixa.is_hovered(window) {
+                window.focus(&foco, cx);
+            }
+        });
+        let (hitbox, faixa) = (p.hitbox.clone(), p.faixa.clone());
         let v = vista.clone();
         window.on_mouse_event(move |e: &ScrollEvent, fase, window, cx| {
-            if fase.bubble() && hitbox.is_hovered(window) {
+            if fase.bubble() && (hitbox.is_hovered(window) || faixa.is_hovered(window)) {
                 cx.stop_propagation();
                 v.update(cx, |v, cx| v.rolar(e, cx));
             }

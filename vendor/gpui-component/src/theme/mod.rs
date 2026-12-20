@@ -137,7 +137,10 @@ fn scrollbar_motion(mode: ScrollbarMode) -> gpui_base::ScrollbarMotion {
         .with_expand(SCROLLBAR_EXPAND)
         .with_entrance(gpui_base::ScrollbarEntrance::Fade)
         .with_thumb_hover_entrance(match mode {
-            ScrollbarMode::Scrolling | ScrollbarMode::Always => gpui_base::ScrollbarEntrance::Fade,
+            // Orquestrador: `HoverArea` também só aparece esmaecendo.
+            ScrollbarMode::Scrolling | ScrollbarMode::Always | ScrollbarMode::HoverArea => {
+                gpui_base::ScrollbarEntrance::Fade
+            }
             ScrollbarMode::Hover => gpui_base::ScrollbarEntrance::SlideAndFade,
         })
 }

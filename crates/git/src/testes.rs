@@ -1,4 +1,5 @@
 //! Testes da tela Git e das vistas numa janela sem tela, com o simulado.
+use crate::comparador::{COLUNA_REGUA, LARGURA_REGUA};
 use crate::comum::{Alvo, Lado};
 use crate::conflito::{EventoConflito, VisaoConflito};
 use crate::conflito_texto::Escolha;
@@ -6,10 +7,15 @@ use crate::diff::{EventoDiff, VisaoDiff};
 use crate::fonte::{Estado, Fonte, FonteGit, Kind};
 use crate::guarda::GuardaGit;
 use crate::simulado::{ModoSimulado, Simulado};
-use crate::tela::{EventoGit, ModoCommit, Remoto, TelaGit, Vista};
+use crate::tela::{EstadoHover, EventoGit, ModoCommit, Remoto, TelaGit, Vista};
 use crate::diff::Modo;
+use crate::fonte::{Branches, CommitHoverDetail};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{px, size, AnyWindowHandle, AppContext, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
+use gpui_kit::{
+    point, px, size, AnyWindowHandle, AppContext, Bounds, Entity, Modifiers, Pixels, Point, TestAppContext, VisualTestContext,
+    WindowBounds, WindowOptions,
+};
+use orquestrador_ui::tema::cor;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -562,3 +568,302 @@ fn conflito_remocao_aceita_apaga(cx: &mut TestAppContext) {
     assert!(s.texto("docs/apagado.md").is_none());
 }
 
+
+/// Os polegadores à vista das barras de lista (10 px, numa das cores do tema), em pixels lógicos. Na plataforma de teste
+/// o modo é o `Always`: a barra aparece sempre que o conteúdo não cabe.
+fn polegadores(cx: &mut TestAppContext, j: AnyWindowHandle) -> Vec<Bounds<Pixels>> {
+    polegadores_de(cx, j, orquestrador_ui::barra::LARGURA_LISTA)
+}
+
+/// Os polegadores à vista de uma largura: a de lista ou a de código.
+fn polegadores_de(cx: &mut TestAppContext, j: AnyWindowHandle, largura: Pixels) -> Vec<Bounds<Pixels>> {
+    cx.run_until_parked();
+    na_janela(cx, j, |w, cx| {
+        w.render_frame(cx);
+        let escala = w.scale_factor();
+        let cores = [cor::barra_polegador(), cor::barra_polegador_hover(), cor::barra_polegador_arrastando()];
+        w.painted_quads()
+            .into_iter()
+            .filter(|q| {
+                q.background.as_solid().is_some_and(|p| p.a > 0. && cores.iter().any(|c| (c.h, c.s, c.l) == (p.h, p.s, p.l)))
+            })
+            .map(|q| {
+                let logico = |v: gpui_kit::ScaledPixels| px(v.as_f32() / escala);
+                Bounds::new(point(logico(q.bounds.origin.x), logico(q.bounds.origin.y)), size(logico(q.bounds.size.width), logico(q.bounds.size.height)))
+            })
+            .filter(|b| b.size.width == largura)
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn barra_da_lista_de_arquivos_vale_para_a_lista_inteira(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    for i in 0..300 {
+        s.conflito(&format!("zzz-{i:03}.ts"), None, None, None);
+    }
+    let (j, _, eventos) = montar(cx, &s);
+    let barras = polegadores(cx, j);
+    assert_eq!(barras.len(), 1, "só a lista de arquivos não cabe: {barras:?}");
+    let p = barras[0];
+    // A lista virtual só mediu o começo; o polegador é o da lista inteira (no mínimo), não o do trecho medido.
+    assert!(p.size.height <= px(60.), "polegador de {:?}", p.size.height);
+
+    // Arrastar o polegador até o fim mostra o último arquivo encostado embaixo.
+    let meio = p.center();
+    na_janela(cx, j, |w, cx| w.drag(meio, point(meio.x, px(895.)), cx));
+    let fim = polegadores(cx, j)[0];
+    assert!(fim.top() > p.top(), "o polegador desceu");
+    let ultima = point(px(100.), fim.bottom() - px(11.));
+    na_janela(cx, j, |w, cx| w.drag(ultima, ultima, cx));
+    let alvo = Alvo::Conflito { caminho: "zzz-299.ts".into() };
+    assert_eq!(eventos.borrow().last(), Some(&EventoGit::AbrirAlvo { alvo, permanente: false }));
+}
+
+#[gpui_kit::test]
+fn barras_no_grafo_no_cartao_nas_branches_e_no_historico(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let (j, tela, _) = montar(cx, &s);
+    assert_eq!(polegadores(cx, j), [], "com tudo cabendo, nenhuma barra");
+
+    tela.update(cx, |t, cx| {
+        t.altura_grafo = Some(96.);
+        cx.notify();
+    });
+    assert_eq!(polegadores(cx, j).len(), 1, "grafo");
+
+    let hash = cx.read(|cx| tela.read(cx).grafo_commits()[0].commit.hash.clone());
+    tela.update(cx, |t, cx| {
+        let detalhe = CommitHoverDetail {
+            author: "Ana Exemplo".into(),
+            date: String::new(),
+            message: "linha\n".repeat(60),
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            github_url: None,
+        };
+        t.hovers.insert(hash.clone(), EstadoHover::Pronto(detalhe));
+        t.hover.cartao = Some(hash);
+        cx.notify();
+    });
+    assert_eq!(polegadores(cx, j).len(), 2, "mensagem do cartão");
+
+    tela.update(cx, |t, cx| {
+        t.fechar_hover(cx);
+        t.branch_aberto = true;
+        t.branches = Some(Branches { current: "main".into(), local: (0..20).map(|i| format!("b{i}")).collect() });
+    });
+    assert_eq!(polegadores(cx, j).len(), 2, "lista de branches e grafo");
+
+    tela.update(cx, |t, cx| {
+        t.branch_aberto = false;
+        t.pedir_historico(None, cx);
+    });
+    assert_eq!(polegadores(cx, j), [], "os 4 commits cabem na janela inteira");
+    cx.simulate_window_resize(j, size(px(1400.), px(180.)));
+    assert_eq!(polegadores(cx, j).len(), 1, "histórico");
+}
+
+#[gpui_kit::test]
+fn barra_nos_trechos_do_conflito(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let texto = "<<<<<<< ours\natual\n=======\nrecebida\n>>>>>>> theirs\n".repeat(10);
+    s.conflito("src/muitos.ts", Some("atual\n"), Some("recebida\n"), Some(&texto));
+    let fonte: Fonte = s.clone();
+    let (j, _) = montar_vista(cx, move |w, cx| VisaoConflito::new(fonte, GuardaGit::new(), "src/muitos.ts".into(), None, w, cx));
+    let barras = polegadores(cx, j);
+    assert_eq!(barras.len(), 1, "{barras:?}");
+    assert!(barras[0].size.height < px(160.));
+}
+
+#[gpui_kit::test]
+fn barra_no_alerta_de_confirmacao(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let (j, _, _) = montar(cx, &s);
+    let corpo = "linha\n".repeat(60);
+    na_janela(cx, j, |w, cx| crate::diff::confirmar("Descartar?", corpo, "Descartar", |_, _| {}, w, cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    let barras = polegadores(cx, j);
+    assert_eq!(barras.len(), 1, "{barras:?}");
+}
+
+/// O editor do conflito tem a barra de 14 px do editor central: uma só, na borda direita, por cima do minimapa.
+#[gpui_kit::test]
+fn barra_do_editor_do_conflito_fica_por_cima_do_minimapa(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let texto: String = (0..400).map(|i| format!("linha {i}\n")).collect();
+    s.conflito("src/longo.ts", Some("atual\n"), Some("recebida\n"), Some(&texto));
+    let fonte: Fonte = s.clone();
+    let (j, _) = montar_vista(cx, move |w, cx| VisaoConflito::new(fonte, GuardaGit::new(), "src/longo.ts".into(), None, w, cx));
+    let largura = orquestrador_ui::barra::LARGURA_CODIGO;
+    let barras = polegadores_de(cx, j, largura);
+    assert_eq!(barras.len(), 1, "{barras:?}");
+    let p = barras[0];
+    assert_eq!(p.right(), px(1400.), "na borda direita da área, por cima do minimapa");
+
+    let de = p.center();
+    na_janela(cx, j, |w, cx| w.drag(de, point(de.x, de.y + px(200.)), cx));
+    let depois = polegadores_de(cx, j, largura);
+    assert_eq!(depois.len(), 1, "{depois:?}");
+    assert!((depois[0].top() - p.top() - px(200.)).abs() <= px(1.), "o arrasto rola o editor: {p:?} -> {depois:?}");
+}
+
+/// O comparador tem a barra de 14 px, que arrasta e salta pelo trilho, numa faixa própria à esquerda da régua, que
+/// continua clicável.
+#[gpui_kit::test]
+fn barra_do_comparador_rola_sem_cobrir_a_regua(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let mut patch = String::from("--- a/src/lib/utils.ts\n+++ b/src/lib/utils.ts\n@@ -1,300 +1,300 @@\n");
+    for i in 0..300 {
+        patch.push_str(if i == 0 || i == 200 { "-velha\n+nova\n" } else { " igual\n" });
+    }
+    s.patch_de_commit("src/lib/utils.ts", &patch);
+    let fonte: Fonte = s.clone();
+    let alvo = Alvo::Commit { hash: "4b2e8d0a1c3f5e7b9d2a4c6e8f0b1d3a5c7e9f11".into(), caminho: "src/lib/utils.ts".into() };
+    let (j, v) = montar_vista(cx, move |w, cx| VisaoDiff::new(fonte, GuardaGit::new(), alvo, w, cx));
+    let largura = orquestrador_ui::barra::LARGURA_CODIGO;
+    let rolagem = |cx: &mut TestAppContext| cx.read(|cx| v.read(cx).rolagem());
+    let barras = polegadores_de(cx, j, largura);
+    assert_eq!(barras.len(), 1, "{barras:?}");
+    let p = barras[0];
+    assert_eq!(p.right(), px(1400. - COLUNA_REGUA), "logo à esquerda da régua");
+    assert_eq!(rolagem(cx), 0.);
+
+    let de = p.center();
+    na_janela(cx, j, |w, cx| w.drag(de, point(de.x, de.y + px(200.)), cx));
+    let depois = polegadores_de(cx, j, largura);
+    assert!((depois[0].top() - p.top() - px(200.)).abs() <= px(1.), "o polegador acompanha: {p:?} -> {depois:?}");
+    // Lado a lado: 300 fileiras de 19 px e 8 px de margem em cima e embaixo, numa área de 872 px (900 menos a barra
+    // da aba). 200 px de polegador são 200 × (conteúdo / área) de rolagem.
+    let (conteudo, area) = (16. + 300. * 19., 872.);
+    let arrastada = rolagem(cx);
+    let esperada = 200. * conteudo / area;
+    assert!((arrastada - esperada).abs() < 40., "rolagem {arrastada}, esperada perto de {esperada}");
+
+    // A marca do segundo bloco (fileira 200), na régua, continua escolhendo o bloco.
+    let marca = point(px(1395.), px(28. + (8. + 200. * 19.) / conteudo * area + 1.));
+    na_janela(cx, j, |w, cx| w.drag(marca, marca, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| v.read(cx).atual()), Some(1));
+
+    // Clique no trilho, fora das marcas: a rolagem vai ao ponto.
+    v.update(cx, |v, cx| v.passo(-1, cx));
+    polegadores_de(cx, j, largura);
+    let antes = rolagem(cx);
+    let trilho = point(px(1382.), px(860.));
+    na_janela(cx, j, |w, cx| w.drag(trilho, trilho, cx));
+    cx.run_until_parked();
+    assert!(rolagem(cx) > antes + 1000., "trilho: de {antes} para {}", rolagem(cx));
+}
+
+/// Com muitas branches, as linhas mantêm a altura e a lista rola.
+#[gpui_kit::test]
+fn linhas_das_branches_nao_encolhem(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let (j, tela, _) = montar(cx, &s);
+    tela.update(cx, |t, cx| {
+        t.branch_aberto = true;
+        t.branches = Some(Branches { current: "main".into(), local: (0..40).map(|i| format!("b{i}")).collect() });
+        cx.notify();
+    });
+    let barras = polegadores(cx, j);
+    assert_eq!(barras.len(), 1, "a lista rola: {barras:?}");
+    // 40 linhas de 24 px com 2 px entre elas, em 240 px: o polegador diz a altura do conteúdo.
+    let esperado = px(240. * 240. / (40. * 24. + 39. * 2.));
+    assert!((barras[0].size.height - esperado).abs() <= px(1.), "{barras:?} em vez de {esperado:?}");
+}
+
+/// O arquivo novo é um bloco só, e a marca dele ocupa a altura toda da régua: a barra, na faixa ao lado, arrasta por
+/// qualquer ponto da largura do polegador e salta pelo trilho, e a marca continua ficando com os cliques dela.
+#[gpui_kit::test]
+fn barra_do_arquivo_novo_nao_fica_sob_a_regua(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let cabecalho = "diff --git a/src/lib/utils.ts b/src/lib/utils.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/lib/utils.ts";
+    let patch = format!("{cabecalho}\n@@ -0,0 +1,300 @@\n{}", "+linha\n".repeat(300));
+    s.patch_de_commit("src/lib/utils.ts", &patch);
+    let fonte: Fonte = s.clone();
+    let alvo = Alvo::Commit { hash: "4b2e8d0a1c3f5e7b9d2a4c6e8f0b1d3a5c7e9f11".into(), caminho: "src/lib/utils.ts".into() };
+    let (j, v) = montar_vista(cx, move |w, cx| VisaoDiff::new(fonte, GuardaGit::new(), alvo, w, cx));
+    let largura = orquestrador_ui::barra::LARGURA_CODIGO;
+    let rolagem = |cx: &mut TestAppContext| cx.read(|cx| v.read(cx).rolagem());
+    let p = polegadores_de(cx, j, largura)[0];
+    assert_eq!(cx.read(|cx| v.read(cx).total_unidades()), 1);
+    assert_eq!((p.left(), p.right()), (px(1400. - COLUNA_REGUA) - largura, px(1400. - COLUNA_REGUA)));
+
+    // A marca vai quase da barra da aba até embaixo, ao lado do polegador e sem encostar nele.
+    let marca = na_janela(cx, j, |w, cx| {
+        w.render_frame(cx);
+        let escala = w.scale_factor();
+        let verde = gpui_kit::Hsla::from(gpui_kit::rgb(0x9ccc2c));
+        let q = w.painted_quads().into_iter().find(|q| q.background.as_solid() == Some(verde)).expect("marca");
+        let logico = |v: gpui_kit::ScaledPixels| px(v.as_f32() / escala);
+        Bounds::new(point(logico(q.bounds.origin.x), logico(q.bounds.origin.y)), size(logico(q.bounds.size.width), logico(q.bounds.size.height)))
+    });
+    assert_eq!((marca.left(), marca.right()), (px(1400. - LARGURA_REGUA), px(1400.)));
+    assert!(marca.size.height > px(850.), "{marca:?}");
+    assert!(p.right() < marca.left());
+
+    // 200 px de polegador são 200 × (área / polegador) de rolagem.
+    let esperada = 200. * 872. / f32::from(p.size.height);
+    let xs = [p.left() + px(0.5), p.center().x, p.right() - px(0.5)];
+    for x in xs {
+        let (de, ate) = (point(x, p.center().y), point(x, p.center().y + px(200.)));
+        na_janela(cx, j, |w, cx| w.drag(de, ate, cx));
+        polegadores_de(cx, j, largura);
+        assert!((rolagem(cx) - esperada).abs() < 20., "arrasto em {x:?}: {} em vez de {esperada}", rolagem(cx));
+        na_janela(cx, j, |w, cx| w.drag(ate, de, cx));
+        polegadores_de(cx, j, largura);
+        assert!(rolagem(cx) < 1., "de volta ao topo em {x:?}: {}", rolagem(cx));
+    }
+
+    for x in xs {
+        let (embaixo, em_cima) = (point(x, px(860.)), point(x, px(32.)));
+        na_janela(cx, j, |w, cx| w.drag(embaixo, embaixo, cx));
+        polegadores_de(cx, j, largura);
+        assert!(rolagem(cx) > 4000., "trilho em {x:?}: {}", rolagem(cx));
+        na_janela(cx, j, |w, cx| w.drag(em_cima, em_cima, cx));
+        polegadores_de(cx, j, largura);
+        assert!(rolagem(cx) < 1., "trilho de volta em {x:?}: {}", rolagem(cx));
+    }
+
+    // Na mesma altura do clique no trilho, o da régua é da marca: escolhe o bloco, que já é o atual, e não salta.
+    let na_regua = point(px(1395.), px(860.));
+    na_janela(cx, j, |w, cx| w.drag(na_regua, na_regua, cx));
+    polegadores_de(cx, j, largura);
+    assert_eq!((rolagem(cx), cx.read(|cx| v.read(cx).atual())), (0., Some(0)));
+}
+
+/// Com a barra que se esconde (o Windows padrão), o mouse em qualquer ponto do comparador a revela: no texto, no
+/// divisor e na régua, que fica fora da área dela.
+#[gpui_kit::test]
+fn barra_do_comparador_aparece_com_o_mouse_em_qualquer_ponto_dele(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let mut patch = String::from("--- a/src/lib/utils.ts\n+++ b/src/lib/utils.ts\n@@ -1,300 +1,300 @@\n");
+    for i in 0..300 {
+        patch.push_str(if i == 0 { "-velha\n+nova\n" } else { " igual\n" });
+    }
+    s.patch_de_commit("src/lib/utils.ts", &patch);
+    let fonte: Fonte = s.clone();
+    let alvo = Alvo::Commit { hash: "4b2e8d0a1c3f5e7b9d2a4c6e8f0b1d3a5c7e9f11".into(), caminho: "src/lib/utils.ts".into() };
+    let (j, _) = montar_vista(cx, move |w, cx| VisaoDiff::new(fonte, GuardaGit::new(), alvo, w, cx));
+    cx.update(|cx| gpui_kit::base::Theme::global_mut(cx).scrollbar = orquestrador_ui::tema::tema_barra(true));
+    let largura = orquestrador_ui::barra::LARGURA_CODIGO;
+    // Um movimento só, e o que fica à vista passados os fades e a espera da rolagem.
+    let ver = |cx: &mut TestAppContext, x: f32, y: f32| {
+        polegadores_de(cx, j, largura);
+        VisualTestContext::from_window(j, cx).simulate_mouse_move(point(px(x), px(y)), None, Modifiers::default());
+        polegadores_de(cx, j, largura);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        !polegadores_de(cx, j, largura).is_empty()
+    };
+    let (texto, divisor, regua, fora) = ((300., 400.), (700., 400.), (1395., 400.), (700., 10.));
+    assert!(!ver(cx, fora.0, fora.1), "fora do comparador");
+    assert!(ver(cx, texto.0, texto.1), "no texto");
+    assert!(ver(cx, divisor.0, divisor.1), "no divisor");
+    assert!(ver(cx, regua.0, regua.1), "do divisor para a régua");
+    assert!(ver(cx, texto.0, texto.1), "da régua para o texto");
+    assert!(!ver(cx, fora.0, fora.1), "saiu");
+    assert!(ver(cx, regua.0, regua.1), "de fora direto na régua");
+    assert!(!ver(cx, fora.0, fora.1), "saiu pela régua");
+}

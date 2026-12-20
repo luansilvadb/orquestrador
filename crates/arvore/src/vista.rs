@@ -9,6 +9,7 @@ use orquestrador_core::ide::files::{self, DirListing, Entry, Exclusao, Falha, Mo
 use orquestrador_core::ide::git::GitFile;
 use orquestrador_core::platform;
 use orquestrador_ui::avisos::{self, Aviso};
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{self, icone, TooltipTexto};
 use orquestrador_ui::icone_arquivo;
@@ -18,7 +19,7 @@ use gpui_kit::{
     anchored, deferred, div, img, point, prelude::*, px, rgb, rgba, uniform_list, AnyElement, App, ClickEvent,
     ClipboardItem, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, actions, Bounds, KeyBinding,
+    ScrollHandle, UniformListScrollHandle, WeakEntity, Window, actions, Bounds, KeyBinding,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -92,6 +93,8 @@ struct Excluindo {
     /// O que ficou da tentativa anterior e não é da segunda etapa.
     falhas: Vec<Falha>,
     ocupado: bool,
+    /// Da lista dos itens.
+    rolagem: ScrollHandle,
 }
 
 #[derive(Clone)]
@@ -1274,7 +1277,7 @@ impl Explorador {
     /// Abre o diálogo de excluir os itens.
     pub fn excluir(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let caminhos = files::mais_externos(&caminhos);
-        self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas: Vec::new(), ocupado: false });
+        self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas: Vec::new(), ocupado: false, rolagem: ScrollHandle::new() });
         window.focus(&self.foco_dialogo, cx);
         cx.notify();
     }
@@ -1320,10 +1323,10 @@ impl Explorador {
         falhas.extend(outras);
         if !grandes.is_empty() {
             let caminhos = grandes.into_iter().map(|f| f.rel).collect();
-            self.excluindo = Some(Excluindo { caminhos, de_vez: true, falhas, ocupado: false });
+            self.excluindo = Some(Excluindo { caminhos, de_vez: true, falhas, ocupado: false, rolagem: ScrollHandle::new() });
         } else if !falhas.is_empty() {
             let caminhos = falhas.iter().map(|f| f.rel.clone()).collect();
-            self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas, ocupado: false });
+            self.excluindo = Some(Excluindo { caminhos, de_vez: false, falhas, ocupado: false, rolagem: ScrollHandle::new() });
         } else {
             self.focar_painel = true;
             self.aviso(Aviso::sucesso(modelo::texto_excluidos(lote.done.len(), de_vez), 3000), cx);
@@ -2191,14 +2194,15 @@ impl Explorador {
         let mut tem_extra = false;
         if e.caminhos.len() > 1 {
             tem_extra = true;
-            let mut lista = div().id("arvore-excluir-lista").flex().flex_col().max_h(px(180.)).overflow_y_scroll();
+            let mut lista = div().id("arvore-excluir-lista").flex().flex_col().max_h(px(180.)).overflow_y_scroll().track_scroll(&e.rolagem);
             for p in e.caminhos.iter().take(LISTA_MAX) {
-                lista = lista.child(div().truncate().child(p.clone()));
+                // `flex_none`: a linha não é espremida para caber; a lista rola.
+                lista = lista.child(div().flex_none().truncate().child(p.clone()));
             }
             if e.caminhos.len() > LISTA_MAX {
-                lista = lista.child(div().opacity(0.7).child(format!("e mais {}", e.caminhos.len() - LISTA_MAX)));
+                lista = lista.child(div().flex_none().opacity(0.7).child(format!("e mais {}", e.caminhos.len() - LISTA_MAX)));
             }
-            extras = extras.child(lista);
+            extras = extras.child(div().relative().child(lista).child(barra::lista_vertical(&e.rolagem)));
         }
         if let Some(a) = modelo::aviso_rascunhos(&sujos) {
             tem_extra = true;
@@ -2369,7 +2373,7 @@ impl Render for Explorador {
                         canvas_origem(cx.weak_entity()),
                     )
                     .child(lista)
-                    .child(gpui_kit::base::Scrollbar::vertical(&self.rolagem).viewport_from_layout()),
+                    .child(barra::lista_vertical(&self.rolagem).viewport_from_layout()),
             )
             .when_some(self.soltar.clone(), |d, (dest, problema)| {
                 let texto = problema.clone().unwrap_or_else(|| format!("Soltar em {}", modelo::onde(&dest)));

@@ -1,6 +1,8 @@
 use std::{cell::Cell, ops::Deref, panic::Location, rc::Rc};
 
-use instant::{Duration, Instant};
+use instant::Duration;
+// Orquestrador: o `Instant` do relógio do GPUI (ver `agora`).
+use web_time::Instant;
 
 use crate::{
     AxisExt,
@@ -37,6 +39,11 @@ const THUMB_ACTIVE_INSET: Pixels = px(4.);
 /// could never reveal the scrollbar.
 const DEFAULT_IDLE: Duration = Duration::from_secs(2);
 
+/// Orquestrador: o relógio do GPUI (o falso, nos testes), para que a espera e o fade possam ser testados.
+fn agora(cx: &App) -> Instant {
+    cx.background_executor().now()
+}
+
 fn clamp_thumb_radius(radius: Pixels, bounds: Bounds<Pixels>) -> Pixels {
     radius
         .min(bounds.size.width / 2.)
@@ -53,6 +60,10 @@ pub enum ScrollbarMode {
     Hover,
     /// Always show scrollbar.
     Always,
+    /// Orquestrador: como no VS Code: aparece com o mouse em qualquer ponto da área rolável (o viewport que a barra
+    /// cobre) ou quando há rolagem; ao sair da área com o mouse, apaga na hora e, sem o mouse nela, depois de
+    /// [`ScrollbarMotion::idle`] sem rolagem. Não some enquanto o polegador é arrastado.
+    HoverArea,
 }
 
 impl ScrollbarMode {
@@ -62,6 +73,10 @@ impl ScrollbarMode {
 
     fn is_always(&self) -> bool {
         matches!(self, Self::Always)
+    }
+
+    fn is_hover_area(&self) -> bool {
+        matches!(self, Self::HoverArea)
     }
 }
 
@@ -79,6 +94,14 @@ pub trait ScrollbarHandle: 'static {
     fn start_drag(&self) {}
     /// Called when end dragging the scrollbar thumb.
     fn end_drag(&self) {}
+    /// Orquestrador: contador de rolagens feitas pelo usuário, para quem muda o offset sozinho (o histórico do
+    /// terminal cresce com a saída nova). Com `None` (padrão), qualquer mudança de offset revela a barra. Com
+    /// `Some(n)`, só a mudança de `n` entre dois quadros revela; o offset que muda sem isso só reposiciona o polegador.
+    /// O dono incrementa quando a sua própria rolagem (roda, teclado, arrasto de seleção) muda a posição e redesenha a
+    /// view da barra. O arrasto do polegador e o clique no trilho a própria barra já conta.
+    fn scroll_activity(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl ScrollbarHandle for ScrollHandle {
@@ -157,6 +180,11 @@ struct ScrollbarStateInner {
     drag_pos: Point<Pixels>,
     last_scroll_offset: Point<Pixels>,
     last_scroll_time: Option<Instant>,
+    // Orquestrador: o último `ScrollbarHandle::scroll_activity` visto.
+    last_scroll_activity: Option<u64>,
+    // Orquestrador: o mouse está na área (`HoverArea`). O valor diz se a janela o reportava sobre ela na entrada: só
+    // então a saída da janela, que no GPUI não move o mouse, conta como saída da área.
+    pointer_in_area: Option<bool>,
     // Last update offset
     last_update: Instant,
     drag_update_scheduled: bool,
@@ -177,6 +205,8 @@ impl Default for ScrollbarState {
             drag_pos: point(px(0.), px(0.)),
             last_scroll_offset: point(px(0.), px(0.)),
             last_scroll_time: None,
+            last_scroll_activity: None,
+            pointer_in_area: None,
             last_update: now,
             drag_update_scheduled: false,
             drag_update_generation: 0,
@@ -383,6 +413,9 @@ struct VisibilityAnimation {
     opacity: ScalarTransition<f32>,
     position: ScalarTransition<f32>,
     entrance: ScrollbarEntrance,
+    /// Orquestrador: em `HoverArea` a opacidade também apaga em linha reta, como no VS Code; a curva do Kit acelera no
+    /// fim e o começo do apagamento quase não se vê.
+    linear: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -398,6 +431,7 @@ impl VisibilityAnimation {
             opacity: ScalarTransition::settled(0.0, now),
             position: ScalarTransition::settled(0.0, now),
             entrance: ScrollbarEntrance::Fade,
+            linear: false,
         }
     }
 
@@ -405,7 +439,8 @@ impl VisibilityAnimation {
         let entering =
             self.opacity.target > self.opacity.from || self.position.target > self.position.from;
         let (opacity, opacity_running) = self.opacity.sample(now, |from, target, linear| {
-            let factor = if entering {
+            // Orquestrador: `self.linear` (`HoverArea`) apaga sem a curva.
+            let factor = if entering || self.linear {
                 linear
             } else {
                 ease_in_cubic(linear)
@@ -493,12 +528,14 @@ fn wants_visible(
 ) -> bool {
     mode.is_always()
         || is_dragging
-        || (mode.is_hover() && is_hovered)
+        // Orquestrador: em `HoverArea`, `is_hovered` é o mouse na área.
+        || ((mode.is_hover() || mode.is_hover_area()) && is_hovered)
         || last_scroll_time.is_some_and(|last| now.saturating_duration_since(last) < idle)
 }
 
 fn tracks_thumb_hover(mode: ScrollbarMode, is_visible: bool) -> bool {
-    mode.is_hover() || is_visible
+    // Orquestrador: em `HoverArea` o mouse sobre a faixa já está na área, que revela a barra.
+    mode.is_hover() || mode.is_hover_area() || is_visible
 }
 
 fn hover_keeps_visible(mode: ScrollbarMode, is_hovered: bool, is_currently_visible: bool) -> bool {
@@ -546,15 +583,78 @@ impl ScrollbarState {
                     return;
                 }
                 inner.drag_update_scheduled = false;
-                inner.last_update = Instant::now();
+                inner.last_update = cx.background_executor().now();
                 state.set(inner);
                 cx.update(|_, cx| cx.notify(view)).ok();
             })
             .detach();
     }
+
+    /// Orquestrador: a própria barra rolando (polegador ou trilho) é rolagem do usuário, também nos handles com
+    /// [`ScrollbarHandle::scroll_activity`].
+    fn set_offset_from_bar(&self, handle: &dyn ScrollbarHandle, offset: Point<Pixels>, now: Instant) {
+        let moved = handle.offset() != offset;
+        handle.set_offset(offset);
+        if moved {
+            let mut inner = self.get();
+            inner.last_scroll_time = Some(now);
+            self.set(inner);
+        }
+    }
+
+    /// Orquestrador: solta o polegador. Em `HoverArea`, soltar fora da área apaga na hora: o último passo do arrasto
+    /// não conta como rolagem nova.
+    fn release_drag(&self, handle: &dyn ScrollbarHandle, mode: ScrollbarMode, now: Instant) {
+        handle.end_drag();
+        let mut inner = self.get().with_unset_drag_pos(now);
+        if mode.is_hover_area() && inner.pointer_in_area.is_none() {
+            inner.last_scroll_time = None;
+            inner.last_scroll_offset = handle.offset();
+            inner.last_scroll_activity = handle.scroll_activity();
+        }
+        self.set(inner);
+    }
 }
 
 impl ScrollbarStateInner {
+    /// Orquestrador: guarda a posição vista e diz se ela é uma rolagem que revela a barra (ver
+    /// [`ScrollbarHandle::scroll_activity`]).
+    fn observe_scroll(
+        &self,
+        offset: Point<Pixels>,
+        activity: Option<u64>,
+        now: Instant,
+    ) -> (Self, bool) {
+        let mut state = *self;
+        let scrolled = match activity {
+            None => offset != state.last_scroll_offset,
+            // O primeiro contador visto só é guardado.
+            Some(_) => {
+                state.last_scroll_activity.is_some() && state.last_scroll_activity != activity
+            }
+        };
+        state.last_scroll_offset = offset;
+        state.last_scroll_activity = activity;
+        if scrolled {
+            state.last_scroll_time = Some(now);
+        }
+        (state, scrolled)
+    }
+
+    /// Orquestrador: entrada e saída do mouse na área (`HoverArea`). Sair apaga a espera da rolagem, para a barra
+    /// começar a apagar na hora.
+    fn with_pointer_in_area(&self, inside: bool, window_hovered: bool) -> Self {
+        let mut state = *self;
+        if inside {
+            state.pointer_in_area = Some(window_hovered);
+        } else if state.pointer_in_area.take().is_some() {
+            state.hovered_axis = None;
+            state.hovered_on_thumb = None;
+            state.last_scroll_time = None;
+        }
+        state
+    }
+
     fn with_drag_pos(&self, axis: Axis, pos: Point<Pixels>) -> Self {
         let mut state = *self;
         if axis.is_vertical() {
@@ -586,25 +686,14 @@ impl ScrollbarStateInner {
         state
     }
 
-    fn with_hovered_on_thumb(&self, axis: Option<Axis>) -> Self {
+    fn with_hovered_on_thumb(&self, axis: Option<Axis>, now: Instant) -> Self {
         let mut state = *self;
         state.hovered_on_thumb = axis;
-        if self.is_scrollbar_visible() {
+        if self.is_scrollbar_visible(now) {
             if axis.is_some() {
-                state.last_scroll_time = Some(Instant::now());
+                state.last_scroll_time = Some(now);
             }
         }
-        state
-    }
-
-    fn with_last_scroll(
-        &self,
-        last_scroll_offset: Point<Pixels>,
-        last_scroll_time: Option<Instant>,
-    ) -> Self {
-        let mut state = *self;
-        state.last_scroll_offset = last_scroll_offset;
-        state.last_scroll_time = last_scroll_time;
         state
     }
 
@@ -620,8 +709,8 @@ impl ScrollbarStateInner {
         state
     }
 
-    fn is_scrollbar_visible(&self) -> bool {
-        self.dragged_axis.is_some() || self.visibility.sample(Instant::now()).opacity > 0.0
+    fn is_scrollbar_visible(&self, now: Instant) -> bool {
+        self.dragged_axis.is_some() || self.visibility.sample(now).opacity > 0.0
     }
 }
 
@@ -1311,7 +1400,7 @@ impl Element for Scrollbar {
             .read(cx)
             .clone();
 
-        let now = Instant::now();
+        let now = agora(cx);
         let base_theme = cx.theme();
         let mode = self.mode.unwrap_or(base_theme.scrollbar.mode());
         let motion = base_theme.scrollbar.motion();
@@ -1330,12 +1419,24 @@ impl Element for Scrollbar {
         };
 
         let mut inner = state.get();
-        let current_offset = self.scroll_handle.offset();
-        if current_offset != inner.last_scroll_offset {
-            inner = inner.with_last_scroll(current_offset, Some(now));
+        // Orquestrador: o mouse que saiu da janela saiu da área.
+        if inner.pointer_in_area == Some(true) && !window.is_window_hovered() {
+            inner = inner.with_pointer_in_area(false, false);
         }
+        inner = inner
+            .observe_scroll(
+                self.scroll_handle.offset(),
+                self.scroll_handle.scroll_activity(),
+                now,
+            )
+            .0;
 
-        let is_hovered = inner.hovered_axis.is_some() || inner.hovered_on_thumb.is_some();
+        // Orquestrador: em `HoverArea` quem segura a barra é o mouse na área, não sobre a faixa.
+        let is_hovered = if mode.is_hover_area() {
+            inner.pointer_in_area.is_some()
+        } else {
+            inner.hovered_axis.is_some() || inner.hovered_on_thumb.is_some()
+        };
         let is_dragging = inner.dragged_axis.is_some();
         let is_currently_visible = inner.visibility.sample(now).opacity > 0.0;
         let visible = hover_keeps_visible(mode, is_hovered, is_currently_visible)
@@ -1347,6 +1448,8 @@ impl Element for Scrollbar {
                 motion.idle(),
                 now,
             );
+        // Orquestrador: fade linear (ver `VisibilityAnimation::linear`).
+        inner.visibility.linear = mode.is_hover_area();
         inner.visibility.set_visible(
             visible,
             motion.entrance_for(mode, inner.hovered_on_thumb.is_some()),
@@ -1458,7 +1561,9 @@ impl Element for Scrollbar {
             let (thumb_bg, bar_bg, bar_border, mut thumb_width, inset, radius, min_length) =
                 if state.get().dragged_axis == Some(axis) {
                     self.style_for_active(cx)
-                } else if (is_hover_to_show || mode == ScrollbarMode::Scrolling)
+                } else if (is_hover_to_show
+                    || mode == ScrollbarMode::Scrolling
+                    || mode.is_hover_area())
                     && (is_hovered_on_bar || is_hovered_on_thumb)
                 {
                     if is_hovered_on_thumb {
@@ -1569,7 +1674,12 @@ impl Element for Scrollbar {
                 active_geometry,
                 track_width,
                 visibility_opacity: visibility.opacity,
-                visibility_position: visibility.position,
+                // Orquestrador: em `HoverArea` a barra só apaga, sem deslizar para a borda.
+                visibility_position: if mode.is_hover_area() {
+                    1.0
+                } else {
+                    visibility.position
+                },
                 visibility_requested: visible,
             })
         }
@@ -1597,6 +1707,47 @@ impl Element for Scrollbar {
         let view_id = window.current_view();
         let hitbox_bounds = prepaint.hitbox.bounds;
         let is_hover_to_show = mode.is_hover();
+
+        // Orquestrador: o mouse na área, acompanhado uma vez por barra, mesmo sem nada a rolar.
+        if mode.is_hover_area() {
+            // Um menu que abriu por cima ou um leiaute que mudou sob o mouse parado também o tiram da área.
+            if scrollbar_state.get().pointer_in_area.is_some()
+                && !prepaint.hitbox.should_handle_scroll(window)
+            {
+                scrollbar_state.set(scrollbar_state.get().with_pointer_in_area(false, false));
+                window.request_animation_frame();
+            }
+
+            let follow = {
+                let state = scrollbar_state.clone();
+                let area = prepaint.hitbox.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let inner = state.get();
+                    let updated = inner.with_pointer_in_area(
+                        area.should_handle_scroll(window),
+                        window.is_window_hovered(),
+                    );
+                    state.set(updated);
+                    if inner.pointer_in_area.is_some() != updated.pointer_in_area.is_some() {
+                        cx.notify(view_id);
+                    }
+                }
+            };
+            // Na captura e antes dos ouvintes das faixas: quem consome o evento depois não esconde o mouse daqui.
+            window.on_mouse_event({
+                let follow = follow.clone();
+                move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        follow(window, cx);
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+                if phase.capture() {
+                    follow(window, cx);
+                }
+            });
+        }
 
         window.with_content_mask(
             Some(ContentMask {
@@ -1663,11 +1814,13 @@ impl Element for Scrollbar {
 
                         move |event: &ScrollEvent, phase, _, cx| {
                             if phase.bubble() && hitbox_bounds.contains(&event.position) {
-                                if scroll_handle.offset() != state.get().last_scroll_offset {
-                                    state.set(state.get().with_last_scroll(
-                                        scroll_handle.offset(),
-                                        Some(Instant::now()),
-                                    ));
+                                let (updated, scrolled) = state.get().observe_scroll(
+                                    scroll_handle.offset(),
+                                    scroll_handle.scroll_activity(),
+                                    agora(cx),
+                                );
+                                if scrolled {
+                                    state.set(updated);
                                     cx.notify(view_id);
                                 }
                             }
@@ -1681,6 +1834,7 @@ impl Element for Scrollbar {
                         let scroll_handle = self.scroll_handle.clone();
                         let max_fps_duration = Duration::from_secs_f64(1. / self.max_fps as f64);
                         move |event: &TouchDragEvent, phase, window, cx| {
+                            let now = agora(cx);
                             if !phase.bubble() {
                                 return;
                             }
@@ -1692,30 +1846,35 @@ impl Element for Scrollbar {
                                     return;
                                 }
                                 scroll_handle.start_drag();
-                                state.set(state.get().with_drag_pos(
-                                    axis,
-                                    event.start_position - thumb_bounds.origin,
-                                ));
+                                state.set(
+                                    state
+                                        .get()
+                                        .with_drag_pos(
+                                            axis,
+                                            event.start_position - thumb_bounds.origin,
+                                        )
+                                        .with_last_update(now),
+                                );
                             } else if state.get().dragged_axis != Some(axis) {
                                 return;
                             }
                             if event.phase != TouchPhase::Cancelled {
-                                scroll_handle.set_offset(active_geometry.drag_offset(
+                                let offset = active_geometry.drag_offset(
                                     axis,
                                     event.position,
                                     state.get().drag_pos,
                                     scroll_handle.offset(),
-                                ));
+                                );
+                                state.set_offset_from_bar(&*scroll_handle, offset, now);
                             }
                             if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                                scroll_handle.end_drag();
-                                state.set(state.get().with_unset_drag_pos(Instant::now()));
+                                state.release_drag(&*scroll_handle, mode, now);
                             }
                             window.prevent_default();
                             cx.stop_propagation();
                             if event.phase == TouchPhase::Moved {
                                 state.notify_drag(
-                                    Instant::now(),
+                                    now,
                                     max_fps_duration,
                                     view_id,
                                     window,
@@ -1740,31 +1899,39 @@ impl Element for Scrollbar {
                                 if phase.bubble() && bar_hitbox.is_hovered(window) {
                                     cx.stop_propagation();
 
+                                    let now = agora(cx);
                                     if thumb_bounds.contains(&event.position) {
                                         // click on the thumb bar, set the drag position
                                         let pos = event.position - thumb_bounds.origin;
 
                                         scroll_handle.start_drag();
-                                        state.set(state.get().with_drag_pos(axis, pos));
+                                        state.set(
+                                            state
+                                                .get()
+                                                .with_drag_pos(axis, pos)
+                                                .with_last_update(now),
+                                        );
                                         // Active styling can change the inset or minimum length.
                                         // Keep the original grab point under the pointer on that frame.
-                                        scroll_handle.set_offset(active_geometry.drag_offset(
+                                        let offset = active_geometry.drag_offset(
                                             axis,
                                             event.position,
                                             pos,
                                             scroll_handle.offset(),
-                                        ));
+                                        );
+                                        state.set_offset_from_bar(&*scroll_handle, offset, now);
                                     } else {
                                         // click on the scrollbar, jump to the position
                                         // Set the thumb bar center to the click position
                                         let center =
                                             point(geometry.length / 2., geometry.length / 2.);
-                                        scroll_handle.set_offset(geometry.drag_offset(
+                                        let offset = geometry.drag_offset(
                                             axis,
                                             event.position,
                                             center,
                                             scroll_handle.offset(),
-                                        ));
+                                        );
+                                        state.set_offset_from_bar(&*scroll_handle, offset, now);
                                     }
 
                                     cx.notify(view_id);
@@ -1781,17 +1948,19 @@ impl Element for Scrollbar {
 
                         move |event: &MouseMoveEvent, _, window, cx| {
                             let mut notify = false;
+                            let now = agora(cx);
                             // When is hover to show mode or it was visible,
                             // we need to update the hovered state and increase the last_scroll_time.
-                            let need_hover_to_update = is_hover_to_show || is_visible;
+                            let need_hover_to_update =
+                                is_hover_to_show || mode.is_hover_area() || is_visible;
                             // Update hovered state for scrollbar
                             let bar_hovered = bar_hitbox.is_hovered(window);
                             if bar_hovered && need_hover_to_update {
                                 let hover_changed = state.get().hovered_axis != Some(axis);
-                                state.set(state.get().with_hovered(Some(axis), Instant::now()));
+                                state.set(state.get().with_hovered(Some(axis), now));
                                 notify |= hover_changed;
                             } else if state.get().hovered_axis == Some(axis) {
-                                state.set(state.get().with_hovered(None, Instant::now()));
+                                state.set(state.get().with_hovered(None, now));
                                 notify = true;
                             }
 
@@ -1801,12 +1970,12 @@ impl Element for Scrollbar {
                                 && thumb_bounds.contains(&event.position)
                             {
                                 if state.get().hovered_on_thumb != Some(axis) {
-                                    state.set(state.get().with_hovered_on_thumb(Some(axis)));
+                                    state.set(state.get().with_hovered_on_thumb(Some(axis), now));
                                     notify = true;
                                 }
                             } else {
                                 if state.get().hovered_on_thumb == Some(axis) {
-                                    state.set(state.get().with_hovered_on_thumb(None));
+                                    state.set(state.get().with_hovered_on_thumb(None, now));
                                     notify = true;
                                 }
                             }
@@ -1824,12 +1993,12 @@ impl Element for Scrollbar {
                                 );
                                 if scroll_handle.offset() != offset {
                                     // Coalesce rendering, never discard the newest pointer position.
-                                    scroll_handle.set_offset(offset);
+                                    state.set_offset_from_bar(&*scroll_handle, offset, now);
                                     notify = true;
                                 }
                                 if notify {
                                     state.notify_drag(
-                                        Instant::now(),
+                                        now,
                                         max_fps_duration,
                                         view_id,
                                         window,
@@ -1851,14 +2020,15 @@ impl Element for Scrollbar {
 
                         move |event: &MouseUpEvent, phase, _, cx| {
                             if phase.bubble() && state.get().dragged_axis == Some(axis) {
-                                scroll_handle.set_offset(active_geometry.drag_offset(
+                                let now = agora(cx);
+                                let offset = active_geometry.drag_offset(
                                     axis,
                                     event.position,
                                     state.get().drag_pos,
                                     scroll_handle.offset(),
-                                ));
-                                scroll_handle.end_drag();
-                                state.set(state.get().with_unset_drag_pos(Instant::now()));
+                                );
+                                state.set_offset_from_bar(&*scroll_handle, offset, now);
+                                state.release_drag(&*scroll_handle, mode, now);
                                 cx.notify(view_id);
                             }
                         }

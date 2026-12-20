@@ -1,6 +1,7 @@
 //! Comparação antes de gravar sobre o disco ou de usar o disco: as linhas do disco e as da
 //! edição, lado a lado, com as removidas em vermelho e as inseridas em verde.
-use gpui::{div, prelude::*, px, AnyElement, Hsla, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Hsla, ScrollHandle, SharedString};
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +63,9 @@ pub fn linhas(disco: &str, rascunho: &str) -> Vec<(Linha, SharedString)> {
     diferenca(&disco, rascunho).into_iter().map(|(l, t)| (l, t.to_string().into())).collect()
 }
 
-pub fn vista(caminho: &str, linhas: &[(Linha, SharedString)], usar: bool) -> AnyElement {
+pub fn vista(caminho: &str, linhas: &[(Linha, SharedString)], usar: bool, rolagem: &ScrollHandle) -> AnyElement {
     let rotulo: &str = if usar { "Disco (fica) ← sua edição (sai)" } else { "Disco (sai) → sua edição (fica)" };
-    let mut corpo = div().id("comparacao-linhas").flex().flex_col().max_h(px(480.)).overflow_y_scroll().font_family(crate::documento::FONTE_EDITOR).text_size(tema::TEXTO_MONO);
+    let mut corpo = div().id("comparacao-linhas").flex().flex_col().max_h(px(480.)).overflow_y_scroll().track_scroll(rolagem).font_family(crate::documento::FONTE_EDITOR).text_size(tema::TEXTO_MONO);
     for (i, (tipo, texto)) in linhas.iter().enumerate() {
         let sinal = match tipo {
             Linha::Igual => " ",
@@ -86,7 +87,16 @@ pub fn vista(caminho: &str, linhas: &[(Linha, SharedString)], usar: bool) -> Any
         .flex_col()
         .gap(px(8.))
         .child(div().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(format!("{caminho} · {rotulo}")))
-        .child(div().rounded(tema::RAIO_SM).border_1().border_color(cor::hairline()).bg(crate::documento::cor::fundo()).child(corpo))
+        .child(
+            div()
+                .relative()
+                .rounded(tema::RAIO_SM)
+                .border_1()
+                .border_color(cor::hairline())
+                .bg(crate::documento::cor::fundo())
+                .child(corpo)
+                .child(barra::lista_vertical(rolagem)),
+        )
         .into_any_element()
 }
 

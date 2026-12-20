@@ -7,6 +7,7 @@ use crate::realce::{hsla, tema_de};
 use gpui::{div, prelude::*, px, AnyElement, App, ClipboardItem, FontWeight, ScrollHandle, SharedString, Window};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::{markdown_ast as md, MarkdownNode};
+use orquestrador_ui::barra;
 use orquestrador_ui::tema;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -435,17 +436,21 @@ fn caixa_preenchida(id: SharedString, grupo: SharedString, conteudo: impl IntoEl
 }
 
 /// O código de um bloco em mono, sem quebrar linhas e rolável para o lado.
-fn codigo_rolavel(id: &SharedString, texto: SharedString, marcas: Cores, realces: Vec<Range<usize>>) -> gpui::Stateful<gpui::Div> {
+fn codigo_rolavel(id: &SharedString, texto: SharedString, marcas: Cores, realces: Vec<Range<usize>>, rolagem: &ScrollHandle) -> gpui::Stateful<gpui::Div> {
     let mono: SharedString = tema::FONTE_MONO.into();
     div()
         .id(SharedString::from(format!("{id}-rolagem")))
+        .flex()
         .overflow_x_scroll()
         .restrict_scroll_to_axis()
+        .track_scroll(rolagem)
         .whitespace_nowrap()
         .font_family(mono.clone())
         .text_size(px(FONTE_CODIGO))
         .text_color(paleta::texto())
-        .child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto, marcas, mono).realces(realces))
+        // Na largura da linha mais longa, e no mínimo a da caixa. Direto na área, em bloco, o texto ficaria na largura
+        // dela, e a linha longa cortada sem rolar.
+        .child(div().flex_none().min_w_full().child(TextoRico::new(SharedString::from(format!("{id}-texto")), texto, marcas, mono).realces(realces)))
 }
 
 pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -468,7 +473,10 @@ pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
     }
     let marcas = realcar(&c.lang, &texto);
     let realces = achados(&texto, termo);
-    let codigo = codigo_rolavel(&id, texto.clone(), marcas, realces);
+    let rolagem = window.use_keyed_state(SharedString::from(format!("{id}-posicao")), cx, |_, _| ScrollHandle::new()).read(cx).clone();
+    let codigo = codigo_rolavel(&id, texto.clone(), marcas, realces, &rolagem);
+    // Uma por bloco: o `id` separa as barras do mesmo lugar do código.
+    let barra_de_lado = barra::lista_horizontal(&rolagem).id(SharedString::from(format!("{id}-barra")));
     if c.linha_unica() && erro_diagrama.is_none() {
         // `Snippet`: 38 px de altura, 12/8 px nas laterais, copiar sempre visível.
         return div()
@@ -481,7 +489,8 @@ pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
             .rounded(px(8.))
             .bg(paleta::fill_terciario())
             .overflow_hidden()
-            .child(codigo.flex_1().min_w_0())
+            // O respiro em cima e embaixo, dentro da área rolável, deixa a barra abaixo do texto.
+            .child(div().relative().flex_1().min_w_0().child(codigo.py(px(9.))).child(barra_de_lado))
             .child(botao_copiar(SharedString::from(format!("{id}-copiar")), texto, 24., 14., window, cx))
             .into_any_element();
     }
@@ -491,7 +500,12 @@ pub fn desenhar_codigo(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(caixa_preenchida(id, grupo, codigo.w_full().p(px(16.)).line_height(px(FONTE_CODIGO * 1.65)), acoes))
+        .child(caixa_preenchida(
+            id,
+            grupo,
+            div().relative().w_full().child(codigo.w_full().p(px(16.)).line_height(px(FONTE_CODIGO * 1.65))).child(barra_de_lado),
+            acoes,
+        ))
         .children(erro_diagrama.map(|e| {
             div().text_size(px(12.)).line_height(px(18.)).text_color(paleta::texto_terciario()).child(format!("Diagrama não desenhado: {e}"))
         }))
@@ -650,13 +664,20 @@ pub fn desenhar_tabela(previa: &str, termo: &Termo, no: &MarkdownNode, window: &
                     .bottom_0()
                     .h(px(barra))
                     .bg(paleta::fill_quaternario())
+                    .debug_selector(|| "md-tabela-faixa".into())
                     .on_scroll(move |ev: &gpui::ScrollEvent, window, cx| {
                         if !pagina_rolando() {
                             rolar_de_lado(&r_roda, ev, window, cx);
                         }
                     }),
             )
-            .child(Scrollbar::horizontal(&rolagem).id(SharedString::from(format!("{id}-barra"))).mode(ScrollbarMode::Always))
+            .child(
+                Scrollbar::horizontal(&rolagem)
+                    .id(SharedString::from(format!("{id}-barra")))
+                    .mode(ScrollbarMode::Always)
+                    // Trilho e polegador do tamanho da faixa reservada: a largura do tema invadiria a tabela.
+                    .styles(|s| s.track(|t| t.width(px(barra))).thumb(|t| t.width(px(barra)))),
+            )
         });
     div().flex().my(px(1.)).child(quadro).into_any_element()
 }

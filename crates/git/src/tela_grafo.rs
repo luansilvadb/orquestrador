@@ -7,8 +7,9 @@ use crate::tela::{Detalhe, EstadoHover, EventoGit, Ocupado, Paginada, Remoto, Te
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, Context, Hsla,
-    MouseButton, PathBuilder, Pixels, Point, Window,
+    MouseButton, PathBuilder, Pixels, Point, ScrollHandle, Window,
 };
+use orquestrador_ui::barra;
 use orquestrador_ui::caminhos::nome_arquivo;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{botao_icone, Medida, TooltipTexto as _};
@@ -412,6 +413,7 @@ impl TelaGit {
         self.hover.fechar = None;
         self.hover.vizinhas = None;
         self.hover.cartao = None;
+        self.hover.rolagem = ScrollHandle::new();
         cx.notify();
     }
 
@@ -464,11 +466,20 @@ impl TelaGit {
                     .children(comum::coautores(&d.message).into_iter().map(|n| div().text_size(tema::TEXTO_LABEL).child(format!("{n} (coautor)"))))
                     .child(
                         div()
-                            .id("mensagem")
+                            .relative()
+                            .flex()
+                            .flex_col()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .text_size(px(13.))
-                            .children(d.message.split('\n').map(|l| div().min_h(px(18.)).child(l.to_string()))),
+                            .child(
+                                div()
+                                    .id("mensagem")
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.hover.rolagem)
+                                    .text_size(px(13.))
+                                    .children(d.message.split('\n').map(|l| div().min_h(px(18.)).child(l.to_string()))),
+                            )
+                            .child(barra::lista_vertical(&self.hover.rolagem)),
                     )
                     .child(
                         div()
@@ -585,21 +596,22 @@ impl TelaGit {
                 None => secao.flex_1().flex_basis(px(0.)).min_h(px(GRAFO_MIN)),
             };
             let medidas = self.medidas.clone();
+            let lista = div()
+                .id("lista-grafo")
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.grafo_rolagem)
+                .child(self.lista_grafo(s, cx))
+                .child(comum::medir(move |b, _, _| {
+                    let (l, _) = medidas.get();
+                    medidas.set((l, f32::from(b.size.height) + LINHA));
+                }));
             secao = secao.child(
-                div()
-                    .id("lista-grafo")
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.grafo_rolagem)
-                    .child(self.lista_grafo(s, cx))
-                    .child(comum::medir(move |b, _, _| {
-                        let (l, _) = medidas.get();
-                        medidas.set((l, f32::from(b.size.height) + LINHA));
-                    })),
+                div().relative().flex().flex_col().flex_1().min_h_0().child(lista).child(barra::lista_vertical(&self.grafo_rolagem)),
             );
         }
         let mut v = Vec::new();
@@ -804,7 +816,27 @@ impl TelaGit {
             .min_h_0()
             .child(cabecalho)
             .children(barra_escopo)
-            .child(div().id("rolagem-historico").flex().flex_col().flex_1().min_h_0().py(px(4.)).overflow_y_scroll().track_scroll(&self.historico_rolagem).child(corpo))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("rolagem-historico")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .py(px(4.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.historico_rolagem)
+                            .child(corpo),
+                    )
+                    .child(barra::lista_vertical(&self.historico_rolagem)),
+            )
             .into_any_element()
     }
 

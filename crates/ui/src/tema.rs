@@ -1,9 +1,11 @@
 //! Tokens de `DESIGN.md` e medidas da interface, aplicados ao tema do GPUI Kit.
 // Tokens ainda sem uso na casca ficam para as próximas fases.
 #![allow(dead_code)]
+use gpui_kit::base::{ScrollbarMode, ScrollbarMotion, ScrollbarStyles, ScrollbarTheme};
 use gpui_kit::component::Theme;
-use gpui_kit::{px, rgb, rgba, App, Hsla, Pixels};
+use gpui_kit::{px, rgb, rgba, transparent_black, App, Hsla, Pixels};
 use std::borrow::Cow;
+use std::time::Duration;
 
 /// Cores: `colors` de `DESIGN.md`.
 pub mod cor {
@@ -56,6 +58,11 @@ pub mod cor {
     pub fn selecao() -> Hsla { rgb(0xffef5c).into() }
     /// Marca d'água do editor vazio: `#ECEAE4` a 6%.
     pub fn marca_dagua() -> Hsla { rgba(0xeceae40f).into() }
+
+    // Polegador da barra de rolagem: `scrollbarSlider.*` do VS Code Dark Modern.
+    pub fn barra_polegador() -> Hsla { rgba(0x79797966).into() }
+    pub fn barra_polegador_hover() -> Hsla { rgba(0x646464b3).into() }
+    pub fn barra_polegador_arrastando() -> Hsla { rgba(0xbfbfbf66).into() }
 }
 
 /// Tipografia.
@@ -103,6 +110,27 @@ pub const TERMINAL_MIN: f32 = 120.;
 pub const ARQUIVO_MIN: f32 = 160.;
 pub const JANELA_LARGURA: f32 = 1400.;
 pub const JANELA_ALTURA: f32 = 900.;
+
+/// Tema das barras de rolagem (ver [`crate::barra`]). `auto_ocultar` é a opção do Windows: desligada ("Sempre mostrar
+/// barras de rolagem"), a barra fica sempre à vista.
+pub fn tema_barra(auto_ocultar: bool) -> ScrollbarTheme {
+    let modo = if auto_ocultar { ScrollbarMode::HoverArea } else { ScrollbarMode::Always };
+    let tempos = ScrollbarMotion::default()
+        .with_idle(Duration::from_millis(500))
+        .with_enter(Duration::from_millis(100))
+        .with_exit(Duration::from_millis(800));
+    let largura = crate::barra::LARGURA_CODIGO;
+    let trilho = transparent_black();
+    // Polegador reto, na faixa inteira, com a mesma largura em todos os estados.
+    let estilos = ScrollbarStyles::default()
+        .track(|s| s.width(largura).bg(trilho).border_color(trilho))
+        .track_hover(|s| s.bg(trilho).border_color(trilho))
+        .track_active(|s| s.bg(trilho).border_color(trilho))
+        .thumb(|s| s.bg(cor::barra_polegador()).width(largura).inset(px(0.)).radius(px(0.)))
+        .thumb_hover(|s| s.bg(cor::barra_polegador_hover()))
+        .thumb_active(|s| s.bg(cor::barra_polegador_arrastando()));
+    ScrollbarTheme::new().with_mode(modo).with_motion(tempos).with_styles(estilos)
+}
 
 const INTER: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
 const INTER_ITALICO: &[u8] = include_bytes!("../assets/fonts/InterVariable-Italic.ttf");
@@ -162,6 +190,9 @@ pub fn aplicar(cx: &mut App) {
     t.colors.list = cor::pitch_black();
     t.list_active = cor::fill_muted();
     t.list_hover = cor::fill_muted();
-    t.scrollbar = cor::pitch_black();
+    t.scrollbar = transparent_black();
     t.window_border = cor::hairline();
+    // Só o tema de barra da base: `Theme::sync_base` levaria junto a seleção e os estilos que o Preview de Markdown lê.
+    let barra = tema_barra(cx.should_auto_hide_scrollbars());
+    gpui_kit::base::Theme::global_mut(cx).scrollbar = barra;
 }

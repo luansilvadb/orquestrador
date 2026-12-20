@@ -3,6 +3,7 @@ pub mod colar;
 pub mod cores;
 pub mod links;
 pub mod motor;
+mod rolagem;
 pub mod teclas;
 pub mod vista;
 pub mod escolha;

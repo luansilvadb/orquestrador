@@ -8,10 +8,10 @@ use gpui::{
     Pixels, Point, ScrollHandle, SharedString, Subscription, WeakEntity, Window,
 };
 use gpui_kit::base::text::{MarkdownExtensions, RangeHighlight, RenderedText, TextView, TextViewState};
-use gpui_kit::base::Scrollbar;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::TestSupportExt as _;
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::TooltipTexto as _;
 use std::cell::Cell;
@@ -65,6 +65,7 @@ pub struct Previa {
     titulos: Vec<navegacao::Titulo>,
     estado: Entity<TextViewState>,
     rolagem: ScrollHandle,
+    rolagem_sumario: ScrollHandle,
     foco: FocusHandle,
     busca: Option<Busca>,
     voltar: Vec<Point<Pixels>>,
@@ -83,6 +84,7 @@ impl Previa {
             titulos: Vec::new(),
             estado: cx.new(|cx| TextViewState::markdown("", cx)),
             rolagem: ScrollHandle::new(),
+            rolagem_sumario: ScrollHandle::new(),
             foco: cx.focus_handle(),
             busca: None,
             voltar: Vec::new(),
@@ -309,7 +311,7 @@ impl Previa {
                 extras::desenhar_nota(&i4, no, &|chave, md, w, cx| conteudo_aninhado(&i4, &b4, chave, md, w, cx), w, cx)
             })
             .block_renderer(extras::NOME_PROPRIEDADES, extras::desenhar_propriedades)
-            .block_renderer(extras::NOME_FORMULA_BLOCO, move |no, _, _| extras::desenhar_formula_bloco(&i5, no))
+            .block_renderer(extras::NOME_FORMULA_BLOCO, move |no, w, cx| extras::desenhar_formula_bloco(&i5, no, w, cx))
             .block_surface("detalhes", extras::detalhes);
         for (nome, titulo, icone, c) in extras::ALERTAS {
             ext = ext.block_surface(nome, extras::alerta(titulo, icone, c));
@@ -409,33 +411,43 @@ impl Previa {
             )
             .child(
                 div()
-                    .id("md-sumario-lista")
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .pb(px(16.))
-                    .when(self.titulos.is_empty(), |d| {
-                        d.child(div().px(px(16.)).text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child("Nenhum título neste arquivo."))
-                    })
-                    .children(self.titulos.iter().enumerate().map(|(i, t)| {
+                    .child(
                         div()
-                            .id(SharedString::from(format!("md-sumario-{i}")))
-                            .flex_none()
-                            .py(px(4.))
-                            .pr(px(12.))
-                            .pl(px(16. + 12. * (t.nivel.saturating_sub(minimo)) as f32))
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .text_color(if t.nivel <= minimo { cor::text_primary() } else { cor::text_secondary() })
-                            .when(t.nivel <= minimo, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(cor::fill_muted()).text_color(cor::text_primary()))
-                            .child(div().truncate().child(t.texto.clone()))
-                            .on_click(cx.listener(move |p, _, _, cx| p.ir_para_titulo(i, cx)))
-                            .test_support()
-                    })),
+                            .id("md-sumario-lista")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.rolagem_sumario)
+                            .pb(px(16.))
+                            .when(self.titulos.is_empty(), |d| {
+                                d.child(div().px(px(16.)).text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child("Nenhum título neste arquivo."))
+                            })
+                            .children(self.titulos.iter().enumerate().map(|(i, t)| {
+                                div()
+                                    .id(SharedString::from(format!("md-sumario-{i}")))
+                                    .flex_none()
+                                    .py(px(4.))
+                                    .pr(px(12.))
+                                    .pl(px(16. + 12. * (t.nivel.saturating_sub(minimo)) as f32))
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .text_color(if t.nivel <= minimo { cor::text_primary() } else { cor::text_secondary() })
+                                    .when(t.nivel <= minimo, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cor::fill_muted()).text_color(cor::text_primary()))
+                                    .child(div().truncate().child(t.texto.clone()))
+                                    .on_click(cx.listener(move |p, _, _, cx| p.ir_para_titulo(i, cx)))
+                                    .test_support()
+                            })),
+                    )
+                    .child(barra::lista_vertical(&self.rolagem_sumario)),
             )
             .into_any_element()
     }
@@ -512,7 +524,7 @@ impl Render for Previa {
             .min_w_0()
             .h_full()
             .child(documento)
-            .child(Scrollbar::vertical(&self.rolagem))
+            .child(barra::codigo_vertical(&self.rolagem))
             .children(self.caixa_busca(cx))
             .when(self.pode_voltar(), |d| {
                 d.child(

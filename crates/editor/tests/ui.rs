@@ -3,10 +3,11 @@
 //! projeto em pasta temporária.
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{px, size, AppContext, Bounds, Entity, Point, TestAppContext, VisualTestContext, WindowBounds, WindowHandle, WindowOptions};
+use gpui_kit::{point, px, size, AppContext, Bounds, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, WindowBounds, WindowHandle, WindowOptions};
 use orquestrador_editor::armazem::Chaves;
 use orquestrador_editor::modelo::{Escopo, Vista};
 use orquestrador_editor::{Abertura, Alvo, AreaEditor, Grupo};
+use orquestrador_ui::tema::cor;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1397,4 +1398,213 @@ fn somente_leitura_acompanha_o_disco_com_o_mesmo_texto(cx: &mut TestAppContext) 
     assert_eq!(cx.read(|cx| a.read(cx).erro_gravacao("src/a.ts").map(str::to_string)), None);
     assert_eq!(ler(&tmp, "src/a.ts"), "a\u{FFFD}b\n// ok\n");
     assert!(nao_salvos(cx, &a).is_empty());
+}
+
+// ---- Barras de rolagem ----
+
+fn quadro(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.run_until_parked();
+}
+
+fn passar(cx: &mut VisualTestContext, ms: u64) {
+    quadro(cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+    quadro(cx);
+}
+
+/// Os polegadores à vista: os quads pintados numa das três cores dele, com alguma opacidade, e essa opacidade. A
+/// sobreposição do minimapa tem a mesma cor: quem chama separa pela medida.
+fn polegadores(cx: &mut VisualTestContext) -> Vec<(Bounds<Pixels>, f32)> {
+    cx.update(|window, _| {
+        let escala = window.scale_factor();
+        let cores = [cor::barra_polegador(), cor::barra_polegador_hover(), cor::barra_polegador_arrastando()];
+        window
+            .painted_quads()
+            .into_iter()
+            .filter_map(|q| {
+                let pintada = q.background.as_solid()?;
+                let do_polegador = cores.iter().any(|c| (c.h, c.s, c.l) == (pintada.h, pintada.s, pintada.l));
+                (do_polegador && pintada.a > 0.0).then(|| {
+                    let b = q.bounds;
+                    let origem = point(px(b.origin.x.as_f32() / escala), px(b.origin.y.as_f32() / escala));
+                    let medida = size(px(b.size.width.as_f32() / escala), px(b.size.height.as_f32() / escala));
+                    (Bounds::new(origem, medida), pintada.a)
+                })
+            })
+            .collect()
+    })
+}
+
+/// O polegador de 14 px do editor, se à vista.
+fn polegador_do_editor(cx: &mut VisualTestContext) -> Option<(Bounds<Pixels>, f32)> {
+    polegadores(cx).into_iter().find(|(b, _)| b.size.width == px(14.))
+}
+
+/// A barra do editor é a de 14 px na borda direita da área, por cima do minimapa: aparece com o mouse em qualquer ponto
+/// do editor, o polegador e o trilho recebem o mouse, o minimapa ao lado continua com o clique dele, e sair apaga em
+/// linha reta.
+#[gpui_kit::test]
+fn barra_do_editor_fica_por_cima_do_minimapa(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("barra-editor");
+    let linhas: String = (1..=500).map(|i| format!("const v{i} = {i};\n")).collect();
+    std::fs::write(tmp.0.join("src/longo.ts"), linhas).unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    // Como no Windows com a opção padrão: a barra esconde sozinha.
+    cx.update(|cx| gpui_kit::base::Theme::global_mut(cx).scrollbar = orquestrador_ui::tema::tema_barra(true));
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/longo.ts", FIXA, w, cx));
+    let e = editor_ativo(cx, &a);
+    let mut v = VisualTestContext::from_window(j.into(), cx);
+    let v = &mut v;
+    passar(v, 2000);
+    let area = v.update(|_, cx| e.read(cx).input_bounds());
+    let topo = |v: &mut VisualTestContext| -v.update(|_, cx| e.read(cx).scroll_offset().y);
+    assert_eq!(polegadores(v).len(), 0, "escondida sem o mouse no editor");
+
+    v.simulate_mouse_move(area.center(), None, Modifiers::default());
+    passar(v, 200);
+    let (parado, _) = polegador_do_editor(v).expect("à vista com o mouse no texto");
+    assert_eq!(parado.right(), px(1000.), "na borda direita da área");
+    assert_eq!(polegadores(v).iter().filter(|(b, _)| b.size.width == px(14.)).count(), 1, "uma barra só");
+
+    // Arrastar o polegador, que está sobre o minimapa.
+    let de = parado.center();
+    let ate = de + point(px(0.), px(200.));
+    v.simulate_mouse_down(de, MouseButton::Left, Modifiers::default());
+    quadro(v);
+    v.simulate_mouse_move(ate, Some(MouseButton::Left), Modifiers::default());
+    passar(v, 50);
+    let (arrastado, alfa) = polegador_do_editor(v).expect("arrastando");
+    assert_eq!(alfa, cor::barra_polegador_arrastando().a, "o polegador recebeu o mouse");
+    assert!((arrastado.origin.y - parado.origin.y - px(200.)).abs() <= px(1.), "acompanha o ponteiro: {arrastado:?}");
+    assert!(topo(v) > px(2000.), "o arrasto rolou o editor: {:?}", topo(v));
+    v.simulate_mouse_up(ate, MouseButton::Left, Modifiers::default());
+    quadro(v);
+
+    let rolar_ao_topo = |v: &mut VisualTestContext| {
+        v.update(|_, cx| e.update(cx, |s, cx| s.set_scroll_offset(Point::default(), cx)));
+        quadro(v);
+    };
+    // Clique no trilho: o polegador vai para o ponteiro.
+    rolar_ao_topo(v);
+    let no_trilho = point(px(993.), area.top() + px(300.));
+    v.simulate_click(no_trilho, Modifiers::default());
+    quadro(v);
+    let (centrado, _) = polegador_do_editor(v).expect("à vista");
+    assert!((centrado.center().y - no_trilho.y).abs() <= px(1.), "trilho: {centrado:?}");
+
+    // Ao lado da faixa o clique continua sendo do minimapa (8 px do editor por pixel, menos meia tela).
+    rolar_ao_topo(v);
+    let no_minimapa = point(px(970.), area.top() + px(300.));
+    v.simulate_click(no_minimapa, Modifiers::default());
+    quadro(v);
+    let esperado = px(300. * 8.) - area.size.height / 2.;
+    assert!((topo(v) - esperado).abs() <= px(2.), "minimapa: {:?} em vez de {esperado:?}", topo(v));
+
+    // Com a busca do editor aberta, a barra começa onde o texto começa, abaixo do painel dela.
+    v.update(|window, cx| e.update(cx, |s, cx| s.focus(window, cx)));
+    quadro(v);
+    v.simulate_keystrokes("ctrl-f");
+    rolar_ao_topo(v);
+    let texto = v.update(|_, cx| e.read(cx).input_bounds());
+    assert!(texto.top() > area.top(), "o painel de busca abriu acima do texto");
+    v.simulate_mouse_move(texto.center(), None, Modifiers::default());
+    passar(v, 200);
+    let (com_busca, _) = polegador_do_editor(v).expect("à vista");
+    assert_eq!(com_busca.top(), texto.top());
+
+    // Sair da área apaga na hora, e o fade é linear: na metade do tempo, metade da opacidade.
+    passar(v, 100);
+    v.simulate_mouse_move(point(px(500.), area.top() - px(10.)), None, Modifiers::default());
+    passar(v, 400);
+    let (_, alfa) = polegador_do_editor(v).expect("ainda apagando");
+    let meio = cor::barra_polegador().a / 2.;
+    assert!((alfa - meio).abs() < 0.03, "linear: {alfa} em vez de {meio}");
+    passar(v, 400);
+    assert!(polegador_do_editor(v).is_none(), "apagada aos 800 ms");
+}
+
+/// A barra da tabela larga do Preview cabe na faixa reservada embaixo dela, sem invadir as linhas.
+#[gpui_kit::test]
+fn barra_da_tabela_cabe_na_faixa(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("barra-tabela");
+    let linha: String = (1..=20).map(|i| format!("| coluna número {i} ")).collect::<String>() + "|\n";
+    let tabela = format!("{linha}{}|\n{linha}", "|---".repeat(20));
+    std::fs::write(tmp.0.join("docs/larga.md"), tabela).unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/larga.md", FIXA, w, cx));
+    clicar(cx, j, "md-preview");
+    let mut v = VisualTestContext::from_window(j.into(), cx);
+    let v = &mut v;
+    quadro(v);
+    quadro(v);
+    let faixa = v.debug_bounds("md-tabela-faixa").expect("a tabela não cabe");
+    let na_faixa: Vec<_> = polegadores(v).into_iter().filter(|(b, _)| b.bottom() > faixa.top() && b.top() < faixa.bottom()).collect();
+    assert_eq!(na_faixa.len(), 1, "{na_faixa:?}");
+    let (polegador, _) = na_faixa[0];
+    assert_eq!((polegador.top(), polegador.size.height), (faixa.top(), faixa.size.height), "do tamanho da faixa");
+}
+
+/// Listas, blocos de código e fórmulas que não cabem ganham a barra: cada área precisa mesmo transbordar para ela
+/// aparecer. Aqui a opção do Windows é "sempre mostrar", a da plataforma de teste.
+#[gpui_kit::test]
+fn listas_e_blocos_que_nao_cabem_tem_barra(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("barra-listas");
+    for i in 0..60 {
+        std::fs::write(tmp.0.join(format!("src/comum{i:02}.ts")), "x\n").unwrap();
+    }
+    let titulos: String = (0..80).map(|i| format!("## Título {i}\n\n")).collect();
+    let longa = "const nome = 'um valor bem comprido'; ".repeat(20);
+    let formula = vec!["x_{1}"; 80].join(" + ");
+    std::fs::write(tmp.0.join("docs/blocos.md"), format!("```ts\n{longa}\nfim\n```\n\n$$\n{formula}\n$$\n\n{titulos}")).unwrap();
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    let mut v = VisualTestContext::from_window(j.into(), cx);
+    let v = &mut v;
+
+    com(cx, j, &a, |a, w, cx| a.abrir_rapido(w, cx));
+    quadro(v);
+    v.simulate_input("comum");
+    esperar(cx, 200);
+    quadro(v);
+    quadro(v);
+    assert_eq!(polegadores(v).iter().filter(|(b, _)| b.size.width == px(10.)).count(), 1, "abrir rápido");
+    v.simulate_keystrokes("escape");
+
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("docs/blocos.md", FIXA, w, cx));
+    clicar(cx, j, "md-preview");
+    quadro(v);
+    quadro(v);
+    let de_lado: Vec<_> = polegadores(v).into_iter().filter(|(b, _)| b.size.height == px(10.)).collect();
+    assert_eq!(de_lado.len(), 2, "o bloco de código e a fórmula: {de_lado:?}");
+
+    let p = cx.read(|cx| a.read(cx).previa_ativa()).expect("Preview da aba");
+    cx.update(|cx| p.update(cx, |p, cx| p.alternar_sumario(cx)));
+    quadro(v);
+    quadro(v);
+    let no_sumario = polegadores(v).iter().filter(|(b, _)| b.size.width == px(10.)).count();
+    cx.update(|cx| p.update(cx, |p, cx| p.alternar_sumario(cx)));
+    assert_eq!(no_sumario, 1, "sumário");
+
+    let de_10 = |v: &mut VisualTestContext| {
+        quadro(v);
+        quadro(v);
+        polegadores(v).iter().filter(|(b, _)| b.size.width == px(10.)).count()
+    };
+    // O seletor das migalhas, na pasta `src` com os 60 arquivos.
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
+    quadro(v);
+    let e = editor_ativo(cx, &a);
+    let topo_do_texto = v.update(|_, cx| e.read(cx).input_bounds()).top();
+    // O nome do arquivo na linha das migalhas, logo acima do texto, abre a pasta dele.
+    v.simulate_click(point(px(70.), topo_do_texto - px(11.)), Modifiers::default());
+    assert_eq!(de_10(v), 1, "seletor das migalhas");
+    v.simulate_click(point(px(900.), px(700.)), Modifiers::default());
+
+    // A comparação com o disco.
+    digitar(cx, j, &e, "// minha\n");
+    std::fs::write(tmp.0.join("src/a.ts"), "linha do disco\n".repeat(100)).unwrap();
+    com(cx, j, &a, |a, w, cx| a.atualizar(w, cx));
+    clicar(cx, j, "usar-disco");
+    assert_eq!(de_10(v), 1, "comparação");
 }

@@ -4,6 +4,7 @@
 extern crate gpui_kit as gpui;
 
 pub mod avisos;
+pub mod barra;
 pub mod caminhos;
 pub mod colagem;
 pub mod estado;

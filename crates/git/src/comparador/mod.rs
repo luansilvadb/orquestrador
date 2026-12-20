@@ -6,11 +6,12 @@ pub mod modelo;
 pub mod palavras;
 
 use crate::realce;
+use gpui_kit::base::ScrollbarHandle;
 use gpui_kit::{
     fill, font, point, px, size, App, Bounds, ClipboardItem, ContentMask, CursorStyle, DispatchPhase, Element, ElementId, EntityId,
     Font, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
-    SharedString, Style, TextAlign, TextRun, Window,
+    SharedString, Size, Style, TextAlign, TextRun, Window,
 };
 use crate::comparar::{self, Intervalo, Linha, Tipo};
 use modelo::{Celula, Modelo};
@@ -28,6 +29,10 @@ pub const FONTE: &str = orquestrador_ui::tema::FONTE_CODIGO;
 pub const VAO: f32 = 40.;
 /// `padding-block` da `pre` no lado a lado com quebra.
 pub const MARGEM_LADO: f32 = 8.;
+/// Régua de marcas, na borda direita do comparador.
+pub const LARGURA_REGUA: f32 = 10.;
+/// O que a barra de rolagem deixa livre à direita: a régua e o contorno de 1 px da marca atual, que sai para fora dela.
+pub const COLUNA_REGUA: f32 = LARGURA_REGUA + 1.;
 /// Divisor: cada lado com pelo menos 15%.
 pub const MIN_PCT: f32 = 15.;
 pub const MAX_PCT: f32 = 85.;
@@ -728,6 +733,32 @@ impl Comparador {
 
     pub fn arrastando_divisor(&self) -> bool {
         matches!(self.arraste, Some(Arraste::Divisor { .. }))
+    }
+}
+
+/// A rolagem do comparador para a barra: o offset é o negativo de `rolagem`, o viewport é a caixa do último quadro sem a
+/// coluna da régua (a barra fica logo à esquerda dela) e o conteúdo, a altura do palco. A própria barra redesenha a
+/// vista depois de mudar o offset.
+#[derive(Clone)]
+pub struct RolagemComparador(pub Rc<RefCell<Comparador>>);
+
+impl ScrollbarHandle for RolagemComparador {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        let mut caixa = self.0.borrow().caixa;
+        caixa.size.width -= px(COLUNA_REGUA);
+        caixa
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        point(px(0.), px(-self.0.borrow().rolagem))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.0.borrow_mut().rolar_para(-f32::from(offset.y));
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        size(self.viewport_bounds().size.width, px(self.0.borrow().altura_palco()))
     }
 }
 

@@ -11,10 +11,12 @@ use gpui_kit::component::{Sizable as _, WindowExt as _};
 use orquestrador_editor::armazem::Buffer;
 use orquestrador_editor::documento::{self, ComTemaDoEditor, Documento};
 use orquestrador_editor::minimapa::Minimapa;
+use orquestrador_editor::BarraDoEditor;
 use gpui_kit::{
-    actions, div, prelude::*, px, App, Context, EventEmitter, FocusHandle, Focusable, KeyBinding, Subscription,
-    Task, Window,
+    actions, div, prelude::*, px, App, Context, EventEmitter, FocusHandle, Focusable, KeyBinding, ScrollHandle,
+    Subscription, Task, Window,
 };
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 
 actions!(visao_conflito, [Salvar]);
@@ -61,7 +63,10 @@ pub struct VisaoConflito {
     travado: bool,
     arquivo_sujo: bool,
     documento: Documento,
+    /// A barra de rolagem do editor, desenhada por cima do minimapa.
+    barra: BarraDoEditor,
     foco: FocusHandle,
+    rolagem_trechos: ScrollHandle,
     _editor: Subscription,
     _tarefas: Vec<Task<()>>,
 }
@@ -98,6 +103,8 @@ impl VisaoConflito {
                 }
             }
         });
+        let barra = BarraDoEditor::default();
+        documento.editor.update(cx, |e, _| barra.instalar(e));
         let mut v = VisaoConflito {
             fonte,
             guarda,
@@ -110,7 +117,9 @@ impl VisaoConflito {
             travado: false,
             arquivo_sujo: false,
             documento,
+            barra,
             foco: cx.focus_handle(),
+            rolagem_trechos: ScrollHandle::new(),
             _editor: sub,
             _tarefas: Vec::new(),
         };
@@ -520,6 +529,7 @@ impl Render for VisaoConflito {
                 .p(px(8.))
                 .max_h(px(160.))
                 .overflow_y_scroll()
+                .track_scroll(&self.rolagem_trechos)
                 .border_b_1()
                 .border_color(cor::hairline())
                 .child(texto(
@@ -541,10 +551,13 @@ impl Render for VisaoConflito {
                 }
                 lista = lista.child(linha);
             }
-            corpo = corpo.child(lista);
+            corpo = corpo.child(
+                div().relative().flex().flex_col().flex_none().child(lista).child(barra::lista_vertical(&self.rolagem_trechos)),
+            );
         }
         corpo.child(
             div()
+                .relative()
                 .flex()
                 .flex_1()
                 .min_h_0()
@@ -564,7 +577,9 @@ impl Render for VisaoConflito {
                             .into_any_element(),
                     ))),
                 )
-                .child(Minimapa::new(self.documento.editor.clone())),
+                .child(Minimapa::new(self.documento.editor.clone()))
+                // Por último: o polegador passa por cima do minimapa.
+                .child(self.barra.camada(("barra-conflito", self.documento.editor.entity_id()))),
         )
     }
 }

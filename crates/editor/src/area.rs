@@ -6,6 +6,7 @@ use crate::armazem::{
     self, chave_conflito, codificar_recuperacao, decodificar_recuperacao, ler_recuperacao, normalizar_quebras, para_disco,
     ArquivoChaves, Buffer, BufferRecuperado, Chaves, RascunhoConflito, Recuperacao, Rolagem,
 };
+use crate::barra_rolagem::BarraDoEditor;
 use crate::caminhos::{absoluto_no_projeto, Cursor};
 use orquestrador_ui::caminhos::{self, dividir, eh_absoluto, mesmo_caminho, nome_arquivo, relativo_a, resto_sob, trocar_base, TipoCopia};
 use crate::documento::{self, Comando, ComTemaDoEditor, Documento};
@@ -119,6 +120,8 @@ struct EstadoDoc {
     rolagem: Option<Rolagem>,
     git: crate::gutter_git::EstadoGit,
     assinatura: Option<Subscription>,
+    /// A barra de rolagem do editor, desenhada por cima do minimapa.
+    barra: BarraDoEditor,
 }
 
 impl EstadoDoc {
@@ -144,6 +147,7 @@ struct Comparacao {
     rascunho: String,
     /// Disco contra rascunho, calculado ao abrir.
     linhas: Vec<(crate::comparar::Linha, SharedString)>,
+    rolagem: gpui::ScrollHandle,
 }
 
 type Resposta = Box<dyn FnOnce(&mut AreaEditor, Option<&'static str>, &mut Window, &mut Context<AreaEditor>)>;
@@ -639,6 +643,7 @@ impl AreaEditor {
         });
         let e = self.estado(&doc_id);
         e.assinatura = Some(sub);
+        editor.update(cx, |s, _| e.barra.instalar(s));
         // Restaura cursor e rolagem guardados.
         if let Some(c) = e.cursor {
             d.revelar(c.line, c.col, window, cx);
@@ -1281,6 +1286,7 @@ impl AreaEditor {
             linhas: crate::comparar::linhas(&v.texto, &rascunho),
             disco: v.clone(),
             rascunho,
+            rolagem: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -2320,6 +2326,7 @@ impl AreaEditor {
             return col.child(p).into_any_element();
         }
         let camada_git = self.git_camada(&doc_id, &editor, cx);
+        let barra = self.docs.get(&doc_id).map(|e| e.barra.camada(("barra-editor", editor.entity_id())));
         let id_doc = doc_id.clone();
         let ent_k = ent.clone();
         let editor_el = div()
@@ -2388,7 +2395,9 @@ impl AreaEditor {
                 }
             })
             // Depois do minimapa: a régua fica por cima dele.
-            .children(camada_git);
+            .children(camada_git)
+            // Por último: o polegador passa por cima do minimapa e das marcas, como no VS Code.
+            .children(barra);
         col.child(editor_el).into_any_element()
     }
 
@@ -2540,7 +2549,7 @@ impl AreaEditor {
         let c = self.comparacao.as_ref()?;
         let usar = c.modo == ModoComparacao::Usar;
         let titulo_m = if usar { "Usar a versão do disco?" } else { "Salvar sua edição sobre o disco?" };
-        let corpo = crate::comparar::vista(&c.caminho, &c.linhas, usar);
+        let corpo = crate::comparar::vista(&c.caminho, &c.linhas, usar, &c.rolagem);
         let rodape = div()
             .flex()
             .justify_end()

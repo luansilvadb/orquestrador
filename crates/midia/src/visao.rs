@@ -12,8 +12,9 @@ use gpui_kit::component::Sizable;
 use gpui_kit::{
     actions, anchored, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba, Anchor, App, Bounds, Context,
     EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    Pixels, RenderImage, SharedString, Task, Window, WindowHandle, AnyWindowHandle,
+    Pixels, Point, RenderImage, ScrollHandle, SharedString, Task, Window, WindowHandle, AnyWindowHandle,
 };
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::icone;
 use std::cell::Cell;
@@ -58,6 +59,8 @@ enum FonteImagem {
 struct Imagem {
     fonte: FonteImagem,
     real: bool,
+    /// Do `Tamanho real`.
+    rolagem: ScrollHandle,
     _carga: Task<()>,
 }
 
@@ -336,6 +339,8 @@ impl VisaoMidia {
     pub fn alternar_tamanho(&mut self, cx: &mut Context<Self>) {
         if let Corpo::Imagem(i) = &mut self.corpo {
             i.real = !i.real;
+            // O `Tamanho real` abre sempre no começo da imagem.
+            i.rolagem.set_offset(Point::default());
             cx.notify();
         }
     }
@@ -453,7 +458,7 @@ impl VisaoMidia {
                         cx.notify();
                     });
                 });
-                Corpo::Imagem(Imagem { fonte: FonteImagem::Lendo, real: false, _carga: carga })
+                Corpo::Imagem(Imagem { fonte: FonteImagem::Lendo, real: false, rolagem: ScrollHandle::new(), _carga: carga })
             }
             Some(t) => {
                 // As regras de `stream_path_at` (caminho absoluto, extensão de áudio ou vídeo); o Media Foundation lê do disco.
@@ -718,22 +723,34 @@ impl VisaoMidia {
             .child(rotulo);
         let corpo = match &i.fonte {
             FonteImagem::Pronta { imagem, largura, altura } if i.real => div()
-                .id("imagem-rolagem")
+                .relative()
                 .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_scroll()
                 .child(
-                    div().flex().min_w_full().min_h_full().child(
-                        img(imagem.clone())
-                            .m_auto()
-                            .flex_none()
-                            .w(px(*largura as f32))
-                            .h(px(*altura as f32))
-                            .object_fit(ObjectFit::Fill)
-                            .debug_selector(|| "midia-imagem".into()),
-                    ),
+                    div()
+                        .id("imagem-rolagem")
+                        .flex()
+                        .items_start()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .track_scroll(&i.rolagem)
+                        .child(
+                            // Sem encolher nem esticar: a caixa fica do tamanho da imagem maior que a área, e é o que rola.
+                            div().flex().flex_none().min_w_full().min_h_full().child(
+                                img(imagem.clone())
+                                    .m_auto()
+                                    .flex_none()
+                                    .w(px(*largura as f32))
+                                    .h(px(*altura as f32))
+                                    .object_fit(ObjectFit::Fill)
+                                    .debug_selector(|| "midia-imagem".into()),
+                            ),
+                        ),
                 )
+                .child(barra::lista(&i.rolagem))
                 .into_any_element(),
             FonteImagem::Pronta { imagem, .. } => div()
                 .flex()

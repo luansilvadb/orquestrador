@@ -2,18 +2,21 @@
 //! comparador próprio (`crate::comparador`), lado a lado por padrão ou unificado, com o realce do editor e diferença
 //! por palavra. No diff do índice, as ações por bloco (preparar, tirar do preparo, descartar) e descartar o arquivo; no
 //! commit, só leitura.
-use crate::comparador::{limitar_pct, Comparador, Corpo, Realce};
+use crate::comparador::{limitar_pct, Comparador, Corpo, Realce, RolagemComparador, COLUNA_REGUA, LARGURA_REGUA};
 use crate::comparar::{self, BlocoPatch, TipoUnidade};
 use crate::comum::{self, acao, botao, Alvo};
 use crate::fonte::{Diff, Fonte, HunkRef, ReviewDiff};
 use crate::guarda::GuardaGit;
 use crate::sondagem::Sondagem;
+use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    actions, div, prelude::*, px, rgb, App, Context, CursorStyle, Div, EventEmitter, FocusHandle, Focusable, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Stateful, Task, Window,
+    actions, canvas, div, prelude::*, px, rgb, App, Context, CursorStyle, DispatchPhase, Div, EventEmitter, FocusHandle,
+    Focusable, HitboxBehavior, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle,
+    SharedString, Stateful, Task, Window,
 };
+use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::TooltipTexto as _;
 use std::cell::RefCell;
@@ -97,6 +100,9 @@ pub struct VisaoDiff {
     /// Ponteiro parado sobre o divisor há 300 ms: a linha fica azul e larga.
     divisor_realce: bool,
     divisor_sobre: bool,
+    /// O ponteiro passou pela régua e não saiu do comparador (ver `vigiar_regua`). O valor diz se a janela o reportava
+    /// sobre ela na hora: só então a saída da janela, que no GPUI não move o mouse, conta como saída.
+    barra_pela_regua: Option<bool>,
     /// A ação do Git em curso: uma por vez, guardada por `ocupado`.
     _acao: Option<Task<()>>,
     _tarefas: Vec<Task<()>>,
@@ -133,6 +139,7 @@ impl VisaoDiff {
             foco_divisor: cx.focus_handle(),
             divisor_realce: false,
             divisor_sobre: false,
+            barra_pela_regua: None,
             _acao: None,
             _tarefas: Vec::new(),
         };
@@ -681,9 +688,42 @@ impl VisaoDiff {
         Some(caixa.child(self.acao_preparo(true, c, n, cx)).into_any_element())
     }
 
+    /// A área da barra acaba antes da coluna da régua, e ali o modo `HoverArea` a apagaria com o mouse ainda no
+    /// comparador. Cobre o comparador inteiro sem tomar eventos de ninguém: do mouse na régua até sair do comparador, a
+    /// barra fica à vista.
+    fn vigiar_regua(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let vista = cx.entity();
+        canvas(
+            |caixa, window, _| window.insert_hitbox(caixa, HitboxBehavior::Normal),
+            move |caixa, area, window, _| {
+                window.on_mouse_event(move |ev: &MouseMoveEvent, fase, window, cx| {
+                    if fase != DispatchPhase::Capture {
+                        return;
+                    }
+                    // Como a barra: o divisor, as marcas e as ações do vão não tiram o mouse da área.
+                    let dentro = area.should_handle_scroll(window);
+                    let na_janela = window.is_window_hovered();
+                    let na_regua = ev.position.x >= caixa.right() - px(COLUNA_REGUA);
+                    vista.update(cx, |this, cx| {
+                        let antes = this.barra_pela_regua;
+                        let agora = (dentro && (na_regua || antes.is_some())).then(|| antes.unwrap_or(na_janela));
+                        if agora != antes {
+                            this.barra_pela_regua = agora;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
     /// Faixa de visão geral à direita: uma marca por unidade, na posição dela no palco.
     fn regua(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut regua = div().absolute().top_0().right_0().bottom_0().w(px(10.));
+        let mut regua = div().absolute().top_0().right_0().bottom_0().w(px(LARGURA_REGUA));
         let Some(m) = &self.mostrado else { return regua };
         let e = m.estado.borrow();
         if e.geo_atual().is_none() {
@@ -715,7 +755,8 @@ impl VisaoDiff {
             };
             // A atual mantém a cor e ganha um contorno claro de 1 px por fora (`box-shadow: 0 0 0 1px #fff`).
             if cur == Some(i) {
-                regua = regua.child(div().absolute().right(px(-1.)).w(px(12.)).top(px(y - 1.)).h(px(h + 2.)).bg(rgb(0xffffff)));
+                let contorno = div().absolute().right(px(-1.)).w(px(LARGURA_REGUA + 2.));
+                regua = regua.child(contorno.top(px(y - 1.)).h(px(h + 2.)).bg(rgb(0xffffff)));
             }
             regua = regua.child(marca);
         }
@@ -842,19 +883,26 @@ pub(crate) fn confirmar(
     let aceitar = std::rc::Rc::new(aceitar);
     // O diálogo se redesenha a cada quadro: as linhas são separadas uma vez só.
     let linhas: Rc<[SharedString]> = corpo.lines().map(|l| if l.is_empty() { " ".into() } else { l.to_string().into() }).collect();
+    let rolagem = ScrollHandle::new();
     window.open_alert_dialog(cx, move |alerta, _, _| {
         let aceitar = aceitar.clone();
         alerta
             .title(titulo)
             .description(
                 div()
-                    .id("corpo")
-                    .max_h(px(256.))
-                    .overflow_y_scroll()
-                    .font_family(tema::FONTE_MONO)
-                    .text_size(tema::TEXTO_LABEL)
-                    .whitespace_nowrap()
-                    .children(linhas.iter().map(|l| div().child(l.clone()))),
+                    .relative()
+                    .child(
+                        div()
+                            .id("corpo")
+                            .max_h(px(256.))
+                            .overflow_y_scroll()
+                            .track_scroll(&rolagem)
+                            .font_family(tema::FONTE_MONO)
+                            .text_size(tema::TEXTO_LABEL)
+                            .whitespace_nowrap()
+                            .children(linhas.iter().map(|l| div().child(l.clone()))),
+                    )
+                    .child(barra::lista_vertical(&rolagem)),
             )
             .ok_text(ok)
             .ok_variant(ButtonVariant::Danger)
@@ -868,7 +916,7 @@ pub(crate) fn confirmar(
 }
 
 impl Render for VisaoDiff {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let raiz = div()
             .key_context("VisaoDiff")
             .track_focus(&self.foco)
@@ -943,6 +991,12 @@ impl Render for VisaoDiff {
             }
             v
         };
+        let rolagem = RolagemComparador(estado);
+        // Por cima do comparador, numa faixa própria à esquerda da régua.
+        let mut barra_rolagem = barra::codigo_vertical(&rolagem);
+        if self.barra_pela_regua.is_some_and(|na_janela| !na_janela || window.is_window_hovered()) {
+            barra_rolagem = barra_rolagem.mode(ScrollbarMode::Always);
+        }
         raiz.child(self.barra(cx)).child(
             div()
                 .relative()
@@ -951,6 +1005,8 @@ impl Render for VisaoDiff {
                 .min_h_0()
                 .overflow_hidden()
                 .child(corpo)
+                .child(self.vigiar_regua(cx))
+                .child(barra_rolagem)
                 .children(sobre)
                 .child(self.regua(cx)),
         )

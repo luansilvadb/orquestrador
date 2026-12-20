@@ -2,7 +2,7 @@
 //! `›`. Clicar num item abre o seletor com o conteúdo da pasta dele; pasta desce um nível, arquivo abre como prévia.
 use crate::area::{Abertura, AreaEditor};
 use crate::modelo::Grupo;
-use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, MouseButton, SharedString, WeakEntity};
+use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, MouseButton, ScrollHandle, SharedString, WeakEntity};
 use orquestrador_core::ide::files::Entry;
 use orquestrador_ui::icone_arquivo;
 use orquestrador_ui::tema::{self, cor};
@@ -17,11 +17,13 @@ pub struct Seletor {
     /// As entradas da pasta ou por que não abriu; `None` enquanto lê.
     pub leitura: Option<Result<Vec<Entry>, String>>,
     pub ancora: gpui::Point<gpui::Pixels>,
+    /// Da lista da pasta.
+    rolagem: ScrollHandle,
 }
 
 impl Seletor {
     pub fn new(grupo: Grupo, indice: usize, pasta: String, marcado: String, ancora: gpui::Point<gpui::Pixels>) -> Self {
-        Seletor { grupo, indice, pasta, marcado, leitura: None, ancora }
+        Seletor { grupo, indice, pasta, marcado, leitura: None, ancora, rolagem: ScrollHandle::new() }
     }
 }
 
@@ -136,7 +138,7 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
                 .child(div().truncate().child(s.pasta.clone())),
         );
     }
-    let mut lista = div().id("migalha-lista").flex().flex_col().py(px(2.)).max_h(px(300.)).overflow_y_scroll();
+    let mut lista = div().id("migalha-lista").flex().flex_col().py(px(2.)).max_h(px(300.)).overflow_y_scroll().track_scroll(&s.rolagem);
     let entradas: &[Entry] = match &s.leitura {
         Some(Ok(entradas)) => entradas,
         Some(Err(e)) => {
@@ -181,6 +183,6 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
                 .when(e.dir, |d| d.child(icone("icons/chevron-right.svg", 14., cor::text_secondary()))),
         );
     }
-    caixa = caixa.child(lista);
+    caixa = caixa.child(div().relative().child(lista).child(orquestrador_ui::barra::lista_vertical(&s.rolagem)));
     deferred(anchored().position(s.ancora).snap_to_window_with_margin(px(8.)).child(caixa)).with_priority(1).into_any_element()
 }

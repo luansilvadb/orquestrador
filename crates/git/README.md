@@ -33,13 +33,15 @@ ou `Alvo::Commit { hash, caminho }` (lido uma vez). Métodos: `definir_ativa`, `
 O corpo é o comparador próprio (módulo interno `comparador`), porte do `FileDiff` do `@pierre/diffs` 1.2.12 com esta
 configuração: a fonte de código do tema (`tema::FONTE_CODIGO`, Consolas 15,5/19 px, a largura que o Chromium desenha), calha com número e −/+, vão de 40 px com divisor arrastável e ações do bloco,
 células vazias hachuradas, `word-alt`, régua e F8/Shift+F8 pela geometria calculada.
-Ctrl+C copia a seleção; setas, PageUp/PageDown, Home/End rolam.
+Ctrl+C copia a seleção; setas, PageUp/PageDown, Home/End rolam. A régua (10 px na borda direita, marcas clicáveis) e a
+barra de 14 px (`orquestrador_ui::barra`) têm faixas separadas: a barra fica por cima do comparador, logo à esquerda da
+régua.
 
 ## `VisaoConflito` (aba do editor)
 
 `VisaoConflito::new(fonte, guarda, caminho, rascunho, window, cx)`; `rascunho` vem da recuperação. Métodos: `mostrar`
 (a aba voltou a ser a atual), `definir_travado`, `definir_arquivo_sujo`, `rascunho()`. Eventos `EventoConflito`:
 `Rascunho(RascunhoConflito)` (sujo e recuperação), `AtualizarGit`, `Fechar` (resolvido ou removido). O texto final usa o
-`Documento` e o `Minimapa` do `orquestrador-editor`.
+`Documento`, o `Minimapa` e a `BarraDoEditor` (por cima do minimapa) do `orquestrador-editor`.
 
 Na tela Git, Shift+F10 e a tecla de menu abrem o menu de contexto da linha focada.
