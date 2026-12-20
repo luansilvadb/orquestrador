@@ -1,18 +1,11 @@
-//! Tudo o que é específico do sistema operacional: processos e Job, consulta de processo, COM, Lixeira, Explorer,
-//! clipboard, memória, pastas do usuário e os nomes dos shells. `windows.rs` implementa; `other.rs` (macOS, Linux)
-//! responde "Ainda não suportado neste sistema.", ou `None`/vazio quando o chamador já trata a ausência. Fora daqui
-//! nenhum módulo chama a API do sistema diretamente.
+//! Tudo o que é específico do Windows: processos e Job, consulta de processo, COM, Lixeira, Explorer, clipboard,
+//! memória, pastas do usuário e os nomes dos shells, implementados em `windows.rs`. Fora daqui nenhum módulo chama a
+//! API do sistema diretamente.
 use std::path::PathBuf;
 
-#[cfg(windows)]
 mod windows;
-#[cfg(not(windows))]
-mod other;
 
-#[cfg(windows)]
 pub use windows::*;
-#[cfg(not(windows))]
-pub use other::*;
 
 /// Sem os espaços nem as aspas em volta.
 fn sem_aspas(s: &str) -> &str {
@@ -58,8 +51,6 @@ pub enum ErroShell {
     Recusada,
     /// O item não cabe na Lixeira, ou a da unidade está desligada: só daria para apagar de vez.
     SemLixeira,
-    /// Este sistema ainda não faz a operação.
-    NaoSuportado,
 }
 
 #[cfg(test)]

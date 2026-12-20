@@ -355,7 +355,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 1);
     }
 
-    #[cfg(windows)]
     #[test]
     fn salva_quando_o_arquivo_e_liberado_sem_deixar_temporario() {
         use std::os::windows::fs::OpenOptionsExt;

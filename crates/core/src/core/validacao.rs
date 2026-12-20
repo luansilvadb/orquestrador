@@ -141,7 +141,6 @@ mod tests {
 
     /// Um comando que passa é uma linha; o que falha traz o código, as últimas 60 linhas e o log; o primeiro que falha
     /// não impede o seguinte.
-    #[cfg(windows)]
     #[test]
     fn roda_em_sequencia_e_a_falha_traz_o_fim_e_o_log() {
         let t = Tmp::new("orq-validacao", "rodar");
@@ -162,7 +161,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 70, "o log tem a saída inteira");
     }
 
-    #[cfg(windows)]
     #[test]
     fn prazo_estourado_encerra_e_diz() {
         let t = Tmp::new("orq-validacao", "prazo");

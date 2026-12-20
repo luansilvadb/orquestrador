@@ -55,13 +55,7 @@ fn validate_path(path: &Path) -> Result<&Path, String> {
 fn executable_in_path(name: &str) -> bool {
     let Some(path) = env::var_os("PATH") else { return false };
     env::split_paths(&path).any(|dir| {
-        if dir.join(name).is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        return [".exe", ".com"].iter().any(|ext| dir.join(format!("{name}{ext}")).is_file());
-        #[cfg(not(windows))]
-        false
+        dir.join(name).is_file() || [".exe", ".com"].iter().any(|ext| dir.join(format!("{name}{ext}")).is_file())
     })
 }
 
@@ -708,32 +702,17 @@ mod tests {
         assert_eq!(cargo_edition(&src), "2021");
     }
 
-    #[cfg(windows)]
     fn print_file(file: &Path) -> Command {
         let mut cmd = crate::proc::quiet("cmd");
         cmd.arg("/C").arg("type").arg(file);
         cmd
     }
 
-    #[cfg(not(windows))]
-    fn print_file(file: &Path) -> Command {
-        let mut cmd = crate::proc::quiet("cat");
-        cmd.arg(file);
-        cmd
-    }
-
     #[test]
     fn run_encerra_o_processo_que_passa_do_prazo() {
-        #[cfg(windows)]
         let cmd = {
             let mut cmd = crate::proc::quiet("ping");
             cmd.args(["-n", "30", "127.0.0.1"]);
-            cmd
-        };
-        #[cfg(not(windows))]
-        let cmd = {
-            let mut cmd = crate::proc::quiet("sleep");
-            cmd.arg("30");
             cmd
         };
         let started = Instant::now();

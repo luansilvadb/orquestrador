@@ -1019,7 +1019,6 @@ mod tests {
         assert!(fora.0.join("segredo.txt").exists(), "a limpeza do projeto não pode seguir a junção");
     }
 
-    #[cfg(windows)]
     #[test]
     fn link_nao_entra_na_substituicao() {
         let t = repo_tmp("link");
@@ -1053,7 +1052,6 @@ mod tests {
         assert_eq!(quick_open(&t.0, "b.txt").unwrap().paths, vec!["pasta/b.txt"]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn sem_repositorio_a_pesquisa_nao_entra_em_juncao() {
         let fora = Tmp::new("orq-search", "sem-git-junction-fora");
@@ -1077,7 +1075,6 @@ mod tests {
 
     /// Um arquivo grande travado por outro programa sem compartilhamento dá grande, não ilegível: o tamanho vem do
     /// `metadata`, antes de abrir o arquivo.
-    #[cfg(windows)]
     #[test]
     fn arquivo_grande_e_travado_da_grande() {
         use std::os::windows::fs::OpenOptionsExt;

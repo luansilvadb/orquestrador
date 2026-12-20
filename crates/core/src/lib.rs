@@ -1,4 +1,7 @@
-//! Backend do Orquestrador, sem interface: terminais em que um CLI orquestra e outros executam.
+//! Backend do Orquestrador, sem interface: terminais em que um CLI orquestra e outros executam. Só para Windows.
+#[cfg(not(windows))]
+compile_error!("O Orquestrador só roda no Windows.");
+
 pub mod agents;
 pub mod clis;
 pub mod config;

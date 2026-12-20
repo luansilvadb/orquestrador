@@ -1,9 +1,6 @@
 // Embute no exe do Windows o ícone (ID 1, o que a janela do gpui carrega) e o VERSIONINFO.
 fn main() {
     println!("cargo:rerun-if-changed=empacotamento/icon.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
     let raiz = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let icone = std::path::Path::new(&raiz).join("empacotamento").join("icon.ico");
     let versao = std::env::var("CARGO_PKG_VERSION").unwrap();

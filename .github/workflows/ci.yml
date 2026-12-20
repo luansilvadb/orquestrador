@@ -1,5 +1,5 @@
-# Checks a cada push em main e a cada pull request: testes e clippy no Windows, em jobs paralelos, e compilação do backend
-# (orquestrador-core) em Linux e macOS. Sem segredos, sem assinatura, sem publicação.
+# Checks a cada push em main e a cada pull request: testes e clippy no Windows, em jobs paralelos. O app é só para
+# Windows. Sem segredos, sem assinatura, sem publicação.
 name: ci
 
 on:
@@ -61,22 +61,3 @@ jobs:
       - name: Clippy
         shell: bash
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-  # Só compila o backend fora do Windows (macOS e Linux). A interface é só para Windows.
-  compilar:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Compilação do backend fora do Windows
-        shell: bash
-        run: cargo check -p orquestrador-core --all-targets

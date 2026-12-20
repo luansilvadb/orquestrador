@@ -365,7 +365,6 @@ pub fn owner_state(pid: u32, started: u64) -> Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
     use crate::platform::start_time;
     use crate::testutil::{git, write, Tmp};
 
@@ -381,16 +380,9 @@ mod tests {
     /// Um comando que passa do prazo é morto na hora: `saida_com_prazo` não espera o filho terminar.
     #[test]
     fn comando_que_passa_do_prazo_e_morto_e_volta_sem_esperar() {
-        #[cfg(windows)]
         let cmd = {
             let mut cmd = quiet("ping");
             cmd.args(["-n", "30", "127.0.0.1"]);
-            cmd
-        };
-        #[cfg(not(windows))]
-        let cmd = {
-            let mut cmd = quiet("sleep");
-            cmd.arg("30");
             cmd
         };
         let started = Instant::now();
@@ -400,7 +392,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
-    #[cfg(windows)]
     #[test]
     fn dono_vivo_morto_e_pid_reaproveitado() {
         let me = std::process::id();
@@ -414,7 +405,6 @@ mod tests {
         assert_eq!(owner_state(pid, t), Owner::Dead);
     }
 
-    #[cfg(windows)]
     #[test]
     fn job_mata_a_arvore() {
         // cmd -> ping: matar o job leva os dois.
@@ -463,7 +453,6 @@ mod tests {
         assert!(git_bytes_ate(dir, &["cat-file", "blob", "nao-existe"], 100).unwrap_err().contains("nao-existe"));
     }
 
-    #[cfg(windows)]
     #[test]
     fn mesma_pasta_ignora_maiusculas_e_pasta_inexistente_nao_e() {
         let dir = &Tmp::new("orq-proc", "mesma").0;

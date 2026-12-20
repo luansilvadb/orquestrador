@@ -36,7 +36,6 @@ fn agora_us() -> u64 {
 
 /// Pede `WM_PAINT` já, sem esperar o próximo vsync. O aviso postado antes chega primeiro à thread da janela (mensagens
 /// postadas vêm antes do `WM_PAINT`), então o quadro já sai com a vista suja.
-#[cfg(windows)]
 fn redesenhar_ja() {
     #[link(name = "user32")]
     extern "system" {
@@ -47,9 +46,6 @@ fn redesenhar_ja() {
         unsafe { InvalidateRect(h, std::ptr::null(), 0) };
     }
 }
-
-#[cfg(not(windows))]
-fn redesenhar_ja() {}
 
 pub fn chave(projeto: Option<&str>, id: &str) -> Chave {
     (projeto.map(str::to_string), id.to_string())
@@ -197,7 +193,6 @@ pub struct Registro {
 
 /// Medido: o PowerShell só ecoa a tecla no tique seguinte do timer do Windows, de 15,6 ms por
 /// padrão, o que põe 0 a 25 ms em cada eco; com 1 ms o eco fica em ~12 ms constantes. Vale para o processo todo.
-#[cfg(windows)]
 fn timer_de_1ms() {
     #[link(name = "winmm")]
     extern "system" {
@@ -226,7 +221,6 @@ fn timer_de_1ms() {
 
 impl Registro {
     pub fn novo() -> (Arc<Registro>, Avisos) {
-        #[cfg(windows)]
         timer_de_1ms();
         let (aviso, avisos) = async_channel::unbounded();
         let projetos: Arc<OnceLock<Weak<Projects>>> = Arc::default();
@@ -364,7 +358,7 @@ mod testes {
 /// Bancada de latência sem janela: o core de verdade, 4 pwsh despejando e um quinto recebendo teclas pelo mesmo caminho
 /// da vista (`Registro::escrever`). Mede tecla → eco no `Term`. Uso (cerca de 1 min, Windows com pwsh):
 /// `cargo test --release -p orquestrador-app bancada_latencia -- --ignored --nocapture`.
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod bancada {
     use super::*;
     use orquestrador_core::agents::{cli, session};

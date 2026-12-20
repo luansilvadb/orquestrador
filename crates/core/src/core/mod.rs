@@ -701,17 +701,16 @@ impl Core {
             (None, Some(_)) => return Err(SEM_PROJETO.into()),
         };
         inner.slots.remove(id);
-        let mut started = Err("Ainda não suportado neste sistema.".to_string());
+        // O primeiro PowerShell que iniciar vale; sem nenhum, fica o erro do último.
+        let mut falha = String::new();
         for program in crate::platform::SHELLS {
-            started = self.spawn(&mut inner, id, &cli::shell(program, &dir), Some((cols, rows)), None).map(|_| program);
-            if started.is_ok() {
-                break;
+            match self.spawn(&mut inner, id, &cli::shell(program, &dir), Some((cols, rows)), None) {
+                Ok(()) => return Ok(program.to_string()),
+                Err(e) => falha = e,
             }
         }
-        if started.is_err() {
-            inner.slots.remove(id);
-        }
-        started.map(str::to_string)
+        inner.slots.remove(id);
+        Err(falha)
     }
 
     /// Fecha o shell `id`: tira o slot, e o processo morre com ele. Não emite evento. Id que não é de shell ou
@@ -1528,7 +1527,6 @@ mod tests {
 
     /// A limpeza das sessões órfãs, que pode esperar segundos por arquivo preso, roda sem o lock do projeto: os
     /// terminais e o agendador da admissão não esperam por ela.
-    #[cfg(windows)]
     #[test]
     fn orfa_presa_nao_segura_o_lock_ao_abrir_o_orquestrador() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1831,7 +1829,6 @@ mod tests {
         core.inner.lock().unwrap().slots.get(id).is_some_and(|s| s.term.is_some())
     }
 
-    #[cfg(windows)]
     #[test]
     fn shell_abre_recusa_o_mesmo_id_sai_com_exit_e_volta_a_abrir() {
         let (emit, eventos) = gravador();
@@ -1851,7 +1848,6 @@ mod tests {
     }
 
     /// Com o lock do `Core` preso (o laço da sessão lendo o disco), a tecla chega ao shell do mesmo jeito.
-    #[cfg(windows)]
     #[test]
     fn term_write_nao_espera_o_lock_do_core() {
         let (core, _root) = git_core("write-sem-lock");
@@ -1871,7 +1867,6 @@ mod tests {
     }
 
     /// A saída agrupada continua inteira e em ordem: um `seq` por entrega, sem buraco, e os bytes entregues são os do buffer.
-    #[cfg(windows)]
     #[test]
     fn saida_agrupada_chega_inteira_e_em_ordem() {
         let (mut core, root) = git_core("saida-agrupada");
@@ -1900,7 +1895,6 @@ mod tests {
         core.shutdown();
     }
 
-    #[cfg(windows)]
     #[test]
     fn dois_shells_abertos_ao_mesmo_tempo() {
         let (core, _root) = git_core("dois-shells");
@@ -1913,7 +1907,6 @@ mod tests {
 
     /// O CLI do shell vem do processo: um `codex.exe` (aqui uma cópia do ping, que sai sozinha) rodando nele conta enquanto
     /// vive; a linha digitada com o nome não conta, a outra aba não vê, e depois que ele sai a aba volta a ser shell comum.
-    #[cfg(windows)]
     #[test]
     fn cli_do_shell_vem_do_processo_e_some_quando_ele_sai() {
         let (core, root) = git_core("shell-cli");
@@ -2160,7 +2153,6 @@ mod tests {
     /// A validação roda só no lote que alterou arquivos, com os comandos detectados no fim dele, depois da foto do fim: o
     /// que ela gera não conta como do lote, é dito na seção dela e não volta como fora de lote no lote seguinte. O lote
     /// que não alterou nada não tem seção VALIDAÇÃO.
-    #[cfg(windows)]
     #[test]
     fn validacao_roda_so_no_lote_que_alterou_e_o_que_ela_gera_e_dito() {
         let (core, root) = git_core("validacao");
@@ -2197,7 +2189,6 @@ mod tests {
     }
 
     /// Quantos nós de título `titulo` a sessão já anunciou.
-    #[cfg(windows)]
     fn abertos(eventos: &Eventos, titulo: &str) -> usize {
         eventos.lock().unwrap().iter().filter(|(nome, v)| nome == "node-added" && v["title"] == titulo).count()
     }
@@ -2214,7 +2205,6 @@ mod tests {
 
     /// A validação que falha abre um corretor, com o prompt fixo e o resultado até ali; o que ele altera é dito na seção
     /// CORREÇÃO, a validação roda de novo e o revisor vê tudo. A seção GIT continua só com o que os executores fizeram.
-    #[cfg(windows)]
     #[test]
     fn validacao_que_falha_ganha_corretor_e_o_revisor_ve_a_correcao() {
         let (core, root) = git_core("correcao");
@@ -2247,7 +2237,6 @@ mod tests {
 
     /// O corretor tenta no máximo `TENTATIVAS` vezes; o que não mexeu em nada não ganha outra tentativa; e o lote com
     /// executor interrompido pelo usuário não ganha corretor, mas a validação dele roda e diz o estado.
-    #[cfg(windows)]
     #[test]
     fn correcao_tem_limite_e_nao_passa_por_cima_da_interrupcao() {
         let (emit, eventos) = gravador();

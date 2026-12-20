@@ -192,7 +192,6 @@ fn icone_voltar(b: Bounds<Pixels>, window: &mut Window) {
 
 /// O GPUI não tem janela "sempre no topo" redimensionável: no Windows, `HWND_TOPMOST` e sem o botão de maximizar (que o
 /// duplo clique no quadro arrastável acionaria).
-#[cfg(windows)]
 fn sempre_no_topo(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -209,6 +208,3 @@ fn sempre_no_topo(window: &Window) {
         }
     }
 }
-
-#[cfg(not(windows))]
-fn sempre_no_topo(_: &Window) {}

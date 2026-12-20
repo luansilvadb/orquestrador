@@ -933,7 +933,6 @@ fn erro_lixeira(erro: ErroShell) -> String {
         ErroShell::ItemAusente => "Não foi possível localizar o arquivo para a Lixeira. Nada foi excluído.".into(),
         ErroShell::Recusada => "O Windows não deixou excluir. Pode estar aberto em outro programa ou sem permissão.".into(),
         ErroShell::SemLixeira => "Não cabe na Lixeira ou a Lixeira desta unidade está desligada.".into(),
-        ErroShell::NaoSuportado => "Ainda não suportado neste sistema. Nada foi excluído.".into(),
     }
 }
 
@@ -1191,7 +1190,6 @@ fn erro_colagem(erro: ErroShell) -> String {
         ErroShell::SemOperacao => "Não foi possível iniciar a cópia do Windows. Nada foi colado.".into(),
         ErroShell::ItemAusente => "Não foi possível localizar o item para colar. Nada foi colado.".into(),
         ErroShell::Recusada | ErroShell::SemLixeira => "O Windows não concluiu a operação.".into(),
-        ErroShell::NaoSuportado => "Ainda não suportado neste sistema. Nada foi colado.".into(),
     }
 }
 
@@ -1676,7 +1674,6 @@ src/gerado/
         assert_eq!(rename(root, "B.txt", "B.txt").unwrap(), "B.txt");
     }
 
-    #[cfg(windows)]
     #[test]
     fn link_quebrado_ocupa_o_nome_e_link_nao_e_renomeado() {
         let root = &fixture("links").0;
@@ -1817,7 +1814,6 @@ src/gerado/
         assert!(root.join("Zeta").is_dir());
     }
 
-    #[cfg(windows)]
     #[test]
     fn criacao_nao_sobrescreve_link_quebrado() {
         let root = &fixture("cria-quebrado").0;
@@ -2203,7 +2199,6 @@ src/gerado/
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn item_aberto_em_outro_programa_fica_e_os_outros_saem() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -2220,7 +2215,6 @@ src/gerado/
 
     /// Um arquivo esparso (não ocupa disco) maior que a cota da Lixeira fica no lugar, com `sem_lixeira`; apagar de vez o leva.
     /// Precisa da cota no registro: `ORQ_LIXEIRA_PASTA` é a pasta onde criar e `ORQ_LIXEIRA_GB`, um tamanho acima dela.
-    #[cfg(windows)]
     #[test]
     #[ignore = "depende da cota da Lixeira da unidade; rode à mão com --ignored"]
     fn item_maior_que_a_lixeira_fica_ate_apagar_de_vez() {
@@ -2340,7 +2334,6 @@ src/gerado/
         assert!(!root.join("A.txt").exists());
     }
 
-    #[cfg(windows)]
     #[test]
     fn gravacao_verificada_recusa_link_no_lugar_do_arquivo() {
         let root = &fixture("verifica-link").0;

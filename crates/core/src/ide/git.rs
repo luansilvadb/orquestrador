@@ -1456,7 +1456,6 @@ fn atributos_eol(dir: &Path, rel: &str) -> Result<(String, String), String> {
 mod tests {
     use super::*;
     use crate::testutil::{commit_all, git, identity, write, Tmp};
-    #[cfg(windows)]
     use crate::testutil::junction;
     use std::fs;
 
@@ -2638,7 +2637,6 @@ mod tests {
         assert_eq!(fs::read(dir.join("x.txt")).unwrap(), antes, "a recusa não gravou nada");
     }
 
-    #[cfg(windows)]
     #[test]
     fn junction_no_caminho_do_conflito_e_recusada() {
         let tmp = Tmp::new("orq-git", "junction");
@@ -3127,16 +3125,14 @@ mod tests {
     #[test]
     fn spec_aceita_so_caminhos_normais_com_a_mensagem_certa() {
         let fora = |rel: &str| Err(format!("Caminho fora do projeto: {rel}"));
-        // Unidade só é unidade no Windows: fora dele, `C:` é um nome normal.
-        let unidade = |rel| if cfg!(windows) { fora(rel) } else { Ok(rel) };
         let casos: [(&str, Result<&str, String>); 9] = [
             ("", Err("Caminho vazio.".to_string())),
             ("..", fora("..")),
             ("../a", fora("../a")),
             ("a/../b", fora("a/../b")),
             ("/a", fora("/a")),
-            ("C:/a", unidade("C:/a")),
-            ("C:x", unidade("C:x")),
+            ("C:/a", fora("C:/a")),
+            ("C:x", fora("C:x")),
             ("a.txt", Ok("a.txt")),
             ("pasta/sub/a.txt", Ok("pasta/sub/a.txt")),
         ];
@@ -3147,7 +3143,6 @@ mod tests {
 
     /// Um arquivo não rastreado grande, travado por outro programa sem compartilhamento, dá o aviso e não erro: o
     /// tamanho vem do `metadata`, sem abrir o arquivo.
-    #[cfg(windows)]
     #[test]
     fn nao_rastreado_grande_e_travado_da_o_aviso() {
         use std::os::windows::fs::OpenOptionsExt;

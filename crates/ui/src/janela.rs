@@ -2,7 +2,6 @@
 
 use gpui_kit::Window;
 
-#[cfg(windows)]
 pub fn minimizada(window: &Window) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
@@ -12,9 +11,4 @@ pub fn minimizada(window: &Window) -> bool {
         },
         _ => false,
     }
-}
-
-#[cfg(not(windows))]
-pub fn minimizada(_: &Window) -> bool {
-    false
 }

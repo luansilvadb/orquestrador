@@ -76,7 +76,6 @@ fn abrir_janela(iniciais: Vec<std::path::PathBuf>, atender_pipe: bool) {
         let aberta = gpui_kit::open_window(opcoes, cx, move |window, cx| {
             let view = cx.new(|cx| Bancada::new(backend, eventos, iniciais, cx));
             window.focus(&view.read(cx).foco.clone(), cx);
-            #[cfg(windows)]
             if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) =
                 raw_window_handle::HasWindowHandle::window_handle(window).map(|h| h.as_raw())
             {

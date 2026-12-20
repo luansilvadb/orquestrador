@@ -76,7 +76,6 @@ mod testes {
         std::fs::create_dir_all(&fora).unwrap();
         std::fs::write(fora.join("z"), [0u8; 100]).unwrap();
         // Junction (não pede privilégio) para fora da árvore: não entra na soma.
-        #[cfg(windows)]
         let _ = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(d.join("j")).arg(&fora).output();
         assert_eq!(tamanho(&d), 15);
         let _ = std::fs::remove_dir_all(&d);

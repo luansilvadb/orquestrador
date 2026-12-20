@@ -19,11 +19,9 @@ pub enum Instancia {
 
 /// Mantém o mutex enquanto o app vive.
 pub struct Guarda {
-    #[cfg(windows)]
     mutex: windows_sys::Win32::Foundation::HANDLE,
 }
 
-#[cfg(windows)]
 impl Drop for Guarda {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.mutex) };
@@ -51,7 +49,6 @@ fn largo(texto: &str) -> Vec<u16> {
     texto.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(windows)]
 pub fn reivindicar(args: &[String], cwd: &Path) -> Instancia {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -76,13 +73,7 @@ pub fn reivindicar(args: &[String], cwd: &Path) -> Instancia {
     Instancia::Principal(Guarda { mutex: std::ptr::null_mut() })
 }
 
-#[cfg(not(windows))]
-pub fn reivindicar(_args: &[String], _cwd: &Path) -> Instancia {
-    Instancia::Principal(Guarda {})
-}
-
 /// Atende o pipe numa thread própria, repassando cada pedido como `Evento::AbrirCaminhos`.
-#[cfg(windows)]
 pub fn escutar(remetente: Remetente) {
     use std::io::Read;
     use std::os::windows::io::FromRawHandle;
@@ -121,6 +112,3 @@ pub fn escutar(remetente: Remetente) {
         }
     });
 }
-
-#[cfg(not(windows))]
-pub fn escutar(_remetente: Remetente) {}

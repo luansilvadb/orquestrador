@@ -20,7 +20,6 @@
 //! Cada amostra: espera a saída silenciar 100 ms, escreve uma letra (a-z em rodízio), espera a letra na saída (sem sequências de
 //! escape), anota o tempo, manda Esc para limpar a linha (as 10 primeiras amostras são aquecimento e não contam). Percentis por posto mais próximo, como o script de base.
 
-#[cfg(windows)]
 mod medida {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     use std::io::{Read, Write};
@@ -351,7 +350,6 @@ mod medida {
     }
 }
 
-#[cfg(windows)]
 fn linha(rotulo: &str, v: &[f64]) {
     let mut s = v.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -363,7 +361,6 @@ fn linha(rotulo: &str, v: &[f64]) {
     );
 }
 
-#[cfg(windows)]
 fn main() {
     let mut n = 250usize;
     let mut quais: Option<Vec<String>> = None;
@@ -438,9 +435,4 @@ fn main() {
             }
         }
     }
-}
-
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("eco_pty mede o ConPTY do Windows.");
 }

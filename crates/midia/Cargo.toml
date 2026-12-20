@@ -16,8 +16,6 @@ image = { version = "0.25", default-features = false, features = ["bmp", "dds", 
 smallvec = "1"
 png = "0.18"
 raw-window-handle = "0.6"
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 # Media Foundation (Media Engine) e Direct3D 11 do próprio Windows: áudio e vídeo sem bibliotecas externas.
 # O `windows-core` direto é exigido pelo `#[implement]`.

@@ -456,14 +456,11 @@ impl Bancada {
 /// A tecla física à esquerda do 1: no ABNT2 ela produz `'`, então o atalho
 /// confere o scancode 0x29 em vez do caractere.
 fn tecla_crase(k: &gpui_kit::Keystroke) -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX};
-        // SAFETY: chamadas sem ponteiros; o estado vem da fila de mensagens da thread da janela.
-        let vk = unsafe { MapVirtualKeyW(0x29, MAPVK_VSC_TO_VK_EX) };
-        if vk != 0 && unsafe { GetKeyState(vk as i32) } < 0 {
-            return true;
-        }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX};
+    // SAFETY: chamadas sem ponteiros; o estado vem da fila de mensagens da thread da janela.
+    let vk = unsafe { MapVirtualKeyW(0x29, MAPVK_VSC_TO_VK_EX) };
+    if vk != 0 && unsafe { GetKeyState(vk as i32) } < 0 {
+        return true;
     }
     k.key == "`"
 }

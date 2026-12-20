@@ -182,7 +182,6 @@ mod tests {
     }
 
     /// Duas leituras da máquina de verdade. A saída (com `--nocapture`) não mostra o nome do computador.
-    #[cfg(windows)]
     #[test]
     fn leitura_real_da_maquina() {
         let mut amostrador = AmostradorCpu::default();

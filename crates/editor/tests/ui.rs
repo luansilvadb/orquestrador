@@ -307,13 +307,11 @@ fn segundo_salvar_espera_e_grava_o_que_mudou(cx: &mut TestAppContext) {
 }
 
 /// Abre sem deixar ninguém mais gravar, como um programa que está gravando.
-#[cfg(windows)]
 fn segurar(arquivo: &std::path::Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new().read(true).share_mode(1).open(arquivo).unwrap()
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn salvar_arquivo_em_uso_tenta_de_novo(cx: &mut TestAppContext) {
     let tmp = Tmp::new("em-uso");
@@ -335,7 +333,6 @@ fn salvar_arquivo_em_uso_tenta_de_novo(cx: &mut TestAppContext) {
     assert!(nao_salvos(cx, &a).is_empty());
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn erro_de_gravacao_fica_ate_salvar(cx: &mut TestAppContext) {
     let tmp = Tmp::new("erro-fixo");
@@ -1051,7 +1048,6 @@ fn sujar_de_novo_restaura_a_faixa_do_disco(cx: &mut TestAppContext) {
     assert!(existe(cx, j, "usar-disco"));
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn manter_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
     let (tmp, j, a) = com_disco_alterado(cx, "manter-editado", "export const b = 20;\n");
@@ -1066,7 +1062,6 @@ fn manter_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
     assert!(texto(cx, &a, "src/b.ts").ends_with("// depois"));
 }
 
-#[cfg(windows)]
 fn salvar_como_com_destino_ocupado(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>, std::fs::File) {
     let tmp = Tmp::new(nome);
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
@@ -1082,7 +1077,6 @@ fn salvar_como_com_destino_ocupado(cx: &mut TestAppContext, nome: &str) -> (Tmp,
     (tmp, j, a, preso)
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn salvar_como_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
     let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-editado");
@@ -1095,7 +1089,6 @@ fn salvar_como_recusado_preserva_edicao_posterior(cx: &mut TestAppContext) {
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n");
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn salvar_como_recusado_nao_recria_destino_movido(cx: &mut TestAppContext) {
     let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-movido");
@@ -1107,7 +1100,6 @@ fn salvar_como_recusado_nao_recria_destino_movido(cx: &mut TestAppContext) {
     assert_eq!(ler(&tmp, "src/movido.ts"), "export const b = 2;\n");
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn salvar_como_recusado_nao_ativa_aba_de_outro_projeto(cx: &mut TestAppContext) {
     let (tmp, j, a, preso) = salvar_como_com_destino_ocupado(cx, "como-projeto-origem");
@@ -1121,7 +1113,6 @@ fn salvar_como_recusado_nao_ativa_aba_de_outro_projeto(cx: &mut TestAppContext) 
     assert_eq!(ler(&tmp, "src/b.ts"), "export const b = 2;\n");
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn fechar_rascunho_depois_da_recusa_permite_salvar_sem_aviso(cx: &mut TestAppContext) {
     let tmp = Tmp::new("fechar-rascunho-salvando");
@@ -1172,7 +1163,6 @@ fn avisos(cx: &mut TestAppContext) -> Vec<String> {
 }
 
 /// "Salvar como" no próprio caminho do arquivo, que está em uso: vai pelo Ctrl+S, que tenta de novo até gravar.
-#[cfg(windows)]
 #[gpui_kit::test]
 fn salvar_como_no_proprio_caminho_tenta_de_novo(cx: &mut TestAppContext) {
     let tmp = Tmp::new("como-proprio");
@@ -1194,7 +1184,6 @@ fn salvar_como_no_proprio_caminho_tenta_de_novo(cx: &mut TestAppContext) {
 }
 
 /// "Salvar como" no próprio caminho com um Ctrl+S em curso: entra na fila dele, sem "ainda está sendo gravado".
-#[cfg(windows)]
 #[gpui_kit::test]
 fn salvar_como_no_proprio_caminho_espera_a_gravacao_em_curso(cx: &mut TestAppContext) {
     let tmp = Tmp::new("como-proprio-fila");

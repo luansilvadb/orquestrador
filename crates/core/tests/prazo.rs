@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 use orquestrador_core::{platform, proc};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

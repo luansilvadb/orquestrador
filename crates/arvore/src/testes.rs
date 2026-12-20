@@ -191,15 +191,8 @@ impl Mesa {
 
 /// Abre o arquivo sem compartilhar: mover ou apagar falha até soltar.
 fn travar(p: &Path) -> std::fs::File {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::File::open(p).unwrap()
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
 }
 
 fn mods(ctrl: bool, shift: bool) -> gpui_kit::Modifiers {
@@ -722,7 +715,6 @@ fn minimizada_para_a_atualizacao_e_restaurar_retoma(cx: &mut TestAppContext) {
 }
 
 /// Guarda o clipboard do usuário (os formatos em memória global) e devolve tudo ao sair, mesmo com o teste falhando.
-#[cfg(windows)]
 mod clipboard {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -812,7 +804,6 @@ mod clipboard {
     }
 }
 
-#[cfg(windows)]
 #[gpui_kit::test]
 fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
     use orquestrador_core::platform;

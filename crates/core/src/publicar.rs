@@ -75,7 +75,6 @@ mod tests {
 
     /// Um antivírus ou o indexador com o destino aberto (sem compartilhar exclusão) faz a renomeação falhar por um
     /// instante; a nova tentativa passa quando ele solta. Preso além das tentativas, falha sem deixar temporário.
-    #[cfg(windows)]
     #[test]
     fn destino_preso_espera_e_passa_ou_falha_limpo() {
         use std::os::windows::fs::OpenOptionsExt;

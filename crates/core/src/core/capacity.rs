@@ -438,7 +438,6 @@ mod tests {
         assert!(during <= 10, "{during} passes em 1 s com a vaga ocupada");
     }
 
-    #[cfg(windows)]
     #[test]
     fn leitura_real_da_memoria_e_das_cpus() {
         let real = Resources::real();

@@ -90,7 +90,6 @@ fn repositorio(dir: &Path) -> Result<(), String> {
 
 // ---------------------------------------------------------------- Windows: processos, memória e teclas
 
-#[cfg(windows)]
 mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -175,7 +174,6 @@ mod win {
 }
 
 /// Memória da árvore do app: o exe e, à parte, shells (pwsh, conhost) e o gerador.
-#[cfg(windows)]
 fn memoria_arvore(raiz: u32) -> Value {
     let ps = win::processos();
     let mut arvore = vec![raiz];
@@ -298,7 +296,6 @@ impl App {
 
 /// Teclas no shell ativo (o último do roteiro): letra, pausa, Backspace, pausa, até `orq-latencia.txt` somar
 /// `alvo` amostras (cada tecla que muda a linha do cursor conta uma).
-#[cfg(windows)]
 fn digitar(app: &App, alvo: u64) -> Result<Value, String> {
     let h = win::janela(app.filho.id()).ok_or("janela do app não encontrada")?;
     let mut seed = 7u32;
@@ -347,7 +344,6 @@ fn roteiro(gerador: &Path, sinais: &Path, linhas: usize, taxa: usize) -> Vec<Str
     r
 }
 
-#[cfg(windows)]
 fn cenario(exe: &Path, repo: &Path, dir: &Path, opc: &Opcoes, com_carga: bool) -> Result<Value, String> {
     let gerador = std::env::current_exe().map_err(|e| e.to_string())?;
     let linhas = opc.taxa * opc.despejo_s;
@@ -437,7 +433,6 @@ fn mediana(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
-#[cfg(windows)]
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let opc = opcoes(args)?;
     let exe = match &opc.exe {
@@ -518,9 +513,4 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     }
     println!("resultado: {}", arq.display());
     Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn run(_: &Path, _: &[String]) -> Result<(), String> {
-    Err("medir só roda no Windows.".into())
 }
