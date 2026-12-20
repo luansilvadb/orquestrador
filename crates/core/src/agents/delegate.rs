@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Quanto uma chamada espera o lote antes de devolver `--- EM ANDAMENTO ---`.
 pub const WINDOW: Duration = Duration::from_secs(840);
-pub(super) const POLL: Duration = Duration::from_millis(250);
+const POLL: Duration = Duration::from_millis(250);
 const NOT_ACTIVE: &str = "A pasta não é uma sessão ativa do orquestrador.";
 const DEAD: &str = "A sessão do orquestrador terminou antes do fim do lote.";
 const NONE_PENDING: &str = "Nenhum lote aguardando entrega.";
@@ -74,19 +74,29 @@ pub fn check_session(session: &Path) -> Result<(), String> {
     }
 }
 
+/// A pasta dos lotes publicados na sessão.
+pub(crate) fn pasta_requests(session: &Path) -> PathBuf {
+    session.join("requests")
+}
+
+/// A pasta dos resultados e das marcas de entregue, que só o app e o servidor gravam.
+pub(crate) fn pasta_results(session: &Path) -> PathBuf {
+    session.join("results")
+}
+
 /// O lote `id`: um arquivo só, com as tarefas na ordem, que o app lê de uma vez.
 pub fn request_file(session: &Path, id: &str) -> PathBuf {
-    session.join("requests").join(format!("{id}.json"))
+    pasta_requests(session).join(format!("{id}.json"))
 }
 
 /// O resultado do lote `id`, que só o app grava.
 pub fn result_file(session: &Path, id: &str) -> PathBuf {
-    session.join("results").join(format!("{id}.txt"))
+    pasta_results(session).join(format!("{id}.txt"))
 }
 
 /// O `<id>` de cada `<id>.json` de `pasta`, em ordem (o nome é cronológico). O temporário de uma publicação não termina
 /// em `.json`.
-pub(super) fn ids_json(pasta: &Path) -> Vec<String> {
+pub(crate) fn ids_json(pasta: &Path) -> Vec<String> {
     let mut ids: Vec<String> = std::fs::read_dir(pasta)
         .into_iter()
         .flatten()
@@ -99,7 +109,7 @@ pub(super) fn ids_json(pasta: &Path) -> Vec<String> {
 
 /// Os lotes publicados na sessão, em ordem.
 pub fn requests(session: &Path) -> Vec<String> {
-    ids_json(&session.join("requests"))
+    ids_json(&pasta_requests(session))
 }
 
 pub(super) const MAX_TASKS_PER_BATCH: usize = 1_000;
@@ -141,7 +151,7 @@ pub fn read_manifest(file: &Path) -> Result<Vec<String>, String> {
 
 /// A marca de entregue do lote `id`, gravada depois que a resposta sai.
 pub fn marker(session: &Path, id: &str) -> PathBuf {
-    session.join("results").join(format!("{id}.delivered"))
+    pasta_results(session).join(format!("{id}.delivered"))
 }
 
 /// Os lotes que `aguardar` espera: os publicados que ainda não foram entregues, do mais antigo ao mais novo.
@@ -159,26 +169,42 @@ pub fn pending(session: &Path, claims: &Claims) -> Result<Vec<String>, String> {
 /// pulado, e o que ela entregou sai do conjunto. A sessão que morre encerra a espera com erro.
 pub fn wait(session: &Path, ids: &[String], window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
     let result = |id: &str| result_file(session, id);
-    let started = Instant::now();
-    loop {
+    let pronto = esperar(session, window, stop, DEAD, || {
         let left: Vec<&String> = ids.iter().filter(|id| !claims.delivered(session, id)).collect();
         if left.is_empty() {
-            return Ok(Waited::Taken);
+            return Some(Ok(Waited::Taken));
         }
-        if let Some(id) = left.into_iter().find(|id| result(id).is_file() && claims.claim(id)) {
-            return match std::fs::read_to_string(result(id)) {
-                Ok(text) => Ok(Waited::Result { id: id.clone(), text }),
-                Err(e) => {
-                    claims.release(id);
-                    Err(format!("Não foi possível ler {}: {e}", result(id).display()))
-                }
-            };
+        let id = left.into_iter().find(|id| result(id).is_file() && claims.claim(id))?;
+        Some(match std::fs::read_to_string(result(id)) {
+            Ok(text) => Ok(Waited::Result { id: id.clone(), text }),
+            Err(e) => {
+                claims.release(id);
+                Err(format!("Não foi possível ler {}: {e}", result(id).display()))
+            }
+        })
+    })?;
+    Ok(pronto.unwrap_or(Waited::Running))
+}
+
+/// A espera das ferramentas do servidor: a cada `POLL`, `pronto` dá a resposta ou `None`; sem ela, a sessão morta
+/// encerra com `Err(morta)` e o fim de `window` (ou `stop`) devolve `Ok(None)`.
+pub(super) fn esperar<T>(
+    session: &Path,
+    window: Duration,
+    stop: &dyn Fn() -> bool,
+    morta: &str,
+    mut pronto: impl FnMut() -> Option<Result<T, String>>,
+) -> Result<Option<T>, String> {
+    let started = Instant::now();
+    loop {
+        if let Some(feito) = pronto() {
+            return feito.map(Some);
         }
         if owner_gone(session) {
-            return Err(DEAD.into());
+            return Err(morta.into());
         }
         if started.elapsed() >= window || stop() {
-            return Ok(Waited::Running);
+            return Ok(None);
         }
         std::thread::sleep(POLL);
     }

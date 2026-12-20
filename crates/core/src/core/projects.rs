@@ -3,7 +3,7 @@ use crate::agents::cli::Exes;
 use crate::agents::session::Places;
 use crate::config::{self, Choice, Options};
 use crate::core::capacity::{Global, Resources};
-use crate::core::{update_config, Core, Emit, TermOut};
+use crate::core::{ler_config, update_config, Core, Emit, TermOut};
 use crate::proc;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -35,10 +35,12 @@ struct Registry {
     entries: Vec<Entry>,
 }
 
-/// O projeto já aberto na mesma pasta que `project`, marcado como `existing`.
-fn already_open(registry: &Registry, project: &str) -> Option<Opened> {
+/// O projeto já aberto na mesma pasta que `project`, já canonizada, marcado como `existing`. Sem a forma canônica (a
+/// pasta não existe), nenhum é a mesma.
+fn already_open(registry: &Registry, project: Option<&Path>) -> Option<Opened> {
+    let project = project?;
     registry.entries.iter()
-        .find(|entry| proc::mesma_pasta(Path::new(&entry.opened.project), Path::new(project)))
+        .find(|entry| proc::mesma_pasta_canonica(project, Path::new(&entry.opened.project)))
         .map(|entry| Opened { existing: true, ..entry.opened.clone() })
 }
 
@@ -93,7 +95,9 @@ impl Projects {
 
     pub fn open_project(&self, folder: &Path) -> Result<Opened, String> {
         let resolved = Core::resolve_project(folder)?;
-        if let Some(existing) = already_open(&self.registry(), &resolved.project) {
+        // Canonizada uma vez, fora do lock do registro, para as duas conferências.
+        let canonica = Path::new(&resolved.project).canonicalize().ok();
+        if let Some(existing) = already_open(&self.registry(), canonica.as_deref()) {
             return Ok(existing);
         }
         let id = {
@@ -110,7 +114,7 @@ impl Projects {
         }
         core.gravar_projeto(&resolved)?;
         let mut registry = self.registry();
-        if let Some(existing) = already_open(&registry, &resolved.project) {
+        if let Some(existing) = already_open(&registry, canonica.as_deref()) {
             core.shutdown();
             return Ok(existing);
         }
@@ -153,10 +157,8 @@ impl Projects {
     }
 
     pub fn options(&self) -> Result<Options, String> {
-        let cfg = {
-            let _config = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-            config::read(&self.cfg_path)?
-        };
+        let (lock, cfg) = ler_config(&self.config_lock, &self.cfg_path)?;
+        drop(lock);
         Ok(config::options(&cfg, &self.exes.codex()))
     }
 

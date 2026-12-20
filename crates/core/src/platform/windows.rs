@@ -48,6 +48,14 @@ pub fn sem_janela(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+/// O comando rodado pelo `cmd`, sem janela, com a saída de erro junto da normal, na ordem em que saem.
+pub fn comando_de_shell(comando: &str) -> Command {
+    let mut cmd = Command::new("cmd");
+    sem_janela(&mut cmd);
+    cmd.raw_arg(format!("/d /s /c \"({comando}) 2>&1\""));
+    cmd
+}
+
 /// Cria suspenso para que nenhum descendente execute antes de o processo entrar no Job.
 pub fn spawn_com_prazo(cmd: &mut Command) -> io::Result<(std::process::Child, Job)> {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);

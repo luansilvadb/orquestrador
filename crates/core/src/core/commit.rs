@@ -28,7 +28,7 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
             Some(de_antes) if de_antes.conteudo != sujo.conteudo => pendentes.push(path.clone()),
             Some(_) => {}
             // Um repositório dentro do projeto viraria submódulo sem querer.
-            None if sujo.conteudo == "(pasta)" => pastas.push(path.clone()),
+            None if sujo.e_pasta() => pastas.push(path.clone()),
             None => incluir.push(path.clone()),
         }
     }
@@ -58,11 +58,11 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
     }
     let depois = foto::fotografar(dir, foto_prazo());
     let head = match &depois {
-        Git::Repo(f) => f.head.chars().take(7).collect(),
+        Git::Repo(f) => foto::curto(&f.head).to_string(),
         Git::Sem(_) => "(desconhecido)".to_string(),
     };
-    let lista: String = incluir.iter().take(foto::MAX_LINHAS).map(|p| foto::linha(&agora, p)).collect();
-    let excedente = incluir.len().saturating_sub(foto::MAX_LINHAS);
+    let (mostrados, excedente) = foto::cortar(&incluir);
+    let lista: String = mostrados.iter().map(|p| foto::linha(&agora, p)).collect();
     let resto = if excedente > 0 { format!("(… e mais {excedente})\n") } else { String::new() };
     Ok((format!("Commit {head} com {} arquivo(s):\n{lista}{resto}{nota}", incluir.len()), depois))
 }

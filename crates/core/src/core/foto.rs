@@ -12,12 +12,22 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_LINHAS: usize = 200;
 const SEM_RESPOSTA: &str = "(o Git não respondeu a tempo)";
 
+/// O `conteudo` de um caminho que é uma pasta (um repositório dentro do projeto).
+const PASTA: &str = "(pasta)";
+
 /// Um arquivo alterado na pasta de trabalho: o `XY` do `git status --porcelain` e o hash do conteúdo, que é vazio
-/// quando o arquivo não existe e `(pasta)` quando o caminho é uma pasta (um repositório dentro do projeto).
+/// quando o arquivo não existe e `PASTA` quando o caminho é uma pasta (um repositório dentro do projeto).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sujo {
     pub xy: String,
     pub conteudo: String,
+}
+
+impl Sujo {
+    /// O caminho é uma pasta: um repositório dentro do projeto.
+    pub fn e_pasta(&self) -> bool {
+        self.conteudo == PASTA
+    }
 }
 
 /// O estado do repositório num instante.
@@ -93,9 +103,15 @@ fn ler(dir: &Path, rodar: Rodar) -> Option<Result<Foto, String>> {
         .into_iter()
         .map(|(xy, path)| (path, Sujo { xy, conteudo: String::new() }))
         .collect();
+    // Um stat por caminho, na ordem de `sujos`: ele diz quem leva hash (arquivo) e quem é pasta.
+    let tipos: Vec<Option<std::fs::FileType>> =
+        sujos.keys().map(|p| std::fs::metadata(dir.join(p)).ok().map(|m| m.file_type())).collect();
     // O hash do conteúdo, num `hash-object` só e sem os filtros (o conteúdo como está no disco): é ele que diz se o lote
     // mexeu num arquivo que já estava alterado. Caminho com quebra de linha não passa pelo `--stdin-paths` e fica sem.
-    let arquivos: Vec<String> = sujos.keys().filter(|p| !p.contains('\n') && dir.join(p).is_file()).cloned().collect();
+    let arquivos: Vec<String> = sujos.keys().zip(&tipos)
+        .filter(|(p, tipo)| !p.contains('\n') && tipo.is_some_and(|t| t.is_file()))
+        .map(|(p, _)| p.clone())
+        .collect();
     if !arquivos.is_empty() {
         let entrada: String = arquivos.iter().map(|p| format!("{p}\n")).collect();
         match rodar(&["hash-object", "--no-filters", "--stdin-paths"], entrada.as_bytes())? {
@@ -107,9 +123,9 @@ fn ler(dir: &Path, rodar: Rodar) -> Option<Result<Foto, String>> {
             Err(why) => return Some(Err(why.into())),
         }
     }
-    for (path, sujo) in sujos.iter_mut() {
-        if sujo.conteudo.is_empty() && dir.join(path).is_dir() {
-            sujo.conteudo = "(pasta)".into();
+    for (sujo, tipo) in sujos.values_mut().zip(&tipos) {
+        if sujo.conteudo.is_empty() && tipo.is_some_and(|t| t.is_dir()) {
+            sujo.conteudo = PASTA.into();
         }
     }
     Some(Ok(Foto { head, indice, remotos, sujos }))
@@ -151,11 +167,17 @@ fn diferentes<'a>(a: &'a BTreeMap<String, String>, b: &'a BTreeMap<String, Strin
     a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).collect()
 }
 
+/// Os primeiros `MAX_LINHAS` itens e quantos ficaram de fora.
+pub(super) fn cortar<T>(itens: &[T]) -> (&[T], usize) {
+    let n = itens.len().min(MAX_LINHAS);
+    (&itens[..n], itens.len() - n)
+}
+
 /// Até `MAX_LINHAS` caminhos numa linha (`a, b`), depois a contagem do que ficou de fora.
 pub(super) fn resumo<'a>(paths: impl Iterator<Item = &'a String>) -> String {
     let paths: Vec<&str> = paths.map(String::as_str).collect();
-    let nomes = paths[..paths.len().min(MAX_LINHAS)].join(", ");
-    let resto = paths.len().saturating_sub(MAX_LINHAS);
+    let (mostrados, resto) = cortar(&paths);
+    let nomes = mostrados.join(", ");
     if resto > 0 { format!("{nomes} (e mais {resto})") } else { nomes }
 }
 
@@ -170,9 +192,10 @@ pub(super) fn linha(agora: &Foto, path: &str) -> String {
 /// Até `MAX_LINHAS` linhas da lista, depois a contagem do que ficou de fora.
 fn lista<'a>(agora: &Foto, paths: impl Iterator<Item = &'a String>) -> String {
     let paths: Vec<&String> = paths.collect();
-    let mut out: String = paths.iter().take(MAX_LINHAS).map(|p| linha(agora, p)).collect();
-    if paths.len() > MAX_LINHAS {
-        out += &format!("(… e mais {} arquivos; rode git status para ver todos)\n", paths.len() - MAX_LINHAS);
+    let (mostrados, resto) = cortar(&paths);
+    let mut out: String = mostrados.iter().map(|p| linha(agora, p)).collect();
+    if resto > 0 {
+        out += &format!("(… e mais {resto} arquivos; rode git status para ver todos)\n");
     }
     out
 }
@@ -215,7 +238,7 @@ pub fn alteracoes(antes: &Git, depois: &Git) -> Option<String> {
     (!partes.is_empty()).then(|| partes.join("; "))
 }
 
-fn curto(hash: &str) -> &str {
+pub(super) fn curto(hash: &str) -> &str {
     if hash.is_empty() { "(sem commit)" } else { &hash[..hash.len().min(7)] }
 }
 
@@ -263,9 +286,9 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
     if antes.head == depois.head {
         out += "HEAD: inalterado\n";
         // Com o HEAD parado, o índice só muda por stage ou unstage.
-        let indice = diferentes(&antes.indice, &depois.indice);
+        let indice: Vec<&String> = diferentes(&antes.indice, &depois.indice).into_iter().collect();
         if !indice.is_empty() {
-            let nomes: Vec<&str> = indice.iter().take(MAX_LINHAS).map(|p| p.as_str()).collect();
+            let nomes: Vec<&str> = cortar(&indice).0.iter().map(|p| p.as_str()).collect();
             out += &format!("índice: mudou durante o lote em {}\n", nomes.join(", "));
         }
     } else {

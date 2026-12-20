@@ -1,7 +1,7 @@
 //! A validação que o app roda no fim de cada lote que alterou arquivos: os comandos que o manifesto da raiz do projeto
 //! sugere, detectados de novo a cada lote, sem nada guardado. Rodam em sequência na pasta do projeto, cada um com prazo,
 //! e o primeiro que falha não impede os outros.
-use crate::proc;
+use crate::{platform, proc};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -49,23 +49,6 @@ pub fn detectar(dir: &Path) -> Vec<String> {
     comandos
 }
 
-/// O comando rodado pelo shell do sistema, com a saída de erro junto da normal, na ordem em que saem.
-fn shell(comando: &str) -> std::process::Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = proc::quiet("cmd");
-        cmd.raw_arg(format!("/d /s /c \"({comando}) 2>&1\""));
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = proc::quiet("sh");
-        cmd.arg("-c").arg(format!("({comando}) 2>&1"));
-        cmd
-    }
-}
-
 fn duracao(d: Duration) -> String {
     let s = d.as_secs();
     if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) }
@@ -93,18 +76,17 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
     let pasta = std::fs::create_dir_all(logs);
     for (i, comando) in comandos.iter().enumerate() {
         let inicio = Instant::now();
-        let mut cmd = shell(comando);
+        let mut cmd = platform::comando_de_shell(comando);
         cmd.current_dir(projeto);
         let saida = match proc::saida_com_prazo(cmd, b"", prazo) {
             Ok(saida) => saida,
-            Err(proc::FalhaPrazo::Iniciar(e)) => {
+            Err(e) => {
+                let motivo = match e {
+                    proc::FalhaPrazo::Iniciar(e) => format!("não iniciou: {e}"),
+                    proc::FalhaPrazo::Aguardar(e) | proc::FalhaPrazo::Ler(e) => format!("não pôde ser acompanhado: {e}"),
+                };
                 falhou = true;
-                out += &format!("FALHOU {comando} (não iniciou: {e})\n");
-                continue;
-            }
-            Err(proc::FalhaPrazo::Aguardar(e) | proc::FalhaPrazo::Ler(e)) => {
-                falhou = true;
-                out += &format!("FALHOU {comando} (não pôde ser acompanhado: {e})\n");
+                out += &format!("FALHOU {comando} ({motivo})\n");
                 continue;
             }
         };
@@ -118,10 +100,10 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
         let motivo = if saida.estourou {
             format!("prazo de {} estourado, encerrado pelo app", duracao(prazo))
         } else {
-            format!("código {}, {tempo}", saida.status.code().map_or("desconhecido".into(), |c| c.to_string()))
+            format!("código {}, {tempo}", proc::codigo_ou_desconhecido(saida.status.code()))
         };
-        let linhas: Vec<&str> = texto.trim_end().lines().collect();
-        let fim = &linhas[linhas.len().saturating_sub(ULTIMAS)..];
+        let mut fim: Vec<&str> = texto.trim_end().lines().rev().take(ULTIMAS).collect();
+        fim.reverse();
         out += &format!("FALHOU {comando} ({motivo}); últimas {} linhas:\n", fim.len());
         for l in fim {
             out += l;

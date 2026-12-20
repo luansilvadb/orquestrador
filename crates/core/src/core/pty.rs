@@ -4,7 +4,7 @@ use crate::platform::Job;
 use crate::proc::cli_do_job;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -107,10 +107,8 @@ impl Term {
             while let Ok(mut batch) = rx.recv() {
                 let deadline = last.map_or_else(Instant::now, |t| t + gap);
                 while batch.len() < MAX_BATCH {
-                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                        Ok(more) => batch.extend_from_slice(&more),
-                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
-                    }
+                    let Ok(more) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
+                    batch.extend_from_slice(&more);
                 }
                 let mut buf = buffer.lock().unwrap();
                 // Teto de memória: passou de 16 MB, a metade mais antiga sai.

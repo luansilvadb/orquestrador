@@ -80,7 +80,7 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
                 Ok(Waited::Texto(text)) => (text, false, None),
                 Err(why) => (why, true, None),
             };
-            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }], "isError": is_error } });
+            let reply = result(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }));
             // O cancelamento e a resposta decidem sob o mesmo lock: cancelada antes, a chamada não responde; fora do mapa,
             // o cancelamento que chegar depois não a encontra. A escrita fica fora do lock, que o laço de leitura usa.
             let responde = in_flight.lock().unwrap().remove(&key) != Some(true);
@@ -98,7 +98,7 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
 
 /// A resposta de um método que não é `tools/call`. Método desconhecido com `id` é erro -32601.
 fn handle(id: Value, msg: &Value) -> Value {
-    let result = match msg["method"].as_str() {
+    let body = match msg["method"].as_str() {
         Some("initialize") => json!({
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
             "capabilities": { "tools": {} },
@@ -108,6 +108,10 @@ fn handle(id: Value, msg: &Value) -> Value {
         Some("tools/list") => json!({ "tools": tools() }),
         _ => return error(id, -32601, "Método desconhecido."),
     };
+    result(id, body)
+}
+
+fn result(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
@@ -152,18 +156,26 @@ fn tools() -> Value {
     ])
 }
 
-/// Roda a ferramenta `name` e espera por até `window`, ou até `stop`: `delegar` espera o lote que publicou, e
-/// `aguardar`, os lotes ainda não entregues.
+/// Roda a ferramenta `name` e espera por até `window`, ou até `stop`: `delegar` espera o lote que publicou,
+/// `aguardar`, os lotes ainda não entregues, e `commitar`, a resposta do app.
 fn dispatch(session: &Path, name: &str, args: &Value, window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
-    if !matches!(name, "delegar" | "aguardar" | "commitar") {
-        return Err(format!("Ferramenta desconhecida: {name}."));
-    }
-    delegate::check_session(session)?;
-    if name == "commitar" {
-        let mensagem = args["mensagem"].as_str().ok_or("Falta a `mensagem` do commit.")?;
-        return commit::commitar(session, mensagem, window, stop).map(Waited::Texto);
-    }
-    let ids = if name == "delegar" { vec![delegate::publish(session, &tasks(args)?)?] } else { delegate::pending(session, claims)? };
+    let ativa = || delegate::check_session(session);
+    let ids = match name {
+        "delegar" => {
+            ativa()?;
+            vec![delegate::publish(session, &tasks(args)?)?]
+        }
+        "aguardar" => {
+            ativa()?;
+            delegate::pending(session, claims)?
+        }
+        "commitar" => {
+            ativa()?;
+            // A `mensagem` que falta é recusada pelo próprio `commitar`.
+            return commit::commitar(session, args["mensagem"].as_str().unwrap_or_default(), window, stop).map(Waited::Texto);
+        }
+        _ => return Err(format!("Ferramenta desconhecida: {name}.")),
+    };
     delegate::wait(session, &ids, window, stop, claims)
 }
 

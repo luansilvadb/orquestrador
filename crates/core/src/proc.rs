@@ -202,7 +202,7 @@ fn ausente(e: io::Error) -> String {
 }
 
 /// O código de saída para uma mensagem; sem ele, "desconhecido".
-pub(crate) fn codigo_ou_desconhecido(c: Option<i32>) -> String {
+pub(crate) fn codigo_ou_desconhecido(c: Option<impl std::fmt::Display>) -> String {
     c.map_or_else(|| "desconhecido".into(), |c| c.to_string())
 }
 
@@ -320,10 +320,12 @@ pub fn git_root(folder: &Path) -> Option<String> {
 /// Se os dois caminhos são a mesma pasta. Compara o caminho real sem diferença de maiúsculas, porque o Git e o
 /// diálogo escrevem a mesma pasta de jeitos diferentes no Windows. Pasta que não existe não é a mesma.
 pub fn mesma_pasta(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
-        _ => false,
-    }
+    a.canonicalize().is_ok_and(|a| mesma_pasta_canonica(&a, b))
+}
+
+/// O `mesma_pasta` de uma pasta `a` já canonizada: só `b` passa pelo sistema de arquivos.
+pub fn mesma_pasta_canonica(a: &Path, b: &Path) -> bool {
+    b.canonicalize().is_ok_and(|b| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 
 /// Nome da branch atual; em HEAD destacado, o hash curto do commit. Erro se nem isso der para ler.

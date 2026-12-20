@@ -2,7 +2,7 @@
 //! de delegação e o settings do Claude, a limpeza e a recuperação das sobras de sessões mortas, inclusive das
 //! regras do Codex que versões antigas deixavam em CODEX_HOME.
 use crate::agents::cli::{self, toml};
-use crate::agents::roles;
+use crate::agents::{commit, delegate, roles};
 use crate::config::Config;
 use crate::platform::start_time;
 use crate::proc::{owner_state, Owner};
@@ -71,6 +71,11 @@ impl Session {
         self.dir.join("AGENTS.md")
     }
 
+    /// A pasta com uma subpasta por executor.
+    pub fn exec(&self) -> PathBuf {
+        self.dir.join("exec")
+    }
+
     /// Cria a pasta e tudo o que a sessão usa. `app` é o caminho do próprio app, que a sessão põe como servidor
     /// MCP do orquestrador. O que falhar no meio é desfeito por quem chamou, com `remove_dir`: por isso `dir` é
     /// devolvido mesmo no erro.
@@ -87,8 +92,8 @@ impl Session {
     fn fill(&self, name: &str, app: &str, project: &str, cfg: &Config) -> std::io::Result<()> {
         let d = &self.dir;
         std::fs::create_dir(d)?;
-        for sub in ["requests", "results", "exec", "commits"] {
-            std::fs::create_dir(d.join(sub))?;
+        for sub in [delegate::pasta_requests(d), delegate::pasta_results(d), self.exec(), commit::pasta(d)] {
+            std::fs::create_dir(sub)?;
         }
         let pid = std::process::id();
         std::fs::write(d.join("owner"), format!("{pid} {} {name}", start_time(pid).unwrap_or(0)))?;

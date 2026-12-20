@@ -1,13 +1,12 @@
 //! O `commitar` do lado do servidor MCP (`mcp.rs`): publica `commits\<pedido>.json` com a mensagem e espera
 //! `commits\<pedido>.resposta.json`, que só o app grava (`core/mod.rs`). Quem decide o que entra no commit é o app,
 //! pela foto da abertura da sessão (`core/commit.rs`).
-use crate::agents::delegate::{self, POLL};
+use crate::agents::delegate;
 use crate::agents::hook;
-use crate::agents::session::owner_gone;
 use crate::publicar::publicar;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// O pedido: a mensagem do commit.
 #[derive(Debug, Deserialize, Serialize)]
@@ -34,6 +33,11 @@ pub fn resposta_file(session: &Path, id: &str) -> PathBuf {
     pasta(session).join(format!("{id}.resposta.json"))
 }
 
+/// A mensagem do pedido `id` num arquivo, para o `git commit -F`; só o app grava.
+pub fn msg_file(session: &Path, id: &str) -> PathBuf {
+    pasta(session).join(format!("{id}.msg"))
+}
+
 /// Os pedidos publicados na sessão, em ordem. O temporário de uma publicação e as respostas não contam.
 pub fn pedidos(session: &Path) -> Vec<String> {
     let mut ids = delegate::ids_json(&pasta(session));
@@ -53,21 +57,13 @@ pub fn commitar(session: &Path, mensagem: &str, window: Duration, stop: &dyn Fn(
     std::fs::create_dir_all(pasta(session)).map_err(|e| format!("Não foi possível pedir o commit: {e}"))?;
     publicar(&file, &bytes).map_err(|e| format!("Não foi possível pedir o commit em {}: {e}", file.display()))?;
     let resposta = resposta_file(session, &id);
-    let started = Instant::now();
-    loop {
+    let r = delegate::esperar(session, window, stop, "A sessão do orquestrador terminou antes do commit.", || {
         // Gravada com renomeação (`publicar`): quando existe, está inteira.
-        if let Ok(bytes) = std::fs::read(&resposta) {
-            let r: Resposta = serde_json::from_slice(&bytes).map_err(|e| format!("A resposta do commit é ilegível: {e}"))?;
-            return if r.ok { Ok(r.texto) } else { Err(r.texto) };
-        }
-        if owner_gone(session) {
-            return Err("A sessão do orquestrador terminou antes do commit.".into());
-        }
-        if started.elapsed() >= window || stop() {
-            return Err("O commit pedido ainda não terminou; confira com git log antes de pedir de novo.".into());
-        }
-        std::thread::sleep(POLL);
-    }
+        let bytes = std::fs::read(&resposta).ok()?;
+        Some(serde_json::from_slice::<Resposta>(&bytes).map_err(|e| format!("A resposta do commit é ilegível: {e}")))
+    })?;
+    let r = r.ok_or("O commit pedido ainda não terminou; confira com git log antes de pedir de novo.")?;
+    if r.ok { Ok(r.texto) } else { Err(r.texto) }
 }
 
 #[cfg(test)]

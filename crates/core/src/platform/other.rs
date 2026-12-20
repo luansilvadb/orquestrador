@@ -12,6 +12,14 @@ const AINDA_NAO: &str = "Ainda não suportado neste sistema.";
 /// Sem o recurso de Windows, o comando não tem janela para esconder.
 pub fn sem_janela(_cmd: &mut Command) {}
 
+/// O comando rodado pelo `sh`, com a saída de erro junto da normal, na ordem em que saem.
+pub fn comando_de_shell(comando: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    sem_janela(&mut cmd);
+    cmd.arg("-c").arg(format!("({comando}) 2>&1"));
+    cmd
+}
+
 /// `kill` encerra o grupo usado por comandos com prazo; adoção genérica e consulta de PIDs não são suportadas.
 pub struct Job(Option<i32>);
 
