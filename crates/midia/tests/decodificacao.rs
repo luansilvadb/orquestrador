@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 fn esperar(player: &Player, limite: Duration, cond: impl Fn(&Estado) -> bool) -> Estado {
     let inicio = Instant::now();
     loop {
-        let _ = player.quadro(false);
         let e = player.estado();
         if cond(&e) {
             return e;
