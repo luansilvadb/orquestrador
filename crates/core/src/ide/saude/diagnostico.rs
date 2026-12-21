@@ -1,14 +1,15 @@
 //! O diagnóstico de uma análise, para quem mantém a rota: a tela e o relatório não o mostram.
 use super::{Citacao, Contagem};
 use crate::ide::search::{reason_text, Skipped};
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::time::Duration;
 
-/// Um import que é do projeto e cujo alvo não se achou.
+/// Um import que pode ser do projeto e cujo alvo não se sabe.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NaoResolvido {
     pub citacao: Citacao,
-    pub motivo: &'static str,
+    pub motivo: Cow<'static, str>,
 }
 
 /// O que a análise viu e o que deixou de fora.

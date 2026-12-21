@@ -62,17 +62,17 @@ impl Cena<'_> {
         for import in &extraido.imports {
             let citacao = || Citacao { arquivo: rel.to_string(), linha: import.linha, coluna: import.coluna, trecho: import.trecho.clone() };
             let resolucao = match ledor.resolver(rel, import, &self.projeto) {
-                Resolucao::Interna(alvo) if !existe(&self.projeto, &alvo) => Resolucao::NaoResolvida("o alvo não existe no projeto"),
+                Resolucao::Interna(alvo) if !existe(&self.projeto, &alvo) => Resolucao::NaoResolvida("o alvo não existe no projeto".into()),
                 // O que resolve para dentro de pasta excluída some sem virar dúvida.
                 Resolucao::Interna(alvo) if self.excluido(&alvo) => Resolucao::Externa,
                 Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !self.pacotes.contains_key(&(pasta, leitor))) => {
-                    Resolucao::NaoResolvida("a pasta importada não tem código")
+                    Resolucao::NaoResolvida("a pasta importada não tem código".into())
                 }
                 outra => outra,
             };
             match &resolucao {
                 Resolucao::Externa => {}
-                &Resolucao::NaoResolvida(motivo) => julgado.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo }),
+                Resolucao::NaoResolvida(motivo) => julgado.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo: motivo.clone() }),
                 Resolucao::Interna(alvo) => {
                     let arquivos = match alvo.strip_suffix('/') {
                         Some(pasta) => self.pacotes[&(pasta, leitor)].as_slice(),
