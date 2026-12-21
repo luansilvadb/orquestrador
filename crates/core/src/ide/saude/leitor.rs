@@ -1,0 +1,175 @@
+//! A interface dos leitores de linguagem. A leitura tem duas etapas para a análise ser incremental: `extrair` acha os
+//! imports no texto de um arquivo (o que fica em cache) e `resolver`, barato, diz a cada análise para onde cada um
+//! aponta no projeto como ele está agora. Entre as duas, `indexar` junta o que só se sabe olhando vários arquivos.
+//!
+//! **Até onde vai a garantia.** A rota é um crivo: na dúvida o leitor não acusa. O de Go só lê `import`, que diz o caminho
+//! por extenso. O de Rust não tem o compilador: vale para código escrito de forma convencional e tem limites conhecidos
+//! (macros que geram `mod` e `use` de longe, `cfg` que o leitor não avalia, nomes que só o compilador distingue e um
+//! `use *` de fora que traga um nome igual ao de uma crate do projeto), listados no topo de `rust::nomes`.
+use super::caminho::{ate_a_raiz, pasta_de};
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+/// Um import como está escrito no arquivo, antes de resolver.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImportBruto {
+    /// A partir de 1.
+    pub linha: u32,
+    /// A partir de 1, em unidades UTF-16, como as colunas da pesquisa.
+    pub coluna: u32,
+    /// O texto da linha, aparado.
+    pub trecho: String,
+    /// O que o import nomeia, no formato que o `resolver` do próprio leitor entende.
+    pub especificador: String,
+}
+
+/// As linhas de um texto, para situar cada import sem varrer o arquivo de novo.
+pub(crate) struct Linhas<'a> {
+    texto: &'a str,
+    /// O byte em que cada linha começa.
+    inicios: Vec<usize>,
+}
+
+impl<'a> Linhas<'a> {
+    pub(crate) fn de(texto: &'a str) -> Linhas<'a> {
+        Linhas { texto, inicios: std::iter::once(0).chain(texto.match_indices('\n').map(|(i, _)| i + 1)).collect() }
+    }
+
+    /// O import cujo especificador começa no byte `em`.
+    pub(crate) fn import(&self, em: usize, especificador: impl Into<String>) -> ImportBruto {
+        let linha = self.inicios.partition_point(|&i| i <= em);
+        let inicio = self.inicios[linha - 1];
+        let fim = self.inicios.get(linha).map_or(self.texto.len(), |&i| i - 1);
+        ImportBruto {
+            linha: linha as u32,
+            coluna: self.texto[inicio..em].encode_utf16().count() as u32 + 1,
+            trecho: self.texto[inicio..fim].trim().to_string(),
+            especificador: especificador.into(),
+        }
+    }
+}
+
+/// Para onde um import aponta.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Resolucao {
+    /// Um arquivo do projeto, ou uma pasta escrita com "/" no fim (a raiz é só "/"), que é o pacote dela (ver
+    /// `Leitor::resolver`).
+    Interna(String),
+    /// Biblioteca ou stdlib: não conta.
+    Externa,
+    /// É do projeto, mas não dá para saber o alvo: quem está acima do arquivo fica sem coesão avaliada.
+    NaoResolvida(&'static str),
+}
+
+/// O que um leitor guardou para si: de um manifesto, de um arquivo ou do projeto. O tipo é só dele, e é por ele que volta.
+pub(crate) type Preparado = Arc<dyn Any + Send + Sync>;
+
+/// O que um leitor tirou de um arquivo: é o que fica em cache no lugar do conteúdo.
+pub(crate) struct Extraido {
+    /// Os imports, na ordem em que aparecem.
+    pub imports: Vec<ImportBruto>,
+    /// O que mais a resolução precisa saber do arquivo; vai para `Leitor::indexar`.
+    pub dados: Option<Preparado>,
+}
+
+impl From<Vec<ImportBruto>> for Extraido {
+    fn from(imports: Vec<ImportBruto>) -> Extraido {
+        Extraido { imports, dados: None }
+    }
+}
+
+/// Um leitor de uma linguagem. `extrair` e `preparar` rodam nas threads de leitura.
+pub(crate) trait Leitor: Send + Sync {
+    /// Extensões sem o ponto, em minúsculas.
+    fn extensoes(&self) -> &'static [&'static str];
+
+    /// Nomes (sem a pasta) dos manifestos que o leitor quer ler, em qualquer pasta.
+    fn manifestos(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// O que guardar do manifesto `caminho`; `None` quando não há nada. Só roda de novo quando o manifesto muda.
+    fn preparar(&self, _caminho: &str, _texto: &str) -> Option<Preparado> {
+        None
+    }
+
+    /// Os imports do arquivo e o que mais for preciso dele.
+    fn extrair(&self, texto: &str) -> Extraido;
+
+    /// Monta, uma vez por análise e antes de resolver, o que depende de vários arquivos de uma vez; volta em
+    /// `Projeto::indice`. `arquivos` são os deste leitor com `dados`: os da análise que puderam ser lidos.
+    fn indexar(&self, _arquivos: &[(&str, &Preparado)], _projeto: &Projeto) -> Option<Preparado> {
+        None
+    }
+
+    /// Para onde aponta um import de `arquivo`.
+    ///
+    /// Um alvo pasta é o pacote: depender dele é depender dos arquivos de código deste leitor que estão diretamente nela
+    /// e na análise, não os das subpastas; sem nenhum, o import fica não resolvido. Só se descarta a dependência do
+    /// arquivo para ele mesmo: importar a própria pasta, ou uma acima, conta. Um import que chega a um arquivo de entrada
+    /// (`index.ts`, `__init__.py`, `mod.rs`) deve apontar para o arquivo, não para a pasta dele, que acusaria ligação com
+    /// os vizinhos. O leitor não precisa olhar as pastas excluídas: o motor descarta o que resolve para dentro delas.
+    fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao;
+
+    /// Diz se os arquivos de código diretamente numa mesma pasta formam um pacote implícito, usando-se sem import (como em
+    /// Go). Na coesão da pasta eles contam sempre como ligados; sem isso, todo pacote pareceria um monte de ilhas.
+    fn pacote_implicito(&self) -> bool {
+        false
+    }
+}
+
+/// O projeto como os leitores o veem para resolver: todos os arquivos listados, mesmo os das pastas excluídas (para a
+/// exclusão não virar import não resolvido), as pastas e o que saiu dos manifestos.
+pub(crate) struct Projeto {
+    arquivos: HashSet<String>,
+    /// Os nomes dos arquivos diretos de cada pasta. Toda pasta que tem algo dentro tem uma entrada.
+    pastas: HashMap<String, Vec<String>>,
+    manifestos: BTreeMap<String, Vec<Preparado>>,
+    indices: Vec<Preparado>,
+}
+
+impl Projeto {
+    pub(crate) fn novo<'a>(arquivos: impl IntoIterator<Item = &'a str>, manifestos: BTreeMap<String, Vec<Preparado>>) -> Projeto {
+        let mut projeto = Projeto { arquivos: HashSet::new(), pastas: HashMap::new(), manifestos, indices: Vec::new() };
+        for arquivo in arquivos {
+            let pasta = pasta_de(arquivo);
+            for acima in ate_a_raiz(pasta) {
+                if !projeto.pastas.contains_key(acima) {
+                    projeto.pastas.insert(acima.to_string(), Vec::new());
+                }
+            }
+            let nome = arquivo.rsplit('/').next().unwrap_or(arquivo);
+            projeto.pastas.entry(pasta.to_string()).or_default().push(nome.to_string());
+            projeto.arquivos.insert(arquivo.to_string());
+        }
+        projeto
+    }
+
+    pub(crate) fn tem_arquivo(&self, caminho: &str) -> bool {
+        self.arquivos.contains(caminho)
+    }
+
+    pub(crate) fn tem_pasta(&self, pasta: &str) -> bool {
+        self.pastas.contains_key(pasta)
+    }
+
+    /// Os nomes dos arquivos diretos da pasta; vazio se ela não existe.
+    pub(crate) fn arquivos_de(&self, pasta: &str) -> &[String] {
+        self.pastas.get(pasta).map_or(&[], Vec::as_slice)
+    }
+
+    /// Os manifestos que o leitor guardou como `T`, com o caminho de cada um, em ordem de caminho.
+    pub(crate) fn manifestos<T: 'static>(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.manifestos.iter().flat_map(|(caminho, guardados)| guardados.iter().filter_map(move |g| Some((caminho.as_str(), g.downcast_ref::<T>()?))))
+    }
+
+    pub(crate) fn guardar_indice(&mut self, indice: Preparado) {
+        self.indices.push(indice);
+    }
+
+    /// O que um leitor montou em `indexar`.
+    pub(crate) fn indice<T: 'static>(&self) -> Option<&T> {
+        self.indices.iter().find_map(|i| i.downcast_ref::<T>())
+    }
+}

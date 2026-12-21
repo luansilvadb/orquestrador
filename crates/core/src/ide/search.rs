@@ -423,9 +423,21 @@ fn glob(term: &str) -> Result<Regex, String> {
     Regex::new(&pattern).map_err(|e| format!("Filtro de caminho inválido: {}", regex_reason(&e)))
 }
 
-/// Os caminhos que a busca enxerga, em ordem, depois dos filtros. Com repositório, são os do `git ls-files`
-/// (rastreados e não ignorados); sem ele, a pasta percorrida (`caminhos_da_pasta`).
+/// Os caminhos que a busca enxerga, em ordem: os de `listar`, depois dos filtros.
 fn candidates(dir: &Path, filter: &Filter) -> Result<Vec<String>, String> {
+    let mut paths = listar(dir)?;
+    if let Some(only) = &filter.only {
+        paths.retain(|p| only.contains(p));
+    }
+    paths.retain(|p| filter.include.is_empty() || filter.include.iter().any(|r| r.is_match(p)));
+    paths.retain(|p| !filter.exclude.iter().any(|r| r.is_match(p)));
+    Ok(paths)
+}
+
+/// Os arquivos do projeto, como caminhos com "/" a partir dele, em ordem e sem repetição: a listagem da pesquisa e da
+/// Saúde. Com repositório, são os do `git ls-files` (rastreados e não ignorados, inclusive o rastreado já apagado da
+/// pasta); sem ele, a pasta percorrida (`caminhos_da_pasta`).
+pub(crate) fn listar(dir: &Path) -> Result<Vec<String>, String> {
     // O `ls-files` corre junto com o modo; fora do modo repositório, o que ele respondeu é descartado.
     let (modo, listados) = std::thread::scope(|scope| {
         let modo = scope.spawn(|| git::modo(dir));
@@ -439,11 +451,6 @@ fn candidates(dir: &Path, filter: &Filter) -> Result<Vec<String>, String> {
         }
         _ => caminhos_da_pasta(dir)?,
     };
-    if let Some(only) = &filter.only {
-        paths.retain(|p| only.contains(p));
-    }
-    paths.retain(|p| filter.include.is_empty() || filter.include.iter().any(|r| r.is_match(p)));
-    paths.retain(|p| !filter.exclude.iter().any(|r| r.is_match(p)));
     paths.sort();
     paths.dedup();
     Ok(paths)
@@ -577,8 +584,8 @@ fn skip(list: &mut Vec<Skipped>, omitted: &mut usize, path: String, reason: Skip
     }
 }
 
-/// Frase em português para o motivo, usada nas recusas da aplicação.
-fn reason_text(reason: SkipReason) -> &'static str {
+/// Frase em português para o motivo, usada nas recusas da aplicação e no diagnóstico da Saúde.
+pub(crate) fn reason_text(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::Binary => "É um arquivo binário.",
         SkipReason::NotUtf8 => "Não é um arquivo UTF-8.",
