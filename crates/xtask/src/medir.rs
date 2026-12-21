@@ -56,7 +56,7 @@ fn esperar(limite: Duration, mut f: impl FnMut() -> bool) -> bool {
     false
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
+pub(super) fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
     let s = Command::new("git")
         .args(["-c", "user.name=medir", "-c", "user.email=medir@exemplo.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
         .args(args)
@@ -90,7 +90,7 @@ fn repositorio(dir: &Path) -> Result<(), String> {
 
 // ---------------------------------------------------------------- Windows: processos, memória e teclas
 
-mod win {
+pub(super) mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -130,6 +130,15 @@ mod win {
 
     /// Private Bytes (commit) e working set, em bytes.
     pub fn memoria(pid: u32) -> Option<(u64, u64)> {
+        contadores(pid).map(|c| (c.PrivateUsage as u64, c.WorkingSetSize as u64))
+    }
+
+    /// Os picos de working set e de commit desde que o processo começou, em bytes.
+    pub fn picos(pid: u32) -> Option<(u64, u64)> {
+        contadores(pid).map(|c| (c.PeakWorkingSetSize as u64, c.PeakPagefileUsage as u64))
+    }
+
+    fn contadores(pid: u32) -> Option<PROCESS_MEMORY_COUNTERS_EX> {
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
             if h.is_null() {
@@ -139,7 +148,7 @@ mod win {
             c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
             let ok = K32GetProcessMemoryInfo(h, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
             CloseHandle(h);
-            (ok != 0).then_some((c.PrivateUsage as u64, c.WorkingSetSize as u64))
+            (ok != 0).then_some(c)
         }
     }
 
@@ -428,12 +437,15 @@ fn build(root: &Path) -> Result<PathBuf, String> {
     Ok(dir.join("debug/orquestrador.exe"))
 }
 
-fn mediana(v: &mut [f64]) -> f64 {
+pub(super) fn mediana(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
 
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "saude") {
+        return crate::saude::medir(root, &args[1..]);
+    }
     let opc = opcoes(args)?;
     let exe = match &opc.exe {
         Some(e) => e.clone(),

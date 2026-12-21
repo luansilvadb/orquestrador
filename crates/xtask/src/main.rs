@@ -5,6 +5,7 @@ mod hooks_testes;
 mod limpar;
 mod medir;
 mod release;
+mod saude;
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,8 @@ const AJUDA: &str = "uso: cargo xtask <comando>
   release <subcomando> ...  regras do fluxo de release (sem argumentos lista os subcomandos)
   limpar-target             cargo clean se target passar do teto (ORQUESTRADOR_TARGET_MAX_GB, padrão 30)
   medir [opções]            medição de desempenho do orquestrador
+  medir saude <pasta> ...   tempo e memória do motor da rota Saúde numa pasta
+  saude <pasta> [--limite N] [--excluir <pasta>]...   violações e diagnóstico da Saúde de uma pasta
   despejar <linhas> <tag> [linhas/s] [--esperar <arquivo>]   gerador de saída para as medições";
 
 fn raiz() -> PathBuf {
@@ -29,6 +32,7 @@ fn main() {
         }
         Some("medir") => medir::run(&raiz(), resto),
         Some("despejar") => despejar::run(resto),
+        Some("saude") => saude::run(resto),
         _ => {
             println!("{AJUDA}");
             Ok(())

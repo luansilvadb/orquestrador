@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+# `xtask saude`: o motor da rota Saúde e o texto que o app manda ao chat.
+orquestrador-core = { path = "../core" }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 base64 = "0.22"
