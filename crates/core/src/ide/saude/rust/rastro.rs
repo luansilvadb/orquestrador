@@ -82,7 +82,7 @@ struct Busca<'a, 'r> {
 impl<'a> Busca<'a, '_> {
     fn arquivo(&self, no: usize) -> Option<Arquivo<'a>> {
         let nome = &self.indice.nos[no].arquivo;
-        Some(Arquivo { indice: self.indice, nome, fonte: self.indice.fontes.get(nome)? })
+        Some(Arquivo { indice: self.indice, nome, fonte: self.indice.fonte(nome)? })
     }
 
     fn passa(&mut self, no: usize) {

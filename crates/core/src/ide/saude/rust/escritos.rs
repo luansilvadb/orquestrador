@@ -8,8 +8,9 @@
 use super::super::leitor::MUITOS_ARGUMENTOS;
 use super::chamado::{self, argumentos, Peca};
 use super::fonte::{Caminho, Chamada, Coletor};
+use super::sintaxe::e_ficha_solta;
 use std::collections::{BTreeMap, HashSet};
-use tree_sitter::Node;
+use tree_sitter::{Node, TreeCursor};
 
 /// Macros da biblioteca padrão que avaliam como expressões o que recebem: uma chamada dentro delas é uma chamada.
 const DE_EXPRESSAO: [&str; 20] = [
@@ -39,10 +40,10 @@ type Referencias = BTreeMap<(usize, String), usize>;
 
 /// Um item aberto: quantas chamadas havia antes dele, o que se escreveu nele, os nomes locais vistos e, num `impl`, o que
 /// o `Self` é.
-struct Unidade {
+struct Unidade<'a> {
     chamadas: usize,
     referencias: Referencias,
-    locais: HashSet<String>,
+    locais: HashSet<&'a str>,
     proprio: Option<Proprio>,
 }
 
@@ -72,7 +73,7 @@ struct Escritos<'c, 'a> {
     /// Os nomes que algum `use` traz: só o que se escreve deles interessa guardar.
     trazidos: HashSet<String>,
     escopo: usize,
-    unidades: Vec<Unidade>,
+    unidades: Vec<Unidade<'a>>,
 }
 
 pub(super) fn coletar(coletor: &mut Coletor, raiz: Node) {
@@ -81,8 +82,8 @@ pub(super) fn coletar(coletor: &mut Coletor, raiz: Node) {
     let mut cursor = raiz.walk();
     let mut pilha: Vec<Quadro> = Vec::new();
     loop {
-        let campo = cursor.field_name();
-        if let Some(quadro) = escritos.visitar(cursor.node(), campo, pilha.last()) {
+        let no = cursor.node();
+        if let Some(quadro) = (!e_ficha_solta(no)).then(|| escritos.visitar(no, &cursor, pilha.last())).flatten() {
             if cursor.goto_first_child() {
                 pilha.push(quadro);
                 continue;
@@ -145,18 +146,25 @@ impl<'a> Escritos<'_, 'a> {
         nome.strip_prefix("r#").unwrap_or(nome)
     }
 
-    /// Anota o que o nó diz e devolve o quadro para descer nele, se há o que ver dentro.
-    fn visitar<'t>(&mut self, no: Node<'t>, campo: Option<&str>, pai: Option<&Quadro>) -> Option<Quadro<'t>> {
+    /// Anota o que o nó diz e devolve o quadro para descer nele, se há o que ver dentro. `cursor` está em `no`.
+    fn visitar<'t>(&mut self, no: Node<'t>, cursor: &TreeCursor<'t>, pai: Option<&Quadro>) -> Option<Quadro<'t>> {
         let tipo = no.kind();
         let de = pai.map_or("", |p| p.tipo);
+        let herdado = pai.is_some_and(|p| p.padrao);
+        // O campo custa caro e só decide num nome ou onde há padrão.
+        let importa = herdado
+            || matches!(tipo, "identifier" | "type_identifier")
+            || matches!(de, "let_declaration" | "parameter" | "for_expression" | "let_condition" | "closure_parameters" | "match_pattern");
+        let campo = importa.then(|| cursor.field_name()).flatten();
         let padrao = match (de, campo) {
             (_, Some("type" | "condition")) => false,
             ("let_declaration" | "parameter" | "for_expression" | "let_condition", Some("pattern")) => true,
             ("closure_parameters" | "match_pattern", _) => true,
-            _ => pai.is_some_and(|p| p.padrao),
+            _ => herdado,
         };
         let voltar = self.escopo;
-        if let Some(&escopo) = self.coletor.blocos.get(&no.id()) {
+        // Um nó que abre bloco tem filhos.
+        if let Some(&escopo) = (no.child_count() > 0).then(|| self.coletor.blocos.get(&no.id())).flatten() {
             self.escopo = escopo;
         }
         let (mut unidade, mut proprio) = (false, None);
@@ -216,7 +224,7 @@ impl<'a> Escritos<'_, 'a> {
         self.escopo = quadro.voltar;
         let Some(unidade) = self.unidades.pop_if(|_| quadro.unidade) else { return };
         for (chave, vezes) in unidade.referencias {
-            if !unidade.locais.contains(&chave.1) {
+            if !unidade.locais.contains(chave.1.as_str()) {
                 *self.referencias().entry(chave).or_default() += vezes;
             }
         }
@@ -224,7 +232,7 @@ impl<'a> Escritos<'_, 'a> {
             let primeiro = &chamada.caminho.segmentos[0];
             // Uma variável não encobre `nome::…`, que é de módulos e tipos; um genérico encobre.
             let pode = chamada.caminho.segmentos.len() == 1 || !de_variavel(primeiro);
-            if pode && !chamada.caminho.global && unidade.locais.contains(primeiro) {
+            if pode && !chamada.caminho.global && unidade.locais.contains(primeiro.as_str()) {
                 chamada.incerta = true;
                 chamada.generico |= chamada.caminho.segmentos.len() > 1;
             }
@@ -246,9 +254,9 @@ impl<'a> Escritos<'_, 'a> {
         }
     }
 
-    fn local(&mut self, nome: &str) {
+    fn local(&mut self, nome: &'a str) {
         if let Some(unidade) = self.unidades.last_mut() {
-            unidade.locais.insert(nome.to_string());
+            unidade.locais.insert(nome);
         }
     }
 

@@ -19,7 +19,7 @@ type Filhos<'a> = BTreeMap<&'a str, bool>;
 /// Os módulos com violação, do que tem mais violações ao que tem menos, empate pelo caminho. `arquivos` são os da análise,
 /// toda ponta de aresta está neles, `implicitos` são os pacotes implícitos (cada um, os arquivos de uma pasta) e
 /// `em_duvida` são as pastas que ficam sem coesão avaliada.
-pub(super) fn violacoes(arquivos: &[&str], arestas: &[Aresta], implicitos: &[&[&str]], em_duvida: &HashSet<&str>, limite: usize) -> Vec<Modulo> {
+pub(super) fn violacoes(arquivos: &[&str], arestas: &[&Aresta], implicitos: &[&[&str]], em_duvida: &HashSet<&str>, limite: usize) -> Vec<Modulo> {
     let pastas = filhos_de_cada_pasta(arquivos);
     // Participa o que está numa ponta de alguma aresta, e toda pasta acima dele.
     let mut participa: HashSet<&str> = HashSet::new();

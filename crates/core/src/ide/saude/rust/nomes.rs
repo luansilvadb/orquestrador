@@ -219,7 +219,7 @@ impl Indice {
         // Sob `cfg` o submódulo pode não estar lá, e aí o que um `use *` traz não é escondido.
         let sob_cfg = self.so_sob_cfg(no, self.nos[no].escopo, nome);
         self.variantes(no).any(|no| {
-            let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return false };
+            let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
             let bloco = self.nos[no].escopo;
             fonte.itens.iter().any(|i| i.dono == bloco && i.nome == nome && (tudo || i.tipo))
                 || fonte.usos.iter().any(|u| {
@@ -233,7 +233,7 @@ impl Indice {
     /// Se um `use *` do módulo pode levar a `de` algo que se chama `nome` e disputa com o submódulo: o que não é só módulo
     /// ou, com `ate_modulo`, qualquer coisa.
     fn glob_pode_trazer(&self, no: usize, nome: &str, ate_modulo: bool, de: &[usize], vistos: &mut Vistos) -> bool {
-        let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return false };
+        let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         let bloco = self.nos[no].escopo;
         let mut quem = de.to_vec();
         quem.push(no);
@@ -267,7 +267,7 @@ impl Indice {
 
     /// Se o módulo `no` escreve `nome::…` no código.
     fn usa_como_caminho(&self, no: usize, nome: &str) -> bool {
-        self.fontes.get(&self.nos[no].arquivo).is_some_and(|fonte| fonte.caminhos.contains(&(self.nos[no].escopo, nome.to_string())))
+        self.fonte(&self.nos[no].arquivo).is_some_and(|fonte| fonte.caminhos.contains(&(self.nos[no].escopo, nome.to_string())))
     }
 
     /// Se o bloco `dono` tem uma origem de nomes que não se enumera: um `include!` ou a invocação de uma macro do projeto
@@ -282,7 +282,7 @@ impl Indice {
     /// Se `nome` é no módulo com certeza só função, constante, `static` ou macro, que não são caminho para nada. Com um
     /// `use *`, uma origem oculta ou variantes de `cfg` no módulo não há essa certeza.
     fn so_valor(&self, no: usize, nome: &str) -> bool {
-        let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return false };
+        let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         let bloco = self.nos[no].escopo;
         let itens = || fonte.itens.iter().filter(|i| i.dono == bloco && i.nome == nome);
         self.nos[no].variantes.is_empty()
@@ -354,7 +354,7 @@ impl Indice {
     /// O nome em escopo no bloco: sobe os blocos até o do módulo, e não passa dele.
     #[allow(clippy::too_many_arguments)]
     fn procurar(&self, no: usize, mut bloco: usize, nome: &str, fim: Fim, de_use: bool, vistos: &mut Vistos, com_globs: bool) -> Option<Alvo> {
-        let fonte = self.fontes.get(&self.nos[no].arquivo)?;
+        let fonte = self.fonte(&self.nos[no].arquivo)?;
         loop {
             if let Some(alvo) = self.declarado(no, bloco, nome, fim, vistos) {
                 // Com o `cfg` falso a declaração some, e o nome passa a ser a outra coisa que puder ser.
@@ -379,7 +379,7 @@ impl Indice {
         if bloco == self.nos[no].escopo && self.filho(no, nome).is_some() {
             return Some(self.pelo_submodulo(no, nome, fim, &[no], vistos));
         }
-        let fonte = self.fontes.get(&self.nos[no].arquivo)?;
+        let fonte = self.fonte(&self.nos[no].arquivo)?;
         let dono = fonte.escopos[bloco].dono;
         let tipo = fonte.itens.iter().any(|i| Some(i.dono) == dono && i.tipo && i.nome == nome).then_some(Alvo::Item(no));
         match self.explicito(no, bloco, nome, fim, vistos, |_| true) {
@@ -405,7 +405,7 @@ impl Indice {
             return true;
         }
         self.variantes(no).any(|no| {
-            let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return false };
+            let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
             let bloco = self.nos[no].escopo;
             fonte.itens.iter().any(|i| i.dono == bloco && i.tipo && i.nome == nome)
                 || talvez_de_macro(fonte, bloco, nome)
@@ -418,7 +418,7 @@ impl Indice {
         if bloco == self.nos[no].escopo && self.filho(no, nome).is_some() {
             return self.nos[no].filhos.get(nome).is_none_or(|filhos| filhos.iter().all(|&f| self.nos[f].cfg));
         }
-        let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return false };
+        let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         let dono = fonte.escopos[bloco].dono;
         let itens = fonte.itens.iter().filter(|i| Some(i.dono) == dono && i.tipo && i.nome == nome).map(|i| i.cfg);
         let usos = fonte.usos.iter().filter(|u| !u.de_macro && u.escopo == bloco && u.nome.as_deref() == Some(nome)).map(|u| u.cfg);
@@ -433,7 +433,7 @@ impl Indice {
         if !self.crates[krate].de_fora.contains(nome) && self.crate_de_nome(krate, nome, vistos).is_none() {
             return false;
         }
-        let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return false };
+        let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         de_use
             || fonte.usos.iter().any(|u| {
                 // Sob `cfg` ou numa macro o `use` pode não existir, e `use ::nome` não disputa com o que está em escopo.
@@ -455,7 +455,7 @@ impl Indice {
 
     /// O que os `use` do bloco que trazem `nome` querem dizer. O que não se vê de onde o `use` está ele não traz.
     fn explicito(&self, no: usize, bloco: usize, nome: &str, fim: Fim, vistos: &mut Vistos, aceita: impl Fn(&Uso) -> bool) -> Option<Alvo> {
-        let usos = &self.fontes.get(&self.nos[no].arquivo)?.usos;
+        let usos = &self.fonte(&self.nos[no].arquivo)?.usos;
         let mut achado = None;
         for (i, uso) in usos.iter().enumerate() {
             if uso.de_macro || uso.escopo != bloco || uso.nome.as_deref() != Some(nome) || !aceita(uso) || vistos.contains(&(no, i)) {
@@ -478,7 +478,7 @@ impl Indice {
     /// Junta em `trazido` o que os `use *` e `include!` do bloco podem dar pelo nome. `quem` são os módulos por onde o nome
     /// passa até onde foi escrito, e todos precisam vê-lo.
     fn por_glob(&self, no: usize, bloco: usize, busca: &mut Busca, quem: &[usize], vistos: &mut Vistos, trazido: &mut Trazido) {
-        let Some(fonte) = self.fontes.get(&self.nos[no].arquivo) else { return };
+        let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return };
         let dono = fonte.escopos[bloco].dono;
         if let Some(motivo) = dono.and_then(|dono| self.origem_oculta(fonte, dono)) {
             trazido.duvidar(motivo);
@@ -541,7 +541,7 @@ impl Indice {
 
     /// Se `nome` é no arquivo de `no` um tipo e nenhum `use`: um `use *` de um tipo só compila se ele for um enum.
     pub(super) fn e_enum(&self, no: usize, nome: &str) -> bool {
-        self.fontes.get(&self.nos[no].arquivo).is_some_and(|fonte| {
+        self.fonte(&self.nos[no].arquivo).is_some_and(|fonte| {
             fonte.itens.iter().any(|i| i.tipo && i.nome == nome) && !fonte.usos.iter().any(|u| u.nome.as_deref() == Some(nome))
         })
     }
@@ -558,7 +558,7 @@ impl Indice {
         if !busca.passados.insert((modulo, self.comum(quem))) {
             return;
         }
-        let Some(fonte) = self.fontes.get(&self.nos[modulo].arquivo) else { return };
+        let Some(fonte) = self.fonte(&self.nos[modulo].arquivo) else { return };
         let (bloco, nome, fim) = (self.nos[modulo].escopo, busca.nome, busca.fim);
         let visivel = |vis: &Vis| quem.iter().all(|&de| self.alcanca(vis, modulo, de));
         let submodulo = self.filho(modulo, nome).is_some();

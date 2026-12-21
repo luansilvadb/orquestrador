@@ -22,7 +22,7 @@ use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, 
 use arvore::Indice;
 use fonte::{Caminho, Citado, Fonte};
 use nomes::Alvo;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 const FORA_DA_ARVORE: &str = "o arquivo não está em nenhuma árvore de módulos";
@@ -53,13 +53,21 @@ impl Leitor for Rust {
         Some(Arc::new(arvore::montar(fontes, projeto)))
     }
 
+    fn consultas(&self) -> Vec<u32> {
+        arvore::colher_consultas()
+    }
+
+    fn vencidas(&self, antes: Option<&Preparado>, depois: Option<&Preparado>, mudados: &[&str]) -> Option<HashSet<u32>> {
+        depois?.downcast_ref::<Indice>()?.vencidas(antes?.downcast_ref::<Indice>()?, mudados)
+    }
+
     fn define_pacote(&self, manifesto: &Preparado) -> bool {
         manifesto.downcast_ref::<manifesto::Manifesto>().is_some_and(|m| m.pacote.is_some())
     }
 
     fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], projeto: &Projeto) -> Vec<Ligacao> {
         let Some(indice) = projeto.indice::<Indice>() else { return Vec::new() };
-        let Some(fonte) = indice.fontes.get(arquivo) else { return Vec::new() };
+        let Some(fonte) = indice.fonte(arquivo) else { return Vec::new() };
         ligacoes::de(indice, arquivo, fonte, &lido.imports, resolvidos)
     }
 
@@ -73,7 +81,7 @@ impl Leitor for Rust {
         }
         // `extrair` e `indexar` são deste leitor: o resto sempre está lá.
         let Some(indice) = projeto.indice::<Indice>() else { return Resolucao::Externa };
-        let Some(fonte) = indice.fontes.get(arquivo) else { return Resolucao::Externa };
+        let Some(fonte) = indice.fonte(arquivo) else { return Resolucao::Externa };
         let Some((bloco, resto)) = import.especificador.split_once(' ') else { return Resolucao::Externa };
         let Ok(bloco) = bloco.parse::<usize>() else { return Resolucao::Externa };
         let modulo = fonte.escopos[bloco].modulo;

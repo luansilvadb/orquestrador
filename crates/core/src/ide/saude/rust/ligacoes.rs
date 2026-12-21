@@ -257,14 +257,14 @@ impl Arquivo<'_> {
             matches!(self.indice.seguir(modulo, u.escopo, &u.caminho, Fim::Prefixo, true), Alvo::Modulo(origem) if self.declara(origem, nome, false))
         };
         let globs = |fonte: &Fonte| fonte.usos.iter().any(|u| u.nome.is_none() && !u.de_macro && u.escopo == no.escopo && pelo_glob(u));
-        self.declara(modulo, nome, false) || self.indice.fontes.get(&no.arquivo).is_some_and(|fonte| globs(fonte))
+        self.declara(modulo, nome, false) || self.indice.fonte(&no.arquivo).is_some_and(|fonte| globs(fonte))
     }
 
     /// Se o módulo declara `nome` (com `tipo`, um tipo) ou o reexporta por um `use` escrito.
     fn declara(&self, modulo: usize, nome: &str, tipo: bool) -> bool {
         self.indice.variantes(modulo).any(|v| {
             let no = &self.indice.nos[v];
-            let Some(fonte) = self.indice.fontes.get(&no.arquivo) else { return false };
+            let Some(fonte) = self.indice.fonte(&no.arquivo) else { return false };
             fonte.itens.iter().any(|i| i.dono == no.escopo && i.nome == nome && (i.tipo || !tipo))
                 || !tipo && fonte.usos.iter().any(|u| !u.de_macro && u.escopo == no.escopo && u.nome.as_deref() == Some(nome))
         })
@@ -276,7 +276,7 @@ impl Arquivo<'_> {
         let Some((modulo, tipo)) = self.definicao(modulo, tipo, SALTOS) else { return false };
         let no = &self.indice.nos[modulo];
         let tem = (no.escopo, tipo, funcao.to_string());
-        self.indice.fontes.get(&no.arquivo).is_some_and(|f| f.associadas.contains(&tem))
+        self.indice.fonte(&no.arquivo).is_some_and(|f| f.associadas.contains(&tem))
     }
 
     /// O módulo que define o tipo que `modulo` oferece como `tipo`, e o nome dele lá: o próprio, ou o de um `use` por
@@ -286,7 +286,7 @@ impl Arquivo<'_> {
             return Some((modulo, tipo.to_string()));
         }
         let no = &self.indice.nos[modulo];
-        let fonte = self.indice.fontes.get(&no.arquivo)?;
+        let fonte = self.indice.fonte(&no.arquivo)?;
         // O caminho do `use` se lê no arquivo em que está escrito.
         let la = Arquivo { indice: self.indice, nome: &no.arquivo, fonte };
         let usos = fonte.usos.iter().filter(|u| !u.de_macro && u.escopo == no.escopo && u.nome.as_deref() == Some(tipo));

@@ -1,7 +1,8 @@
 //! A interface dos leitores de linguagem. A leitura tem duas etapas para a análise ser incremental: `extrair` acha os
-//! imports no texto de um arquivo (o que fica em cache) e `resolver`, barato, diz a cada análise para onde cada um
-//! aponta no projeto como ele está agora. Entre as duas, `indexar` junta o que só se sabe olhando vários arquivos, e
-//! depois delas `ligacoes` diz o que o arquivo usa de cada alvo, que é a matéria da conascência.
+//! imports no texto de um arquivo (o que fica em cache) e `resolver` diz para onde cada um aponta no projeto como ele
+//! está agora. Entre as duas, `indexar` junta o que só se sabe olhando vários arquivos, e depois delas `ligacoes` diz o
+//! que o arquivo usa de cada alvo, que é a matéria da conascência. O que saiu de um arquivo só se refaz quando ele muda
+//! ou quando `vencidas` diz que algo de que dependeu (`consultas`) deixou de valer.
 //!
 //! **Até onde vai a garantia.** A rota é um crivo: na dúvida o leitor não acusa. O de Go só lê `import`, que diz o caminho
 //! por extenso. O de Rust não tem o compilador: vale para código escrito de forma convencional e tem limites conhecidos
@@ -139,6 +140,19 @@ pub(crate) trait Leitor: Send + Sync {
     /// chamada é incerta.
     fn ligacoes(&self, _arquivo: &str, _lido: &Extraido, _resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
         Vec::new()
+    }
+
+    /// O que `resolver` e `ligacoes` consultaram de outros arquivos, nesta thread, desde a chamada anterior: senhas que
+    /// só o leitor entende, para saber o que refazer quando algo muda.
+    fn consultas(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// Com o `indexar` da análise anterior e o desta, as senhas que deixaram de valer porque os arquivos `mudados` (deste
+    /// leitor) mudaram: quem consultou uma delas é refeito. `None` refaz todos os do leitor, e é a resposta de quem não
+    /// sabe dizer. Manifesto mudado, arquivo novo ou apagado e outra configuração o motor já trata refazendo.
+    fn vencidas(&self, _antes: Option<&Preparado>, _depois: Option<&Preparado>, _mudados: &[&str]) -> Option<HashSet<u32>> {
+        None
     }
 
     /// Diz se o manifesto que `preparar` guardou é o de um pacote, que é a fronteira da localidade.

@@ -3,6 +3,7 @@
 //! import. Para a conascência, o que o arquivo escreve como `pacote.Nome`.
 use super::caminho::{pasta_de, sob};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Linhas, Preparado, Projeto, Resolucao, MUITOS_ARGUMENTOS};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tree_sitter::{Node, Parser, Tree, TreeCursor};
@@ -51,10 +52,10 @@ struct Uso {
 }
 
 /// Por pasta, o que um pacote importado oferece.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Pacotes(HashMap<String, Pacote>);
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Pacote {
     /// `None` quando os arquivos discordam.
     nome: Option<String>,
@@ -101,6 +102,11 @@ impl Leitor for Go {
             pacote.tipos.extend(fonte.tipos.iter().cloned());
         }
         Some(Arc::new(pacotes))
+    }
+
+    /// Um arquivo Go só vê dos outros o que os pacotes oferecem: igual isso, só os mudados são refeitos.
+    fn vencidas(&self, antes: Option<&Preparado>, depois: Option<&Preparado>, _mudados: &[&str]) -> Option<HashSet<u32>> {
+        (antes?.downcast_ref::<Pacotes>()? == depois?.downcast_ref::<Pacotes>()?).then(HashSet::new)
     }
 
     fn define_pacote(&self, manifesto: &Preparado) -> bool {
@@ -231,10 +237,17 @@ fn caminho_do_modulo(texto: &str) -> Option<String> {
     (!valor.is_empty() && valor != ")").then(|| valor.to_string())
 }
 
+thread_local! {
+    /// Um `Parser` por thread, reaproveitado, como o do Rust.
+    static PARSER: RefCell<Parser> = RefCell::new({
+        let mut parser = Parser::new();
+        parser.set_language(&tree_sitter_go::LANGUAGE.into()).expect("a gramática de Go é da versão do tree-sitter");
+        parser
+    });
+}
+
 fn analisar(texto: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_go::LANGUAGE.into()).expect("a gramática de Go é da versão do tree-sitter");
-    parser.parse(texto, None)
+    PARSER.with_borrow_mut(|parser| parser.parse(texto, None))
 }
 
 /// Os caminhos importados e o nome escrito antes de cada um. As declarações `import` vêm antes de todas as outras, então

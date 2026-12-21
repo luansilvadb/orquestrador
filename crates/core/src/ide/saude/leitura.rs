@@ -14,6 +14,12 @@ pub(super) struct Carimbo {
     modificado: Option<SystemTime>,
 }
 
+impl Carimbo {
+    pub(super) fn tamanho(&self) -> u64 {
+        self.tamanho
+    }
+}
+
 /// O carimbo de `rel`, ou `None` quando não é um arquivo do projeto: apagado da pasta (o Git ainda lista o rastreado) ou
 /// uma pasta (submódulo, repositório aninhado).
 pub(super) fn carimbo(dir: &Path, rel: &str) -> Option<Carimbo> {

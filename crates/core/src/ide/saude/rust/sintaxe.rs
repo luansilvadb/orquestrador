@@ -2,13 +2,27 @@
 //! a pilha de uma thread aguenta.
 use super::fichas;
 use super::fonte::{Bloco, Coletor, Fim, Folha, Vis, GRUPOS_ANINHADOS};
+use std::cell::RefCell;
 use tree_sitter::{Node, Parser, Tree};
 
-/// A árvore de um texto em Rust. Um `Parser` por chamada: `extrair` roda em várias threads.
+thread_local! {
+    /// Um `Parser` por thread (`extrair` roda em várias), reaproveitado: um por arquivo alocaria tudo de novo.
+    static PARSER: RefCell<Parser> = RefCell::new({
+        let mut parser = Parser::new();
+        parser.set_language(&tree_sitter_rust::LANGUAGE.into()).expect("a gramática de Rust é da versão do tree-sitter");
+        parser
+    });
+}
+
+/// A árvore de um texto em Rust.
 pub(super) fn analisar(texto: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_rust::LANGUAGE.into()).expect("a gramática de Rust é da versão do tree-sitter");
-    parser.parse(texto, None)
+    PARSER.with_borrow_mut(|parser| parser.parse(texto, None))
+}
+
+/// Se o nó é pontuação ou palavra-chave: uma folha sem nome, de que nenhuma das duas passadas tira nada. São boa parte
+/// da árvore.
+pub(super) fn e_ficha_solta(no: Node) -> bool {
+    !no.is_named() && no.child_count() == 0
 }
 
 /// Um nó em que se desceu.
@@ -27,7 +41,8 @@ pub(super) fn percorrer(coletor: &mut Coletor, raiz: Node) {
     let mut pilha: Vec<Quadro> = Vec::new();
     loop {
         let pai = pilha.last().copied().unwrap_or_default();
-        if let Some(quadro) = coletor.entrar(cursor.node(), pai) {
+        let no = cursor.node();
+        if let Some(quadro) = (!e_ficha_solta(no)).then(|| coletor.entrar(no, pai)).flatten() {
             if cursor.goto_first_child() {
                 pilha.push(quadro);
                 continue;

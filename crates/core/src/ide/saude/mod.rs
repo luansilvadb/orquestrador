@@ -7,6 +7,7 @@ mod caminho;
 mod conascencia;
 mod diagnostico;
 mod go;
+mod julgamento;
 mod leitor;
 mod leitura;
 mod medidas;
@@ -17,6 +18,8 @@ mod testes;
 mod testes_chamadas;
 #[cfg(test)]
 mod testes_conascencia;
+#[cfg(test)]
+mod testes_incremental;
 mod texto;
 
 pub use conascencia::{Conascencia, Contagem, Dupla, Forma, Localidade, Nome, Par, Posicao};
@@ -27,12 +30,15 @@ use crate::ide::files;
 use crate::ide::search::{self, SkipReason, Skipped};
 use caminho::{alfabetica, ate_a_raiz, pasta_de};
 use conascencia::Registro;
-use leitor::{Extraido, Leitor, Ligacao, Preparado, Projeto, Resolucao};
+use julgamento::{Cena, Julgado};
+use leitor::{Extraido, Leitor, Preparado, Projeto};
 use leitura::{carimbo, em_paralelo, ler, Carimbo};
 use medidas::Aresta;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// O que o usuário ajusta na rota.
@@ -142,6 +148,11 @@ impl<T> Guardado<T> {
     fn novo(carimbo: Carimbo, leitura: Result<T, SkipReason>) -> Guardado<T> {
         Guardado { carimbo: (!matches!(leitura, Err(SkipReason::Unreadable))).then_some(carimbo), leitura }
     }
+
+    /// Se os dois recusaram o arquivo pelo mesmo motivo: relido assim (o ilegível, a cada rodada), nada mudou.
+    fn mesma_recusa(&self, outro: &Guardado<T>) -> bool {
+        matches!((&self.leitura, &outro.leitura), (Err(a), Err(b)) if a == b)
+    }
 }
 
 /// Um arquivo a ler nesta rodada: código de um leitor, ou manifesto (`leitor` vazio).
@@ -156,12 +167,39 @@ enum Lido {
     Manifesto(Result<Vec<Preparado>, SkipReason>),
 }
 
-/// O analisador de um projeto. Guarde um por projeto: cada análise só relê o que é novo ou mudou de tamanho ou data.
+/// O que fica de uma análise para a seguinte reaproveitar.
+struct Anterior {
+    /// Os prefixos das pastas excluídas.
+    excluidas: Vec<String>,
+    limite: usize,
+    /// Todos os arquivos que havia, em ordem. Iguais eles e as excluídas, os de código são os mesmos e na mesma ordem.
+    presentes: Vec<String>,
+    /// O `indexar` de cada leitor.
+    indices: Vec<Option<Preparado>>,
+    /// Um por arquivo de código da análise, na ordem deles.
+    julgados: Vec<Julgado>,
+    resultado: Resultado,
+}
+
+/// O que a leitura de uma rodada trouxe.
+struct Atualizacao {
+    lidos: usize,
+    /// Que parte do tempo das threads foi de disco (o resto foi de parsing).
+    parte_do_disco: f64,
+    /// Os arquivos de código cuja leitura pode não ser a de antes.
+    mudados: HashSet<String>,
+    /// Os leitores com algum manifesto cuja leitura pode não ser a de antes.
+    manifestos_mudados: HashSet<usize>,
+}
+
+/// O analisador de um projeto. Guarde um por projeto: cada análise só relê o que é novo ou mudou de tamanho ou data, e
+/// só julga de novo o que isso pode ter mudado.
 pub struct Analisador {
     dir: PathBuf,
     leitores: Vec<Box<dyn Leitor>>,
     codigo: HashMap<String, Guardado<Extraido>>,
     manifestos: HashMap<String, Guardado<Vec<Preparado>>>,
+    anterior: Option<Anterior>,
 }
 
 impl Analisador {
@@ -170,11 +208,11 @@ impl Analisador {
     }
 
     fn com_leitores(dir: impl Into<PathBuf>, leitores: Vec<Box<dyn Leitor>>) -> Analisador {
-        Analisador { dir: dir.into(), leitores, codigo: HashMap::new(), manifestos: HashMap::new() }
+        Analisador { dir: dir.into(), leitores, codigo: HashMap::new(), manifestos: HashMap::new(), anterior: None }
     }
 
-    /// Lista o projeto, lê o que mudou e refaz a resolução e as medidas. `progresso(lidos, total)` conta os arquivos a ler
-    /// nesta rodada e roda nesta mesma thread. Demora o que o disco demorar: chame de uma thread de fundo.
+    /// Lista o projeto, lê o que mudou e acerta a resolução e as medidas com isso. `progresso(lidos, total)` conta os
+    /// arquivos a ler nesta rodada e roda nesta mesma thread. Demora o que o disco demorar: chame de uma thread de fundo.
     pub fn analisar(&mut self, config: &Config, mut progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
         let mut relogio = Instant::now();
         let mut fase = |nome: &'static str| -> (&'static str, Duration) {
@@ -183,8 +221,8 @@ impl Analisador {
         };
         let mut diagnostico = Diagnostico::default();
 
-        let listados = search::listar(&self.dir)?;
-        let carimbos = em_paralelo(&listados, |rel| carimbo(&self.dir, rel), |_| {})?;
+        let antes = self.anterior.as_ref().map_or(&[][..], |a| &a.presentes);
+        let (listados, carimbos) = listar_e_carimbar(&self.dir, antes)?;
         let presentes: Vec<(&str, Carimbo)> = listados.iter().zip(carimbos).filter_map(|(rel, c)| Some((rel.as_str(), c?))).collect();
         diagnostico.tempos.push(fase("listagem"));
 
@@ -195,130 +233,68 @@ impl Analisador {
         let ativos: Vec<(&str, Carimbo)> = presentes.iter().copied().filter(|(rel, _)| !excluido(rel)).collect();
         let codigo: Vec<(&str, Carimbo, usize)> = ativos.iter().filter_map(|&(rel, c)| Some((rel, c, self.leitor_de(rel)?))).collect();
         let manifestos: Vec<(&str, Carimbo)> = ativos.iter().copied().filter(|(rel, _)| self.eh_manifesto(rel)).collect();
-        let (lidos, parte_do_disco) = self.atualizar(&codigo, &manifestos, &mut progresso)?;
-        diagnostico.arquivos_lidos = lidos;
+        let lido = self.atualizar(&codigo, &manifestos, &mut progresso)?;
+        diagnostico.arquivos_lidos = lido.lidos;
         let (_, leitura) = fase("leitura");
-        let disco = leitura.mul_f64(parte_do_disco);
+        let disco = leitura.mul_f64(lido.parte_do_disco);
         diagnostico.tempos.push(("leitura de disco", disco));
         diagnostico.tempos.push(("parsing", leitura.saturating_sub(disco)));
 
-        let preparados: BTreeMap<String, Vec<Preparado>> = self
-            .manifestos
-            .iter()
-            .filter_map(|(rel, g)| Some((rel.clone(), g.leitura.as_ref().ok()?.clone())))
-            .collect();
-        let mut projeto = Projeto::novo(presentes.iter().map(|&(rel, _)| rel), preparados);
-        for (i, leitor) in self.leitores.iter().enumerate() {
-            let dados: Vec<(&str, &Preparado)> = codigo
-                .iter()
-                .filter(|c| c.2 == i)
-                .filter_map(|&(rel, _, _)| Some((rel, self.codigo[rel].leitura.as_ref().ok()?.dados.as_ref()?)))
-                .collect();
-            if let Some(indice) = leitor.indexar(&dados, &projeto) {
-                projeto.guardar_indice(indice);
-            }
+        // Daqui em diante a análise anterior só volta se esta terminar: o cache de leitura já andou. Com outra lista de
+        // arquivos ou outras pastas excluídas, ela não serve.
+        let anterior = self.anterior.take().filter(|a| a.excluidas == excluidas && a.presentes.iter().eq(presentes.iter().map(|p| p.0)));
+        let nada_mudou = lido.mudados.is_empty() && lido.manifestos_mudados.is_empty();
+        if let Some(a) = anterior.as_ref().filter(|a| nada_mudou && a.limite == config.limite) {
+            let mut resultado = a.resultado.clone();
+            diagnostico.tempos.extend(["resolução", "conascência", "medidas"].map(&mut fase));
+            resultado.diagnostico.arquivos_lidos = diagnostico.arquivos_lidos;
+            resultado.diagnostico.tempos = diagnostico.tempos;
+            self.anterior = anterior;
+            return Ok(resultado);
         }
+
         // Os arquivos de código da análise por pasta e leitor: é o que um alvo pasta (o pacote) abrange.
         let mut pacotes: HashMap<(&str, usize), Vec<&str>> = HashMap::new();
         for &(rel, _, leitor) in &codigo {
             pacotes.entry((pasta_de(rel), leitor)).or_default().push(rel);
         }
-        let mut arestas = Vec::new();
-        let mut em_duvida: HashSet<&str> = HashSet::new();
-        // Para onde foi cada import de cada arquivo lido, que é de onde a conascência parte.
-        let mut resolvidos: Vec<(&str, usize, Vec<Resolucao>)> = Vec::new();
-        for &(rel, _, leitor) in &codigo {
-            let imports = match &self.codigo[rel].leitura {
-                Ok(extraido) => {
-                    if extraido.com_erro {
-                        diagnostico.com_erro_de_sintaxe.push(rel.to_string());
-                    }
-                    &extraido.imports
-                }
-                Err(motivo) => {
-                    diagnostico.pulados.push(Skipped { path: rel.to_string(), reason: *motivo });
-                    // Os imports dele são desconhecidos (um binário não tem nenhum).
-                    if *motivo != SkipReason::Binary {
-                        em_duvida.extend(ate_a_raiz(pasta_de(rel)));
-                    }
-                    continue;
-                }
-            };
-            let mut citados = HashSet::new();
-            let mut do_arquivo = Vec::with_capacity(imports.len());
-            for import in imports {
-                let citacao = || Citacao { arquivo: rel.to_string(), linha: import.linha, coluna: import.coluna, trecho: import.trecho.clone() };
-                let resolucao = match self.leitores[leitor].resolver(rel, import, &projeto) {
-                    Resolucao::Interna(alvo) if !existe(&projeto, &alvo) => Resolucao::NaoResolvida("o alvo não existe no projeto"),
-                    // O que resolve para dentro de pasta excluída some sem virar dúvida.
-                    Resolucao::Interna(alvo) if excluido(&alvo) => Resolucao::Externa,
-                    Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !pacotes.contains_key(&(pasta, leitor))) => {
-                        Resolucao::NaoResolvida("a pasta importada não tem código")
-                    }
-                    outra => outra,
-                };
-                match &resolucao {
-                    Resolucao::Externa => {}
-                    &Resolucao::NaoResolvida(motivo) => {
-                        diagnostico.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo });
-                        em_duvida.extend(ate_a_raiz(pasta_de(rel)));
-                    }
-                    Resolucao::Interna(alvo) => {
-                        let arquivos = match alvo.strip_suffix('/') {
-                            Some(pasta) => pacotes[&(pasta, leitor)].clone(),
-                            None => vec![alvo.as_str()],
-                        };
-                        // Só a dependência de um arquivo para ele mesmo não conta.
-                        let alvos: Vec<String> = arquivos.into_iter().filter(|a| *a != rel).map(str::to_string).collect();
-                        if !alvos.is_empty() && citados.insert(alvo.clone()) {
-                            arestas.push(Aresta { alvos, citacao: citacao() });
-                        }
-                    }
-                }
-                do_arquivo.push(resolucao);
-            }
-            resolvidos.push((rel, leitor, do_arquivo));
-        }
-        diagnostico.tempos.push(fase("resolução"));
-
         let com_pacote = self.pastas_de_pacote();
-        let localidade = |arquivo: &str, modulo: &str| {
-            let manifestos = &com_pacote[self.leitor_de(arquivo).unwrap_or(0)];
-            match pacote_de(pasta_de(arquivo), manifestos) == pacote_de(modulo, manifestos) {
-                true => Localidade::MesmoPacote,
-                false => Localidade::OutroPacote,
+        let mut resolucao = None;
+        let (julgados, indices) = match anterior {
+            // Só o limite mudou: os julgamentos são os mesmos.
+            Some(a) if nada_mudou => (a.julgados, a.indices),
+            anterior => {
+                let projeto = self.projeto(&presentes);
+                let cena = Cena { leitores: &self.leitores, codigo: &self.codigo, projeto, excluidas: &excluidas, pacotes: &pacotes, com_pacote: &com_pacote };
+                julgar(cena, anterior, &codigo, &lido, || resolucao = Some(fase("resolução")))?
             }
         };
+        diagnostico.tempos.push(resolucao.unwrap_or_else(|| fase("resolução")));
+
+        let mut arestas: Vec<&Aresta> = Vec::new();
+        let mut em_duvida: HashSet<&str> = HashSet::new();
         let mut registro = Registro::default();
-        for (rel, leitor, resolucoes) in &resolvidos {
-            let (rel, leitor) = (*rel, *leitor);
-            let Ok(extraido) = &self.codigo[rel].leitura else { continue };
-            let origem = pasta_de(rel);
-            // O módulo de um alvo que está na análise e do outro lado da fronteira do arquivo.
-            let cruza = |alvo: &str| {
-                let destino = alvo.strip_suffix('/').unwrap_or_else(|| pasta_de(alvo));
-                (existe(&projeto, alvo) && !excluido(alvo) && destino != origem).then(|| destino.to_string())
-            };
-            for ligacao in self.leitores[leitor].ligacoes(rel, extraido, resolucoes, &projeto) {
-                let (destino, forma) = match ligacao {
-                    Ligacao::Nome { alvo, nome, usos } => (cruza(&alvo), Forma::Nome(Nome { nome, usos })),
-                    Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna } => {
-                        (cruza(&alvo), Forma::Posicao(Posicao { funcao, argumentos, arquivo: rel.to_string(), linha, coluna }))
-                    }
-                    // Sem destino certo não há um lado da fronteira para olhar: basta o nome poder vir do outro, ou não se
-                    // saber de onde vem, para ela contar, e o que se descartou não sumir.
-                    Ligacao::ChamadaIncerta { alvos } => {
-                        diagnostico.chamadas_incertas += usize::from(alvos.is_none_or(|alvos| alvos.iter().any(|alvo| cruza(alvo).is_some())));
-                        continue;
-                    }
-                    Ligacao::Curinga { alvo } => {
-                        diagnostico.curingas_sem_nomes += usize::from(cruza(&alvo).is_some());
-                        continue;
-                    }
-                };
-                let Some(destino) = destino else { continue };
-                let localidade = localidade(rel, &destino);
-                registro.anotar(Conascencia { par: Par::orientado(origem, destino), localidade, forma });
+        for (&(rel, _, _), julgado) in codigo.iter().zip(&julgados) {
+            if let Some(motivo) = julgado.pulado {
+                diagnostico.pulados.push(Skipped { path: rel.to_string(), reason: motivo });
+                // Os imports dele são desconhecidos (um binário não tem nenhum).
+                if motivo != SkipReason::Binary {
+                    em_duvida.extend(ate_a_raiz(pasta_de(rel)));
+                }
+                continue;
+            }
+            if julgado.com_erro {
+                diagnostico.com_erro_de_sintaxe.push(rel.to_string());
+            }
+            if !julgado.nao_resolvidos.is_empty() {
+                diagnostico.nao_resolvidos.extend_from_slice(&julgado.nao_resolvidos);
+                em_duvida.extend(ate_a_raiz(pasta_de(rel)));
+            }
+            arestas.extend(&julgado.arestas);
+            diagnostico.chamadas_incertas += julgado.chamadas_incertas;
+            diagnostico.curingas_sem_nomes += julgado.curingas;
+            for achado in &julgado.achados {
+                registro.anotar(achado.clone());
             }
         }
         let (_, coleta) = fase("conascência");
@@ -331,6 +307,7 @@ impl Analisador {
             .collect();
         let mut violacoes = medidas::violacoes(&arquivos, &arestas, &implicitos, &em_duvida, config.limite);
         let medidas = fase("medidas");
+        let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
         (diagnostico.conascencia_de_nome, diagnostico.conascencia_de_posicao) = conascencia::anexar(&mut violacoes, &registro, localidade);
         // Levar a conascência às violações ainda é dela, mas só se faz depois das medidas.
         let (_, anexo) = fase("conascência");
@@ -346,12 +323,24 @@ impl Analisador {
             Some(Skipped { path: rel.to_string(), reason: motivo })
         }));
         diagnostico.sem_leitor = self.sem_leitor(&arquivos);
-        Ok(Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), diagnostico })
+        let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), diagnostico };
+        let presentes = presentes.iter().map(|p| p.0.to_string()).collect();
+        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, resultado: resultado.clone() });
+        Ok(resultado)
     }
 
-    /// Acerta o cache com o que há agora: descarta o que sumiu e lê, em paralelo, o que é novo ou mudou. Devolve quantos leu
-    /// e que parte do tempo das threads foi de disco (o resto foi de parsing).
-    fn atualizar(&mut self, codigo: &[(&str, Carimbo, usize)], manifestos: &[(&str, Carimbo)], progresso: &mut impl FnMut(usize, usize)) -> Result<(usize, f64), String> {
+    /// O projeto como os leitores o veem para resolver, ainda sem os índices.
+    fn projeto(&self, presentes: &[(&str, Carimbo)]) -> Projeto {
+        let preparados: BTreeMap<String, Vec<Preparado>> = self
+            .manifestos
+            .iter()
+            .filter_map(|(rel, g)| Some((rel.clone(), g.leitura.as_ref().ok()?.clone())))
+            .collect();
+        Projeto::novo(presentes.iter().map(|&(rel, _)| rel), preparados)
+    }
+
+    /// Acerta o cache com o que há agora: descarta o que sumiu e lê, em paralelo, o que é novo ou mudou.
+    fn atualizar(&mut self, codigo: &[(&str, Carimbo, usize)], manifestos: &[(&str, Carimbo)], progresso: &mut impl FnMut(usize, usize)) -> Result<Atualizacao, String> {
         let vivos: HashSet<&str> = codigo.iter().map(|c| c.0).collect();
         self.codigo.retain(|rel, _| vivos.contains(rel.as_str()));
         let vivos: HashSet<&str> = manifestos.iter().map(|m| m.0).collect();
@@ -369,6 +358,8 @@ impl Analisador {
                 .map(|&(caminho, carimbo)| Pedido { caminho, carimbo, leitor: None }),
         );
 
+        // Os maiores primeiro: um grande pego no fim deixaria as outras threads esperando por ele.
+        pedidos.sort_by_key(|p| Reverse(p.carimbo.tamanho()));
         let total = pedidos.len();
         progresso(0, total);
         let (dir, leitores) = (&self.dir, &self.leitores);
@@ -395,26 +386,37 @@ impl Analisador {
             },
             |feitos| progresso(feitos, total),
         )?;
+        let (mut mudados, mut manifestos_mudados) = (HashSet::new(), HashSet::new());
         for (pedido, lido) in pedidos.iter().zip(lidos) {
             let caminho = pedido.caminho.to_string();
             match lido {
                 Lido::Codigo(leitura) => {
-                    self.codigo.insert(caminho, Guardado::novo(pedido.carimbo, leitura));
+                    let novo = Guardado::novo(pedido.carimbo, leitura);
+                    if self.codigo.get(&caminho).is_none_or(|g| !g.mesma_recusa(&novo)) {
+                        mudados.insert(caminho.clone());
+                    }
+                    self.codigo.insert(caminho, novo);
                 }
                 Lido::Manifesto(leitura) => {
-                    self.manifestos.insert(caminho, Guardado::novo(pedido.carimbo, leitura));
+                    let novo = Guardado::novo(pedido.carimbo, leitura);
+                    if self.manifestos.get(&caminho).is_none_or(|g| !g.mesma_recusa(&novo)) {
+                        let nome = nome_de(&caminho);
+                        let donos = self.leitores.iter().enumerate().filter(|(_, l)| l.manifestos().contains(&nome));
+                        manifestos_mudados.extend(donos.map(|(i, _)| i));
+                    }
+                    self.manifestos.insert(caminho, novo);
                 }
             }
         }
         let (disco, parsing) = (disco.into_inner(), parsing.into_inner());
         // Sem nada a ler, a etapa é só de disco.
-        Ok((total, if disco + parsing == 0 { 1.0 } else { disco as f64 / (disco + parsing) as f64 }))
+        let parte_do_disco = if disco + parsing == 0 { 1.0 } else { disco as f64 / (disco + parsing) as f64 };
+        Ok(Atualizacao { lidos: total, parte_do_disco, mudados, manifestos_mudados })
     }
 
     /// Qual leitor lê o arquivo, pela extensão.
     fn leitor_de(&self, caminho: &str) -> Option<usize> {
-        let extensao = extensao(caminho);
-        self.leitores.iter().position(|l| l.extensoes().contains(&extensao.as_str()))
+        leitor_de(&self.leitores, caminho)
     }
 
     fn eh_manifesto(&self, caminho: &str) -> bool {
@@ -440,6 +442,101 @@ impl Analisador {
         contagem.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         contagem
     }
+}
+
+/// Os arquivos do projeto e o carimbo de cada um (`None` para o que não é arquivo). Os de `antes`, a lista da análise
+/// anterior, são carimbados enquanto se lista: numa pasta grande, cada coisa é boa parte da rodada em que nada mudou.
+fn listar_e_carimbar(dir: &Path, antes: &[String]) -> Result<(Vec<String>, Vec<Option<Carimbo>>), String> {
+    let (listados, adiantados) = std::thread::scope(|escopo| {
+        let listados = escopo.spawn(|| search::listar(dir));
+        let adiantados = em_paralelo(antes, |rel| carimbo(dir, rel), |_| {});
+        (listados.join(), adiantados)
+    });
+    let listados = listados.map_err(|_| "Falha interna ao listar os arquivos do projeto.".to_string())??;
+    // As duas listas estão em ordem.
+    let mut adiantados = antes.iter().zip(adiantados?).peekable();
+    let mut carimbos: Vec<Option<Carimbo>> = listados
+        .iter()
+        .map(|rel| {
+            while adiantados.next_if(|(a, _)| *a < rel).is_some() {}
+            adiantados.next_if(|(a, _)| *a == rel).and_then(|(_, carimbo)| carimbo)
+        })
+        .collect();
+    // O que é novo, e o que não estava lá quando se olhou (um salvamento no meio, por exemplo).
+    let faltam: Vec<usize> = (0..listados.len()).filter(|&i| carimbos[i].is_none()).collect();
+    for (&i, achado) in faltam.iter().zip(em_paralelo(&faltam, |&i| carimbo(dir, &listados[i]), |_| {})?) {
+        carimbos[i] = achado;
+    }
+    Ok((listados, carimbos))
+}
+
+/// Julga os arquivos que a análise anterior não responde mais, em paralelo; os outros vêm dela como estão. Devolve um
+/// julgamento por arquivo de `codigo` e os índices dos leitores. `resolvido` é chamado entre a resolução e a conascência.
+fn julgar(
+    mut cena: Cena,
+    anterior: Option<Anterior>,
+    codigo: &[(&str, Carimbo, usize)],
+    lido: &Atualizacao,
+    resolvido: impl FnOnce(),
+) -> Result<(Vec<Julgado>, Vec<Option<Preparado>>), String> {
+    let mut indices = Vec::new();
+    for (i, leitor) in cena.leitores.iter().enumerate() {
+        let dados: Vec<(&str, &Preparado)> = codigo
+            .iter()
+            .filter(|c| c.2 == i)
+            .filter_map(|&(rel, _, _)| Some((rel, cena.codigo[rel].leitura.as_ref().ok()?.dados.as_ref()?)))
+            .collect();
+        let indice = leitor.indexar(&dados, &cena.projeto);
+        if let Some(indice) = &indice {
+            cena.projeto.guardar_indice(indice.clone());
+        }
+        indices.push(indice);
+    }
+    let (mut julgados, mut refazer): (Vec<Julgado>, Vec<usize>) = match anterior {
+        None => (codigo.iter().map(|_| Julgado::default()).collect(), (0..codigo.len()).collect()),
+        Some(a) => {
+            // Por leitor, as senhas vencidas; `None` refaz todos os dele.
+            let vencidas: Vec<Option<HashSet<u32>>> = (cena.leitores.iter().enumerate())
+                .map(|(i, leitor)| {
+                    if lido.manifestos_mudados.contains(&i) {
+                        return None;
+                    }
+                    let mudados: Vec<&str> = codigo.iter().filter(|c| c.2 == i && lido.mudados.contains(c.0)).map(|c| c.0).collect();
+                    leitor.vencidas(a.indices[i].as_ref(), indices[i].as_ref(), &mudados)
+                })
+                .collect();
+            let venceu = |k: &usize| {
+                let (rel, _, leitor) = codigo[*k];
+                lido.mudados.contains(rel) || vencidas[leitor].as_ref().is_none_or(|v| a.julgados[*k].consultas.iter().any(|s| v.contains(s)))
+            };
+            let refazer = (0..codigo.len()).filter(venceu).collect();
+            (a.julgados, refazer)
+        }
+    };
+    // Os de mais imports primeiro, como na leitura.
+    refazer.sort_by_cached_key(|&k| Reverse(cena.codigo[codigo[k].0].leitura.as_ref().map_or(0, |e| e.imports.len())));
+    let resolvidos = em_paralelo(&refazer, |&k| Mutex::new(cena.resolver(codigo[k].0, codigo[k].2)), |_| {})?;
+    resolvido();
+    let posicoes: Vec<usize> = (0..refazer.len()).collect();
+    em_paralelo(
+        &posicoes,
+        |&p| {
+            let (rel, _, leitor) = codigo[refazer[p]];
+            let (julgado, resolucoes) = &mut *resolvidos[p].lock().unwrap_or_else(PoisonError::into_inner);
+            cena.ligar(rel, leitor, julgado, resolucoes);
+        },
+        |_| {},
+    )?;
+    for (k, resolvido) in refazer.into_iter().zip(resolvidos) {
+        julgados[k] = resolvido.into_inner().unwrap_or_else(PoisonError::into_inner).0;
+    }
+    Ok((julgados, indices))
+}
+
+/// Qual dos leitores lê o arquivo, pela extensão.
+fn leitor_de(leitores: &[Box<dyn Leitor>], caminho: &str) -> Option<usize> {
+    let extensao = extensao(caminho);
+    leitores.iter().position(|l| l.extensoes().contains(&extensao.as_str()))
 }
 
 /// As pastas excluídas como prefixos de caminho: com "/" no fim, para `gen` não levar `gerado`.

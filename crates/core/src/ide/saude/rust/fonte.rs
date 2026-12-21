@@ -96,7 +96,7 @@ pub(super) enum Bloco {
 }
 
 /// Até onde um nome se vê.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) enum Vis {
     /// Sem `pub`, ou `pub(self)`: no módulo e nos de dentro.
     #[default]

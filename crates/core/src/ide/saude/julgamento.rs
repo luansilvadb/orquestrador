@@ -1,0 +1,141 @@
+//! O julgamento de um arquivo: para onde vão os imports dele e o que isso diz da conascência. Cada um sai sozinho, sem
+//! ver o que se concluiu dos outros: por isso rodam em paralelo, e o de quem não mudou vale de uma análise para a outra.
+use super::caminho::pasta_de;
+use super::conascencia::{Conascencia, Forma, Localidade, Nome, Par, Posicao};
+use super::diagnostico::NaoResolvido;
+use super::leitor::{Extraido, Leitor, Ligacao, Projeto, Resolucao};
+use super::medidas::Aresta;
+use super::{existe, pacote_de, Citacao, Guardado};
+use crate::ide::search::SkipReason;
+use std::collections::{HashMap, HashSet};
+
+/// O que o julgamento olha além do próprio arquivo: o mesmo para todos numa análise.
+pub(super) struct Cena<'a> {
+    pub leitores: &'a [Box<dyn Leitor>],
+    pub codigo: &'a HashMap<String, Guardado<Extraido>>,
+    pub projeto: Projeto,
+    /// Os prefixos das pastas excluídas.
+    pub excluidas: &'a [String],
+    /// Os arquivos de código da análise por pasta e leitor: é o que um alvo pasta (o pacote) abrange.
+    pub pacotes: &'a HashMap<(&'a str, usize), Vec<&'a str>>,
+    /// Por leitor, as pastas que têm um manifesto dele que descreve um pacote.
+    pub com_pacote: &'a [HashSet<&'a str>],
+}
+
+/// O que se guarda de um arquivo julgado.
+#[derive(Default)]
+pub(super) struct Julgado {
+    /// O arquivo não pôde ser lido: o resto vem vazio.
+    pub pulado: Option<SkipReason>,
+    pub com_erro: bool,
+    pub nao_resolvidos: Vec<NaoResolvido>,
+    pub arestas: Vec<Aresta>,
+    /// Os de Nome e de Posição, na ordem em que o leitor os deu.
+    pub achados: Vec<Conascencia>,
+    pub chamadas_incertas: usize,
+    pub curingas: usize,
+    /// As senhas do leitor que o julgamento consultou: vencida uma, ele é refeito.
+    pub consultas: Vec<u32>,
+}
+
+impl Cena<'_> {
+    fn excluido(&self, caminho: &str) -> bool {
+        self.excluidas.iter().any(|p| caminho.starts_with(p.as_str()))
+    }
+
+    /// A primeira metade: os imports. Devolve também para onde foi cada um, que é de onde a conascência parte.
+    pub(super) fn resolver(&self, rel: &str, leitor: usize) -> (Julgado, Vec<Resolucao>) {
+        let mut julgado = Julgado::default();
+        let extraido = match &self.codigo[rel].leitura {
+            Ok(extraido) => extraido,
+            Err(motivo) => {
+                julgado.pulado = Some(*motivo);
+                return (julgado, Vec::new());
+            }
+        };
+        julgado.com_erro = extraido.com_erro;
+        let ledor = self.leitores[leitor].as_ref();
+        // Descarta o que a thread tenha consultado fora de um julgamento.
+        ledor.consultas();
+        let mut citados = HashSet::new();
+        let mut resolucoes = Vec::with_capacity(extraido.imports.len());
+        for import in &extraido.imports {
+            let citacao = || Citacao { arquivo: rel.to_string(), linha: import.linha, coluna: import.coluna, trecho: import.trecho.clone() };
+            let resolucao = match ledor.resolver(rel, import, &self.projeto) {
+                Resolucao::Interna(alvo) if !existe(&self.projeto, &alvo) => Resolucao::NaoResolvida("o alvo não existe no projeto"),
+                // O que resolve para dentro de pasta excluída some sem virar dúvida.
+                Resolucao::Interna(alvo) if self.excluido(&alvo) => Resolucao::Externa,
+                Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !self.pacotes.contains_key(&(pasta, leitor))) => {
+                    Resolucao::NaoResolvida("a pasta importada não tem código")
+                }
+                outra => outra,
+            };
+            match &resolucao {
+                Resolucao::Externa => {}
+                &Resolucao::NaoResolvida(motivo) => julgado.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo }),
+                Resolucao::Interna(alvo) => {
+                    let arquivos = match alvo.strip_suffix('/') {
+                        Some(pasta) => self.pacotes[&(pasta, leitor)].as_slice(),
+                        None => &[alvo.as_str()],
+                    };
+                    // Só a dependência de um arquivo para ele mesmo não conta.
+                    let alvos = || arquivos.iter().filter(|a| **a != rel);
+                    if alvos().next().is_some() && !citados.contains(alvo) {
+                        citados.insert(alvo.clone());
+                        julgado.arestas.push(Aresta { alvos: alvos().map(|a| a.to_string()).collect(), citacao: citacao() });
+                    }
+                }
+            }
+            resolucoes.push(resolucao);
+        }
+        julgado.consultas = ledor.consultas();
+        (julgado, resolucoes)
+    }
+
+    /// A segunda metade: o que o arquivo usa de cada alvo do outro lado da fronteira da pasta dele.
+    pub(super) fn ligar(&self, rel: &str, leitor: usize, julgado: &mut Julgado, resolucoes: &[Resolucao]) {
+        let Ok(extraido) = &self.codigo[rel].leitura else { return };
+        let ledor = self.leitores[leitor].as_ref();
+        ledor.consultas();
+        let origem = pasta_de(rel);
+        // O módulo de um alvo que está na análise e do outro lado da fronteira do arquivo.
+        let cruza = |alvo: &str| {
+            let destino = alvo.strip_suffix('/').unwrap_or_else(|| pasta_de(alvo));
+            (existe(&self.projeto, alvo) && !self.excluido(alvo) && destino != origem).then(|| destino.to_string())
+        };
+        for ligacao in ledor.ligacoes(rel, extraido, resolucoes, &self.projeto) {
+            let (destino, forma) = match ligacao {
+                Ligacao::Nome { alvo, nome, usos } => (cruza(&alvo), Forma::Nome(Nome { nome, usos })),
+                Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna } => {
+                    (cruza(&alvo), Forma::Posicao(Posicao { funcao, argumentos, arquivo: rel.to_string(), linha, coluna }))
+                }
+                // Sem destino certo não há um lado da fronteira para olhar: basta o nome poder vir do outro, ou não se
+                // saber de onde vem, para ela contar, e o que se descartou não sumir.
+                Ligacao::ChamadaIncerta { alvos } => {
+                    julgado.chamadas_incertas += usize::from(alvos.is_none_or(|alvos| alvos.iter().any(|alvo| cruza(alvo).is_some())));
+                    continue;
+                }
+                Ligacao::Curinga { alvo } => {
+                    julgado.curingas += usize::from(cruza(&alvo).is_some());
+                    continue;
+                }
+            };
+            let Some(destino) = destino else { continue };
+            let localidade = localidade(self.leitores, self.com_pacote, rel, &destino);
+            julgado.achados.push(Conascencia { par: Par::orientado(origem, destino), localidade, forma });
+        }
+        julgado.consultas.extend(ledor.consultas());
+        julgado.consultas.sort_unstable();
+        julgado.consultas.dedup();
+        julgado.consultas.shrink_to_fit();
+    }
+}
+
+/// De que lado da fronteira de pacote o `modulo` está para o `arquivo`.
+pub(super) fn localidade(leitores: &[Box<dyn Leitor>], com_pacote: &[HashSet<&str>], arquivo: &str, modulo: &str) -> Localidade {
+    let manifestos = &com_pacote[super::leitor_de(leitores, arquivo).unwrap_or(0)];
+    match pacote_de(pasta_de(arquivo), manifestos) == pacote_de(modulo, manifestos) {
+        true => Localidade::MesmoPacote,
+        false => Localidade::OutroPacote,
+    }
+}

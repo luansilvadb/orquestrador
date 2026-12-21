@@ -466,17 +466,26 @@ fn caminhos_da_pasta(dir: &Path) -> Result<Vec<String>, String> {
     walk.filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules")));
     // Só a raiz conta como erro: se ela não abre, a pasta não pode ser listada. Entrada ilegível é pulada.
     std::fs::read_dir(dir).map_err(|e| format!("Não foi possível ler a pasta do projeto: {e}"))?;
-    let mut paths = Vec::new();
-    for entry in walk.build() {
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(dir).map_err(|e| e.to_string())?;
-        let parts: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
-        paths.push(parts.join("/"));
-    }
-    Ok(paths)
+    // Em várias threads: numa pasta grande, o percurso em uma só é quase toda a listagem. A ordem é `listar` que acerta.
+    let (envio, recebo) = std::sync::mpsc::channel();
+    walk.build_parallel().run(|| {
+        let envio = envio.clone();
+        Box::new(move |entry| {
+            if let Ok(entry) = entry {
+                if entry.file_type().is_some_and(|t| t.is_file()) {
+                    let rel = entry.path().strip_prefix(dir).map_err(|e| e.to_string()).map(|rel| {
+                        let parts: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
+                        parts.join("/")
+                    });
+                    // Quem recebe só some depois do percurso.
+                    let _ = envio.send(rel);
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    drop(envio);
+    recebo.into_iter().collect()
 }
 
 /// O `load_em` de um arquivo só. Só os testes usam esta forma.

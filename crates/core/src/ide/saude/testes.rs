@@ -1,6 +1,6 @@
 //! Testes do motor com um leitor falso, sem depender de linguagem nenhuma, e do incremental. Os do leitor de Go ficam
 //! com ele.
-use super::leitor::{ImportBruto, Linhas};
+use super::leitor::{ImportBruto, Linhas, Resolucao};
 use super::*;
 use crate::ide::files;
 use crate::testutil::{commit_all, git, identity, write, Tmp};

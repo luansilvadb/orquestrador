@@ -4,15 +4,35 @@ use super::super::caminho::{ate_a_raiz, juntar, pasta_de, resolver_relativo};
 use super::super::leitor::Projeto;
 use super::fonte::{Declaracao, Fonte, Vis};
 use super::manifesto::{Dependencia, Manifesto, Pacote, FAMILIAS};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// Módulos um dentro do outro além disto não são seguidos: ninguém escreve, e a pilha agradece.
 const NIVEIS: usize = 128;
 
+/// A senha de quem consultou o que junta todos os arquivos (`com_impl` e `com_trait`); a de um arquivo é o número dele.
+const GLOBAIS: u32 = u32::MAX;
+
+thread_local! {
+    /// As senhas do que a thread consultou desde a última colheita.
+    static CONSULTAS: RefCell<HashSet<u32>> = RefCell::default();
+}
+
+fn anotar_consulta(senha: u32) {
+    CONSULTAS.with_borrow_mut(|consultas| consultas.insert(senha));
+}
+
+/// O que a thread consultou desde a última chamada.
+pub(super) fn colher_consultas() -> Vec<u32> {
+    CONSULTAS.with_borrow_mut(std::mem::take).into_iter().collect()
+}
+
 #[derive(Default)]
 pub(super) struct Indice {
-    pub fontes: HashMap<String, Arc<Fonte>>,
+    /// Por arquivo, a senha e o que se leu dele. Fora daqui só se chega por `fonte`, que anota a consulta: é o que
+    /// garante que a análise incremental saiba de quem cada arquivo dependeu.
+    fontes: HashMap<String, (u32, Arc<Fonte>)>,
     pub nos: Vec<No>,
     pub crates: Vec<Crate>,
     /// Os nós de cada arquivo, pelo bloco que abre o módulo.
@@ -53,6 +73,18 @@ pub(super) struct No {
     pub opaco: bool,
 }
 
+impl No {
+    /// Se é o mesmo módulo no que outro arquivo pode ver. O `escopo` fica de fora: só serve para ler a fonte do próprio
+    /// arquivo, e quem a leu é refeito quando ela muda (senão todo bloco novo antes de um `mod tests` mudaria a árvore).
+    fn igual(&self, outro: &No) -> bool {
+        (self.pai, self.krate, &self.arquivo, &self.filhos, &self.nome) == (outro.pai, outro.krate, &outro.arquivo, &outro.filhos, &outro.nome)
+            && self.vis == outro.vis
+            && self.variantes == outro.variantes
+            && (self.cfg, self.opaco) == (outro.cfg, outro.opaco)
+    }
+}
+
+#[derive(PartialEq)]
 pub(super) struct Crate {
     pub raiz: usize,
     /// O que cada nome de crate do projeto quer dizer nesta: a crate dele, ou por que não se sabe. Os nomes que não estão
@@ -73,16 +105,68 @@ enum Tipo {
 }
 
 impl Indice {
+    /// O que se leu de `arquivo`, anotando que se consultou. `None` para o que não é um arquivo Rust lido nesta análise.
+    pub(super) fn fonte(&self, arquivo: &str) -> Option<&Arc<Fonte>> {
+        let (senha, fonte) = self.fontes.get(arquivo)?;
+        anotar_consulta(*senha);
+        Some(fonte)
+    }
+
+    /// Comparando com o índice da análise anterior: as senhas que deixaram de valer porque os arquivos `mudados` mudaram.
+    /// `None` quando mudou a árvore de módulos, algo que se sabe do projeto inteiro ou quais arquivos se leram.
+    pub(super) fn vencidas(&self, antes: &Indice, mudados: &[&str]) -> Option<HashSet<u32>> {
+        let mesmos_arquivos = self.fontes.len() == antes.fontes.len()
+            && self.fontes.iter().all(|(arquivo, (senha, _))| antes.fontes.get(arquivo).is_some_and(|(outra, _)| outra == senha));
+        let mesma_arvore = mesmos_arquivos
+            && self.nos.len() == antes.nos.len()
+            && self.nos.iter().zip(&antes.nos).all(|(a, b)| a.igual(b))
+            && self.crates == antes.crates
+            && self.nomes_de_crate == antes.nomes_de_crate
+            && self.nomeaveis == antes.nomeaveis
+            && self.macros_com_use == antes.macros_com_use;
+        if !mesma_arvore {
+            return None;
+        }
+        let mut vencidas: HashSet<u32> = mudados.iter().filter_map(|arquivo| Some(self.fontes.get(*arquivo)?.0)).collect();
+        // O `mod x;` que fecha um ciclo acha o arquivo sem virar nó: quem o escreve, mesmo sem mudar, pode ganhar ou
+        // perder o arquivo com a árvore igual.
+        let outros_mods = self.mods_com_arquivo.symmetric_difference(&antes.mods_com_arquivo);
+        vencidas.extend(outros_mods.filter_map(|(arquivo, ..)| Some(self.fontes.get(arquivo)?.0)));
+        if mudados.iter().any(|arquivo| self.associadas_de(arquivo) != antes.associadas_de(arquivo)) {
+            vencidas.insert(GLOBAIS);
+        }
+        Some(vencidas)
+    }
+
+    /// As funções de `impl` e de `trait` de cada módulo do arquivo, como (nó, se é de trait, tipo, função): a parte que
+    /// ele dá a `com_impl` e `com_trait`.
+    fn associadas_de(&self, arquivo: &str) -> HashSet<(usize, bool, &str, &str)> {
+        let mut dele = HashSet::new();
+        let Some((_, fonte)) = self.fontes.get(arquivo) else { return dele };
+        for (&bloco, nos) in self.de.get(arquivo).into_iter().flatten() {
+            let de = |no: usize| {
+                let impls = fonte.associadas.iter().map(|a| (false, a));
+                let traits = fonte.de_trait.iter().map(|a| (true, a));
+                impls.chain(traits).filter(|(_, a)| a.0 == bloco).map(move |(de_trait, a)| (no, de_trait, a.1.as_str(), a.2.as_str()))
+            };
+            for &no in nos {
+                dele.extend(de(no));
+            }
+        }
+        dele
+    }
+
     pub(super) fn nos_de(&self, arquivo: &str, bloco: usize) -> &[usize] {
         self.de.get(arquivo).and_then(|blocos| blocos.get(&bloco)).map_or(&[], Vec::as_slice)
     }
 
     /// Os módulos com um `impl` de um tipo chamado `tipo` que tem `funcao`. Montado só quando alguma chamada pede.
     pub(super) fn com_impl(&self, tipo: &str, funcao: &str) -> &[usize] {
+        anotar_consulta(GLOBAIS);
         let impls = self.impls.get_or_init(|| {
             let mut impls: HashMap<(String, String), Vec<usize>> = HashMap::new();
             for (no, modulo) in self.nos.iter().enumerate() {
-                let Some(fonte) = self.fontes.get(&modulo.arquivo) else { continue };
+                let Some((_, fonte)) = self.fontes.get(&modulo.arquivo) else { continue };
                 for (_, tipo, funcao) in fonte.associadas.iter().filter(|a| a.0 == modulo.escopo) {
                     impls.entry((tipo.clone(), funcao.clone())).or_default().push(no);
                 }
@@ -94,10 +178,11 @@ impl Indice {
 
     /// Os módulos com um `trait` que declara `funcao`. Montado só quando alguma chamada pede.
     pub(super) fn com_trait(&self, funcao: &str) -> &[usize] {
+        anotar_consulta(GLOBAIS);
         let traits = self.traits.get_or_init(|| {
             let mut traits: HashMap<String, Vec<usize>> = HashMap::new();
             for (no, modulo) in self.nos.iter().enumerate() {
-                let Some(fonte) = self.fontes.get(&modulo.arquivo) else { continue };
+                let Some((_, fonte)) = self.fontes.get(&modulo.arquivo) else { continue };
                 for (_, _, funcao) in fonte.de_trait.iter().filter(|a| a.0 == modulo.escopo) {
                     traits.entry(funcao.clone()).or_default().push(no);
                 }
@@ -147,7 +232,7 @@ impl Indice {
     /// filhos ficam na pasta dele; os de `a.rs` ficam em `a/`. `acima` são os arquivos até aqui, contra o ciclo.
     fn descer(&mut self, no: usize, mod_rs: bool, acima: &mut Vec<String>, projeto: &Projeto) {
         let arquivo = self.nos[no].arquivo.clone();
-        let Some(fonte) = self.fontes.get(&arquivo).cloned() else { return };
+        let Some(fonte) = self.fontes.get(&arquivo).map(|(_, fonte)| fonte.clone()) else { return };
         let exportadas = fonte.itens.iter().filter(|i| i.exportado).map(|i| i.nome.clone());
         self.crates[self.nos[no].krate].exportadas.extend(exportadas);
         let pasta = pasta_de(&arquivo).to_string();
@@ -213,7 +298,12 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
     let manifestos: BTreeMap<&str, &Manifesto> = projeto.manifestos::<Manifesto>().map(|(caminho, m)| (pasta_de(caminho), m)).collect();
     let mut arquivos: Vec<String> = fontes.keys().cloned().collect();
     arquivos.sort();
-    let mut indice = Indice { fontes, ..Indice::default() };
+    // A senha é a posição em ordem alfabética: igual de uma análise a outra enquanto os arquivos forem os mesmos.
+    let com_senha = fontes.into_iter().map(|(arquivo, fonte)| {
+        let senha = arquivos.binary_search(&arquivo).expect("a lista é a das chaves") as u32;
+        (arquivo, (senha, fonte))
+    });
+    let mut indice = Indice { fontes: com_senha.collect(), ..Indice::default() };
     // A crate da lib de cada pacote, e de que pacote e tipo é cada crate.
     let mut libs: HashMap<&str, usize> = HashMap::new();
     let mut origens = Vec::new();
@@ -254,7 +344,7 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
         indice.crates[krate].de_fora = de_fora;
     }
     indice.nomeaveis = nomeaveis(&indice);
-    indice.macros_com_use = indice.fontes.values().flat_map(|fonte| &fonte.macros_com_use).cloned().collect();
+    indice.macros_com_use = indice.fontes.values().flat_map(|(_, fonte)| &fonte.macros_com_use).cloned().collect();
     indice
 }
 
@@ -263,7 +353,7 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
 fn nomeaveis(indice: &Indice) -> HashSet<String> {
     let modulos = indice.nos.iter().flat_map(|no| no.filhos.keys());
     let mut nomes: HashSet<String> = modulos.chain(&indice.nomes_de_crate).cloned().collect();
-    let usos = indice.fontes.values().flat_map(|fonte| &fonte.usos);
+    let usos = indice.fontes.values().flat_map(|(_, fonte)| &fonte.usos);
     let apelidos: Vec<(&String, &str)> = usos.filter_map(|u| Some((u.nome.as_ref()?, u.caminho.segmentos.last()?.as_str()))).collect();
     loop {
         let antes = nomes.len();
