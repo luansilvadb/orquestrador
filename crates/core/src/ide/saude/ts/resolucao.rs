@@ -7,6 +7,10 @@
 //! `package.json` acima de quem importa o declara, nenhum `paths` do projeto faz dele um apelido e ele não coincide com
 //! um caminho do projeto (`coincide_com_caminho`). Todo o resto é dúvida: não há como saber para onde o empacotador o
 //! leva. Sob um `tsconfig` que não se leu, nenhum nome é certo.
+//!
+//! **Só o pacote.** O pacote do projeto cujo manifesto aponta para o build que não se fez não leva a um arquivo, mas
+//! diz qual pacote é (`Resolucao::Pacote`). Não vale quando o `exports` não oferece o que se pede (quem entrega é um
+//! apelido ou um plugin) nem quando há dúvida sobre qual é o pacote (ver `raiz_do_pacote` e `paths_para_fora`).
 use super::super::caminho::{ate_a_raiz, juntar, nome_de, pasta_de, resolver_relativo, sob};
 use super::super::leitor::{Leitor, Listagem, Projeto, Resolucao};
 use super::fonte::Tipo;
@@ -24,7 +28,9 @@ use std::sync::{Arc, OnceLock};
 /// Onde o projeto finge estar: o resolvedor só entende caminhos absolutos.
 const RAIZ: &str = if cfg!(windows) { "C:\\__saude__" } else { "/__saude__" };
 
-const NAO_LITERAL: &str = "`import()` ou `require()` com um caminho que não é literal";
+const NAO_LITERAL: &str = "`import()`, `require()` ou `new URL` com um caminho que não é literal";
+const POR_PADRAO: &str = "`import.meta.glob` ou `require.context`: quem escolhe os arquivos é o padrão, que não se lê";
+const URL_SEM_EXTENSAO: &str = "o `new URL` cita um módulo sem a extensão";
 const RELATIVO: &str = "o arquivo importado não existe";
 const IMPORTS: &str = "o `imports` do package.json não leva a um arquivo";
 const DO_PROJETO: &str = "o pacote do projeto não leva a um arquivo (aponta para o build?)";
@@ -265,6 +271,19 @@ fn sem_declaracao(caminho: &str) -> Option<&str> {
     [".d.ts", ".d.mts", ".d.cts"].iter().find_map(|fim| caminho.strip_suffix(fim))
 }
 
+/// Se a versão declarada em `pasta` pode ser a do pacote do projeto em `raiz`: um caminho tem de levar a ele, e o que
+/// nomeia outra origem (`npm:`, `catalog:`, `git+…`, `workspace:outro@*`) não diz que é este.
+fn pode_ser_dele(pasta: &str, versao: &str, raiz: &str) -> bool {
+    if let Some(alvo) = caminho_da_versao(versao) {
+        return resolver_relativo(pasta, alvo).as_deref() == Some(raiz);
+    }
+    match versao.strip_prefix("workspace:") {
+        Some(faixa) => !faixa.contains(['@', '/']),
+        // Uma faixa de versões não tem nenhum dos dois.
+        None => !versao.contains([':', '/']),
+    }
+}
+
 /// O caminho para onde uma versão declarada aponta: o de `link:`, `file:` e `portal:`, ou o escrito direto (`../x`), que
 /// o npm aceita.
 fn caminho_da_versao(versao: &str) -> Option<&str> {
@@ -307,7 +326,7 @@ fn casa_algum_paths(tsconfig: &TsConfig, especificador: &str) -> bool {
 }
 
 /// O especificador sem a consulta e o fragmento (`?raw`, `#x` no fim); o `#` do começo é parte do nome.
-fn sem_consulta(especificador: &str) -> &str {
+pub(super) fn sem_consulta(especificador: &str) -> &str {
     let corte = especificador.char_indices().skip(1).find(|(_, c)| matches!(c, '?' | '#'));
     corte.map_or(especificador, |(i, _)| &especificador[..i])
 }
@@ -437,13 +456,16 @@ impl Indice {
     }
 
     pub(super) fn resolver(&self, arquivo: &str, tipo: Tipo, especificador: &str) -> Resolucao {
-        if tipo == Tipo::NaoLiteral {
-            return Resolucao::NaoResolvida(NAO_LITERAL.into());
+        match tipo {
+            Tipo::NaoLiteral => return Resolucao::NaoResolvida(NAO_LITERAL.into()),
+            Tipo::Padrao => return Resolucao::NaoResolvida(POR_PADRAO.into()),
+            Tipo::Url => return self.citado_por_url(arquivo, especificador),
+            _ => {}
         }
         // De outro lugar, o que é do projeto pode ser outro arquivo; o de fora continua de fora.
         if tipo == Tipo::RequireDeFora {
             return match self.resolver(arquivo, Tipo::Require, especificador) {
-                Resolucao::Interna(_) => Resolucao::NaoResolvida(OUTRO_LUGAR.into()),
+                Resolucao::Interna(_) | Resolucao::Pacote(_) | Resolucao::ProprioPacote(_) => Resolucao::NaoResolvida(OUTRO_LUGAR.into()),
                 outra => outra,
             };
         }
@@ -470,6 +492,9 @@ impl Indice {
         let jeito = usize::from(tipo == Tipo::Require);
         let de = absoluto(arquivo);
         let do_projeto = especificador.starts_with('#') || nome.is_some_and(|nome| self.do_projeto(arquivo, nome));
+        // Se algum passe foi até um arquivo que falta: o manifesto oferece o que se pede.
+        let mut oferecido = false;
+        let falta = |erro: &ResolveError| !matches!(erro, ResolveError::PackagePathNotExported { .. });
         for (passe, resolvedor) in self.resolvedores[jeito].iter().enumerate() {
             match resolvedor.resolve_file(&de, especificador) {
                 Ok(achado) => return self.alvo(arquivo, achado.path(), especificador),
@@ -480,14 +505,43 @@ impl Indice {
                         Ok(achado) => return self.alvo(arquivo, achado.path(), especificador),
                         Err(ResolveError::Builtin { .. }) => return Resolucao::Externa,
                         Err(ResolveError::Ignored(_)) => return self.fora(arquivo, especificador),
-                        Err(_) => break,
+                        Err(erro) => {
+                            oferecido |= falta(&erro);
+                            break;
+                        }
                     }
                 }
-                Err(_) if do_projeto => {}
+                Err(erro) if do_projeto => oferecido |= falta(&erro),
                 Err(_) => break,
             }
         }
-        self.falha(arquivo, especificador)
+        self.falha(arquivo, especificador, oferecido)
+    }
+
+    /// O arquivo de um `new URL(x, import.meta.url)`. O caminho é de URL, relativo à pasta de quem o escreve (`x` é
+    /// `./x`), sem a busca de extensão nem de `index` de um import; num TypeScript, o `x.js` pode ser o `x.ts`. Só o
+    /// arquivo que existe é dependência: não o são uma pasta, um endereço ou o que falta (a saída que um script escreve).
+    fn citado_por_url(&self, arquivo: &str, caminho: &str) -> Resolucao {
+        let Some(alvo) = resolver_relativo(pasta_de(arquivo), sem_consulta(caminho)) else { return Resolucao::Externa };
+        if self.sistema.arquivo(&alvo) && !instalado(&alvo) {
+            return Resolucao::Interna(alvo);
+        }
+        let de_typescript = arquivo.rsplit_once('.').is_some_and(|(_, e)| ["ts", "tsx", "mts", "cts"].contains(&e));
+        let fonte = alvo.rsplit_once('.').filter(|_| de_typescript).and_then(|(base, extensao)| {
+            let fontes: &[&str] = match extensao {
+                "js" => &["ts", "tsx"],
+                "jsx" => &["tsx"],
+                "mjs" => &["mts"],
+                "cjs" => &["cts"],
+                _ => &[],
+            };
+            fontes.iter().map(|e| format!("{base}.{e}")).find(|c| self.sistema.arquivo(c))
+        });
+        match fonte {
+            Some(fonte) => Resolucao::Interna(fonte),
+            None if !self.sistema.pasta(&alvo) && self.existe_como_modulo(&alvo) => Resolucao::NaoResolvida(URL_SEM_EXTENSAO.into()),
+            None => Resolucao::Externa,
+        }
     }
 
     /// Num JavaScript, o caminho relativo que já é um arquivo, ou a que só falta o `.js`, é o que o Node carrega; só o
@@ -563,9 +617,14 @@ impl Indice {
         })
     }
 
+    /// A pasta do `package.json` mais próximo acima do arquivo, que é o pacote dele.
+    fn raiz_de<'a>(&self, arquivo: &'a str) -> Option<&'a str> {
+        ate_a_raiz(pasta_de(arquivo)).find(|pasta| self.pacotes.contains_key(*pasta))
+    }
+
     /// O `package.json` mais próximo acima do arquivo.
     fn pacote_de(&self, arquivo: &str) -> Option<&Declarado> {
-        ate_a_raiz(pasta_de(arquivo)).find_map(|pasta| self.pacotes.get(pasta))
+        self.raiz_de(arquivo).map(|pasta| &self.pacotes[pasta])
     }
 
     fn e_do_registro(&self, arquivo: &str, nome: &str) -> bool {
@@ -614,8 +673,40 @@ impl Indice {
         pares
     }
 
+    /// O pacote do projeto que o nome é, quando não há dúvida de qual: a pasta com `package.json` que o Node acharia
+    /// subindo do arquivo, sem outro de mesmo nome em volta dele e sem versão declarada que diga outra coisa.
+    fn raiz_do_pacote(&self, arquivo: &str, nome: &str) -> Option<&str> {
+        let ligacao = |pasta: &str| self.sistema.ligacoes.get(&juntar(pasta, &format!("node_modules/{nome}")));
+        let raiz = ate_a_raiz(pasta_de(arquivo)).find_map(ligacao)?;
+        let em_volta = ate_a_raiz(pasta_de(arquivo)).find(|p| self.pacotes.contains_key(*p));
+        let homonimo = em_volta.is_some_and(|p| p != raiz && self.pacotes[p].nome.as_deref() == Some(nome));
+        let outra_versao = self.declaracao(arquivo, nome).is_some_and(|(pasta, versao)| !pode_ser_dele(pasta, versao, raiz));
+        (!homonimo && !outra_versao && self.pacotes.contains_key(raiz)).then_some(raiz.as_str())
+    }
+
+    /// Um tsconfig cujo `paths` pode levar o especificador para fora do pacote em `raiz`: se o empacotador o aplica, o
+    /// alvo não está nele.
+    fn paths_para_fora(&self, especificador: &str, raiz: &str) -> Option<&str> {
+        let fora = |c: &PathBuf| relativo(c).is_none_or(|rel| !instalado(&rel) && rel != raiz && !sob(&rel, raiz));
+        let desvia = |t: &TsConfig| self.apelida(t, especificador) && t.resolve_path_alias_or_base_url(especificador).iter().any(fora);
+        self.configs().lidos.iter().find(|(_, t)| desvia(t)).map(|(caminho, _)| caminho.as_str())
+    }
+
+    /// Um nome do projeto que não leva a um arquivo: o pacote, se o manifesto oferece o que se pede e se sabe qual é.
+    fn do_pacote(&self, arquivo: &str, nome: &str, especificador: &str, oferecido: bool) -> Resolucao {
+        let Some(raiz) = self.raiz_do_pacote(arquivo, nome).filter(|_| oferecido) else {
+            return Resolucao::NaoResolvida(DO_PROJETO.into());
+        };
+        match self.paths_para_fora(sem_consulta(especificador), raiz) {
+            Some(config) => duvida_do_tsconfig("casa com paths", config),
+            None if self.raiz_de(arquivo) == Some(raiz) => Resolucao::ProprioPacote(raiz.to_string()),
+            None => Resolucao::Pacote(raiz.to_string()),
+        }
+    }
+
     /// O que o resolvedor não achou: algo do projeto que não se sabe onde está, ou um pacote a julgar pela regra de fora.
-    fn falha(&self, arquivo: &str, especificador: &str) -> Resolucao {
+    /// `oferecido` diz que o manifesto levou a um arquivo que falta.
+    fn falha(&self, arquivo: &str, especificador: &str, oferecido: bool) -> Resolucao {
         let duvida = |motivo: &'static str| Resolucao::NaoResolvida(motivo.into());
         if especificador.starts_with('#') {
             let tem_imports = self.pacote_de(arquivo).is_some_and(|p| p.tem_imports);
@@ -625,9 +716,9 @@ impl Indice {
         if self.ambiguos.contains(nome) {
             return duvida(AMBIGUO);
         }
-        // Declarado como código daqui e não se achou o pacote: é do projeto, não biblioteca.
+        // Declarado como código daqui e não se achou o arquivo: é do projeto, não biblioteca.
         if self.do_projeto(arquivo, nome) || self.declaracao(arquivo, nome).is_some_and(|(pasta, versao)| e_daqui(pasta, versao)) {
-            return duvida(DO_PROJETO);
+            return self.do_pacote(arquivo, nome, especificador, oferecido);
         }
         self.de_fora(arquivo, nome, especificador)
     }
@@ -766,7 +857,7 @@ impl Indice {
         let dentro_do_pacote = nome_de_pacote(caminho) != Some(caminho);
         // Como no TypeScript, `./x.js` pode ser o `./x.ts`.
         let sem_js = [".js", ".jsx", ".mjs", ".cjs"].iter().find_map(|e| caminho.strip_suffix(e));
-        let pacote = ate_a_raiz(pasta_de(arquivo)).find(|p| self.pacotes.contains_key(*p)).unwrap_or("");
+        let pacote = self.raiz_de(arquivo).unwrap_or("");
         let caminhos = self.caminhos();
         let procurada = |base: &str| base == pacote || caminhos.bases.contains(base) || (nome_de(base) == "src" && sob(arquivo, base));
         [Some(caminho), sem_js].into_iter().flatten().any(|escrito| {

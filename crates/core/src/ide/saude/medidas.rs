@@ -6,11 +6,37 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Uma dependência: o par distinto (arquivo, alvo interno), com a primeira citação dele. O arquivo de origem é o da citação.
 pub(super) struct Aresta {
-    /// Os arquivos de que se depende: o importado, ou os do pacote quando o alvo é uma pasta. Nunca é vazio, não tem o
-    /// próprio arquivo de origem, e estão todos diretamente na mesma pasta, que é o módulo de que se depende. Uma aresta
-    /// só para o pacote inteiro faz a citação valer uma vez.
-    pub alvos: Vec<String>,
+    pub alvo: Alvo,
     pub citacao: Citacao,
+}
+
+/// De que se depende.
+pub(super) enum Alvo {
+    /// O arquivo importado, ou os do pacote quando o alvo é uma pasta. Nunca é vazio, não tem o próprio arquivo de
+    /// origem, e estão todos diretamente na mesma pasta, que é o módulo de que se depende. Uma aresta só para o pacote
+    /// inteiro faz a citação valer uma vez.
+    Arquivos(Vec<String>),
+    /// Um pacote do projeto de que não se sabe o arquivo (`Resolucao::Pacote`): a raiz dele, que é o módulo de que se
+    /// depende. O alvo está em algum lugar sob ela.
+    Pacote(String),
+    /// O pacote de quem importa (`Resolucao::ProprioPacote`): a raiz dele.
+    ProprioPacote(String),
+}
+
+impl Aresta {
+    /// De um pacote que está em volta de quem importa (o próprio, ou um em que o dele está aninhado) não se sabe o
+    /// arquivo. Dá as pastas entre a de origem e a raiz dele, cada uma com essa raiz: nas que têm código do pacote, o alvo
+    /// pode estar em qualquer filho, e a coesão fica em dúvida.
+    pub(super) fn em_volta(&self) -> impl Iterator<Item = (&str, &str)> {
+        let origem = self.citacao.arquivo.as_str();
+        let raiz = match &self.alvo {
+            Alvo::Pacote(raiz) | Alvo::ProprioPacote(raiz) if sob(origem, raiz) => Some(raiz.as_str()),
+            _ => None,
+        };
+        raiz.into_iter().flat_map(move |raiz| {
+            ate_a_raiz(pasta_de(origem)).take_while(move |p| *p == raiz || sob(p, raiz)).map(move |p| (p, raiz))
+        })
+    }
 }
 
 /// Os filhos diretos de uma pasta (caminho e se é pasta).
@@ -28,16 +54,32 @@ pub(super) fn violacoes(arquivos: &[&str], arestas: &[&Aresta], implicitos: &[&[
     let mut unioes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for aresta in arestas {
         let origem = aresta.citacao.arquivo.as_str();
-        let modulo = pasta_de(&aresta.alvos[0]);
         participa.extend(ate_a_raiz(origem));
-        participa.extend(aresta.alvos.iter().flat_map(|alvo| ate_a_raiz(alvo)));
+        // O módulo de que se depende, o que diz se uma pasta contém o alvo e os caminhos dele.
+        let (modulo, dentro, alvos): (&str, &str, &[String]) = match &aresta.alvo {
+            // Os alvos estão todos na mesma pasta, então um responde por todos.
+            Alvo::Arquivos(alvos) => (pasta_de(&alvos[0]), &alvos[0], alvos),
+            // De dentro do próprio pacote o alvo pode estar em qualquer lugar dele, até na pasta de quem importa: das
+            // pastas até a raiz não se sabe se é de fora nem qual filho (`em_duvida`), e acima dela não sai de um filho.
+            Alvo::ProprioPacote(raiz) => {
+                participa.extend(ate_a_raiz(raiz));
+                continue;
+            }
+            Alvo::Pacote(raiz) => (raiz, raiz, std::slice::from_ref(raiz)),
+        };
+        participa.extend(alvos.iter().flat_map(|alvo| ate_a_raiz(alvo)));
         for pasta in ate_a_raiz(pasta_de(origem)) {
+            // Um pacote em volta de quem importa (o dele está aninhado) não é de fora da própria raiz, e ali não se sabe
+            // que filho é o alvo (`em_duvida`); acima dela, não sai de um filho.
+            if pasta == dentro {
+                break;
+            }
             // A primeira pasta que contém os dois é a única onde a aresta une dois filhos diferentes; dali para cima ela não
-            // sai de nenhuma. Os alvos estão todos na mesma pasta, então um responde por todos.
-            if sob(&aresta.alvos[0], pasta) {
+            // sai de nenhuma.
+            if sob(dentro, pasta) {
                 let de = filho(origem, pasta);
                 // Os arquivos de um pacote dentro de uma subpasta são um item só, citado uma vez.
-                let mut para: Vec<&str> = aresta.alvos.iter().map(|alvo| filho(alvo, pasta)).collect();
+                let mut para: Vec<&str> = alvos.iter().map(|alvo| filho(alvo, pasta)).collect();
                 para.dedup();
                 unioes.entry(pasta).or_default().extend(para.into_iter().map(|para| (de, para)));
                 break;

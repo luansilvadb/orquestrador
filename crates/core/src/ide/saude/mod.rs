@@ -11,6 +11,7 @@ mod julgamento;
 mod leitor;
 mod leitura;
 mod medidas;
+mod partida;
 mod rust;
 #[cfg(test)]
 mod testes;
@@ -25,6 +26,7 @@ mod ts;
 
 pub use conascencia::{Conascencia, Contagem, Dupla, Forma, Localidade, Nome, Par, Posicao};
 pub use diagnostico::{Diagnostico, NaoResolvido};
+pub(crate) use partida::Acompanhamento;
 pub use texto::texto_para_chat;
 
 use crate::ide::files;
@@ -35,6 +37,7 @@ use julgamento::{Cena, Julgado};
 use leitor::{Extraido, Leitor, Preparado, Projeto};
 use leitura::{carimbo, em_paralelo, ler, Carimbo};
 use medidas::Aresta;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -266,7 +269,7 @@ impl Analisador {
         // Com os mesmos arquivos e manifestos, os pedidos são os de antes.
         let projeto = match anterior {
             Some(_) if lido.manifestos_mudados.is_empty() => None,
-            _ => Some(self.completar_manifestos(&presentes, &codigo, &mut manifestos, &mut lido)?),
+            _ => Some(self.completar_manifestos(&presentes, &excluidas, &codigo, &mut manifestos, &mut lido)?),
         };
         diagnostico.arquivos_lidos = lido.lidos;
 
@@ -281,7 +284,7 @@ impl Analisador {
             // Só o limite mudou: os julgamentos são os mesmos.
             Some(a) if nada_mudou => (a.julgados, a.indices),
             anterior => {
-                let projeto = projeto.unwrap_or_else(|| self.projeto(&presentes));
+                let projeto = projeto.unwrap_or_else(|| self.projeto(&presentes, &HashSet::new()));
                 let cena = Cena { leitores: &self.leitores, codigo: &self.codigo, projeto, excluidas: &excluidas, pacotes: &pacotes, com_pacote: &com_pacote };
                 julgar(cena, anterior, &codigo, &lido, || resolucao = Some(fase("resolução")))?
             }
@@ -291,7 +294,16 @@ impl Analisador {
         let mut arestas: Vec<&Aresta> = Vec::new();
         let mut em_duvida: HashSet<&str> = HashSet::new();
         let mut registro = Registro::default();
-        for (&(rel, _, _), julgado) in codigo.iter().zip(&julgados) {
+        // Por leitor e pasta, os pacotes com código nela ou abaixo: só se monta se uma aresta perguntar.
+        let com_codigo = OnceCell::new();
+        let pacotes_com_codigo = || {
+            let de_cada = codigo.iter().flat_map(|&(rel, _, leitor)| {
+                let pacote = pacote_de(pasta_de(rel), &com_pacote[leitor]);
+                ate_a_raiz(pasta_de(rel)).map(move |pasta| (leitor, pasta, pacote))
+            });
+            de_cada.collect::<HashSet<_>>()
+        };
+        for (&(rel, _, leitor), julgado) in codigo.iter().zip(&julgados) {
             if let Some(motivo) = julgado.pulado {
                 diagnostico.pulados.push(Skipped { path: rel.to_string(), reason: motivo });
                 // Os imports dele são desconhecidos (um binário não tem nenhum).
@@ -308,12 +320,22 @@ impl Analisador {
                 em_duvida.extend(ate_a_raiz(pasta_de(rel)));
             }
             arestas.extend(&julgado.arestas);
+            let em_volta = julgado.arestas.iter().flat_map(Aresta::em_volta);
+            let pode_ter_o_alvo = |&(pasta, raiz): &(&str, &str)| com_codigo.get_or_init(pacotes_com_codigo).contains(&(leitor, pasta, raiz));
+            em_duvida.extend(em_volta.filter(pode_ter_o_alvo).map(|(pasta, _)| pasta));
+            diagnostico.ate_o_pacote += julgado.ate_o_pacote;
             diagnostico.chamadas_incertas += julgado.chamadas_incertas;
             diagnostico.curingas_sem_nomes += julgado.curingas;
             for achado in &julgado.achados {
                 registro.anotar(achado.clone());
             }
         }
+        let mut citam_sem_ler = BTreeMap::new();
+        for (rel, extensao) in self.citam_sem_ler(&ativos, &codigo) {
+            em_duvida.extend(ate_a_raiz(pasta_de(rel)));
+            *citam_sem_ler.entry(extensao).or_default() += 1;
+        }
+        diagnostico.citam_sem_ler = da_mais_numerosa(citam_sem_ler);
         let (_, coleta) = fase("conascência");
 
         let arquivos: Vec<&str> = ativos.iter().map(|&(rel, _)| rel).collect();
@@ -347,16 +369,22 @@ impl Analisador {
     }
 
     /// Lê os manifestos que os já lidos mandam ler (`Leitor::manifestos_referidos`), até não faltar nenhum, e devolve o
-    /// projeto com todos. Os que deixaram de ser pedidos saem.
+    /// projeto com todos. Os que deixaram de ser pedidos saem, como numa análise do zero, que não os leria: o de uma pasta
+    /// excluída só vale enquanto alguém o pede, mesmo que o nome o faça manifesto.
     fn completar_manifestos<'a>(
         &mut self,
         presentes: &[(&'a str, Carimbo)],
+        excluidas: &[String],
         codigo: &[(&str, Carimbo, usize)],
         manifestos: &mut Vec<(&'a str, Carimbo)>,
         lido: &mut Atualizacao,
     ) -> Result<Projeto, String> {
+        let excluido = |caminho: &str| excluidas.iter().any(|p| caminho.starts_with(p.as_str()));
+        // Os de pasta excluída que a rodada anterior pedia só voltam ao projeto se forem pedidos de novo: nele de saída,
+        // um que já ninguém pede ainda pediria os seus, e dois que se referenciam se sustentariam.
+        let mut a_pedir: HashSet<&str> = manifestos.iter().map(|m| m.0).filter(|rel| excluido(rel)).collect();
         loop {
-            let projeto = self.projeto(presentes);
+            let projeto = self.projeto(presentes, &a_pedir);
             let (mut pedidos, mut faltam) = (HashMap::new(), false);
             for (i, leitor) in self.leitores.iter().enumerate() {
                 for caminho in leitor.manifestos_referidos(&projeto) {
@@ -366,20 +394,21 @@ impl Analisador {
                         manifestos.push(presentes[k]);
                         faltam = true;
                     }
+                    faltam |= a_pedir.remove(caminho.as_str());
                     pedidos.insert(caminho, i);
                 }
             }
             self.referidos = pedidos;
             if !faltam {
                 let antes = manifestos.len();
-                manifestos.retain(|&(rel, _)| self.referidos.contains_key(rel) || self.eh_manifesto(rel));
+                manifestos.retain(|&(rel, _)| self.referidos.contains_key(rel) || (!excluido(rel) && self.eh_manifesto(rel)));
                 if manifestos.len() == antes {
                     return Ok(projeto);
                 }
                 // O que saiu não pode ficar no que esta rodada vê: uma análise do zero não o teria lido.
                 let vivos: HashSet<&str> = manifestos.iter().map(|m| m.0).collect();
                 self.manifestos.retain(|rel, _| vivos.contains(rel.as_str()));
-                return Ok(self.projeto(presentes));
+                return Ok(self.projeto(presentes, &HashSet::new()));
             }
             let mais = self.atualizar(codigo, manifestos, &mut |_, _| {})?;
             lido.lidos += mais.lidos;
@@ -387,11 +416,12 @@ impl Analisador {
         }
     }
 
-    /// O projeto como os leitores o veem para resolver, ainda sem os índices.
-    fn projeto(&self, presentes: &[(&str, Carimbo)]) -> Projeto {
+    /// O projeto como os leitores o veem para resolver, ainda sem os índices e sem os manifestos `fora`.
+    fn projeto(&self, presentes: &[(&str, Carimbo)], fora: &HashSet<&str>) -> Projeto {
         let preparados: BTreeMap<String, Vec<Preparado>> = self
             .manifestos
             .iter()
+            .filter(|(rel, _)| !fora.contains(rel.as_str()))
             .filter_map(|(rel, g)| Some((rel.clone(), g.leitura.as_ref().ok()?.clone())))
             .collect();
         Projeto::novo(presentes.iter().map(|&(rel, _)| rel), preparados)
@@ -498,10 +528,30 @@ impl Analisador {
         for rel in arquivos.iter().filter(|rel| self.leitor_de(rel).is_none() && !manifesto(rel)) {
             *contagem.entry(extensao(rel)).or_default() += 1;
         }
-        let mut contagem: Vec<(String, usize)> = contagem.into_iter().collect();
-        contagem.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        contagem
+        da_mais_numerosa(contagem)
     }
+
+    /// Os arquivos que podem citar código e não são lidos (`Leitor::citam_sem_ler`), cada um com a extensão: só os que
+    /// interessam a um leitor com código na análise, e fora o que está instalado.
+    fn citam_sem_ler<'a>(&self, arquivos: &[(&'a str, Carimbo)], codigo: &[(&str, Carimbo, usize)]) -> Vec<(&'a str, String)> {
+        let com_codigo: HashSet<usize> = codigo.iter().map(|c| c.2).collect();
+        let leitores: Vec<&dyn Leitor> = (self.leitores.iter().enumerate())
+            .filter(|(i, leitor)| com_codigo.contains(i) && !leitor.citam_sem_ler().is_empty())
+            .map(|(_, leitor)| leitor.as_ref())
+            .collect();
+        if leitores.is_empty() {
+            return Vec::new();
+        }
+        let cita = |rel: &str, extensao: &str| leitores.iter().any(|l| l.citam_sem_ler().contains(&extensao) && !l.ignora(rel));
+        arquivos.iter().filter_map(|&(rel, _)| Some((rel, extensao(rel))).filter(|(_, e)| cita(rel, e))).collect()
+    }
+}
+
+/// As contagens por extensão, da maior à menor; no empate, na ordem das extensões.
+fn da_mais_numerosa(contagem: BTreeMap<String, usize>) -> Vec<(String, usize)> {
+    let mut contagem: Vec<(String, usize)> = contagem.into_iter().collect();
+    contagem.sort_by_key(|&(_, n)| Reverse(n));
+    contagem
 }
 
 /// Os arquivos do projeto e o carimbo de cada um (`None` para o que não é arquivo). Os de `antes`, a lista da análise

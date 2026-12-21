@@ -1,9 +1,9 @@
 //! Testes do leitor de TypeScript e JavaScript: a extração, a resolução (sobre um projeto em memória) e a conascência
 //! (pelo motor inteiro, no disco).
 use super::*;
-use crate::ide::saude::testes::{analisar, caminhos, modulo};
+use crate::ide::saude::testes::{analisar, caminhos, modulo, nomes};
 use crate::ide::saude::testes_conascencia::{dependencia, posicoes, tudo};
-use crate::ide::saude::{Config, Contagem, Dependencia, Localidade, Resultado};
+use crate::ide::saude::{texto_para_chat, Analisador, Config, Contagem, Dependencia, Localidade, Resultado};
 use crate::testutil::{git, write, Tmp};
 use std::collections::BTreeMap;
 
@@ -305,10 +305,13 @@ fn pacotes_do_workspace_resolvem_sem_node_modules() {
     ];
     assert_eq!(r.alvos("packages/app/src/main.ts"), esperados);
     let duvidas: Vec<(&str, &str)> = r.duvidas().into_iter().map(|(_, e, m)| (e, m)).collect();
-    // `./interno` não está no `exports` e `@m/saida` só aponta para o build. Sem `exports`, o caminho dentro do pacote vale.
+    // `./interno` não está no `exports`. Sem `exports`, o caminho dentro do pacote vale.
     let pacote = "o pacote do projeto não leva a um arquivo (aponta para o build?)";
-    assert_eq!(duvidas, [("@m/util/interno", pacote), ("@m/saida", pacote), ("@m/nao-existe", NAO_DECLARADO)]);
+    assert_eq!(duvidas, [("@m/util/interno", pacote), ("@m/nao-existe", NAO_DECLARADO)]);
     assert_eq!(r.externos(), ["react"]);
+    // `@m/saida` só aponta para o build: sabe-se o pacote.
+    let ate_o_pacote: Vec<_> = r.0["packages/app/src/main.ts"].iter().filter(|(_, r)| matches!(r, Resolucao::Pacote(_))).collect();
+    assert_eq!(ate_o_pacote, [&("@m/saida".to_string(), Resolucao::Pacote("packages/saida".into()))]);
 }
 
 #[test]
@@ -1498,4 +1501,353 @@ fn a_base_de_todo_tsconfig_e_lida() {
         ("config/fundo.json", r#"{"compilerOptions":{"paths":{"react":["../src/core/c.ts"]}}}"#),
     ];
     em_duvida(&ponte("base-do-app-em-cadeia", "react", &extras), "casa com paths de tsconfig.app.json");
+}
+
+// Um pacote do projeto cujo manifesto aponta para o build, que não há: não se sabe o arquivo, sabe-se o pacote.
+
+/// `app` usa `lib`, que só exporta o `dist/` e não foi compilado.
+const SEM_BUILD: &[(&str, &str)] = &[
+    ("package.json", r#"{"workspaces":["packages/*"]}"#),
+    ("packages/app/package.json", r#"{"name":"@m/app","dependencies":{"@m/lib":"workspace:*","react":"19"}}"#),
+    ("packages/app/src/main.ts", "import { f } from '@m/lib';\nimport 'react';\nf(1, 2, 3, 4);\n"),
+    ("packages/lib/package.json", r#"{"name":"@m/lib","exports":{".":"./dist/index.js"}}"#),
+    ("packages/lib/src/index.ts", "export function f(a, b, c, d) {}\n"),
+];
+
+/// A linha do diagnóstico que conta os imports resolvidos só até o pacote.
+fn ate_o_pacote(r: &Resultado) -> String {
+    let texto = r.diagnostico.texto();
+    texto.lines().find_map(|l| l.strip_prefix("Imports resolvidos só até o pacote (sem build): ")).unwrap_or("sem a linha").to_string()
+}
+
+#[test]
+fn o_pacote_sem_build_e_o_destino_do_acoplamento_do_nome_e_da_posicao() {
+    let t = projeto("sem-build", SEM_BUILD);
+    let r = tudo(&t);
+    assert_eq!((r.diagnostico.nao_resolvidos.len(), ate_o_pacote(&r)), (0, "1".to_string()));
+    // Só o `lib`: o `react` continua de fora.
+    assert_eq!(r.diagnostico.dependencias_resolvidas, 1);
+    assert!(r.diagnostico.coesao_nao_avaliada.is_empty(), "{:?}", r.diagnostico.coesao_nao_avaliada);
+    let d = dependencia(&r, "packages/app/src", "packages/lib");
+    assert_eq!((d.localidade, usos(d)), (Localidade::OutroPacote, vec![("f", 1)]));
+    assert_eq!(posicoes(d), [("lib.f", 4, "packages/app/src/main.ts", 3)]);
+    // Sobe até a última pasta que não contém o pacote.
+    assert_eq!(caminhos(&r), ["packages/app", "packages/app/src"]);
+    let texto = texto_para_chat(&t.0, [modulo(&r, "packages/app/src")]);
+    assert!(texto.contains("- packages/lib (outro pacote): main.ts:1\n"), "{texto}");
+}
+
+#[test]
+fn o_pacote_sem_build_une_os_filhos_na_pasta_que_os_contem() {
+    // Sem a ligação de `app` com `lib`, `packages` teria os grupos {app, x} e {lib, y}; o {w, z} é solto de verdade.
+    let mut arquivos = SEM_BUILD.to_vec();
+    arquivos.extend([
+        ("packages/x.ts", "import './app/src/main';\n"),
+        ("packages/y.ts", "import './lib/src/index';\n"),
+        ("packages/z.ts", "import './w';\n"),
+        ("packages/w.ts", ""),
+    ]);
+    let r = analisar(&projeto("sem-build-coesao", &arquivos).0, &Config::default());
+    let grupos: Vec<Vec<String>> = modulo(&r, "packages").coesao.componentes.iter().map(|g| nomes(g)).collect();
+    let ligado = vec!["packages/lib/", "packages/app/", "packages/x.ts", "packages/y.ts"];
+    assert_eq!(grupos, [ligado, vec!["packages/w.ts", "packages/z.ts"]]);
+}
+
+#[test]
+fn auto_import_so_deixa_em_duvida_as_pastas_entre_a_raiz_do_pacote_e_o_arquivo() {
+    let t = projeto(
+        "auto-import",
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/lib/package.json", r#"{"name":"@m/lib","exports":{".":"./dist/index.js"}}"#),
+            ("packages/lib/src/index.ts", ""),
+            ("packages/lib/test/unidade/a.ts", "import { f } from '@m/lib';\nf(1, 2, 3, 4);\n"),
+        ],
+    );
+    let r = tudo(&t);
+    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["packages/lib", "packages/lib/test", "packages/lib/test/unidade"]);
+    assert_eq!((r.diagnostico.nao_resolvidos.len(), ate_o_pacote(&r)), (0, "1".to_string()));
+    // Não se sabe se o alvo está dentro dessas pastas: não há acoplamento nem nome, e a chamada é incerta.
+    let d = &r.diagnostico;
+    assert_eq!(r.violacoes, Vec::new());
+    assert_eq!((d.conascencia_de_nome.total, d.conascencia_de_posicao.total, d.chamadas_incertas), (0, 0, 1));
+    // Na própria raiz do pacote, só ela.
+    write(&t.0, "packages/lib/test/unidade/a.ts", "");
+    write(&t.0, "packages/lib/fumaca.ts", "import '@m/lib';\n");
+    assert_eq!(analisar(&t.0, &Config::default()).diagnostico.coesao_nao_avaliada, ["packages/lib"]);
+}
+
+#[test]
+fn o_manifesto_que_promete_o_que_falta_leva_ao_pacote() {
+    // (o que o `package.json` de `lib` diz, o especificador): o arquivo falta, o pacote é certo.
+    let casos = [
+        (r#"{"name":"lib","main":"dist/index.js"}"#, "lib"),
+        (r#"{"name":"lib","main":"../../dist/lib.js"}"#, "lib"),
+        (r#"{"name":"lib","types":"./dist/index.d.ts"}"#, "lib"),
+        (r#"{"name":"lib","exports":"./dist/index.js"}"#, "lib"),
+        (r#"{"name":"lib","exports":{".":{"import":"./dist/index.js"}}}"#, "lib"),
+        (r#"{"name":"lib","exports":{"./*":"./dist/*.js"}}"#, "lib/x"),
+        (r#"{"name":"lib","exports":{"./estilo.css":"./dist/estilo.css"}}"#, "lib/estilo.css?inline"),
+        (r#"{"name":"lib"}"#, "lib/dist/x"),
+    ];
+    for (pacote, especificador) in casos {
+        let codigo = format!("import '{especificador}';\n");
+        let t = projeto(
+            "promete",
+            &[("package.json", r#"{"workspaces":["p/*"]}"#), ("p/lib/package.json", pacote), ("p/app/a.ts", &codigo)],
+        );
+        let r = analisar(&t.0, &Config::default());
+        assert_eq!((r.diagnostico.nao_resolvidos.len(), ate_o_pacote(&r)), (0, "1".to_string()), "{pacote} {especificador}");
+    }
+}
+
+#[test]
+fn pacote_que_nao_se_sabe_qual_e_continua_em_duvida() {
+    let lib = r#"{"name":"lib","exports":{".":"./dist/index.js"}}"#;
+    let caso = |tag: &str, arquivo: &str, codigo: &str, extras: &[(&str, &str)]| {
+        let mut arquivos = vec![("package.json", r#"{"workspaces":["p/*"]}"#), ("p/lib/package.json", lib), (arquivo, codigo)];
+        arquivos.retain(|&(c, _)| !extras.iter().any(|e| e.0 == c));
+        arquivos.extend_from_slice(extras);
+        let r = analisar(&projeto(tag, &arquivos).0, &Config::default());
+        assert_eq!((r.diagnostico.dependencias_resolvidas, ate_o_pacote(&r)), (0, "0".to_string()), "{tag}");
+        r.diagnostico.nao_resolvidos.iter().map(|n| n.motivo.to_string()).collect::<Vec<_>>()
+    };
+    let do_projeto = "o pacote do projeto não leva a um arquivo (aponta para o build?)";
+    // O `exports` não oferece o que se pede: quem o entrega é um apelido ou um plugin, sabe-se lá de onde.
+    assert_eq!(caso("nao-exportado", "p/app/a.ts", "import 'lib/virtual';\n", &[]), [do_projeto]);
+    // Um `paths` que leva o nome para outro lugar, ali um arquivo que também falta.
+    let paths = ("tsconfig.json", r#"{"compilerOptions":{"paths":{"lib":["./outro/x"]}}}"#);
+    assert_eq!(caso("desviado", "p/app/a.ts", "import 'lib';\n", &[paths]), ["casa com paths de tsconfig.json"]);
+    let de_longe = "const require = createRequire(join(raiz, 'x/package.json'));\nrequire('lib');\n";
+    assert_eq!(caso("de-longe", "p/app/a.mjs", de_longe, &[]), ["o `require` foi criado para resolver de outro lugar"]);
+    // Dentro de um pacote solto com o mesmo nome, o `lib` pode ser ele.
+    let solto = ("solto/package.json", r#"{"name":"lib"}"#);
+    assert_eq!(caso("homonimo", "solto/a.ts", "import 'lib';\n", &[solto]), [do_projeto]);
+    // A versão declarada nomeia outro pacote, ou outra pasta.
+    for (tag, versao) in [("outro-nome", "workspace:outro@*"), ("outra-pasta", "file:./nao-ha"), ("catalogo", "catalog:")] {
+        let app = format!(r#"{{"name":"app","dependencies":{{"lib":"{versao}"}}}}"#);
+        assert_eq!(caso(tag, "p/app/a.ts", "import 'lib';\n", &[("p/app/package.json", &app)]), [do_projeto], "{versao}");
+    }
+}
+
+// O que cita código sem ser um import: sem isso, o que está ligado parece solto.
+
+/// Uma pasta `lib` com dois grupos soltos: a violação que só a dúvida sobre ela própria pode calar.
+const SOLTOS: [(&str, &str); 4] = [("lib/x.ts", "import './y';\n"), ("lib/y.ts", ""), ("lib/z.ts", "import './w';\n"), ("lib/w.ts", "")];
+
+const PAGINA: &str = "<script type=\"module\">import '../a'</script>\n";
+
+#[test]
+fn arquivo_que_pode_citar_codigo_e_nao_e_lido_deixa_a_pasta_e_as_de_cima_sem_coesao() {
+    for extensao in ["html", "htm", "vue", "svelte", "astro", "mdx"] {
+        let pagina = format!("src/web/pagina.{extensao}");
+        let mut extras = SOLTOS.to_vec();
+        extras.extend([
+            ("package.json", r#"{"dependencies":{"react":"19"}}"#),
+            (pagina.as_str(), PAGINA),
+            ("src/web/fora.ts", "import '../../lib/w';\n"),
+        ]);
+        let t = ponte(&format!("nao-lido-{extensao}"), "react", &extras);
+        let mut analisador = Analisador::novo(&t.0);
+        let r = analisador.analisar(&Config::default(), |_, _| {}).unwrap();
+        // A `lib` não contém o arquivo e continua a ser acusada.
+        assert_eq!(caminhos(&r), ["lib"], "{extensao}");
+        assert_eq!(r.diagnostico.coesao_nao_avaliada, ["", "src", "src/web"], "{extensao}");
+        let linha = format!("\n  arquivo que pode citar código e não é lido: .{extensao} (1)\n");
+        assert!(r.diagnostico.texto().contains(&linha), "{}", r.diagnostico.texto());
+        // O acoplamento continua avaliado.
+        assert_eq!(dependencia(&tudo(&t), "src/web", "lib").citacoes.len(), 1, "{extensao}");
+        // Apagado o arquivo, a dúvida vai com ele, também na análise incremental.
+        std::fs::remove_file(t.0.join(&pagina)).unwrap();
+        let r = analisador.analisar(&Config::default(), |_, _| {}).unwrap();
+        assert_eq!(caminhos(&r), ["lib", "src"], "{extensao}");
+        assert!(!r.diagnostico.texto().contains(&linha), "{}", r.diagnostico.texto());
+    }
+}
+
+#[test]
+fn o_arquivo_nao_lido_so_conta_com_codigo_javascript_na_analise() {
+    // Só Go: o HTML não cita o código dele por caminho, e a violação fica.
+    let t = projeto(
+        "nao-lido-go",
+        &[
+            ("go.mod", "module m\n"),
+            ("p/a/a.go", "package a\nimport _ \"m/p/b\"\n"),
+            ("p/b/b.go", "package b\n"),
+            ("p/c/c.go", "package c\nimport _ \"m/p/d\"\n"),
+            ("p/d/d.go", "package d\n"),
+            ("p/pagina.html", PAGINA),
+        ],
+    );
+    assert_eq!(caminhos(&analisar(&t.0, &Config::default())), ["p"]);
+    // Com um JavaScript no projeto, pode citar.
+    write(&t.0, "web/x.js", "");
+    assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
+
+    // O que está fora da análise (instalado ou em pasta excluída) não conta.
+    let extras = [
+        ("package.json", r#"{"dependencies":{"react":"19"}}"#),
+        ("src/node_modules/x/index.html", PAGINA),
+        ("src/gerado/pagina.html", PAGINA),
+    ];
+    let t = ponte("nao-lido-fora", "react", &extras);
+    git(&t.0, &["init", "-q"]);
+    let excluida = Config { excluidas: vec!["src/gerado".into()], ..Config::default() };
+    assert_eq!(caminhos(&analisar(&t.0, &excluida)), ["src"]);
+}
+
+#[test]
+fn new_url_com_import_meta_url_cita_o_arquivo() {
+    let r = resolver(&[
+        (
+            "src/main.js",
+            "new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });\n\
+             new SharedWorker(new URL(/* @vite-ignore */ 'solto.js', import.meta.url));\n\
+             const logo = new globalThis.URL(`./img/logo.png?inline`, import.meta.url).href;\n\
+             // Pasta, endereço, o que não existe, outra base e sem base: não citam arquivo.\n\
+             new URL('..', import.meta.url); new URL('./img', import.meta.url); new URL('./', import.meta.url);\n\
+             new URL('https://x.dev/worker.js', import.meta.url); new URL('/worker.js', import.meta.url);\n\
+             new URL('./saida.json', import.meta.url); new URL('./worker.js', document.baseURI); new URL('./worker.js');\n\
+             new URL(import.meta.url);\n",
+        ),
+        ("src/worker.js", ""),
+        ("src/solto.js", ""),
+        ("src/img/logo.png", ""),
+        // Num TypeScript, o `.js` escrito é o fonte que o gera.
+        ("src/t.ts", "new URL('./w.js', import.meta.url as string);\nnew URL('./m.mjs', import.meta.url);\n"),
+        ("src/w.ts", ""),
+        ("src/m.mts", ""),
+        // Sem a extensão, quem escolhe o arquivo é o empacotador.
+        ("src/u.js", "new URL('./w', import.meta.url);\n"),
+        ("src/v.js", "new URL(nome, import.meta.url);\nnew URL(`./${x}.js`, import.meta.url);\n"),
+    ]);
+    assert_eq!(r.alvos("src/main.js"), ["src/worker.js", "src/solto.js", "src/img/logo.png"]);
+    assert_eq!(r.alvos("src/t.ts"), ["src/w.ts", "src/m.mts"]);
+    let duvidas: Vec<(&str, &str, bool)> = r.duvidas().into_iter().map(|(a, e, m)| (a, e, m.contains("não é literal"))).collect();
+    assert_eq!(duvidas, [("src/u.js", "./w", false), ("src/v.js", "nome", true), ("src/v.js", "`./${x}.js`", true)]);
+}
+
+#[test]
+fn o_worker_de_um_new_url_une_o_que_ele_importa_e_tem_nome() {
+    let t = projeto(
+        "worker",
+        &[
+            ("app/main.js", "import './a';\nnew Worker(new URL('./worker.js', import.meta.url));\n"),
+            ("app/a.js", ""),
+            ("app/worker.js", "import './dep';\n"),
+            ("app/dep.js", ""),
+        ],
+    );
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (3, Vec::new()));
+    let (nomes, _) = nomes_de("url", "new Worker(new URL('../base/tema.ts', import.meta.url));\n");
+    assert_eq!(nomes, lista(&[("tema", 1)]));
+}
+
+#[test]
+fn glob_e_require_context_trazem_arquivos_por_um_padrao_que_nao_se_le() {
+    let r = resolver(&[
+        (
+            "a.ts",
+            "import.meta.glob('./p/*.ts');\n\
+             const m = import.meta.glob<{ x: number }>(['./p/*.ts'], { eager: true });\n\
+             import.meta.globEager(padrao);\n\
+             require.context('./p', true, /\\.ts$/);\n\
+             import.meta.webpackContext('./p');\n\
+             import.meta.env; meta.glob('./p'); obj.require.context('./p');\n",
+        ),
+        // O `require` que o arquivo declara não é o do empacotador.
+        ("b.js", "function require() {}\nrequire.context('./p');\n"),
+    ]);
+    let duvidas = r.duvidas();
+    assert_eq!(duvidas.len(), 5, "{duvidas:?}");
+    assert!(duvidas.iter().all(|(a, _, m)| *a == "a.ts" && m.contains("padrão")), "{duvidas:?}");
+    let t = ponte("glob", "react", &[("package.json", r#"{"dependencies":{"react":"19"}}"#), ("src/f.ts", "import.meta.glob('./*.ts');\n")]);
+    assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
+}
+
+// O pacote de quem importa é o do `package.json` mais próximo acima dele, e não a pasta em que está.
+
+#[test]
+fn pacote_aninhado_noutro_nao_importa_a_si_mesmo() {
+    // `lib` sem build, com um pacote de teste aninhado que a usa e uma pasta que só tem `"type"`.
+    let t = projeto(
+        "aninhado",
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/lib/package.json", r#"{"name":"lib","exports":{".":"./dist/index.js"}}"#),
+            ("packages/lib/src/index.ts", "export function f(a, b, c, d) {}\n"),
+            ("packages/lib/test/t.spec.ts", ""),
+            ("packages/lib/test/fixtures/app/package.json", r#"{"name":"app"}"#),
+            ("packages/lib/test/fixtures/app/a.ts", "import { f } from 'lib';\nf(1, 2, 3, 4);\nimport './b';\n"),
+            ("packages/lib/test/fixtures/app/b.ts", ""),
+            ("packages/lib/test/fixtures/app/c.ts", "import './d';\n"),
+            ("packages/lib/test/fixtures/app/d.ts", ""),
+            ("packages/lib/test/fixtures/esm/package.json", r#"{"type":"module"}"#),
+            ("packages/lib/test/fixtures/esm/e.js", "import 'lib';\n"),
+        ],
+    );
+    let r = tudo(&t);
+    let app = "packages/lib/test/fixtures/app";
+    let d = dependencia(&r, app, "packages/lib");
+    assert_eq!((d.localidade, usos(d)), (Localidade::OutroPacote, vec![("f", 1)]));
+    assert_eq!(posicoes(d), [("lib.f", 4, "packages/lib/test/fixtures/app/a.ts", 2)]);
+    for de in ["packages/lib/test/fixtures/esm", "packages/lib/test/fixtures", "packages/lib/test"] {
+        dependencia(&r, de, "packages/lib");
+    }
+    // Para a própria `lib`, o que ela tem dentro não é de fora.
+    assert!(r.violacoes.iter().all(|m| m.acoplamento.dependencias.iter().all(|d| d.modulo != m.caminho)), "{:?}", r.violacoes);
+    // O arquivo de `lib` que se importa só pode estar onde há código dela.
+    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["packages/lib", "packages/lib/test"]);
+    assert!(modulo(&r, app).coesao.viola);
+}
+
+#[test]
+fn exemplos_de_um_pacote_na_raiz_do_projeto_dependem_dele() {
+    let t = projeto(
+        "na-raiz",
+        &[
+            ("package.json", r#"{"name":"lib","exports":"./dist/index.js","workspaces":["examples/*"]}"#),
+            ("src/index.ts", "export function f(a, b, c, d) {}\n"),
+            // Este é o auto-import de verdade.
+            ("src/x.ts", "import 'lib';\n"),
+            ("examples/um/package.json", r#"{"name":"um","dependencies":{"lib":"workspace:*"}}"#),
+            ("examples/um/main.ts", "import { f } from 'lib';\nimport './a';\nf(1, 2, 3, 4);\n"),
+            ("examples/um/a.ts", ""),
+            ("examples/um/c.ts", "import './d';\n"),
+            ("examples/um/d.ts", ""),
+            ("examples/dois/package.json", r#"{"name":"dois","dependencies":{"lib":"file:../.."}}"#),
+            ("examples/dois/main.ts", "import 'lib';\n"),
+        ],
+    );
+    let r = tudo(&t);
+    let d = dependencia(&r, "examples/um", "");
+    assert_eq!((d.localidade, usos(d)), (Localidade::OutroPacote, vec![("f", 1)]));
+    assert_eq!(posicoes(d), [("lib.f", 4, "examples/um/main.ts", 3)]);
+    dependencia(&r, "examples/dois", "");
+    assert_eq!(dependencia(&r, "examples", "").citacoes.len(), 2);
+    assert!(!caminhos(&r).contains(&"src"), "{:?}", r.violacoes);
+    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["", "src"]);
+    assert!(modulo(&r, "examples/um").coesao.viola);
+}
+
+#[test]
+fn link_e_file_para_fora_do_projeto_nao_viram_pacote() {
+    for versao in ["link:../../../fora/lib", "file:../../../fora/lib", "portal:../../../fora/lib", "../../../fora/lib", "file:C:/fora/lib", "link:/fora/lib", "link:~/lib"] {
+        let app = format!(r#"{{"name":"app","dependencies":{{"lib":"{versao}","outra":"{versao}"}}}}"#);
+        let t = projeto(
+            "para-fora",
+            &[
+                // A raiz liga `outra` a uma pasta daqui; o `app` declara outra coisa, e é a dele que vale.
+                ("package.json", r#"{"workspaces":["p/*"],"dependencies":{"outra":"link:./vendor/outra"}}"#),
+                ("vendor/outra/package.json", r#"{"name":"outra","main":"dist/index.js"}"#),
+                ("p/app/package.json", &app),
+                ("p/app/a.ts", "import 'lib';\nimport 'outra';\n"),
+                // Um pacote daqui com o mesmo nome, sem build, não é o que se declarou.
+                ("p/lib/package.json", r#"{"name":"lib","exports":"./dist/index.js"}"#),
+            ],
+        );
+        let r = analisar(&t.0, &Config::default());
+        assert_eq!((r.diagnostico.dependencias_resolvidas, ate_o_pacote(&r)), (0, "0".to_string()), "{versao}");
+    }
 }

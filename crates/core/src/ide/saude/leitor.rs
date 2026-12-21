@@ -59,7 +59,8 @@ impl<'a> Linhas<'a> {
 pub(crate) const MUITOS_ARGUMENTOS: usize = 4;
 
 /// Algo que um arquivo usa de outro, já resolvido. `alvo` é como em `Resolucao::Interna`; quem vê se ele cruza a
-/// fronteira do módulo (e se está na análise) é o motor.
+/// fronteira do módulo (e se está na análise) é o motor. Um `Resolucao::Pacote` vai como a pasta dele, e o de
+/// `ProprioPacote` não vai como alvo certo: não se sabe se ele cruza.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ligacao {
     /// O nome de um item do alvo, ou o do próprio módulo, e quantas vezes o arquivo o usa.
@@ -79,6 +80,14 @@ pub(crate) enum Resolucao {
     /// Um arquivo do projeto, ou uma pasta escrita com "/" no fim (a raiz é só "/"), que é o pacote dela (ver
     /// `Leitor::resolver`).
     Interna(String),
+    /// Um pacote do projeto, pela raiz dele (a pasta do manifesto; "" é a do projeto): sabe-se qual é e não qual
+    /// arquivo, porque o que o manifesto aponta não existe (o build que não se fez). O destino é certo no nível do
+    /// pacote, que é o módulo do acoplamento e da conascência; na coesão, ver `medidas`.
+    Pacote(String),
+    /// O mesmo, quando é o pacote de quem importa (o do manifesto mais próximo acima dele), pelo nome: o arquivo pode
+    /// estar em qualquer lugar dele, até na pasta de quem importa, e não se sabe se a dependência sai de uma pasta. Um
+    /// pacote aninhado dentro de outro é outro pacote.
+    ProprioPacote(String),
     /// Biblioteca ou stdlib: não conta.
     Externa,
     /// Pode ser do projeto e não se sabe o alvo: quem está acima do arquivo fica sem coesão avaliada. O texto é o motivo.
@@ -174,6 +183,13 @@ pub(crate) trait Leitor: Send + Sync {
     /// sabe dizer. Manifesto mudado, arquivo novo ou apagado e outra configuração o motor já trata refazendo.
     fn vencidas(&self, _antes: Option<&Preparado>, _depois: Option<&Preparado>, _mudados: &[&str]) -> Option<HashSet<u32>> {
         None
+    }
+
+    /// Extensões (sem o ponto, em minúsculas) de arquivos que podem citar código da linguagem e que o leitor não lê, como o
+    /// HTML com `<script>`. Havendo código do leitor na análise, a pasta de um deles e as de cima ficam sem coesão
+    /// avaliada: o que ele cita pode ligar o que parece solto. O acoplamento não muda.
+    fn citam_sem_ler(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// Diz se o manifesto que `preparar` guardou é o de um pacote, que é a fronteira da localidade.

@@ -2,7 +2,9 @@
 use super::fonte::Tipo;
 use super::resolucao;
 use super::Ts;
+use crate::ide::saude::caminho::juntar;
 use crate::ide::saude::leitor::{Leitor, Projeto, Resolucao};
+use crate::ide::saude::medidas::Alvo;
 use crate::ide::saude::testes::nomes;
 use crate::ide::saude::{Analisador, Config};
 use std::collections::BTreeMap;
@@ -47,7 +49,8 @@ fn um_projeto_real() {
     for n in &d.nao_resolvidos {
         motivos.entry(&n.motivo).or_default().push(n);
     }
-    println!("\nImports não resolvidos: {}", d.nao_resolvidos.len());
+    println!("\nImports resolvidos só até o pacote: {}", d.ate_o_pacote);
+    println!("Imports não resolvidos: {}", d.nao_resolvidos.len());
     for (motivo, casos) in &motivos {
         println!("  {} × {motivo}", casos.len());
         for n in casos.iter().step_by((casos.len() / 8).max(1)).take(8) {
@@ -78,7 +81,11 @@ fn um_projeto_real() {
     let mut achados: BTreeMap<(String, String), String> = BTreeMap::new();
     for julgado in &anterior.julgados {
         for aresta in &julgado.arestas {
-            let (de, para) = (membro(&aresta.citacao.arquivo), membro(&aresta.alvos[0]));
+            let alvo = match &aresta.alvo {
+                Alvo::Arquivos(arquivos) => arquivos[0].clone(),
+                Alvo::Pacote(raiz) | Alvo::ProprioPacote(raiz) => juntar(raiz, "package.json"),
+            };
+            let (de, para) = (membro(&aresta.citacao.arquivo), membro(&alvo));
             if let (Some(de), Some(para)) = (de, para) {
                 if de != para {
                     let c = &aresta.citacao;
@@ -113,6 +120,8 @@ fn um_projeto_real() {
             let resolucao = indice.resolver(rel, tipo, especificador);
             let (classe, detalhe) = match &resolucao {
                 Resolucao::Interna(alvo) => ("interna", alvo.as_str()),
+                Resolucao::Pacote(raiz) => ("pacote", raiz.as_str()),
+                Resolucao::ProprioPacote(raiz) => ("proprio", raiz.as_str()),
                 Resolucao::Externa => ("externa", ""),
                 Resolucao::NaoResolvida(motivo) => ("nao", motivo.as_ref()),
             };

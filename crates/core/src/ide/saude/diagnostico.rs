@@ -22,8 +22,14 @@ pub struct Diagnostico {
     /// Pares distintos (arquivo, alvo interno).
     pub dependencias_resolvidas: usize,
     pub nao_resolvidos: Vec<NaoResolvido>,
+    /// Imports de um pacote do projeto cujo arquivo não se sabe (o build que o manifesto aponta não existe): valem pelo
+    /// pacote.
+    pub ate_o_pacote: usize,
     /// Pastas sem coesão avaliada ("" é a raiz).
     pub coesao_nao_avaliada: Vec<String>,
+    /// Quantos arquivos há de cada extensão que pode citar código e não é lida, da mais numerosa à menos: a pasta de cada
+    /// um e as de cima estão entre as sem coesão avaliada.
+    pub citam_sem_ler: Vec<(String, usize)>,
     /// Quantos arquivos há de cada extensão sem leitor, da mais numerosa à menos; "" é sem extensão.
     pub sem_leitor: Vec<(String, usize)>,
     /// Arquivos de código e manifestos que não puderam ser lidos como texto.
@@ -55,6 +61,7 @@ impl Diagnostico {
         let _ = writeln!(t, "Arquivos analisados: {}", self.arquivos_analisados);
         let _ = writeln!(t, "Arquivos lidos nesta rodada: {}", self.arquivos_lidos);
         let _ = writeln!(t, "Dependências resolvidas: {}", self.dependencias_resolvidas);
+        let _ = writeln!(t, "Imports resolvidos só até o pacote (sem build): {}", self.ate_o_pacote);
         let _ = writeln!(t, "Imports internos não resolvidos: {}", self.nao_resolvidos.len());
         for n in &self.nao_resolvidos {
             let _ = writeln!(t, "  {}:{}  {}  ({})", n.citacao.arquivo, n.citacao.linha, n.citacao.trecho, n.motivo);
@@ -62,6 +69,10 @@ impl Diagnostico {
         let _ = writeln!(t, "Pastas com coesão não avaliada: {}", self.coesao_nao_avaliada.len());
         for pasta in &self.coesao_nao_avaliada {
             let _ = writeln!(t, "  {}", if pasta.is_empty() { "(raiz)" } else { pasta });
+        }
+        let _ = writeln!(t, "Arquivos que deixam pastas sem coesão: {}", self.citam_sem_ler.iter().map(|(_, n)| n).sum::<usize>());
+        for (extensao, n) in &self.citam_sem_ler {
+            let _ = writeln!(t, "  arquivo que pode citar código e não é lido: .{extensao} ({n})");
         }
         let _ = writeln!(t, "Arquivos sem leitor: {}", self.sem_leitor.iter().map(|(_, n)| n).sum::<usize>());
         for (extensao, n) in &self.sem_leitor {

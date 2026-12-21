@@ -4,7 +4,7 @@ use super::caminho::pasta_de;
 use super::conascencia::{Conascencia, Forma, Localidade, Nome, Par, Posicao};
 use super::diagnostico::NaoResolvido;
 use super::leitor::{Extraido, Leitor, Ligacao, Projeto, Resolucao};
-use super::medidas::Aresta;
+use super::medidas::{Alvo, Aresta};
 use super::{existe, pacote_de, Citacao, Guardado};
 use crate::ide::search::SkipReason;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,8 @@ pub(super) struct Julgado {
     pub pulado: Option<SkipReason>,
     pub com_erro: bool,
     pub nao_resolvidos: Vec<NaoResolvido>,
+    /// Quantos imports se resolveram só até o pacote.
+    pub ate_o_pacote: usize,
     pub arestas: Vec<Aresta>,
     /// Os de Nome e de Posição, na ordem em que o leitor os deu.
     pub achados: Vec<Conascencia>,
@@ -68,11 +70,24 @@ impl Cena<'_> {
                 Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !self.pacotes.contains_key(&(pasta, leitor))) => {
                     Resolucao::NaoResolvida("a pasta importada não tem código".into())
                 }
+                Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) if !self.projeto.tem_pasta(&raiz) => {
+                    Resolucao::NaoResolvida("o alvo não existe no projeto".into())
+                }
+                Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) if self.excluido(&format!("{raiz}/")) => Resolucao::Externa,
                 outra => outra,
             };
             match &resolucao {
                 Resolucao::Externa => {}
                 Resolucao::NaoResolvida(motivo) => julgado.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo: motivo.clone() }),
+                Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) => {
+                    julgado.ate_o_pacote += 1;
+                    // De um arquivo, o pacote é sempre o próprio ou sempre o de outro: a raiz basta para não repetir.
+                    if citados.insert((true, raiz.clone())) {
+                        let proprio = matches!(resolucao, Resolucao::ProprioPacote(_));
+                        let alvo = if proprio { Alvo::ProprioPacote(raiz.clone()) } else { Alvo::Pacote(raiz.clone()) };
+                        julgado.arestas.push(Aresta { alvo, citacao: citacao() });
+                    }
+                }
                 Resolucao::Interna(alvo) => {
                     let arquivos = match alvo.strip_suffix('/') {
                         Some(pasta) => self.pacotes[&(pasta, leitor)].as_slice(),
@@ -80,9 +95,9 @@ impl Cena<'_> {
                     };
                     // Só a dependência de um arquivo para ele mesmo não conta.
                     let alvos = || arquivos.iter().filter(|a| **a != rel);
-                    if alvos().next().is_some() && !citados.contains(alvo) {
-                        citados.insert(alvo.clone());
-                        julgado.arestas.push(Aresta { alvos: alvos().map(|a| a.to_string()).collect(), citacao: citacao() });
+                    if alvos().next().is_some() && citados.insert((false, alvo.clone())) {
+                        let arquivos = alvos().map(|a| a.to_string()).collect();
+                        julgado.arestas.push(Aresta { alvo: Alvo::Arquivos(arquivos), citacao: citacao() });
                     }
                 }
             }

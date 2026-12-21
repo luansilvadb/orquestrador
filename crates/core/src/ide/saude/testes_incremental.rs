@@ -379,7 +379,9 @@ fn em_ts_arquivo_novo_ou_apagado_muda_a_resolucao() {
     let antes = c.rodar();
     c.apagar("p/lib/a.ts");
     let sem = c.rodar();
-    assert_eq!(sem.resultado.diagnostico.nao_resolvidos.len(), 2);
+    // O apelido fica sem alvo; o `lib`, cujo `exports` aponta para o arquivo apagado, vale pelo pacote.
+    let d = &sem.resultado.diagnostico;
+    assert_eq!((d.nao_resolvidos.len(), d.ate_o_pacote), (1, 1));
     c.escrever("p/lib/a.ts", "export function f() {}\n");
     assert_eq!(c.rodar().resultado, antes.resultado);
     // Um `tsconfig` novo passa a valer para os arquivos sob ele.
@@ -466,4 +468,71 @@ fn em_ts_a_cadeia_de_bases_nao_se_sustenta_sozinha() {
     assert_eq!(motivos(&c.rodar()), ["casa com paths de tsconfig.build.json"]);
     c.escrever("tsconfig.build.json", "{}");
     assert!(motivos(&c.rodar()).is_empty());
+}
+
+#[test]
+fn em_ts_a_base_com_nome_de_tsconfig_em_pasta_excluida_sai_quando_deixa_de_ser_pedida() {
+    // O nome a faz manifesto por si; numa pasta excluída ela só vale enquanto alguém a pede. Vale para a que pede outra,
+    // e para as que se referenciam uma à outra, que não podem sustentar-se sozinhas.
+    let paths = r#""compilerOptions":{"paths":{"@x/*":["../nada/*"]}}"#;
+    let so_paths = format!("{{{paths}}}");
+    let com = |referencia: &str| format!(r#"{{{paths},"references":[{{"path":"{referencia}"}}]}}"#);
+    let (de_a, de_b) = (com("./tsconfig.b.json"), com("./tsconfig.a.json"));
+    // O nome do caso, o tsconfig da raiz e os da pasta excluída.
+    type Caso<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let casos: [Caso; 3] = [
+        ("sozinha", r#"{"extends":"./config/tsconfig.base.json"}"#, &[("config/tsconfig.base.json", &so_paths)]),
+        (
+            "cadeia",
+            r#"{"extends":"./config/tsconfig.base.json"}"#,
+            &[("config/tsconfig.base.json", r#"{"extends":"./tsconfig.fundo.json"}"#), ("config/tsconfig.fundo.json", &so_paths)],
+        ),
+        ("ciclo", r#"{"references":[{"path":"./config/tsconfig.a.json"}]}"#, &[("config/tsconfig.a.json", &de_a), ("config/tsconfig.b.json", &de_b)]),
+    ];
+    for (tag, raiz, excluidos) in casos {
+        let mut arquivos = vec![("package.json", r#"{"dependencies":{"@x/y":"1"}}"#), ("tsconfig.json", raiz), ("src/main.ts", "import '@x/y';\n")];
+        arquivos.extend_from_slice(excluidos);
+        let mut c = Cenario::novo(&format!("ts-excluida-{tag}"), &arquivos);
+        c.config.excluidas = vec!["config".to_string()];
+        let antes = c.rodar();
+        assert_eq!(antes.resultado.diagnostico.nao_resolvidos.len(), 1, "{tag}");
+        assert!(antes.resultado.diagnostico.nao_resolvidos[0].motivo.starts_with("casa com paths de "), "{tag}");
+        // `rodar` confere com a análise do zero, que sem o pedido nem lê o que está na pasta excluída.
+        c.escrever("tsconfig.json", "{}");
+        assert!(c.rodar().resultado.diagnostico.nao_resolvidos.is_empty(), "{tag}");
+        c.escrever("tsconfig.json", raiz);
+        assert_eq!(c.rodar().resultado, antes.resultado, "{tag}");
+    }
+}
+
+#[test]
+fn em_ts_o_pacote_sem_build_passa_a_arquivo_quando_o_build_aparece_e_volta() {
+    let mut c = Cenario::novo(
+        "ts-build",
+        &[
+            ("package.json", r#"{"workspaces":["p/*"]}"#),
+            ("p/app/package.json", r#"{"name":"app","dependencies":{"lib":"workspace:*"}}"#),
+            ("p/app/main.ts", "import { f } from 'lib';\nf(1, 2, 3, 4);\n"),
+            ("p/lib/package.json", r#"{"name":"lib","exports":"./dist/index.js"}"#),
+            ("p/lib/src/index.ts", "export function f(a, b, c, d) {}\n"),
+        ],
+    );
+    let destino = |r: &Rodada| {
+        let app = r.resultado.violacoes.iter().find(|m| m.caminho == "p/app").unwrap();
+        let modulos: Vec<String> = app.acoplamento.dependencias.iter().map(|d| d.modulo.clone()).collect();
+        let linha = "Imports resolvidos só até o pacote (sem build): ";
+        let ate_o_pacote = r.resultado.diagnostico.texto().lines().find_map(|l| l.strip_prefix(linha).map(str::to_string));
+        (modulos, ate_o_pacote.unwrap_or_default())
+    };
+    let sem_build = c.rodar();
+    assert_eq!(destino(&sem_build), (vec!["p/lib".to_string()], "1".to_string()));
+    c.escrever("p/lib/dist/index.js", "export function f(a, b, c, d) {}\n");
+    assert_eq!(destino(&c.rodar()), (vec!["p/lib/dist".to_string()], "0".to_string()));
+    c.apagar("p/lib/dist/index.js");
+    assert_eq!(c.rodar().resultado, sem_build.resultado);
+    // Tirado do `exports` o que se pede, já não se sabe o que é; de volta, o pacote.
+    c.escrever("p/lib/package.json", r#"{"name":"lib","exports":{"./outro":"./dist/outro.js"}}"#);
+    assert_eq!(c.rodar().resultado.diagnostico.nao_resolvidos.len(), 1);
+    c.escrever("p/lib/package.json", r#"{"name":"lib","exports":"./dist/index.js"}"#);
+    assert_eq!(c.rodar().resultado, sem_build.resultado);
 }

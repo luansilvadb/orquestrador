@@ -1,32 +1,61 @@
 //! O texto de "Adicionar ao Chat": as violações escolhidas, enxutas e com o lugar de cada coisa, para a tela e o `xtask`.
-//! Só relata: a rota não sugere o que fazer.
+//! A rota não sugere o que fazer: dá a partida de cada pasta e o critério para julgar o depois (`partida.rs`).
 use super::caminho::sob;
+use super::partida::{arquivos_no_disco, Partida};
 use super::{Localidade, Modulo, Posicao};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 
+/// Como julgar o trabalho, uma vez no fim do texto.
+const CRITERIO: &str = "
+Critério do acoplamento: resolvido quando caem os módulos externos e os nomes externos sem a pasta absorver os arquivos de que dependia. Se os números caíram e os arquivos aumentaram, confira se foi absorção.
+Critério da coesão: resolvida quando os assuntos ficam em pastas próprias. Um arquivo que só liga os grupos não conta.
+Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.
+";
+
 /// O texto de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz. As
 /// citações `arquivo:linha` são relativas ao módulo violado. Uma pasta dentro de outra que está no texto não repete as
 /// ligações que a de cima detalha: só diz quais são (`detalhadas_acima`).
+///
+/// A partida sai do que o módulo traz e de uma listagem do projeto: conta os arquivos também das pastas excluídas e, na
+/// pasta que só viola a coesão, não diz os nomes externos. A exata é a de `Core::registrar_saude`.
 pub fn texto_para_chat<'a>(projeto: &Path, violacoes: impl IntoIterator<Item = &'a Modulo>) -> String {
     let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
-    let raiz = projeto.file_name().unwrap_or(projeto.as_os_str()).to_string_lossy();
-    let nome = |caminho: &str| if caminho.is_empty() { raiz.to_string() } else { caminho.to_string() };
+    let arquivos = arquivos_no_disco(projeto);
+    let partida = |m: &&Modulo| Some(Partida::de(m, arquivos.as_ref()?.iter().filter(|a| sob(a, &m.caminho)).count()));
+    let partidas: Vec<Option<Partida>> = violacoes.iter().map(partida).collect();
+    montar(projeto, &violacoes, &partidas)
+}
+
+/// O nome de um módulo no texto: o caminho, ou o nome da pasta do projeto para a raiz.
+pub(super) fn nome_do_modulo(projeto: &Path, caminho: &str) -> String {
+    match caminho {
+        "" => projeto.file_name().unwrap_or(projeto.as_os_str()).to_string_lossy().into_owned(),
+        _ => caminho.to_string(),
+    }
+}
+
+/// O texto com a partida já medida de cada violação (na mesma ordem delas; sem ela, a pasta fica sem a linha).
+pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<Partida>]) -> String {
+    let nome = |caminho: &str| nome_do_modulo(projeto, caminho);
     let mut t = String::new();
     // `writeln!` numa `String` não falha.
     let _ = writeln!(t, "Saúde do código: {} com violação.", quantos(violacoes.len(), "módulo", "módulos"));
-    for &m in &violacoes {
+    for (&m, partida) in violacoes.iter().zip(partidas) {
         let relativo = |caminho: &str| {
             let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));
             resto.unwrap_or(caminho).to_string()
         };
         let _ = writeln!(t, "\n{}", nome(&m.caminho));
+        if let Some(partida) = partida {
+            let _ = writeln!(t, "Partida: {}", partida.linha());
+        }
         let a = &m.acoplamento;
         if a.viola {
             let externos = quantos(a.valor, "módulo externo", "módulos externos");
             let _ = writeln!(t, "Acoplamento eferente (Ce): {externos}, limite {}.", a.limite);
-            let acima = detalhadas_acima(&violacoes, m);
+            let acima = detalhadas_acima(violacoes, m);
             for (pasta, modulos) in &acima {
                 let lista: Vec<String> = modulos.iter().map(|modulo| nome(modulo)).collect();
                 let _ = writeln!(t, "Ligações detalhadas em {}: {} ({})", nome(pasta), lista.join(", "), lista.len());
@@ -61,6 +90,7 @@ pub fn texto_para_chat<'a>(projeto: &Path, violacoes: impl IntoIterator<Item = &
             }
         }
     }
+    t.push_str(CRITERIO);
     t
 }
 

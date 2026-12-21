@@ -6,6 +6,7 @@ pub mod foto;
 pub mod maquina;
 pub mod projects;
 pub mod pty;
+mod saude;
 pub mod validacao;
 
 use crate::agents::cli::{self, Exes};
@@ -18,6 +19,7 @@ use crate::core::capacity::{Global, Grant, Resources};
 use crate::core::foto::Git;
 use crate::core::pty::{write_to, Buffer, Shared, Term, WeakWriter};
 use crate::ide::files;
+use crate::ide::saude::Acompanhamento;
 use crate::proc;
 use crate::publicar::publicar;
 use serde::Serialize;
@@ -137,7 +139,7 @@ pub fn title(task: &str) -> String {
 }
 
 /// A saída de um lote terminado (`delegate.rs`, entregue pelo `mcp.rs`): o relato de cada executor e as `secoes` que o
-/// app montou (GIT, CORREÇÃO, VALIDAÇÃO e REVISÃO).
+/// app montou (GIT, CORREÇÃO, VALIDAÇÃO, SAÚDE e REVISÃO).
 pub fn format_result(items: &[(String, Outcome)], secoes: &str) -> String {
     corpo_do_resultado(items, secoes) + FIM
 }
@@ -312,6 +314,8 @@ struct Fechamento {
     correcao: String,
     /// A seção VALIDAÇÃO da última rodada; vazia sem comandos.
     validacao: String,
+    /// A seção SAÚDE, medida depois da validação; vazia sem pasta registrada (`saude.rs`).
+    saude: String,
     /// Os comandos detectados no fim dos executores; valem para todas as rodadas do lote.
     comandos: Vec<String>,
     /// Quantos corretores o lote já teve.
@@ -320,10 +324,11 @@ struct Fechamento {
 }
 
 impl Fechamento {
-    /// As seções GIT, CORREÇÃO (quando houve) e VALIDAÇÃO (quando há comandos), nessa ordem.
+    /// As seções GIT, CORREÇÃO (quando houve), VALIDAÇÃO (quando há comandos) e SAÚDE (com pasta registrada), nessa
+    /// ordem.
     fn secoes(&self) -> String {
         let correcao = if self.correcao.is_empty() { String::new() } else { format!("--- CORREÇÃO ---\n{}", self.correcao) };
-        format!("{}{correcao}{}", self.git, self.validacao)
+        format!("{}{correcao}{}{}", self.git, self.validacao, self.saude)
     }
 
     /// Uma rodada da validação, com os logs em `logs\<rodada>`. A foto depois dela passa a ser a mais recente, e o que
@@ -406,6 +411,9 @@ struct Inner {
     foto_sessao: Arc<Git>,
     /// A foto do fim do último lote (ou a da sessão): a base do que mudou fora de lote.
     ultima_foto: Arc<Git>,
+    /// O que a rota Saúde mandou ao chat neste projeto (`saude.rs`). Atravessa as sessões do orquestrador e some com o
+    /// projeto. Lock próprio: medir lê o disco e não pode segurar o do `Core`.
+    saude: Option<Arc<Mutex<Acompanhamento>>>,
     /// Os comandos de validação de um projeto; os testes trocam.
     detectar: fn(&Path) -> Vec<String>,
 }
@@ -522,6 +530,7 @@ impl Core {
             git_exclusive: false,
             foto_sessao: sem_foto(),
             ultima_foto: sem_foto(),
+            saude: None,
             detectar: validacao::detectar,
         };
         let term_out: TermOut = Arc::new(|_, _, _| {});
@@ -595,6 +604,9 @@ impl Core {
     fn gravar_projeto(&self, opened: &Opened) -> Result<(), String> {
         let mut inner = self.lock()?;
         inner.sem_orquestrador()?;
+        if inner.project.as_ref() != Some(&opened.project) {
+            inner.saude = None;
+        }
         inner.project = Some(opened.project.clone());
         Ok(())
     }
@@ -604,6 +616,7 @@ impl Core {
         let mut inner = self.lock()?;
         inner.sem_orquestrador()?;
         inner.project = None;
+        inner.saude = None;
         Ok(())
     }
 
@@ -808,6 +821,7 @@ impl Core {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let session = self.teardown(&mut inner);
         inner.slots.clear();
+        inner.saude = None;
         drop(inner);
         remove_session(session);
     }
@@ -1236,10 +1250,13 @@ impl Core {
             // Um lote que não alterou nada não quebrou nada: sem validação e sem comandos para ela.
             let comandos = if revisar { detectar(dir) } else { Vec::new() };
             let mut fechamento = Fechamento {
-                items, git, correcao: String::new(), validacao: String::new(), comandos, tentativas: 0, depois: Arc::new(fim),
+                items, git, correcao: String::new(), validacao: String::new(), saude: String::new(), comandos, tentativas: 0,
+                depois: Arc::new(fim),
             };
             // A validação roda depois da foto do fim: o que ela gerar não conta como do lote, e o que alterar é dito.
             let falhou = fechamento.validar(dir, &logs, core.git_prazo);
+            // Depois da validação: o que ela reescreve (um formatador) entra na medida.
+            fechamento.saude = core.secao_saude();
             core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, revisar, falhou && !interrompido);
         });
     }
@@ -1268,6 +1285,9 @@ impl Core {
             fechamento.depois = depois;
             // Um corretor que não mexeu em nada deixa a validação como estava.
             let falhou = mexeu && fechamento.validar(dir, &logs, core.git_prazo);
+            if mexeu {
+                fechamento.saude = core.secao_saude();
+            }
             // Outra tentativa só quando as fotos mostram que este alterou alguma coisa.
             let corrigir = alterou.is_some() && !interrompido && falhou;
             core.corrigir_revisar_ou_publicar(guarda, &tasks, fechamento, true, corrigir);
@@ -2316,6 +2336,65 @@ mod tests {
             "{texto}"
         );
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "do revisor", "o app não desfaz o que o revisor fez");
+    }
+
+    /// A análise do projeto como a tela Saúde a faria, e o registro das pastas `enviadas` dela.
+    fn enviar_ao_chat(core: &Core, enviadas: &[&str]) -> String {
+        use crate::ide::saude::{Analisador, Config};
+        let config = Config { limite: 1, excluidas: Vec::new() };
+        let r = Analisador::novo(core.repo().unwrap()).analisar(&config, |_, _| {}).unwrap();
+        core.registrar_saude(&config, r.violacoes.iter().filter(|m| enviadas.contains(&m.caminho.as_str()))).unwrap()
+    }
+
+    /// Com pasta enviada ao chat, o resultado do lote compara a partida com o projeto de agora, e o revisor vê a mesma
+    /// seção; sem registro, ou com o projeto fechado, não há seção.
+    #[test]
+    fn lote_compara_a_saude_das_pastas_enviadas_ao_chat() {
+        let (core, root) = git_core("saude");
+        let session = sessao(&core, &root.0);
+        let repo = core.repo().unwrap();
+        core.inner.lock().unwrap().detectar = |_| Vec::new();
+        write(&repo, "go.mod", "module ex.com/app\n");
+        let usa_x_e_y = |pacote: &str| format!("package {pacote}\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\nfunc F() {{ x.F(); y.F() }}\n");
+        write(&repo, "app/a.go", usa_x_e_y("app"));
+        write(&repo, "velha/v.go", usa_x_e_y("velha"));
+        write(&repo, "x/x.go", "package x\nfunc F() {}\n");
+        write(&repo, "y/y.go", "package y\nfunc F() {}\n");
+        commit_all(&repo, "go");
+
+        let a = delegate::publish(&session, &["Sem registro".to_string()]).unwrap();
+        volta(&core);
+        write(&repo, "a.txt", "do executor");
+        let texto = fechar_lote(&core, &session, &a);
+        assert!(!texto.contains("SAÚDE"), "{texto}");
+
+        let chat = enviar_ao_chat(&core, &["app", "velha"]);
+        assert!(chat.contains("\napp\nPartida: módulos externos 2; nomes externos 2; arquivos 1\n"), "{chat}");
+
+        let b = delegate::publish(&session, &["Mexa".to_string()]).unwrap();
+        volta(&core);
+        // `app` absorve o `y`, `velha` sai e `nova` nasce violando.
+        write(&repo, "app/a.go", "package app\nimport \"ex.com/app/x\"\nfunc F() { x.F() }\n");
+        write(&repo, "app/y.go", "package app\nfunc G() {}\n");
+        std::fs::remove_dir_all(repo.join("velha")).unwrap();
+        write(&repo, "nova/n.go", usa_x_e_y("nova"));
+        concluir(&core, "Mexa", "feito");
+        assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
+        let secao = "--- SAÚDE ---\n\
+            app: módulos externos 2 → 1; nomes externos 2 → 1; arquivos 1 → 2\n\
+            velha: não existe mais\n\
+            Violações novas: nova (acoplamento)\n";
+        let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
+        assert!(prompt.contains(secao.trim_end()), "{prompt}");
+        let texto = fechar_lote(&core, &session, &b);
+        assert!(texto.contains(&format!("{secao}--- REVISÃO ---\n")), "{texto}");
+
+        // O registro é do projeto: atravessa a sessão do orquestrador e some quando ele fecha.
+        core.inner.lock().unwrap().session = None;
+        assert!(core.secao_saude().starts_with("--- SAÚDE ---\n"));
+        core.close_project().unwrap();
+        core.set_project(&repo).unwrap();
+        assert_eq!(core.secao_saude(), "");
     }
 
     #[test]

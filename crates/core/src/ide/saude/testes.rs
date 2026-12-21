@@ -400,12 +400,14 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
     let esperado = "Arquivos analisados: 2\n\
                     Arquivos lidos nesta rodada: 2\n\
                     Dependências resolvidas: 1\n\
+                    Imports resolvidos só até o pacote (sem build): 0\n\
                     Imports internos não resolvidos: 2\n\
                     \x20 src/x.f:1  usa ?um  (alvo desconhecido)\n\
                     \x20 src/x.f:2  usa ?dois  (alvo desconhecido)\n\
                     Pastas com coesão não avaliada: 2\n\
                     \x20 (raiz)\n\
                     \x20 src\n\
+                    Arquivos que deixam pastas sem coesão: 0\n\
                     Arquivos sem leitor: 3\n\
                     \x20 .md: 2\n\
                     \x20 (sem extensão): 1\n\

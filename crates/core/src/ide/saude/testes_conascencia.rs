@@ -526,6 +526,13 @@ pub(super) fn chat(tag: &str) -> Tmp {
     )
 }
 
+/// O fim de todo texto para o chat.
+const CRITERIO: &str = "\n\
+    Critério do acoplamento: resolvido quando caem os módulos externos e os nomes externos sem a pasta absorver os arquivos \
+    de que dependia. Se os números caíram e os arquivos aumentaram, confira se foi absorção.\n\
+    Critério da coesão: resolvida quando os assuntos ficam em pastas próprias. Um arquivo que só liga os grupos não conta.\n\
+    Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.\n";
+
 #[test]
 fn texto_para_o_chat_no_formato_exato() {
     let t = chat("chat");
@@ -533,6 +540,7 @@ fn texto_para_o_chat_no_formato_exato() {
     let esperado = "Saúde do código: 2 módulos com violação.\n\
                     \n\
                     crates/app/src/painel\n\
+                    Partida: módulos externos 2; nomes externos 6; arquivos 9; grupos 2\n\
                     Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
                     - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
                     \x20 Posição: widgets::alca com 5 argumentos posicionais, em paineis.rs:9\n\
@@ -544,10 +552,11 @@ fn texto_para_o_chat_no_formato_exato() {
                     - exportar.rs, relatorio.rs\n\
                     \n\
                     crates/app/src/loja\n\
+                    Partida: módulos externos 0; nomes externos 0; arquivos 5; grupos 2\n\
                     Coesão (LCOM4): 2 componentes, limite 1.\n\
                     - b.rs, a.rs\n\
                     - d.rs, c.rs\n";
-    assert_eq!(texto_para_chat(&t.0, &r.violacoes), esperado);
+    assert_eq!(texto_para_chat(&t.0, &r.violacoes), format!("{esperado}{CRITERIO}"));
 
     // Uma violação escolhida sozinha.
     let uma = texto_para_chat(&t.0, [modulo(&r, "crates/app/src/loja")]);
@@ -580,6 +589,7 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
     let r = analisar(&t.0, &Config { limite: 1, ..Config::default() });
     assert_eq!(caminhos(&r), ["m", "m/sub", "m/sub/fundo"]);
     let de_m = "m\n\
+                Partida: módulos externos 2; nomes externos 2; arquivos 7; grupos 2\n\
                 Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
                 - fora (mesmo pacote): m.go:2, sub/fundo/f.go:3, sub/s.go:3\n\
                 \x20 Nome, grau 1: fora\n\
@@ -590,26 +600,29 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                 - irmao/, sub/\n";
     // O Ce continua o da própria pasta; `m/irmao`, que `m` não detalha por ser de dentro dela, sai por extenso.
     let de_sub = "m/sub\n\
+                  Partida: módulos externos 3; nomes externos 3; arquivos 3\n\
                   Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
                   Ligações detalhadas em m: fora, longe (2)\n\
                   - m/irmao (mesmo pacote): fundo/f.go:4, s.go:5\n\
                   \x20 Nome, grau 1: irmao\n";
     // Dois níveis: o que `m/sub` detalha se cita nela, a mais próxima; `fora`, que ela só cita, continua sendo de `m`.
     let de_fundo = "m/sub/fundo\n\
+                    Partida: módulos externos 3; nomes externos 3; arquivos 1\n\
                     Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
                     Ligações detalhadas em m/sub: m/irmao (1)\n\
                     Ligações detalhadas em m: fora (1)\n\
                     - m/sub/perto (mesmo pacote): f.go:5\n\
                     \x20 Nome, grau 1: perto\n";
     let cabecalho = "Saúde do código: 3 módulos com violação.\n";
-    assert_eq!(texto_para_chat(&t.0, &r.violacoes), format!("{cabecalho}\n{de_m}\n{de_sub}\n{de_fundo}"));
+    assert_eq!(texto_para_chat(&t.0, &r.violacoes), format!("{cabecalho}\n{de_m}\n{de_sub}\n{de_fundo}{CRITERIO}"));
     // A ordem das violações no texto não muda o que cada uma diz.
-    assert_eq!(texto_para_chat(&t.0, r.violacoes.iter().rev()), format!("{cabecalho}\n{de_fundo}\n{de_sub}\n{de_m}"));
+    assert_eq!(texto_para_chat(&t.0, r.violacoes.iter().rev()), format!("{cabecalho}\n{de_fundo}\n{de_sub}\n{de_m}{CRITERIO}"));
 
     // Sozinha, a aninhada sai completa.
     let sozinha = "Saúde do código: 1 módulo com violação.\n\
                    \n\
                    m/sub\n\
+                   Partida: módulos externos 3; nomes externos 3; arquivos 3\n\
                    Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
                    - fora (mesmo pacote): fundo/f.go:3, s.go:3\n\
                    \x20 Nome, grau 1: fora\n\
@@ -617,7 +630,7 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                    \x20 Nome, grau 1: longe\n\
                    - m/irmao (mesmo pacote): fundo/f.go:4, s.go:5\n\
                    \x20 Nome, grau 1: irmao\n";
-    assert_eq!(texto_para_chat(&t.0, [modulo(&r, "m/sub")]), sozinha);
+    assert_eq!(texto_para_chat(&t.0, [modulo(&r, "m/sub")]), format!("{sozinha}{CRITERIO}"));
 }
 
 #[test]
@@ -627,7 +640,7 @@ fn pasta_de_cima_que_so_viola_a_coesao_nao_e_citada() {
     assert!(!modulo(&r, "m").acoplamento.viola);
     let texto = texto_para_chat(&t.0, &r.violacoes);
     // `m` não detalha ligação nenhuma: `m/sub` sai completa, e a de dentro dela cita só `m/sub`.
-    assert!(texto.contains("\nm/sub\nAcoplamento eferente (Ce): 3 módulos externos, limite 2.\n- fora (mesmo pacote)"), "{texto}");
+    assert!(texto.contains("\nm/sub\nPartida: módulos externos 3; nomes externos 3; arquivos 3\nAcoplamento eferente (Ce): 3 módulos externos, limite 2.\n- fora (mesmo pacote)"), "{texto}");
     assert!(texto.contains("limite 2.\nLigações detalhadas em m/sub: fora, m/irmao (2)\n- m/sub/perto ("), "{texto}");
     assert!(!texto.contains("detalhadas em m:"), "{texto}");
 }

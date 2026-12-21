@@ -1,15 +1,16 @@
 //! O leitor de TypeScript e JavaScript. Depender é importar: `import`, `export … from`, `require()` e `import()`,
-//! resolvidos até um arquivo pelo `oxc_resolver` (ESM, CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto). A
-//! leitura é do `tree-sitter`: comentário e string não são código.
+//! resolvidos até um arquivo pelo `oxc_resolver` (ESM, CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto),
+//! e citar um arquivo com `new URL(…, import.meta.url)`. A leitura é do `tree-sitter`: comentário e string não são código.
 //!
 //! **Até onde vai a garantia.** Não há o compilador nem a configuração do empacotador (`vite.config`, `webpack.config`): um
 //! apelido só dali vira import não resolvido, o que tira a coesão das pastas acima e não acusa nada. A exceção é o apelido
 //! que usa o nome de um pacote declarado para um caminho que não o repete (`tema/x` para `src/app/core/x`), ou o nome
 //! sozinho para um arquivo fora de onde se procura (`tema` para `src/app/tema.ts`): passa por biblioteca (a regra está no
 //! topo de `resolucao`). Um tsconfig referenciado que não se lê só põe em dúvida a pasta dele, mesmo que cobrisse outra.
-//! Também não se veem `jest.mock`, `import.meta.glob`, `new URL(…, import.meta.url)` nem as `/// <reference>`: a
-//! dependência que só passa por eles se perde. Na conascência, um nome que vem por um valor (`const g = f`) não tem
-//! destino certo, e um método sobre um valor não conta.
+//! O `import.meta.glob`, o `require.context` e o caminho não literal são dúvida, e o HTML e os componentes (`.vue`,
+//! `.svelte`…), que não se leem, tiram a coesão das pastas até a raiz. Não se veem `jest.mock`, as `/// <reference>` nem o
+//! caminho montado com `path.resolve(__dirname, …)`: a dependência que só passa por eles se perde. Na conascência, um nome
+//! que vem por um valor (`const g = f`) não tem destino certo, e um método sobre um valor não conta.
 mod fonte;
 mod manifesto;
 #[cfg(test)]
@@ -22,13 +23,17 @@ use super::caminho::{nome_de, pasta_de};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
 use fonte::{Destino, Fonte, Tipo};
 use manifesto::Manifesto;
-use resolucao::Indice;
+use resolucao::{sem_consulta, Indice};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(super) struct Ts;
 
 const EXTENSOES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// O que embute código ou um `<script src>`. Os modelos de servidor (`ejs`, `pug`, `php`) ficam fora, porque o que citam
+/// são endereços, e o Markdown também, ou quase toda pasta com um README ficaria sem avaliação.
+const CITAM_SEM_LER: [&str; 10] = ["html", "htm", "xhtml", "vue", "svelte", "astro", "mdx", "marko", "gjs", "gts"];
 
 impl Leitor for Ts {
     fn extensoes(&self) -> &'static [&'static str] {
@@ -65,6 +70,10 @@ impl Leitor for Ts {
         instalado(caminho)
     }
 
+    fn citam_sem_ler(&self) -> &'static [&'static str] {
+        &CITAM_SEM_LER
+    }
+
     fn preparar(&self, caminho: &str, texto: &str) -> Option<Preparado> {
         Some(Arc::new(manifesto::ler(nome_de(caminho), texto)))
     }
@@ -97,38 +106,52 @@ impl Leitor for Ts {
 
     fn ligacoes(&self, _arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
         let Some(fonte) = lido.dados.as_ref().and_then(|d| d.downcast_ref::<Fonte>()) else { return Vec::new() };
-        let interna = |i: usize| match resolvidos.get(i) {
-            Some(Resolucao::Interna(alvo)) => Some(alvo),
-            _ => None,
+        // Onde o alvo de um import está; o pacote, pela pasta dele.
+        let lugar = |i: usize| match resolvidos.get(i)? {
+            Resolucao::Interna(alvo) => Some(alvo.clone()),
+            Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) => Some(format!("{raiz}/")),
+            Resolucao::Externa | Resolucao::NaoResolvida(_) => None,
+        };
+        // O alvo certo: quem importa o próprio pacote pelo nome não diz se ele cruza a fronteira da pasta.
+        let certo = |i: usize| match resolvidos.get(i)? {
+            Resolucao::ProprioPacote(_) => None,
+            _ => lugar(i),
+        };
+        // O nome do alvo enquanto módulo; o de um pacote é o que o import escreve.
+        let modulo = |i: usize, alvo: &str| match resolvidos.get(i) {
+            Some(Resolucao::Pacote(_)) => modulo_de(sem_consulta(Tipo::decodificar(&lido.imports[i].especificador).1)),
+            _ => modulo_de(alvo),
         };
         let mut ligacoes = Vec::new();
         for uso in &fonte.nomes {
-            let Some(alvo) = interna(uso.import) else { continue };
-            let nome = uso.nome.clone().unwrap_or_else(|| modulo_de(alvo));
-            ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome, usos: uso.vezes });
+            let Some(alvo) = certo(uso.import) else { continue };
+            let nome = uso.nome.clone().unwrap_or_else(|| modulo(uso.import, &alvo));
+            ligacoes.push(Ligacao::Nome { alvo, nome, usos: uso.vezes });
         }
-        ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: interna(i)?.clone() })));
+        ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: certo(i)? })));
         for chamada in &fonte.chamadas {
             let (argumentos, linha, coluna) = (chamada.argumentos, chamada.linha, chamada.coluna);
             match &chamada.destino {
-                Destino::Certo { import, nome } => match resolvidos.get(*import) {
-                    Some(Resolucao::Interna(alvo)) => {
-                        let modulo = modulo_de(alvo);
+                Destino::Certo { import, nome } => {
+                    if let Some(alvo) = certo(*import) {
+                        let modulo = modulo(*import, &alvo);
                         let funcao = match nome {
                             Some(nome) => format!("{modulo}.{nome}"),
                             None => modulo,
                         };
-                        ligacoes.push(Ligacao::Chamada { alvo: alvo.clone(), funcao, argumentos, linha, coluna });
+                        ligacoes.push(Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna });
+                    } else if matches!(resolvidos.get(*import), Some(Resolucao::NaoResolvida(_))) {
+                        ligacoes.push(Ligacao::ChamadaIncerta { alvos: None });
+                    } else if let Some(alvo) = lugar(*import) {
+                        ligacoes.push(Ligacao::ChamadaIncerta { alvos: Some(vec![alvo]) });
                     }
-                    Some(Resolucao::NaoResolvida(_)) => ligacoes.push(Ligacao::ChamadaIncerta { alvos: None }),
-                    _ => {}
-                },
+                }
                 Destino::Incerto(imports) => {
                     if imports.iter().any(|&i| matches!(resolvidos.get(i), Some(Resolucao::NaoResolvida(_)))) {
                         ligacoes.push(Ligacao::ChamadaIncerta { alvos: None });
                         continue;
                     }
-                    let alvos: Vec<String> = imports.iter().filter_map(|&i| interna(i).cloned()).collect();
+                    let alvos: Vec<String> = imports.iter().filter_map(|&i| lugar(i)).collect();
                     if !alvos.is_empty() {
                         ligacoes.push(Ligacao::ChamadaIncerta { alvos: Some(alvos) });
                     }

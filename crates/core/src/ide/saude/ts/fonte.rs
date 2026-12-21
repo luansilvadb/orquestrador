@@ -23,6 +23,10 @@ pub(super) enum Tipo {
     NaoLiteral,
     /// `require()` criado por `createRequire` para resolver de outro lugar.
     RequireDeFora,
+    /// `new URL("x", import.meta.url)`, como se carrega um worker ou um asset: um caminho de URL, e não um especificador.
+    Url,
+    /// `import.meta.glob()` e `require.context()`: os arquivos vêm por um padrão, e quem os escolhe é o empacotador.
+    Padrao,
 }
 
 impl Tipo {
@@ -33,6 +37,8 @@ impl Tipo {
             Tipo::Dinamico => 'd',
             Tipo::NaoLiteral => 'n',
             Tipo::RequireDeFora => 'o',
+            Tipo::Url => 'u',
+            Tipo::Padrao => 'g',
         };
         format!("{letra} {caminho}")
     }
@@ -43,6 +49,8 @@ impl Tipo {
             Some(b'd') => Tipo::Dinamico,
             Some(b'n') => Tipo::NaoLiteral,
             Some(b'o') => Tipo::RequireDeFora,
+            Some(b'u') => Tipo::Url,
+            Some(b'g') => Tipo::Padrao,
             _ => Tipo::Estatico,
         };
         (tipo, especificador.get(2..).unwrap_or(""))
@@ -482,7 +490,12 @@ impl<'a> Declaracoes<'a> {
             }
             "import_statement" => self.import(no, atual),
             "export_statement" => self.reexport(no, atual),
-            "call_expression" => self.chamada_de_import(no, acima, atual),
+            "call_expression" => {
+                if !self.por_padrao(no, atual) {
+                    self.chamada_de_import(no, acima, atual);
+                }
+            }
+            "new_expression" => self.url(no, atual),
             "extends_clause" => {
                 let pai = no.child_by_field_name("value").map(|v| sem_casca(v, false));
                 // Os imports já se declararam: vêm antes de qualquer classe que os estenda.
@@ -594,6 +607,46 @@ impl<'a> Declaracoes<'a> {
             Require::DeOutroLugar => Some(Tipo::RequireDeFora),
             Require::Local => None,
         }
+    }
+
+    /// `new URL("x", import.meta.url)` cita o arquivo `x`, a partir deste. Só com essa base: com outra, ou sem, o endereço
+    /// não diz nada do projeto.
+    fn url(&mut self, no: Node, escopo: usize) {
+        let Some(construtor) = no.child_by_field_name("constructor") else { return };
+        // `URL`, ou `globalThis.URL` e `url.URL`.
+        let nome = construtor.child_by_field_name("property").unwrap_or(construtor);
+        let Some(argumentos) = no.child_by_field_name("arguments").filter(|_| self.de_texto(nome) == "URL") else { return };
+        let mut cursor = argumentos.walk();
+        let mut argumentos = argumentos.named_children(&mut cursor).filter(|a| !a.is_extra());
+        let (Some(caminho), Some(base)) = (argumentos.next(), argumentos.next()) else { return };
+        if self.de_texto(sem_casca(base, false)) != "import.meta.url" {
+            return;
+        }
+        let caminho = sem_casca(caminho, false);
+        match self.achar(caminho, Tipo::Url, escopo) {
+            // Como num `import './x'`, o que se usa é o próprio módulo.
+            Some(i) => self.diretos.push((i, None)),
+            None => {
+                let escrito = self.de_texto(caminho).lines().next().unwrap_or("").to_string();
+                self.imports.push(ImportAchado { em: caminho.start_byte(), tipo: Tipo::NaoLiteral, caminho: escrito, vale: true, do_require: false, escopo });
+            }
+        }
+    }
+
+    /// `import.meta.glob(…)` (Vite, e o `webpackContext` do webpack) e `require.context(…)`: dizem se `chamada` é um.
+    fn por_padrao(&mut self, chamada: Node, escopo: usize) -> bool {
+        let Some(funcao) = chamada.child_by_field_name("function").filter(|f| f.kind() == "member_expression") else { return false };
+        let (Some(objeto), Some(nome)) = (funcao.child_by_field_name("object"), funcao.child_by_field_name("property")) else { return false };
+        let do_require = match (self.de_texto(objeto), self.de_texto(nome)) {
+            ("import.meta", "glob" | "globEager" | "webpackContext") => false,
+            // O `require` que o arquivo declara não é o do empacotador (`classificar_requires`).
+            ("require", "context") => true,
+            _ => return false,
+        };
+        let primeiro = chamada.child_by_field_name("arguments").and_then(|a| a.named_child(0)).unwrap_or(funcao);
+        let escrito = self.de_texto(primeiro).lines().next().unwrap_or("").to_string();
+        self.imports.push(ImportAchado { em: primeiro.start_byte(), tipo: Tipo::Padrao, caminho: escrito, vale: true, do_require, escopo });
+        true
     }
 
     /// `require("x")` e `import("x")`, e o que o arquivo dá de nome ao que eles trazem.
