@@ -5,7 +5,7 @@ use super::super::leitor::Projeto;
 use super::fonte::{Declaracao, Fonte, Vis};
 use super::manifesto::{Dependencia, Manifesto, Pacote, FAMILIAS};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Módulos um dentro do outro além disto não são seguidos: ninguém escreve, e a pilha agradece.
 const NIVEIS: usize = 128;
@@ -26,6 +26,10 @@ pub(super) struct Indice {
     pub nomeaveis: HashSet<String>,
     /// Os `macro_rules!` do projeto que deixam um `use` onde são invocados.
     pub macros_com_use: HashSet<String>,
+    /// Por (tipo, função), os módulos com um `impl` que a tem.
+    impls: OnceLock<HashMap<(String, String), Vec<usize>>>,
+    /// Por função, os módulos com um `trait` que a declara.
+    traits: OnceLock<HashMap<String, Vec<usize>>>,
 }
 
 /// Um módulo numa árvore.
@@ -37,6 +41,8 @@ pub(super) struct No {
     pub escopo: usize,
     /// Os submódulos; mais de um com o mesmo nome são as variantes de um `cfg`.
     pub filhos: HashMap<String, Vec<usize>>,
+    /// Com que nome o pai o declara; na raiz, o da lib do pacote.
+    pub nome: String,
     /// Com que visibilidade o pai o declara.
     pub vis: Vis,
     /// Todas as variantes de `cfg` deste módulo, ele inclusive; vazio quando é a única.
@@ -71,6 +77,36 @@ impl Indice {
         self.de.get(arquivo).and_then(|blocos| blocos.get(&bloco)).map_or(&[], Vec::as_slice)
     }
 
+    /// Os módulos com um `impl` de um tipo chamado `tipo` que tem `funcao`. Montado só quando alguma chamada pede.
+    pub(super) fn com_impl(&self, tipo: &str, funcao: &str) -> &[usize] {
+        let impls = self.impls.get_or_init(|| {
+            let mut impls: HashMap<(String, String), Vec<usize>> = HashMap::new();
+            for (no, modulo) in self.nos.iter().enumerate() {
+                let Some(fonte) = self.fontes.get(&modulo.arquivo) else { continue };
+                for (_, tipo, funcao) in fonte.associadas.iter().filter(|a| a.0 == modulo.escopo) {
+                    impls.entry((tipo.clone(), funcao.clone())).or_default().push(no);
+                }
+            }
+            impls
+        });
+        impls.get(&(tipo.to_string(), funcao.to_string())).map_or(&[], Vec::as_slice)
+    }
+
+    /// Os módulos com um `trait` que declara `funcao`. Montado só quando alguma chamada pede.
+    pub(super) fn com_trait(&self, funcao: &str) -> &[usize] {
+        let traits = self.traits.get_or_init(|| {
+            let mut traits: HashMap<String, Vec<usize>> = HashMap::new();
+            for (no, modulo) in self.nos.iter().enumerate() {
+                let Some(fonte) = self.fontes.get(&modulo.arquivo) else { continue };
+                for (_, _, funcao) in fonte.de_trait.iter().filter(|a| a.0 == modulo.escopo) {
+                    traits.entry(funcao.clone()).or_default().push(no);
+                }
+            }
+            traits
+        });
+        traits.get(funcao).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn mod_com_arquivo(&self, arquivo: &str, bloco: usize, nome: &str) -> bool {
         self.mods_com_arquivo.contains(&(arquivo.to_string(), bloco, nome.to_string()))
     }
@@ -83,13 +119,15 @@ impl Indice {
     fn novo(&mut self, pai: Option<usize>, krate: usize, arquivo: String, escopo: usize, vis: Vis) -> usize {
         let no = self.nos.len();
         self.de.entry(arquivo.clone()).or_default().entry(escopo).or_default().push(no);
-        self.nos.push(No { pai, krate, arquivo, escopo, filhos: HashMap::new(), vis, variantes: Vec::new(), cfg: false, opaco: false });
+        let nome = String::new();
+        self.nos.push(No { pai, krate, arquivo, escopo, filhos: HashMap::new(), nome, vis, variantes: Vec::new(), cfg: false, opaco: false });
         no
     }
 
     /// O submódulo que `declaracao` escreve em `pai`.
     fn novo_filho(&mut self, pai: usize, declaracao: &Declaracao, arquivo: String, escopo: usize) -> usize {
         let filho = self.novo(Some(pai), self.nos[pai].krate, arquivo, escopo, declaracao.vis.clone());
+        self.nos[filho].nome = declaracao.nome.clone();
         self.nos[filho].cfg = declaracao.cfg || declaracao.escopo != self.nos[pai].escopo;
         self.nos[filho].opaco = !declaracao.condicionais.is_empty() || declaracao.cfg && declaracao.atributo.is_some();
         self.nos[pai].filhos.entry(declaracao.nome.clone()).or_default().push(filho);
@@ -183,6 +221,8 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
         let Some(pacote) = &manifesto.pacote else { continue };
         for (arquivo, tipo) in raizes(pasta, pacote, &arquivos, projeto) {
             let krate = indice.plantar(arquivo, projeto);
+            let raiz = indice.crates[krate].raiz;
+            indice.nos[raiz].nome = pacote.nome_da_lib.clone();
             if tipo == Tipo::Lib {
                 libs.insert(pasta, krate);
                 indice.nomes_de_crate.insert(pacote.nome_da_lib.clone());

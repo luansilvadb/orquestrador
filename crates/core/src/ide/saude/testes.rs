@@ -410,9 +410,14 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
                     \x20 .md: 2\n\
                     \x20 (sem extensão): 1\n\
                     Arquivos pulados: 0\n\
+                    Arquivos que a gramática não reconheceu por inteiro: 0\n\
+                    Conascência de nome: 0 (0 fora das violações)\n\
+                    Conascência de posição: 0 chamadas (0 fora das violações)\n\
+                    Chamadas descartadas por destino incerto: 0\n\
+                    Imports curinga com nomes não resolvidos: 0\n\
                     Tempo de listagem: ";
     assert!(texto.starts_with(esperado), "{texto}");
-    for fase in ["leitura", "resolução", "medidas"] {
+    for fase in ["leitura de disco", "parsing", "resolução", "conascência", "medidas"] {
         assert!(texto.contains(&format!("\nTempo de {fase}: ")), "{texto}");
     }
 }

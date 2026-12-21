@@ -1,6 +1,8 @@
 //! A leitura por fichas, para o que o tree-sitter não interpreta: o que uma macro recebe (`token_tree`), que ele não
 //! expande, e um arquivo que a gramática não entende por inteiro. As fichas são as folhas da árvore dele.
-use super::fonte::{Bloco, Coletor, Fim, Folha, Vis, GRUPOS_ANINHADOS};
+use super::super::leitor::MUITOS_ARGUMENTOS;
+use super::chamado::{self, Peca};
+use super::fonte::{Bloco, Chamada, Coletor, Fim, Folha, Vis, GRUPOS_ANINHADOS};
 use super::sintaxe;
 use tree_sitter::Node;
 
@@ -28,19 +30,19 @@ enum Ficha<'a> {
 /// Lê o que está sob `no`. `comeca_item` diz se a primeira ficha está onde vai um item.
 pub(super) fn ler(coletor: &mut Coletor, no: Node, comeca_item: bool) {
     let fichas = fichas(coletor.texto, no, 0);
-    interpretar(coletor, fichas, comeca_item);
+    interpretar(coletor, fichas, comeca_item, false);
 }
 
 /// Um arquivo que a gramática não entende por inteiro. Embrulhado numa invocação, ele é um `token_tree`, que aceita
 /// qualquer sequência balanceada de fichas. O que nem assim passa (chaves que não fecham, literal sem fim) é lido das
-/// folhas da árvore com erro, `com_erro`.
+/// folhas da árvore com erro, `com_erro`. Aqui ninguém passa depois para ler as chamadas: elas saem daqui também.
 pub(super) fn ler_arquivo(coletor: &mut Coletor, com_erro: Node) {
     let embrulhado = embrulhar(coletor.texto);
     let fichas = match sintaxe::analisar(&embrulhado).filter(|a| !a.root_node().has_error()) {
         Some(arvore) => fichas(coletor.texto, arvore.root_node(), EMBRULHO.len()),
         None => fichas(coletor.texto, com_erro, 0),
     };
-    interpretar(coletor, fichas, true);
+    interpretar(coletor, fichas, true, true);
 }
 
 /// `texto` dentro de uma invocação. O que o Rust aceita e a gramática não (o `~` e o `_` de um `\u{…}`) vira algo do
@@ -59,8 +61,11 @@ fn embrulhar(texto: &str) -> String {
     embrulhado
 }
 
-fn interpretar<'a>(coletor: &mut Coletor<'a>, fichas: Vec<(usize, Ficha<'a>)>, comeca_item: bool) {
-    Leitura { coletor, fichas, pos: 0, comeca_item, fim_da_macro: 0, macro_atual: None, fim_da_invocacao: 0, proximo: None }.ler();
+fn interpretar<'a>(coletor: &mut Coletor<'a>, fichas: Vec<(usize, Ficha<'a>)>, comeca_item: bool, chamadas: bool) {
+    let (pos, fim_da_macro, fim_da_invocacao, fim_do_atributo, impls) = (0, 0, 0, 0, Vec::new());
+    let (macro_atual, proximo, impl_pendente) = (None, None, None);
+    let leitura = Leitura { coletor, fichas, pos, comeca_item, fim_da_macro, macro_atual, fim_da_invocacao, proximo, chamadas, fim_do_atributo, impl_pendente, impls };
+    leitura.ler();
 }
 
 /// O conteúdo de um literal de string, comum ou cru; `None` no de bytes e no de C (`b"…"`, `c"…"`).
@@ -166,6 +171,22 @@ fn reservada(nome: &str) -> bool {
     )
 }
 
+/// O que uma ficha é para quem procura o caminho de uma chamada.
+fn peca_de(ficha: Ficha) -> Peca {
+    match ficha {
+        Ficha::Nome("as") => Peca::As,
+        Ficha::Nome("fn" | "struct") => Peca::Declara,
+        Ficha::Nome(nome) if !reservada(nome) => Peca::Nome(nome),
+        Ficha::Cru(nome) => Peca::Nome(nome),
+        Ficha::Caminho => Peca::DoisPontos,
+        Ficha::Sinal('<') => Peca::Menor(1),
+        Ficha::Sinal('>') => Peca::Maior(1),
+        Ficha::Sinal('$') => Peca::Dolar,
+        Ficha::Sinal('.') => Peca::Ponto,
+        _ => Peca::Outra,
+    }
+}
+
 struct Leitura<'a, 'c> {
     coletor: &'c mut Coletor<'a>,
     fichas: Vec<(usize, Ficha<'a>)>,
@@ -180,6 +201,13 @@ struct Leitura<'a, 'c> {
     fim_da_invocacao: usize,
     /// O que a próxima `{` abre.
     proximo: Option<Bloco>,
+    /// Anotar as chamadas: só num arquivo com erro de sintaxe.
+    chamadas: bool,
+    /// Antes desta ficha o código são os argumentos de um atributo.
+    fim_do_atributo: usize,
+    /// O tipo do `impl` cuja `{` ainda vem, e o bloco de cada um já aberto.
+    impl_pendente: Option<&'a str>,
+    impls: Vec<(usize, &'a str)>,
 }
 
 impl<'a> Leitura<'a, '_> {
@@ -211,10 +239,10 @@ impl<'a> Leitura<'a, '_> {
 
     fn fim_do_item(&mut self) {
         self.coletor.fim_do_item();
-        self.proximo = None;
+        (self.proximo, self.impl_pendente) = (None, None);
     }
 
-    fn ler(&mut self) {
+    fn ler(mut self) {
         while let Some(&(em, ficha)) = self.fichas.get(self.pos) {
             let i = self.pos;
             self.pos += 1;
@@ -226,6 +254,9 @@ impl<'a> Leitura<'a, '_> {
                     }
                     let bloco = self.proximo.take().unwrap_or(Bloco::SemAnuncio);
                     self.coletor.escopo = self.coletor.abrir(bloco);
+                    if let Some(tipo) = self.impl_pendente.take() {
+                        self.impls.push((self.coletor.escopo, tipo));
+                    }
                 }
                 // O `}` acaba um item como o `;`: o `pub` de um campo não passa para o que vem depois.
                 Ficha::Sinal('}') => {
@@ -235,6 +266,7 @@ impl<'a> Leitura<'a, '_> {
                 Ficha::Sinal(';') => self.fim_do_item(),
                 Ficha::Sinal('#') => self.atributo(),
                 Ficha::Sinal('!') => self.invocacao(i),
+                Ficha::Sinal('(') if self.chamadas && i >= self.fim_do_atributo => self.chamada(i),
                 Ficha::Sinal('$') => self.metavariavel(em),
                 Ficha::Caminho => self.depois_de_dois_pontos(i, em),
                 Ficha::Nome("pub") => self.visibilidade(),
@@ -253,10 +285,16 @@ impl<'a> Leitura<'a, '_> {
                 Ficha::Nome("struct" | "enum" | "trait") => self.item(true, Some(Bloco::DeTipo)),
                 Ficha::Nome("union") if self.segmento(self.pos).is_some() => self.item(true, Some(Bloco::DeTipo)),
                 Ficha::Nome("type") => self.item(true, None),
-                Ficha::Nome("fn") => self.item(false, Some(Bloco::Local)),
+                Ficha::Nome("fn") => {
+                    self.anotar_associada();
+                    self.item(false, Some(Bloco::Local));
+                }
                 Ficha::Nome("const" | "static") => self.valor(),
                 // Só o `impl` que começa um item: o de `-> impl Trait` e o dos argumentos não abrem corpo.
-                Ficha::Nome("impl") if self.comeca_item(i) => self.proximo = Some(Bloco::DeTipo),
+                Ficha::Nome("impl") if self.comeca_item(i) => {
+                    self.proximo = Some(Bloco::DeTipo);
+                    self.impl_pendente = self.chamadas.then(|| self.tipo_do_impl()).flatten();
+                }
                 _ => {
                     if let Some(primeiro) = self.segmento(i) {
                         let segmentos = self.cadeia(primeiro);
@@ -267,6 +305,71 @@ impl<'a> Leitura<'a, '_> {
                 }
             }
         }
+    }
+
+    /// O último nome do tipo de um `impl`, a partir da ficha depois dele: o do que vem depois do `for`, se há, fora dos
+    /// genéricos.
+    fn tipo_do_impl(&self) -> Option<&'a str> {
+        let (mut fundo, mut tipo) = (0usize, None);
+        for i in self.pos..self.fichas.len() {
+            match self.fichas[i].1 {
+                Ficha::Sinal('<') => fundo += 1,
+                Ficha::Sinal('>') => fundo = fundo.saturating_sub(1),
+                Ficha::Sinal('{' | ';') | Ficha::Nome("where") if fundo == 0 => break,
+                Ficha::Nome("for") if fundo == 0 => tipo = None,
+                _ if fundo == 0 => tipo = self.segmento(i).or(tipo),
+                _ => {}
+            }
+        }
+        tipo
+    }
+
+    /// Num arquivo com erro, a função de um `impl`: sem ela, o `Tipo::f` do próprio módulo contaria como descartado.
+    fn anotar_associada(&mut self) {
+        let escopo = self.coletor.escopo;
+        let Some(&(_, tipo)) = self.impls.iter().rev().find(|(bloco, _)| *bloco == escopo) else { return };
+        let Some(nome) = self.segmento(self.pos) else { return };
+        let modulo = self.coletor.fonte.escopos[escopo].modulo;
+        self.coletor.fonte.associadas_incertas.insert((modulo, tipo.to_string(), nome.to_string()));
+    }
+
+    /// A chamada com muitos argumentos cujos parênteses abrem na ficha `abre`, se ainda se reconhece. Sem a árvore não há
+    /// destino certo; o que é padrão ou declaração de variante não é chamada.
+    fn chamada(&mut self, abre: usize) {
+        // Primeiro o que está atrás, que é barato: sem um caminho ali não há o que medir.
+        let Some(escrita) = chamado::caminho_antes(|k| peca_de(self.fichas[k].1), abre) else { return };
+        let depois = self.fim_do_grupo(abre);
+        if !self.e_sinal(depois - 1, ')') {
+            return;
+        }
+        let (um, dois) = (self.ficha(depois), self.ficha(depois + 1));
+        let padrao = match um {
+            Some(Ficha::Seta | Ficha::Nome("if" | "in")) => true,
+            Some(Ficha::Sinal(sinal @ ('=' | '|'))) => dois != Some(Ficha::Sinal(sinal)),
+            _ => false,
+        };
+        let escopo = self.coletor.escopo;
+        let variante = self.coletor.fonte.escopos[escopo].dono.is_none()
+            && matches!(escrita.em.checked_sub(1).and_then(|k| self.ficha(k)), Some(Ficha::Sinal('{' | ',' | ']')));
+        let parenteses = &self.coletor.texto[self.fichas[abre].0..=self.fichas[depois - 1].0];
+        // Sem três vírgulas não há quatro argumentos: nem se lê de novo.
+        if padrao || variante || parenteses.matches(',').count() + 1 < MUITOS_ARGUMENTOS {
+            return;
+        }
+        let Some(argumentos) = chamado::argumentos_de(parenteses).filter(|&q| q >= MUITOS_ARGUMENTOS) else { return };
+        // O `Self::f` de um `fn` que este arquivo não escreve está no `impl` de outro.
+        let de_self = match escrita.caminho.segmentos.as_slice() {
+            [proprio, funcao] if proprio == "Self" => {
+                let declara = |w: &[(usize, Ficha)]| w[0].1 == Ficha::Nome("fn") && w[1].1 == Ficha::Nome(funcao);
+                !self.fichas.windows(2).any(declara)
+            }
+            _ => false,
+        };
+        let (linha, coluna) = self.coletor.linhas.posicao(self.fichas[escrita.em].0);
+        let (desconhecida, molde) = (escrita.desconhecida || de_self, self.em_macro());
+        let (caminho, generico) = (escrita.caminho, false);
+        let chamada = Chamada { escopo, caminho, argumentos, linha, coluna, incerta: true, desconhecida, generico, molde };
+        self.coletor.fonte.chamadas.push(chamada);
     }
 
     /// `nome!(…)`, `nome![…]` e `nome!{…}`: anota a invocação e marca até onde vai o que a macro recebe.
@@ -390,6 +493,10 @@ impl<'a> Leitura<'a, '_> {
     /// Guarda o `#[cfg(…)]` (só que há um), o `#[path = "…"]`, os `path` de um `#[cfg_attr(…)]` e o `#[macro_export]`; o
     /// resto dos atributos é lido como código.
     fn atributo(&mut self) {
+        let abre = self.pos + usize::from(self.e_sinal(self.pos, '!'));
+        if self.chamadas && self.e_sinal(abre, '[') {
+            self.fim_do_atributo = self.fim_do_grupo(abre);
+        }
         let p = self.pos;
         if !self.e_sinal(p, '[') {
             return;

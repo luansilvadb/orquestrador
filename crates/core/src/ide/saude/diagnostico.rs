@@ -1,5 +1,5 @@
 //! O diagnóstico de uma análise, para quem mantém a rota: a tela e o relatório não o mostram.
-use super::Citacao;
+use super::{Citacao, Contagem};
 use crate::ide::search::{reason_text, Skipped};
 use std::fmt::Write;
 use std::time::Duration;
@@ -27,7 +27,22 @@ pub struct Diagnostico {
     pub sem_leitor: Vec<(String, usize)>,
     /// Arquivos de código e manifestos que não puderam ser lidos como texto.
     pub pulados: Vec<Skipped>,
-    /// Quanto cada fase levou, na ordem em que rodaram.
+    /// Arquivos que a gramática não entendeu por inteiro: as chamadas que neles não se reconhecem não foram avaliadas.
+    pub com_erro_de_sintaxe: Vec<String>,
+    /// Trios (pasta de origem, módulo de destino, nome) que cruzam fronteira, no projeto inteiro.
+    pub conascencia_de_nome: Contagem,
+    /// Chamadas com muitos argumentos posicionais que cruzam fronteira, no projeto inteiro.
+    pub conascencia_de_posicao: Contagem,
+    /// Chamadas que seriam de Posição, sem destino certo.
+    ///
+    /// Limites em Rust, detalhados no topo de `rust::nomes`. Podem não ser contadas: num arquivo que a gramática não
+    /// reconhece por inteiro, as de guarda de `match`, `f(…) | x` e bloco `const` de `impl`; e as que têm metavariável ou
+    /// repetição de `macro_rules!` nos argumentos. Podem contar a mais: `Tipo::f` sem `impl` à vista e `$f(…)`.
+    pub chamadas_incertas: usize,
+    /// Imports curinga de outro módulo, cujos nomes não se sabem.
+    pub curingas_sem_nomes: usize,
+    /// Quanto cada fase levou. A leitura do disco e o parsing se intercalam nas threads: o tempo da etapa é repartido
+    /// entre os dois na proporção do que elas gastaram em cada um.
     pub tempos: Vec<(&'static str, Duration)>,
 }
 
@@ -59,6 +74,16 @@ impl Diagnostico {
         for p in &self.pulados {
             let _ = writeln!(t, "  {}  ({})", p.path, reason_text(p.reason));
         }
+        let _ = writeln!(t, "Arquivos que a gramática não reconheceu por inteiro: {}", self.com_erro_de_sintaxe.len());
+        for arquivo in &self.com_erro_de_sintaxe {
+            let _ = writeln!(t, "  {arquivo}");
+        }
+        let nome = self.conascencia_de_nome;
+        let _ = writeln!(t, "Conascência de nome: {} ({} fora das violações)", nome.total, nome.fora_das_violacoes);
+        let posicao = self.conascencia_de_posicao;
+        let _ = writeln!(t, "Conascência de posição: {} chamadas ({} fora das violações)", posicao.total, posicao.fora_das_violacoes);
+        let _ = writeln!(t, "Chamadas descartadas por destino incerto: {}", self.chamadas_incertas);
+        let _ = writeln!(t, "Imports curinga com nomes não resolvidos: {}", self.curingas_sem_nomes);
         for (fase, tempo) in &self.tempos {
             let _ = writeln!(t, "Tempo de {fase}: {} ms", tempo.as_millis());
         }

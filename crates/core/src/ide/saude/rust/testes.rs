@@ -1,6 +1,6 @@
 use super::*;
 use crate::ide::saude::testes::{analisar, caminhos, modulo, nomes};
-use crate::ide::saude::{Analisador, Config};
+use crate::ide::saude::{texto_para_chat, Analisador, Config};
 use crate::testutil::{write, Tmp};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1055,8 +1055,10 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
             println!("    isolados: {}", nomes(&c.isolados).join(", "));
         }
     }
-    println!("\n{}", completa.diagnostico.texto());
+    println!("\n=== Adicionar ao Chat ===\n{}", texto_para_chat(raiz, &completa.violacoes));
+    println!("=== Copiar diagnóstico ===\n{}", completa.diagnostico.texto());
     println!("Análise completa: {} ms; segunda rodada: {} ms", tempo.as_millis(), tempo_da_segunda.as_millis());
     println!("{}", segunda.diagnostico.texto().lines().filter(|l| l.starts_with("Tempo") || l.contains("lidos")).collect::<Vec<_>>().join("\n"));
     assert!(pares.is_subset(&declarados), "dependência entre crates que nenhum Cargo.toml declara");
+    assert_eq!(pares, declarados, "dependência entre crates que os Cargo.toml declaram e a análise não achou");
 }

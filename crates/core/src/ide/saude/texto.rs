@@ -1,0 +1,90 @@
+//! O texto de "Adicionar ao Chat": as violações escolhidas, enxutas e com o lugar de cada coisa, para a tela e o `xtask`.
+//! Só relata: a rota não sugere o que fazer.
+use super::caminho::sob;
+use super::{Localidade, Modulo, Posicao};
+use std::collections::HashSet;
+use std::fmt::Write;
+use std::path::Path;
+
+/// O texto de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz. As
+/// citações `arquivo:linha` são relativas ao módulo violado. Uma pasta dentro de outra que está no texto não repete as
+/// ligações que a de cima detalha: só diz quais são (`detalhadas_acima`).
+pub fn texto_para_chat<'a>(projeto: &Path, violacoes: impl IntoIterator<Item = &'a Modulo>) -> String {
+    let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
+    let raiz = projeto.file_name().unwrap_or(projeto.as_os_str()).to_string_lossy();
+    let nome = |caminho: &str| if caminho.is_empty() { raiz.to_string() } else { caminho.to_string() };
+    let mut t = String::new();
+    // `writeln!` numa `String` não falha.
+    let _ = writeln!(t, "Saúde do código: {} com violação.", quantos(violacoes.len(), "módulo", "módulos"));
+    for &m in &violacoes {
+        let relativo = |caminho: &str| {
+            let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));
+            resto.unwrap_or(caminho).to_string()
+        };
+        let _ = writeln!(t, "\n{}", nome(&m.caminho));
+        let a = &m.acoplamento;
+        if a.viola {
+            let externos = quantos(a.valor, "módulo externo", "módulos externos");
+            let _ = writeln!(t, "Acoplamento eferente (Ce): {externos}, limite {}.", a.limite);
+            let acima = detalhadas_acima(&violacoes, m);
+            for (pasta, modulos) in &acima {
+                let lista: Vec<String> = modulos.iter().map(|modulo| nome(modulo)).collect();
+                let _ = writeln!(t, "Ligações detalhadas em {}: {} ({})", nome(pasta), lista.join(", "), lista.len());
+            }
+            let ja: HashSet<&str> = acima.iter().flat_map(|(_, modulos)| modulos.iter().copied()).collect();
+            for d in a.dependencias.iter().filter(|d| !ja.contains(d.modulo.as_str())) {
+                let onde = match d.localidade {
+                    Localidade::MesmoPacote => "mesmo pacote",
+                    Localidade::OutroPacote => "outro pacote",
+                };
+                let mut citacoes: Vec<String> = d.citacoes.iter().map(|c| format!("{}:{}", relativo(&c.arquivo), c.linha)).collect();
+                citacoes.dedup();
+                let _ = writeln!(t, "- {} ({onde}): {}", nome(&d.modulo), citacoes.join(", "));
+                // As chamadas à mesma função com a mesma contagem vão numa linha só.
+                for chamadas in d.posicoes.chunk_by(|a, b| (&a.funcao, a.argumentos) == (&b.funcao, b.argumentos)) {
+                    let mut locais: Vec<String> = chamadas.iter().map(|p| format!("{}:{}", relativo(&p.arquivo), p.linha)).collect();
+                    locais.dedup();
+                    let Posicao { funcao, argumentos, .. } = &chamadas[0];
+                    let _ = writeln!(t, "  Posição: {funcao} com {argumentos} argumentos posicionais, em {}", locais.join(", "));
+                }
+                if !d.nomes.is_empty() {
+                    let nomes: Vec<&str> = d.nomes.iter().map(|n| n.nome.as_str()).collect();
+                    let _ = writeln!(t, "  Nome, grau {}: {}", nomes.len(), nomes.join(", "));
+                }
+            }
+        }
+        if m.coesao.viola {
+            let _ = writeln!(t, "Coesão (LCOM4): {}, limite 1.", quantos(m.coesao.valor, "componente", "componentes"));
+            for componente in &m.coesao.componentes {
+                let itens: Vec<String> = componente.iter().map(|i| relativo(&i.caminho) + if i.pasta { "/" } else { "" }).collect();
+                let _ = writeln!(t, "- {}", itens.join(", "));
+            }
+        }
+    }
+    t
+}
+
+/// Os módulos externos de `m` que o texto já detalha numa pasta acima dela, como (pasta, módulos na ordem em que ela os
+/// mostra), da pasta mais próxima à mais distante. Quem detalha um módulo é a violação de acoplamento mais alta que o
+/// tem: as do meio também só o citam, e por isso pode haver mais de uma pasta. A que só viola a coesão não detalha nada.
+fn detalhadas_acima<'a>(violacoes: &[&'a Modulo], m: &'a Modulo) -> Vec<(&'a str, Vec<&'a str>)> {
+    let e_de_cima = |x: &&Modulo| x.acoplamento.viola && x.caminho != m.caminho && sob(&m.caminho, &x.caminho);
+    let mut de_cima: Vec<&Modulo> = violacoes.iter().copied().filter(e_de_cima).collect();
+    // Todas são começo do caminho de `m`: a mais curta é a mais distante.
+    de_cima.sort_by_key(|x| x.caminho.len());
+    let mut resta: HashSet<&str> = m.acoplamento.dependencias.iter().map(|d| d.modulo.as_str()).collect();
+    let mut achadas: Vec<(&str, Vec<&str>)> = de_cima
+        .into_iter()
+        .map(|x| {
+            let dela = x.acoplamento.dependencias.iter().map(|d| d.modulo.as_str());
+            (x.caminho.as_str(), dela.filter(|modulo| resta.remove(modulo)).collect::<Vec<_>>())
+        })
+        .filter(|(_, modulos)| !modulos.is_empty())
+        .collect();
+    achadas.reverse();
+    achadas
+}
+
+fn quantos(n: usize, um: &str, varios: &str) -> String {
+    format!("{n} {}", if n == 1 { um } else { varios })
+}

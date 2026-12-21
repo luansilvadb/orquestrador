@@ -45,6 +45,14 @@
 //! - um `#![cfg(…)]` no topo do arquivo, que não é avaliado nem contado;
 //! - um `use *` de biblioteca de fora que traz um nome igual ao de uma crate ou módulo do projeto: com `use std::*;` e uma
 //!   crate `fmt`, o `fmt::format` é o do `std`, e o leitor aponta a crate.
+//!
+//! Na contagem das chamadas com muitos argumentos (Posição e descartadas), em casos raros:
+//! - num arquivo que a gramática não reconhece por inteiro, podem não ser contadas as de guarda de `match`
+//!   (`_ if f(1, 2, 3, 4) =>`), em `f(…) | x` e em bloco `const` dentro de `impl`;
+//! - podem não ser contadas as que têm metavariável ou repetição de `macro_rules!` nos argumentos:
+//!   `f($t { x: 1 }, 2, 3, 4)`, `f({ $($c)* }, 2, 3, 4)`, `f(1, 2, 3, 4, $($a),*)`;
+//! - podem contar a mais nas descartadas o `Tipo::f` sem `impl` à vista (gerado por macro ou `derive`) e o `$f(…)` de um
+//!   `macro_rules!`.
 use super::arvore::Indice;
 use super::fonte::{Caminho, Fim, Fonte, Uso, Vis};
 use std::collections::HashSet;
@@ -180,7 +188,7 @@ impl Indice {
     }
 
     /// O módulo e as variantes de `cfg` dele, que repartem o que declaram.
-    fn variantes(&self, no: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn variantes(&self, no: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::once(no).chain(self.nos[no].variantes.iter().copied())
     }
 
@@ -264,7 +272,7 @@ impl Indice {
 
     /// Se o bloco `dono` tem uma origem de nomes que não se enumera: um `include!` ou a invocação de uma macro do projeto
     /// que deixa um `use`.
-    fn origem_oculta(&self, fonte: &Fonte, dono: usize) -> Option<&'static str> {
+    pub(super) fn origem_oculta(&self, fonte: &Fonte, dono: usize) -> Option<&'static str> {
         if fonte.inclusoes.contains(&dono) {
             return Some(INCLUSAO);
         }
@@ -286,7 +294,7 @@ impl Indice {
     }
 
     /// Se o que `dono` declara com `vis` se vê de `de`, com certeza.
-    fn alcanca(&self, vis: &Vis, dono: usize, de: usize) -> bool {
+    pub(super) fn alcanca(&self, vis: &Vis, dono: usize, de: usize) -> bool {
         let ate = match vis {
             Vis::Publica => return true,
             Vis::Crate => return self.nos[de].krate == self.nos[dono].krate,
@@ -532,7 +540,7 @@ impl Indice {
     }
 
     /// Se `nome` é no arquivo de `no` um tipo e nenhum `use`: um `use *` de um tipo só compila se ele for um enum.
-    fn e_enum(&self, no: usize, nome: &str) -> bool {
+    pub(super) fn e_enum(&self, no: usize, nome: &str) -> bool {
         self.fontes.get(&self.nos[no].arquivo).is_some_and(|fonte| {
             fonte.itens.iter().any(|i| i.tipo && i.nome == nome) && !fonte.usos.iter().any(|u| u.nome.as_deref() == Some(nome))
         })

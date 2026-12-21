@@ -1,7 +1,7 @@
 //! As duas medidas de cada pasta sobre o grafo de dependências: acoplamento eferente (de quantas outras pastas ela
 //! depende) e coesão (LCOM4 sem os componentes de um item só: quantos grupos que não se conversam há dentro dela).
 use super::caminho::{alfabetica, ate_a_raiz, filho, pasta_de, sob};
-use super::{Acoplamento, Citacao, Coesao, Dependencia, Item, Modulo};
+use super::{Acoplamento, Citacao, Coesao, Dependencia, Item, Localidade, Modulo};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Uma dependência: o par distinto (arquivo, alvo interno), com a primeira citação dele. O arquivo de origem é o da citação.
@@ -89,7 +89,14 @@ fn filhos_de_cada_pasta<'a>(arquivos: &[&'a str]) -> BTreeMap<&'a str, Filhos<'a
 fn acoplamento(externos: HashMap<&str, Vec<&Citacao>>, limite: usize) -> Acoplamento {
     let mut dependencias: Vec<Dependencia> = externos
         .into_iter()
-        .map(|(modulo, citacoes)| Dependencia { modulo: modulo.to_string(), citacoes: citacoes.into_iter().cloned().collect() })
+        // A localidade e a conascência são de `conascencia::anexar`.
+        .map(|(modulo, citacoes)| Dependencia {
+            modulo: modulo.to_string(),
+            citacoes: citacoes.into_iter().cloned().collect(),
+            localidade: Localidade::MesmoPacote,
+            posicoes: Vec::new(),
+            nomes: Vec::new(),
+        })
         .collect();
     dependencias.sort_by(|a, b| b.citacoes.len().cmp(&a.citacoes.len()).then_with(|| alfabetica(&a.modulo, &b.modulo)));
     let valor = dependencias.len();

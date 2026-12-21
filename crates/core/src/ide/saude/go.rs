@@ -1,16 +1,65 @@
 //! O leitor de Go: as declarações `import`, resolvidas pelo caminho de módulo de cada `go.mod` do projeto. A unidade de
 //! import do Go é o pacote, que é uma pasta, então todo alvo interno é uma pasta, e os arquivos de um pacote se usam sem
-//! import.
+//! import. Para a conascência, o que o arquivo escreve como `pacote.Nome`.
 use super::caminho::{pasta_de, sob};
-use super::leitor::{Extraido, ImportBruto, Leitor, Linhas, Preparado, Projeto, Resolucao};
+use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Linhas, Preparado, Projeto, Resolucao, MUITOS_ARGUMENTOS};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree, TreeCursor};
 
 pub(super) struct Go;
+
+/// As funções da própria linguagem que aceitam quatro argumentos ou mais.
+const PREDECLARADAS: [&str; 5] = ["append", "max", "min", "print", "println"];
 
 /// O que um `go.mod` diz: o caminho de módulo da pasta dele.
 struct GoMod {
     modulo: String,
+}
+
+/// O que a conascência precisa de um arquivo.
+#[derive(Default)]
+struct GoFonte {
+    /// O nome da cláusula `package`.
+    pacote: Option<String>,
+    /// Na ordem dos imports, o nome escrito antes do caminho: um apelido, `_` ou `.`.
+    apelidos: Vec<Option<String>>,
+    usos: Vec<Uso>,
+    /// O arquivo não tem erro de sintaxe. Com erro, o que parece um uso pode não ser: não dá nome, e a chamada reconhecida
+    /// não tem destino certo.
+    por_inteiro: bool,
+    /// As funções declaradas no topo, sem os métodos.
+    funcoes: Vec<String>,
+    /// Os tipos declarados no topo.
+    tipos: Vec<String>,
+    /// O nome de cada chamada sem qualificador e com muitos argumentos, que um import com ponto pode ter trazido.
+    soltas: Vec<String>,
+}
+
+/// Um `x.Nome` em que `x` pode ser um pacote importado.
+struct Uso {
+    qualificador: String,
+    nome: String,
+    /// Quantos argumentos, quando é a função de uma chamada; senão 0.
+    argumentos: usize,
+    linha: u32,
+    coluna: u32,
+    /// A declaração em que está tem um nome local igual ao qualificador: `x` pode não ser o pacote.
+    encoberto: bool,
+    /// É o `x.T` de um `x.T.M(…)` com muitos argumentos.
+    receptor: bool,
+}
+
+/// Por pasta, o que um pacote importado oferece.
+#[derive(Default)]
+struct Pacotes(HashMap<String, Pacote>);
+
+#[derive(Default)]
+struct Pacote {
+    /// `None` quando os arquivos discordam.
+    nome: Option<String>,
+    funcoes: HashSet<String>,
+    tipos: HashSet<String>,
 }
 
 impl Leitor for Go {
@@ -27,7 +76,116 @@ impl Leitor for Go {
     }
 
     fn extrair(&self, texto: &str) -> Extraido {
-        imports(texto).into()
+        let Some(arvore) = analisar(texto) else { return Extraido { imports: Vec::new(), dados: None, com_erro: true } };
+        let linhas = Linhas::de(texto);
+        let (imports, apelidos) = imports(texto, &arvore, &linhas);
+        let raiz = arvore.root_node();
+        let mut fonte = GoFonte { pacote: nome_do_pacote(texto, raiz), apelidos, ..GoFonte::default() };
+        fonte.por_inteiro = !raiz.has_error();
+        usos(texto, raiz, &linhas, &mut fonte);
+        let com_erro = !fonte.por_inteiro;
+        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
+    }
+
+    fn indexar(&self, arquivos: &[(&str, &Preparado)], _projeto: &Projeto) -> Option<Preparado> {
+        let mut pacotes = Pacotes::default();
+        // O de um `_test.go` pode ser o pacote de teste externo (`x_test`), e o que ele declara ninguém importa.
+        for (arquivo, dados) in arquivos.iter().filter(|(arquivo, _)| !arquivo.ends_with("_test.go")) {
+            let Some(fonte) = dados.downcast_ref::<GoFonte>() else { continue };
+            let Some(nome) = &fonte.pacote else { continue };
+            let pacote = pacotes.0.entry(pasta_de(arquivo).to_string()).or_insert_with(|| Pacote { nome: Some(nome.clone()), ..Pacote::default() });
+            if pacote.nome.as_ref() != Some(nome) {
+                pacote.nome = None;
+            }
+            pacote.funcoes.extend(fonte.funcoes.iter().cloned());
+            pacote.tipos.extend(fonte.tipos.iter().cloned());
+        }
+        Some(Arc::new(pacotes))
+    }
+
+    fn define_pacote(&self, manifesto: &Preparado) -> bool {
+        manifesto.downcast_ref::<GoMod>().is_some()
+    }
+
+    fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], projeto: &Projeto) -> Vec<Ligacao> {
+        let Some(fonte) = lido.dados.as_ref().and_then(|d| d.downcast_ref::<GoFonte>()) else { return Vec::new() };
+        let mut ligacoes = Vec::new();
+        for ((import, apelido), resolucao) in lido.imports.iter().zip(&fonte.apelidos).zip(resolvidos) {
+            let ultimo = import.especificador.rsplit('/').next().unwrap_or(&import.especificador);
+            // As chamadas longas por um qualificador que pode ser o deste import, sem se saber para onde.
+            let longas = |qualificador: &str| {
+                let longa = |u: &&Uso| u.qualificador == qualificador && (u.argumentos >= MUITOS_ARGUMENTOS || u.receptor);
+                let quantas = fonte.usos.iter().filter(longa).count();
+                std::iter::repeat_n(Ligacao::ChamadaIncerta { alvos: None }, quantas)
+            };
+            let alvo = match resolucao {
+                Resolucao::Interna(alvo) => alvo,
+                // Com ponto e sem pacote, a chamada solta que não é daqui nem da linguagem pode ser dele.
+                Resolucao::NaoResolvida(_) if apelido.as_deref() == Some(".") => {
+                    let daqui = projeto.indice::<Pacotes>().and_then(|p| p.0.get(pasta_de(arquivo)));
+                    let dele = fonte.soltas.iter().filter(|nome| {
+                        !PREDECLARADAS.contains(&nome.as_str()) && !daqui.is_some_and(|p| p.funcoes.contains(*nome))
+                    });
+                    ligacoes.extend(dele.map(|_| Ligacao::ChamadaIncerta { alvos: None }));
+                    continue;
+                }
+                Resolucao::NaoResolvida(_) => {
+                    ligacoes.extend(longas(apelido.as_deref().unwrap_or(ultimo)));
+                    continue;
+                }
+                Resolucao::Externa => continue,
+            };
+            let destino = projeto.indice::<Pacotes>().and_then(|p| p.0.get(alvo.trim_end_matches('/')));
+            let declarado = destino.and_then(|d| d.nome.clone());
+            let pacote = declarado.clone().unwrap_or_else(|| ultimo.to_string());
+            let so_o_pacote = || Ligacao::Nome { alvo: alvo.clone(), nome: pacote.clone(), usos: 1 };
+            match apelido.as_deref() {
+                Some(".") => {
+                    ligacoes.push(Ligacao::Curinga { alvo: alvo.clone() });
+                    let dele = fonte.soltas.iter().filter(|nome| destino.is_some_and(|d| d.funcoes.contains(*nome)));
+                    // Nem a expressão de método `T.M(x, …)` de um tipo dele.
+                    let de_tipo = fonte.usos.iter().filter(|u| {
+                        u.argumentos >= MUITOS_ARGUMENTOS && !u.encoberto && destino.is_some_and(|d| d.tipos.contains(&u.qualificador))
+                    });
+                    let quantas = dele.count() + de_tipo.count();
+                    ligacoes.extend(std::iter::repeat_n(Ligacao::ChamadaIncerta { alvos: Some(vec![alvo.clone()]) }, quantas));
+                }
+                Some("_") => ligacoes.push(so_o_pacote()),
+                apelido => {
+                    // Sem apelido, o nome no código é o do `package`, que nem sempre é o fim do caminho.
+                    let Some(qualificador) = apelido.map(str::to_string).or_else(|| declarado.clone()) else {
+                        ligacoes.extend(longas(ultimo));
+                        continue;
+                    };
+                    // Só o pacote é citado quando se leu tudo e nada se escreve pelo nome dele.
+                    let mut so_citado = fonte.por_inteiro;
+                    for uso in fonte.usos.iter().filter(|u| u.qualificador == qualificador) {
+                        let longa = uso.argumentos >= MUITOS_ARGUMENTOS;
+                        so_citado = false;
+                        let incerta = || Ligacao::ChamadaIncerta { alvos: Some(vec![alvo.clone()]) };
+                        // `x.T.M(v, …)` leva o receptor entre os argumentos, e não há função do pacote que a diga: não tem
+                        // destino certo. Se `T` não é tipo, é o método de um valor, que não conta.
+                        if uso.receptor && destino.is_some_and(|d| d.tipos.contains(&uso.nome)) {
+                            ligacoes.push(incerta());
+                        }
+                        if uso.encoberto || !fonte.por_inteiro {
+                            ligacoes.extend(longa.then(incerta));
+                            continue;
+                        }
+                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome: uso.nome.clone(), usos: 1 });
+                        if longa {
+                            let funcao = format!("{pacote}.{}", uso.nome);
+                            let Uso { argumentos, linha, coluna, .. } = *uso;
+                            ligacoes.push(Ligacao::Chamada { alvo: alvo.clone(), funcao, argumentos, linha, coluna });
+                        }
+                    }
+                    if so_citado {
+                        ligacoes.push(so_o_pacote());
+                    }
+                }
+            }
+        }
+        ligacoes
     }
 
     fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao {
@@ -73,13 +231,16 @@ fn caminho_do_modulo(texto: &str) -> Option<String> {
     (!valor.is_empty() && valor != ")").then(|| valor.to_string())
 }
 
-/// Os caminhos importados. As declarações `import` vêm antes de todas as outras, então a leitura para na primeira delas.
-fn imports(texto: &str) -> Vec<ImportBruto> {
+fn analisar(texto: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_go::LANGUAGE.into()).expect("a gramática de Go é da versão do tree-sitter");
-    let Some(arvore) = parser.parse(texto, None) else { return Vec::new() };
-    let linhas = Linhas::de(texto);
-    let mut achados = Vec::new();
+    parser.parse(texto, None)
+}
+
+/// Os caminhos importados e o nome escrito antes de cada um. As declarações `import` vêm antes de todas as outras, então
+/// a leitura para na primeira delas.
+fn imports(texto: &str, arvore: &Tree, linhas: &Linhas) -> (Vec<ImportBruto>, Vec<Option<String>>) {
+    let (mut achados, mut apelidos) = (Vec::new(), Vec::new());
     // Em pré-ordem e sem recursão.
     let mut cursor = arvore.walk();
     // A linha em que sobrou uma aspa sem fechar: o resto dela é da string, não código.
@@ -88,13 +249,16 @@ fn imports(texto: &str) -> Vec<ImportBruto> {
         let no = cursor.node();
         match no.kind() {
             // A primeira das outras declarações, mesmo solta num trecho com erro.
-            "func" | "type" | "var" | "const" => return achados,
+            "func" | "type" | "var" | "const" => break,
             // Uma crase ou um `/*` sem fim: dali em diante não há código.
-            "`" => return achados,
-            "/" if texto[no.end_byte()..].starts_with('*') => return achados,
+            "`" => break,
+            "/" if texto[no.end_byte()..].starts_with('*') => break,
             "\"" => aberta = Some(no.start_position().row),
             "import_spec" if aberta != Some(no.start_position().row) => {
-                achados.extend(caminho_importado(texto, no).map(|(em, caminho)| linhas.import(em, caminho)));
+                if let Some((em, caminho)) = caminho_importado(texto, no) {
+                    achados.push(linhas.import(em, caminho));
+                    apelidos.push(no.child_by_field_name("name").map(|n| texto[n.byte_range()].to_string()));
+                }
             }
             _ => {}
         }
@@ -102,11 +266,135 @@ fn imports(texto: &str) -> Vec<ImportBruto> {
         if !matches!(no.kind(), "interpreted_string_literal" | "raw_string_literal") && cursor.goto_first_child() {
             continue;
         }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return achados;
+        if !proximo(&mut cursor) {
+            break;
+        }
+    }
+    (achados, apelidos)
+}
+
+/// Passa ao nó seguinte sem descer; falso quando a árvore acabou.
+fn proximo(cursor: &mut TreeCursor) -> bool {
+    while !cursor.goto_next_sibling() {
+        if !cursor.goto_parent() {
+            return false;
+        }
+    }
+    true
+}
+
+fn nome_do_pacote(texto: &str, raiz: Node) -> Option<String> {
+    let mut cursor = raiz.walk();
+    let clausula = raiz.children(&mut cursor).find(|f| f.kind() == "package_clause")?;
+    Some(texto[clausula.named_child(0)?.byte_range()].to_string())
+}
+
+/// Os `x.Nome` do arquivo, as funções que ele declara e as chamadas longas sem qualificador. Os nomes que uma declaração
+/// do topo liga (parâmetro, variável, constante) encobrem um pacote de mesmo nome nela inteira, mesmo que só valham num
+/// trecho: na dúvida, o uso não conta.
+fn usos(texto: &str, raiz: Node, linhas: &Linhas, fonte: &mut GoFonte) {
+    let de = |no: Node| texto[no.byte_range()].to_string();
+    let mut cursor = raiz.walk();
+    let declaracoes: Vec<Node> = raiz.named_children(&mut cursor).filter(|d| !matches!(d.kind(), "package_clause" | "import_declaration")).collect();
+    for declaracao in declaracoes {
+        if declaracao.kind() == "function_declaration" {
+            fonte.funcoes.extend(declaracao.child_by_field_name("name").map(de));
+        }
+        if declaracao.kind() == "type_declaration" {
+            let mut cursor = declaracao.walk();
+            fonte.tipos.extend(declaracao.named_children(&mut cursor).filter_map(|t| t.child_by_field_name("name")).map(de));
+        }
+        let inicio = fonte.usos.len();
+        let mut locais: HashSet<String> = HashSet::new();
+        // Quantos argumentos tem a chamada de que cada seletor é a função.
+        let mut chamados: HashMap<usize, usize> = HashMap::new();
+        // Os `x.T` de um `x.T.M(…)` longo, que a descida só alcança depois da chamada.
+        let mut receptores: HashSet<usize> = HashSet::new();
+        let mut cursor = declaracao.walk();
+        loop {
+            let no = cursor.node();
+            match no.kind() {
+                "call_expression" => {
+                    let mut funcao = no.child_by_field_name("function");
+                    // `(pkg.F)(…)`
+                    while funcao.is_some_and(|f| f.kind() == "parenthesized_expression") {
+                        funcao = funcao.and_then(|f| f.named_child(0));
+                    }
+                    // `pkg.F[x](…)`
+                    if funcao.is_some_and(|f| f.kind() == "index_expression") {
+                        funcao = funcao.and_then(|f| f.child_by_field_name("operand"));
+                    }
+                    if let (Some(funcao), Some(argumentos)) = (funcao, no.child_by_field_name("arguments")) {
+                        let mut cursor = argumentos.walk();
+                        let quantos = argumentos.named_children(&mut cursor).filter(|a| !a.is_extra()).count();
+                        if funcao.kind() == "identifier" && quantos >= MUITOS_ARGUMENTOS {
+                            fonte.soltas.push(de(funcao));
+                        }
+                        chamados.insert(funcao.id(), quantos);
+                        if quantos >= MUITOS_ARGUMENTOS {
+                            receptores.extend(receptor(funcao).map(|r| r.id()));
+                        }
+                    }
+                }
+                "selector_expression" => {
+                    let operando = no.child_by_field_name("operand").filter(|o| o.kind() == "identifier");
+                    if let (Some(operando), Some(campo)) = (operando, no.child_by_field_name("field")) {
+                        let (linha, coluna) = linhas.posicao(no.start_byte());
+                        let argumentos = chamados.get(&no.id()).copied().unwrap_or(0);
+                        let receptor = receptores.contains(&no.id());
+                        fonte.usos.push(Uso { qualificador: de(operando), nome: de(campo), argumentos, linha, coluna, encoberto: false, receptor });
+                    }
+                }
+                "qualified_type" => {
+                    if let (Some(pacote), Some(nome)) = (no.child_by_field_name("package"), no.child_by_field_name("name")) {
+                        let (linha, coluna) = linhas.posicao(no.start_byte());
+                        let receptor = receptores.contains(&no.id());
+                        fonte.usos.push(Uso { qualificador: de(pacote), nome: de(nome), argumentos: 0, linha, coluna, encoberto: false, receptor });
+                    }
+                }
+                "parameter_declaration" | "variadic_parameter_declaration" | "var_spec" | "const_spec" | "type_parameter_declaration" | "type_spec" => {
+                    let mut cursor = no.walk();
+                    locais.extend(no.children_by_field_name("name", &mut cursor).map(de));
+                }
+                "short_var_declaration" | "range_clause" | "receive_statement" => {
+                    if let Some(esquerda) = no.child_by_field_name("left") {
+                        let mut cursor = esquerda.walk();
+                        locais.extend(esquerda.named_children(&mut cursor).map(de));
+                    }
+                }
+                "type_switch_statement" => {
+                    if let Some(apelido) = no.child_by_field_name("alias") {
+                        let mut cursor = apelido.walk();
+                        locais.extend(apelido.named_children(&mut cursor).map(de));
+                    }
+                }
+                _ => {}
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            // O cursor não sobe além da declaração.
+            if !proximo(&mut cursor) {
+                break;
             }
         }
+        for uso in &mut fonte.usos[inicio..] {
+            uso.encoberto = locais.contains(&uso.qualificador);
+        }
+    }
+}
+
+/// O `x.T` de um `x.T.M(…)`, também escrito `(x.T).M`, `(*x.T).M` ou `x.T[A].M`; `None` no que não é essa forma.
+fn receptor(funcao: Node) -> Option<Node> {
+    let mut no = funcao.child_by_field_name("operand").filter(|_| funcao.kind() == "selector_expression")?;
+    loop {
+        no = match no.kind() {
+            "selector_expression" | "qualified_type" => return Some(no),
+            // Com dois argumentos de tipo, `x.T[A, B]` é lido como tipo.
+            "parenthesized_expression" | "type_instantiation_expression" => no.named_child(0)?,
+            "unary_expression" | "index_expression" => no.child_by_field_name("operand")?,
+            _ => return None,
+        };
     }
 }
 
@@ -138,7 +426,7 @@ mod tests {
     }
 
     fn especificadores(texto: &str) -> Vec<String> {
-        imports(texto).into_iter().map(|i| i.especificador).collect()
+        Go.extrair(texto).imports.into_iter().map(|i| i.especificador).collect()
     }
 
     #[test]
@@ -247,7 +535,7 @@ mod tests {
     #[test]
     fn grupo_com_aliases_e_string_crua() {
         let texto = "package m\r\n\r\nimport (\r\n\tn \"a\"\r\n\t_ \"b\"\r\n\t. \"c\"\r\n\t`d`; \"e\"\r\n)\r\nimport apelido `f`\r\nimport . \"g\"\r\n";
-        let achados = imports(texto);
+        let achados = Go.extrair(texto).imports;
         assert_eq!(achados.iter().map(|i| i.especificador.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d", "e", "f", "g"]);
         assert_eq!((achados[0].linha, achados[0].coluna, achados[0].trecho.as_str()), (4, 4, "n \"a\""));
         assert_eq!((achados[4].linha, achados[4].coluna, achados[4].trecho.as_str()), (7, 7, "`d`; \"e\""));

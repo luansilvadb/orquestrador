@@ -5,16 +5,20 @@
 //!
 //! Perder uma dependência é aceitável; inventar, não: a política de falhar fechado e os limites dela estão em `nomes`.
 mod arvore;
+mod chamado;
+mod escritos;
 mod fichas;
 mod fonte;
+mod ligacoes;
 mod manifesto;
 mod nomes;
+mod rastro;
 mod sintaxe;
 #[cfg(test)]
 mod testes;
 
 use super::caminho::{pasta_de, resolver_relativo};
-use super::leitor::{Extraido, ImportBruto, Leitor, Preparado, Projeto, Resolucao};
+use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
 use arvore::Indice;
 use fonte::{Caminho, Citado, Fonte};
 use nomes::Alvo;
@@ -40,12 +44,23 @@ impl Leitor for Rust {
 
     fn extrair(&self, texto: &str) -> Extraido {
         let (imports, fonte) = fonte::ler(texto);
-        Extraido { imports, dados: Some(Arc::new(fonte)) }
+        let com_erro = fonte.com_erro;
+        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
     }
 
     fn indexar(&self, arquivos: &[(&str, &Preparado)], projeto: &Projeto) -> Option<Preparado> {
         let fontes = arquivos.iter().filter_map(|&(rel, dados)| Some((rel.to_string(), dados.clone().downcast::<Fonte>().ok()?))).collect();
         Some(Arc::new(arvore::montar(fontes, projeto)))
+    }
+
+    fn define_pacote(&self, manifesto: &Preparado) -> bool {
+        manifesto.downcast_ref::<manifesto::Manifesto>().is_some_and(|m| m.pacote.is_some())
+    }
+
+    fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], projeto: &Projeto) -> Vec<Ligacao> {
+        let Some(indice) = projeto.indice::<Indice>() else { return Vec::new() };
+        let Some(fonte) = indice.fontes.get(arquivo) else { return Vec::new() };
+        ligacoes::de(indice, arquivo, fonte, &lido.imports, resolvidos)
     }
 
     fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao {

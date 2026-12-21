@@ -66,13 +66,13 @@ impl<'a> Coletor<'a> {
         match no.kind() {
             "source_file" => Some(Quadro { itens: true, ..dentro }),
             "declaration_list" => match pai.corpo {
-                Some(bloco) => Some(self.entrar_no_bloco(bloco)),
+                Some(bloco) => Some(self.entrar_no_bloco(no, bloco)),
                 // O de um `mod`, que já abriu o bloco dele.
                 None => Some(Quadro { itens: true, ..dentro }),
             },
-            "block" => Some(self.entrar_no_bloco(Bloco::Local)),
+            "block" => Some(self.entrar_no_bloco(no, Bloco::Local)),
             // Nada se declara num campo ou variante: o que uma macro escrita ali nomeia é do tipo.
-            "field_declaration_list" | "enum_variant_list" => Some(Quadro { itens: false, ..self.entrar_no_bloco(Bloco::DeTipo) }),
+            "field_declaration_list" | "enum_variant_list" => Some(Quadro { itens: false, ..self.entrar_no_bloco(no, Bloco::DeTipo) }),
             "expression_statement" => Some(Quadro { itens: pai.itens, ..dentro }),
             "attribute_item" => {
                 if pai.itens {
@@ -136,9 +136,10 @@ impl<'a> Coletor<'a> {
         self.escopo = voltar;
     }
 
-    fn entrar_no_bloco(&mut self, bloco: Bloco) -> Quadro {
+    fn entrar_no_bloco(&mut self, no: Node, bloco: Bloco) -> Quadro {
         let voltar = self.escopo;
         self.escopo = self.abrir(bloco);
+        self.blocos.insert(no.id(), self.escopo);
         Quadro { itens: true, corpo: None, voltar: Some(voltar) }
     }
 
@@ -228,6 +229,9 @@ impl<'a> Coletor<'a> {
         let com_corpo = no.child_by_field_name("body").is_some();
         let voltar = self.escopo;
         self.declarar_modulo(em, nome, com_corpo);
+        if com_corpo {
+            self.blocos.insert(no.id(), self.escopo);
+        }
         com_corpo.then_some(Quadro { voltar: Some(voltar), ..Quadro::default() })
     }
 

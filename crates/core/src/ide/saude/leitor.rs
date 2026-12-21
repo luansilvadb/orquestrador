@@ -1,6 +1,7 @@
 //! A interface dos leitores de linguagem. A leitura tem duas etapas para a análise ser incremental: `extrair` acha os
 //! imports no texto de um arquivo (o que fica em cache) e `resolver`, barato, diz a cada análise para onde cada um
-//! aponta no projeto como ele está agora. Entre as duas, `indexar` junta o que só se sabe olhando vários arquivos.
+//! aponta no projeto como ele está agora. Entre as duas, `indexar` junta o que só se sabe olhando vários arquivos, e
+//! depois delas `ligacoes` diz o que o arquivo usa de cada alvo, que é a matéria da conascência.
 //!
 //! **Até onde vai a garantia.** A rota é um crivo: na dúvida o leitor não acusa. O de Go só lê `import`, que diz o caminho
 //! por extenso. O de Rust não tem o compilador: vale para código escrito de forma convencional e tem limites conhecidos
@@ -36,18 +37,37 @@ impl<'a> Linhas<'a> {
         Linhas { texto, inicios: std::iter::once(0).chain(texto.match_indices('\n').map(|(i, _)| i + 1)).collect() }
     }
 
+    /// A linha e a coluna do byte `em`, contadas como em `ImportBruto`.
+    pub(crate) fn posicao(&self, em: usize) -> (u32, u32) {
+        let linha = self.inicios.partition_point(|&i| i <= em);
+        (linha as u32, self.texto[self.inicios[linha - 1]..em].encode_utf16().count() as u32 + 1)
+    }
+
     /// O import cujo especificador começa no byte `em`.
     pub(crate) fn import(&self, em: usize, especificador: impl Into<String>) -> ImportBruto {
-        let linha = self.inicios.partition_point(|&i| i <= em);
-        let inicio = self.inicios[linha - 1];
-        let fim = self.inicios.get(linha).map_or(self.texto.len(), |&i| i - 1);
-        ImportBruto {
-            linha: linha as u32,
-            coluna: self.texto[inicio..em].encode_utf16().count() as u32 + 1,
-            trecho: self.texto[inicio..fim].trim().to_string(),
-            especificador: especificador.into(),
-        }
+        let (linha, coluna) = self.posicao(em);
+        let inicio = self.inicios[linha as usize - 1];
+        let fim = self.inicios.get(linha as usize).map_or(self.texto.len(), |&i| i - 1);
+        ImportBruto { linha, coluna, trecho: self.texto[inicio..fim].trim().to_string(), especificador: especificador.into() }
     }
+}
+
+/// A partir de quantos argumentos posicionais uma chamada é conascência de posição.
+pub(crate) const MUITOS_ARGUMENTOS: usize = 4;
+
+/// Algo que um arquivo usa de outro, já resolvido. `alvo` é como em `Resolucao::Interna`; quem vê se ele cruza a
+/// fronteira do módulo (e se está na análise) é o motor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Ligacao {
+    /// O nome de um item do alvo, ou o do próprio módulo, e quantas vezes o arquivo o usa.
+    Nome { alvo: String, nome: String, usos: usize },
+    /// Uma chamada com `MUITOS_ARGUMENTOS` ou mais e destino certo.
+    Chamada { alvo: String, funcao: String, argumentos: usize, linha: u32, coluna: u32 },
+    /// Uma chamada dessas sem destino certo; `alvos` são os arquivos (ou pastas) por onde o nome pode passar, e `None`
+    /// quando ele pode vir de qualquer lugar. Basta um deles cruzar a fronteira para ela contar como descartada.
+    ChamadaIncerta { alvos: Option<Vec<String>> },
+    /// Um import curinga do alvo: os nomes que ele traz não se sabem.
+    Curinga { alvo: String },
 }
 
 /// Para onde um import aponta.
@@ -71,11 +91,13 @@ pub(crate) struct Extraido {
     pub imports: Vec<ImportBruto>,
     /// O que mais a resolução precisa saber do arquivo; vai para `Leitor::indexar`.
     pub dados: Option<Preparado>,
+    /// A gramática não entendeu o arquivo por inteiro: pode haver chamada que não se leu.
+    pub com_erro: bool,
 }
 
 impl From<Vec<ImportBruto>> for Extraido {
     fn from(imports: Vec<ImportBruto>) -> Extraido {
-        Extraido { imports, dados: None }
+        Extraido { imports, dados: None, com_erro: false }
     }
 }
 
@@ -111,6 +133,18 @@ pub(crate) trait Leitor: Send + Sync {
     /// (`index.ts`, `__init__.py`, `mod.rs`) deve apontar para o arquivo, não para a pasta dele, que acusaria ligação com
     /// os vizinhos. O leitor não precisa olhar as pastas excluídas: o motor descarta o que resolve para dentro delas.
     fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao;
+
+    /// O que `arquivo` usa de outros. `resolvidos[i]` é para onde o motor levou `lido.imports[i]`, já com os filtros dele:
+    /// a conascência parte do mesmo lugar que o acoplamento. Vale a política de `resolver`: na dúvida, o nome não sai e a
+    /// chamada é incerta.
+    fn ligacoes(&self, _arquivo: &str, _lido: &Extraido, _resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
+        Vec::new()
+    }
+
+    /// Diz se o manifesto que `preparar` guardou é o de um pacote, que é a fronteira da localidade.
+    fn define_pacote(&self, _manifesto: &Preparado) -> bool {
+        false
+    }
 
     /// Diz se os arquivos de código diretamente numa mesma pasta formam um pacote implícito, usando-se sem import (como em
     /// Go). Na coesão da pasta eles contam sempre como ligados; sem isso, todo pacote pareceria um monte de ilhas.

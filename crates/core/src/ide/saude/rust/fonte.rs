@@ -2,13 +2,14 @@
 //! que se declara com nome e em que bloco cada um está, que é o que decide o que um nome quer dizer ali.
 //!
 //! Quem lê o texto é o tree-sitter: `sintaxe` percorre a árvore dele e `fichas` lê o que ele deixa em fichas soltas, como
-//! o que as macros recebem. Os dois anotam aqui, no `Coletor`.
+//! o que as macros recebem. Os dois anotam aqui, no `Coletor`. Numa árvore sem erro, `escritos` passa de novo e anota o
+//! que só a conascência usa; numa com erro, `fichas` anota as chamadas que ainda reconhece.
 //!
 //! O especificador de cada import é `<escopo> <citado>`, `<escopo> mod <nome>` ou `include <arquivo>`; o `<citado>` é o
 //! de `Citado`.
 use super::super::leitor::{ImportBruto, Linhas};
-use super::{fichas, sintaxe};
-use std::collections::HashSet;
+use super::{escritos, fichas, sintaxe};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 /// O quanto um grupo de `use` pode aninhar: bem além do que se escreve, e sem estourar a pilha num arquivo malfeito.
@@ -29,6 +30,44 @@ pub(super) struct Fonte {
     pub macros_com_use: Vec<String>,
     /// (bloco em que vale, nome) de cada `nome!` invocada.
     pub invocacoes: HashSet<(usize, String)>,
+    /// Os `use … as _`, que não trazem nome mas usam o item: (bloco, caminho).
+    pub anonimos: Vec<(usize, Caminho)>,
+    /// Quantas vezes cada nome que um `use` traz é escrito solto no código, sem um nome local que o encubra, por bloco.
+    pub referencias: BTreeMap<(usize, String), usize>,
+    /// As chamadas com muitos argumentos posicionais.
+    pub chamadas: Vec<Chamada>,
+    /// (bloco do módulo, tipo, nome): as funções de cada `impl` e as variantes de tupla de cada `enum`.
+    pub associadas: HashSet<(usize, String, String)>,
+    /// (bloco do módulo, trait, nome): as funções que cada `trait` declara.
+    pub de_trait: HashSet<(usize, String, String)>,
+    /// (bloco do módulo, tipo, nome) do que se vê num `impl` mas não dá destino certo: o lido por fichas e a assinatura sem
+    /// corpo (que uma macro completa). Só o rastro olha.
+    pub associadas_incertas: HashSet<(usize, String, String)>,
+    /// Os `type A = B<…>;`, como (bloco do módulo, `A`, caminho de `B`): as funções de `A` são as de `B`.
+    pub tipos_apelidados: Vec<(usize, String, Caminho)>,
+    /// A gramática não entendeu o arquivo por inteiro.
+    pub com_erro: bool,
+}
+
+/// Uma chamada com muitos argumentos posicionais, como está escrita.
+pub(super) struct Chamada {
+    pub escopo: usize,
+    /// Sem os argumentos genéricos.
+    pub caminho: Caminho,
+    pub argumentos: usize,
+    /// A partir de 1.
+    pub linha: u32,
+    /// A partir de 1, em unidades UTF-16.
+    pub coluna: u32,
+    /// Está numa macro que pode reescrever o que recebe, um nome local pode estar no lugar, ou o que se leu não basta:
+    /// não há destino certo.
+    pub incerta: bool,
+    /// Um `$x` no caminho, ou um `Self::` que o leitor não segue: o que se chama pode ser de qualquer lugar.
+    pub desconhecida: bool,
+    /// `T::f` de um genérico: a função é de um trait.
+    pub generico: bool,
+    /// Está no corpo de um `macro_rules!`: um nome solto se procura também onde a macro for usada.
+    pub molde: bool,
 }
 
 pub(super) struct Escopo {
@@ -237,11 +276,13 @@ pub(super) struct Pendente {
 /// O que se vai anotando de um arquivo, no bloco em que a leitura está.
 pub(super) struct Coletor<'a> {
     pub texto: &'a str,
-    linhas: Linhas<'a>,
+    pub linhas: Linhas<'a>,
     pub imports: Vec<ImportBruto>,
     pub fonte: Fonte,
     pub escopo: usize,
     pub pendente: Pendente,
+    /// O bloco que cada nó da árvore abre, pelo `id` dele.
+    pub blocos: HashMap<usize, usize>,
 }
 
 impl<'a> Coletor<'a> {
@@ -314,12 +355,17 @@ impl<'a> Coletor<'a> {
             }
             let fim = if folha.so_modulo || matches!(folha.traz, Traz::Glob) { Fim::Prefixo } else { Fim::Use };
             self.citar(folha.em, folha.global, folha.segmentos.clone(), fim, true, em_macro);
+            let caminho = Caminho { global: folha.global, segmentos: folha.segmentos };
             let nome = match folha.traz {
                 Traz::Nome(nome) => Some(nome),
                 Traz::Glob => None,
-                Traz::Nada => continue,
+                Traz::Nada => {
+                    if !de_macro {
+                        self.fonte.anonimos.push((self.escopo, caminho));
+                    }
+                    continue;
+                }
             };
-            let caminho = Caminho { global: folha.global, segmentos: folha.segmentos };
             let cfg = self.pendente.cfg;
             self.fonte.usos.push(Uso { escopo: self.escopo, nome, caminho, vis: vis.clone(), de_crate: false, cfg, de_macro });
         }
@@ -355,13 +401,18 @@ impl<'a> Coletor<'a> {
 /// literal sem fim por código ou desmontar os blocos, e o arquivo todo é lido por fichas.
 pub(super) fn ler(texto: &str) -> (Vec<ImportBruto>, Fonte) {
     let fonte = Fonte { escopos: vec![Escopo { pai: 0, modulo: 0, dono: Some(0) }], ..Fonte::default() };
-    let mut coletor = Coletor { texto, linhas: Linhas::de(texto), imports: Vec::new(), fonte, escopo: 0, pendente: Pendente::default() };
-    if let Some(arvore) = sintaxe::analisar(texto) {
-        let raiz = arvore.root_node();
-        if raiz.has_error() {
-            fichas::ler_arquivo(&mut coletor, raiz);
-        } else {
-            sintaxe::percorrer(&mut coletor, raiz);
+    let linhas = Linhas::de(texto);
+    let mut coletor = Coletor { texto, linhas, imports: Vec::new(), fonte, escopo: 0, pendente: Pendente::default(), blocos: HashMap::new() };
+    match sintaxe::analisar(texto) {
+        Some(arvore) if !arvore.root_node().has_error() => {
+            sintaxe::percorrer(&mut coletor, arvore.root_node());
+            escritos::coletar(&mut coletor, arvore.root_node());
+        }
+        arvore => {
+            coletor.fonte.com_erro = true;
+            if let Some(arvore) = arvore {
+                fichas::ler_arquivo(&mut coletor, arvore.root_node());
+            }
         }
     }
     (coletor.imports, coletor.fonte)
