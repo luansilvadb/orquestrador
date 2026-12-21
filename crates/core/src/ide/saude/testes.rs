@@ -15,7 +15,7 @@ impl Leitor for Falso {
         &["f"]
     }
 
-    fn extrair(&self, texto: &str) -> Extraido {
+    fn extrair(&self, _caminho: &str, texto: &str) -> Extraido {
         let mut inicio = 0;
         texto
             .split_inclusive('\n')
@@ -30,7 +30,7 @@ impl Leitor for Falso {
 
     fn resolver(&self, _arquivo: &str, import: &ImportBruto, _projeto: &Projeto) -> Resolucao {
         match import.especificador.as_str() {
-            e if e.starts_with('?') => Resolucao::NaoResolvida("alvo desconhecido"),
+            e if e.starts_with('?') => Resolucao::NaoResolvida("alvo desconhecido".into()),
             e if e.starts_with("ext:") => Resolucao::Externa,
             e => Resolucao::Interna(e.to_string()),
         }

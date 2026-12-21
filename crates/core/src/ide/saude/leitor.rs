@@ -7,9 +7,11 @@
 //! **Até onde vai a garantia.** A rota é um crivo: na dúvida o leitor não acusa. O de Go só lê `import`, que diz o caminho
 //! por extenso. O de Rust não tem o compilador: vale para código escrito de forma convencional e tem limites conhecidos
 //! (macros que geram `mod` e `use` de longe, `cfg` que o leitor não avalia, nomes que só o compilador distingue e um
-//! `use *` de fora que traga um nome igual ao de uma crate do projeto), listados no topo de `rust::nomes`.
-use super::caminho::{ate_a_raiz, pasta_de};
+//! `use *` de fora que traga um nome igual ao de uma crate do projeto), listados no topo de `rust::nomes`. O
+//! de TypeScript/JavaScript não tem o compilador nem a configuração do empacotador; os limites dele estão no topo de `ts`.
+use super::caminho::{ate_a_raiz, nome_de, pasta_de};
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -79,8 +81,8 @@ pub(crate) enum Resolucao {
     Interna(String),
     /// Biblioteca ou stdlib: não conta.
     Externa,
-    /// É do projeto, mas não dá para saber o alvo: quem está acima do arquivo fica sem coesão avaliada.
-    NaoResolvida(&'static str),
+    /// Pode ser do projeto e não se sabe o alvo: quem está acima do arquivo fica sem coesão avaliada. O texto é o motivo.
+    NaoResolvida(Cow<'static, str>),
 }
 
 /// O que um leitor guardou para si: de um manifesto, de um arquivo ou do projeto. O tipo é só dele, e é por ele que volta.
@@ -117,8 +119,27 @@ pub(crate) trait Leitor: Send + Sync {
         None
     }
 
-    /// Os imports do arquivo e o que mais for preciso dele.
-    fn extrair(&self, texto: &str) -> Extraido;
+    /// Diz se `caminho` é um manifesto deste leitor. Por padrão, o nome dele está em `manifestos`; quem os reconhece por
+    /// um padrão de nome sobrescreve.
+    fn e_manifesto(&self, caminho: &str) -> bool {
+        self.manifestos().contains(&nome_de(caminho))
+    }
+
+    /// Os arquivos que os manifestos já lidos mandam ler também, qualquer que seja o nome deles (o `extends` de um
+    /// `tsconfig`). O motor os lê, mesmo em pasta excluída, entrega-os ao `preparar` deste leitor e pergunta de novo, até
+    /// não faltar nenhum.
+    fn manifestos_referidos(&self, _projeto: &Projeto) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Diz se um arquivo com a extensão do leitor não é código do projeto (uma biblioteca instalada nele): não é lido nem
+    /// analisado.
+    fn ignora(&self, _caminho: &str) -> bool {
+        false
+    }
+
+    /// Os imports do arquivo e o que mais for preciso dele. O `caminho` diz a variante da linguagem (`.ts` e `.tsx`).
+    fn extrair(&self, caminho: &str, texto: &str) -> Extraido;
 
     /// Monta, uma vez por análise e antes de resolver, o que depende de vários arquivos de uma vez; volta em
     /// `Projeto::indice`. `arquivos` são os deste leitor com `dados`: os da análise que puderam ser lidos.
@@ -167,31 +188,42 @@ pub(crate) trait Leitor: Send + Sync {
     }
 }
 
+/// Os arquivos do projeto e as pastas que os contêm, como `Projeto` os tem.
+#[derive(Clone)]
+pub(crate) struct Listagem {
+    pub arquivos: Arc<HashSet<String>>,
+    pub pastas: Arc<HashMap<String, Vec<String>>>,
+}
+
 /// O projeto como os leitores o veem para resolver: todos os arquivos listados, mesmo os das pastas excluídas (para a
 /// exclusão não virar import não resolvido), as pastas e o que saiu dos manifestos.
 pub(crate) struct Projeto {
-    arquivos: HashSet<String>,
+    arquivos: Arc<HashSet<String>>,
     /// Os nomes dos arquivos diretos de cada pasta. Toda pasta que tem algo dentro tem uma entrada.
-    pastas: HashMap<String, Vec<String>>,
+    pastas: Arc<HashMap<String, Vec<String>>>,
     manifestos: BTreeMap<String, Vec<Preparado>>,
     indices: Vec<Preparado>,
 }
 
 impl Projeto {
     pub(crate) fn novo<'a>(arquivos: impl IntoIterator<Item = &'a str>, manifestos: BTreeMap<String, Vec<Preparado>>) -> Projeto {
-        let mut projeto = Projeto { arquivos: HashSet::new(), pastas: HashMap::new(), manifestos, indices: Vec::new() };
+        let (mut todos, mut pastas) = (HashSet::new(), HashMap::<String, Vec<String>>::new());
         for arquivo in arquivos {
             let pasta = pasta_de(arquivo);
             for acima in ate_a_raiz(pasta) {
-                if !projeto.pastas.contains_key(acima) {
-                    projeto.pastas.insert(acima.to_string(), Vec::new());
+                if !pastas.contains_key(acima) {
+                    pastas.insert(acima.to_string(), Vec::new());
                 }
             }
-            let nome = arquivo.rsplit('/').next().unwrap_or(arquivo);
-            projeto.pastas.entry(pasta.to_string()).or_default().push(nome.to_string());
-            projeto.arquivos.insert(arquivo.to_string());
+            pastas.entry(pasta.to_string()).or_default().push(nome_de(arquivo).to_string());
+            todos.insert(arquivo.to_string());
         }
-        projeto
+        Projeto { arquivos: Arc::new(todos), pastas: Arc::new(pastas), manifestos, indices: Vec::new() }
+    }
+
+    /// Os arquivos e as pastas, para o leitor que precisa deles depois de resolver (um sistema de arquivos virtual).
+    pub(crate) fn listagem(&self) -> Listagem {
+        Listagem { arquivos: self.arquivos.clone(), pastas: self.pastas.clone() }
     }
 
     pub(crate) fn tem_arquivo(&self, caminho: &str) -> bool {

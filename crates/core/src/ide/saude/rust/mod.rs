@@ -42,7 +42,7 @@ impl Leitor for Rust {
         Some(Arc::new(manifesto::ler(texto)))
     }
 
-    fn extrair(&self, texto: &str) -> Extraido {
+    fn extrair(&self, _caminho: &str, texto: &str) -> Extraido {
         let (imports, fonte) = fonte::ler(texto);
         let com_erro = fonte.com_erro;
         Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
@@ -76,7 +76,7 @@ impl Leitor for Rust {
             return match resolver_relativo(pasta_de(arquivo), incluido) {
                 None => Resolucao::Externa,
                 Some(alvo) if projeto.tem_arquivo(&alvo) => Resolucao::Interna(alvo),
-                Some(_) => Resolucao::NaoResolvida("o arquivo incluído não existe"),
+                Some(_) => Resolucao::NaoResolvida("o arquivo incluído não existe".into()),
             };
         }
         // `extrair` e `indexar` são deste leitor: o resto sempre está lá.
@@ -91,7 +91,7 @@ impl Leitor for Rust {
             return if nos.is_empty() || indice.mod_com_arquivo(arquivo, bloco, nome) {
                 Resolucao::Externa
             } else {
-                Resolucao::NaoResolvida("o `mod` não tem arquivo")
+                Resolucao::NaoResolvida("o `mod` não tem arquivo".into())
             };
         }
         let citado = Citado::de(resto);
@@ -109,13 +109,13 @@ impl Leitor for Rust {
             alvos.insert(match indice.seguir(no, bloco, &citado.caminho, citado.fim, citado.de_use) {
                 Alvo::Modulo(alvo) | Alvo::Item(alvo) | Alvo::Oculto(alvo) | Alvo::Incerto(alvo) => Some(indice.nos[alvo].arquivo.as_str()),
                 Alvo::Externo => None,
-                Alvo::Duvida(motivo) => return Resolucao::NaoResolvida(motivo),
+                Alvo::Duvida(motivo) => return Resolucao::NaoResolvida(motivo.into()),
             });
         }
         match (alvos.len(), alvos.first()) {
             (1, Some(&Some(alvo))) => Resolucao::Interna(alvo.to_string()),
             (0, _) | (1, Some(None)) => Resolucao::Externa,
-            _ => Resolucao::NaoResolvida("o arquivo está em mais de uma árvore de módulos, com alvos diferentes"),
+            _ => Resolucao::NaoResolvida("o arquivo está em mais de uma árvore de módulos, com alvos diferentes".into()),
         }
     }
 }
@@ -126,20 +126,20 @@ fn fora_da_arvore(indice: &Indice, fonte: &Fonte, modulo: usize, caminho: &Camin
     let mut resto = caminho.segmentos.as_slice();
     let declarado = |bloco: usize, nome: &str| fonte.modulos.iter().find(|d| fonte.escopos[d.escopo].modulo == bloco && d.nome == nome);
     if resto.first().is_some_and(|nome| indice.nomes_de_crate.contains(nome) && (caminho.global || declarado(modulo, nome).is_none())) {
-        return Resolucao::NaoResolvida(FORA_DA_ARVORE);
+        return Resolucao::NaoResolvida(FORA_DA_ARVORE.into());
     }
     if caminho.global {
         return Resolucao::Externa;
     }
     match resto.first().map(String::as_str) {
-        Some("crate" | "$crate") => return Resolucao::NaoResolvida(FORA_DA_ARVORE),
+        Some("crate" | "$crate") => return Resolucao::NaoResolvida(FORA_DA_ARVORE.into()),
         Some("self") => resto = &resto[1..],
         _ => {}
     }
     let mut bloco = modulo;
     while resto.first().is_some_and(|s| s == "super") {
         if bloco == 0 {
-            return Resolucao::NaoResolvida(FORA_DA_ARVORE);
+            return Resolucao::NaoResolvida(FORA_DA_ARVORE.into());
         }
         bloco = fonte.escopos[fonte.escopos[bloco].pai].modulo;
         resto = &resto[1..];
@@ -147,7 +147,7 @@ fn fora_da_arvore(indice: &Indice, fonte: &Fonte, modulo: usize, caminho: &Camin
     for segmento in resto {
         match declarado(bloco, segmento).map(|d| d.corpo) {
             Some(Some(corpo)) => bloco = corpo,
-            Some(None) => return Resolucao::NaoResolvida(FORA_DA_ARVORE),
+            Some(None) => return Resolucao::NaoResolvida(FORA_DA_ARVORE.into()),
             None => break,
         }
     }

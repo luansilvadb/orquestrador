@@ -25,8 +25,20 @@ impl<L: Leitor> Leitor for Espiao<L> {
         self.0.preparar(caminho, texto)
     }
 
-    fn extrair(&self, texto: &str) -> Extraido {
-        self.0.extrair(texto)
+    fn e_manifesto(&self, caminho: &str) -> bool {
+        self.0.e_manifesto(caminho)
+    }
+
+    fn manifestos_referidos(&self, projeto: &Projeto) -> Vec<String> {
+        self.0.manifestos_referidos(projeto)
+    }
+
+    fn ignora(&self, caminho: &str) -> bool {
+        self.0.ignora(caminho)
+    }
+
+    fn extrair(&self, caminho: &str, texto: &str) -> Extraido {
+        self.0.extrair(caminho, texto)
     }
 
     fn indexar(&self, arquivos: &[(&str, &Preparado)], projeto: &Projeto) -> Option<Preparado> {
@@ -86,7 +98,8 @@ impl Cenario {
             write(&tmp.0, caminho, texto);
         }
         let anotados = Anotados::default();
-        let leitores: Vec<Box<dyn Leitor>> = vec![Box::new(Espiao(go::Go, anotados.clone())), Box::new(Espiao(rust::Rust, anotados.clone()))];
+        let leitores: Vec<Box<dyn Leitor>> =
+            vec![Box::new(Espiao(go::Go, anotados.clone())), Box::new(Espiao(rust::Rust, anotados.clone())), Box::new(Espiao(ts::Ts, anotados.clone()))];
         let analisador = Analisador::com_leitores(&tmp.0, leitores);
         // Com limite 0, todo módulo com dependência de fora aparece, e com ele a conascência.
         Cenario { tmp, analisador, anotados, config: Config { limite: 0, excluidas: Vec::new() } }
@@ -302,4 +315,155 @@ fn em_go_so_o_que_o_pacote_oferece_alcanca_os_outros_arquivos() {
     let r = c.rodar();
     assert_eq!(r.julgados, ["a/a.go", "b/b.go"]);
     assert!(r.resultado.violacoes.is_empty());
+}
+
+/// Um monorepo TS: `app` usa `lib` pelo nome e o que o `tsconfig` apelida, com uma chamada longa.
+fn monorepo(tag: &str) -> Cenario {
+    Cenario::novo(
+        tag,
+        &[
+            ("package.json", r#"{"workspaces":["p/*"]}"#),
+            ("tsconfig.json", r#"{"extends":"./base.tsconfig.json"}"#),
+            ("base.tsconfig.json", r#"{"compilerOptions":{"paths":{"@apelido":["./p/lib/a.ts"]}}}"#),
+            ("p/app/package.json", r#"{"name":"app","dependencies":{"lib":"workspace:*"}}"#),
+            ("p/app/src/main.ts", "import { f } from 'lib';\nimport '@apelido';\nf(1, 2, 3, 4);\n"),
+            ("p/app/src/outro.ts", "import './main';\n"),
+            ("p/lib/package.json", r#"{"name":"lib","exports":"./a.ts"}"#),
+            ("p/lib/a.ts", "export function f() {}\n"),
+            ("p/lib/b.ts", "export function f() {}\n"),
+        ],
+    )
+}
+
+const DO_MONOREPO: [&str; 4] = ["p/app/src/main.ts", "p/app/src/outro.ts", "p/lib/a.ts", "p/lib/b.ts"];
+
+#[test]
+fn em_ts_mudar_um_arquivo_julga_so_ele() {
+    let mut c = monorepo("ts-arquivo");
+    assert_eq!(c.rodar().julgados, DO_MONOREPO);
+    assert!(c.rodar().julgados.is_empty());
+    // Nem quem o importa: o que se diz de um arquivo não vem do conteúdo de outro.
+    c.escrever("p/lib/a.ts", "export function f() {}\nexport const g = 1;\n");
+    assert_eq!(c.rodar().julgados, ["p/lib/a.ts"]);
+    c.escrever("p/app/src/main.ts", "import { f } from 'lib';\nf(1, 2, 3, 4);\n");
+    assert_eq!(c.rodar().julgados, ["p/app/src/main.ts"]);
+}
+
+#[test]
+fn em_ts_mudar_um_manifesto_julga_o_leitor_inteiro_e_vale_como_do_zero() {
+    let mut c = monorepo("ts-manifesto");
+    let antes = c.rodar();
+    assert_eq!(antes.resultado.diagnostico.conascencia_de_posicao.total, 1);
+    // O `tsconfig` estendido, que não se chama `tsconfig.json`.
+    c.escrever("base.tsconfig.json", r#"{"compilerOptions":{"paths":{"@apelido":["./p/lib/nada.ts"]}}}"#);
+    let r = c.rodar();
+    assert_eq!(r.julgados, DO_MONOREPO);
+    assert_eq!(r.resultado.diagnostico.nao_resolvidos.len(), 1);
+    // O `exports` de um pacote.
+    c.escrever("p/lib/package.json", r#"{"name":"lib","exports":"./b.ts"}"#);
+    assert_eq!(c.rodar().julgados, DO_MONOREPO);
+    // O nome de um pacote, que o tira do alcance.
+    c.escrever("p/lib/package.json", r#"{"name":"outra","exports":"./b.ts"}"#);
+    let r = c.rodar();
+    assert_eq!(r.julgados, DO_MONOREPO);
+    assert_eq!(r.resultado.diagnostico.conascencia_de_posicao.total, 0);
+    // E de volta.
+    c.escrever("base.tsconfig.json", r#"{"compilerOptions":{"paths":{"@apelido":["./p/lib/a.ts"]}}}"#);
+    c.escrever("p/lib/package.json", r#"{"name":"lib","exports":"./a.ts"}"#);
+    assert_eq!(c.rodar().resultado, antes.resultado);
+}
+
+#[test]
+fn em_ts_arquivo_novo_ou_apagado_muda_a_resolucao() {
+    let mut c = monorepo("ts-novo");
+    let antes = c.rodar();
+    c.apagar("p/lib/a.ts");
+    let sem = c.rodar();
+    assert_eq!(sem.resultado.diagnostico.nao_resolvidos.len(), 2);
+    c.escrever("p/lib/a.ts", "export function f() {}\n");
+    assert_eq!(c.rodar().resultado, antes.resultado);
+    // Um `tsconfig` novo passa a valer para os arquivos sob ele.
+    c.escrever("p/app/tsconfig.json", "{}");
+    let r = c.rodar();
+    assert_eq!(r.resultado.diagnostico.nao_resolvidos.len(), 1, "o apelido é do `tsconfig` de cima, que já não é o dele");
+    c.apagar("p/app/tsconfig.json");
+    assert_eq!(c.rodar().resultado, antes.resultado);
+}
+
+#[test]
+fn em_ts_a_base_estendida_com_qualquer_nome_vale_como_manifesto() {
+    let base = r#"{"extends":"./fundo.json"}"#;
+    let apelido = |alvo: &str| format!(r#"{{"compilerOptions":{{"paths":{{"@x":["../src/x/{alvo}.ts"]}}}}}}"#);
+    let mut c = Cenario::novo(
+        "ts-base",
+        &[
+            ("tsconfig.json", r#"{"extends":"./config/base.json"}"#),
+            ("config/base.json", base),
+            ("config/fundo.json", &apelido("a")),
+            ("src/main.ts", "import '@x';\n"),
+            ("src/x/a.ts", ""),
+        ],
+    );
+    let antes = c.rodar();
+    assert_eq!(antes.resultado.diagnostico.dependencias_resolvidas, 1);
+    assert!(c.rodar().julgados.is_empty());
+    // A última da cadeia, que nenhum nome diz ser de configuração.
+    c.escrever("config/fundo.json", &apelido("nada"));
+    let r = c.rodar();
+    assert_eq!((r.julgados.len(), r.resultado.diagnostico.nao_resolvidos.len()), (2, 1));
+    c.escrever("config/fundo.json", &apelido("a"));
+    assert_eq!(c.rodar().resultado, antes.resultado);
+    // Deixar de estender tira-a dos manifestos, e voltar a estender a traz.
+    c.escrever("config/base.json", "{}");
+    assert_eq!(c.rodar().resultado.diagnostico.dependencias_resolvidas, 0);
+    c.escrever("config/base.json", base);
+    assert_eq!(c.rodar().resultado, antes.resultado);
+    // Uma base que só aparece depois.
+    c.apagar("config/fundo.json");
+    assert_eq!(c.rodar().resultado.diagnostico.nao_resolvidos.len(), 1);
+    c.escrever("config/fundo.json", &apelido("a"));
+    assert_eq!(c.rodar().resultado, antes.resultado);
+    // Excluída a pasta da base, ela segue sendo lida para quem a estende.
+    c.config.excluidas = vec!["config".to_string()];
+    assert_eq!(c.rodar().resultado.diagnostico.dependencias_resolvidas, 1);
+    c.escrever("config/fundo.json", &apelido("nada"));
+    assert_eq!(c.rodar().resultado.diagnostico.nao_resolvidos.len(), 1);
+}
+
+#[test]
+fn em_ts_a_base_que_deixa_de_ser_estendida_sai_na_mesma_rodada() {
+    // O leitor olha os `paths` de todo `tsconfig` do projeto: o que já não é pedido não pode sobrar nesta rodada.
+    let mut c = Cenario::novo(
+        "ts-base-solta",
+        &[
+            ("package.json", r#"{"dependencies":{"@x/y":"1"}}"#),
+            ("tsconfig.json", r#"{"extends":"./config/base.json"}"#),
+            ("config/base.json", r#"{"compilerOptions":{"paths":{"@x/*":["../nada/*"]}}}"#),
+            ("src/main.ts", "import '@x/y';\n"),
+        ],
+    );
+    let motivos = |r: &Rodada| r.resultado.diagnostico.nao_resolvidos.iter().map(|n| n.motivo.to_string()).collect::<Vec<_>>();
+    assert_eq!(motivos(&c.rodar()), ["casa com paths de tsconfig.json"]);
+    // `rodar` confere com a análise do zero, que sem o `extends` nem lê a base.
+    c.escrever("tsconfig.json", "{}");
+    assert!(motivos(&c.rodar()).is_empty());
+}
+
+#[test]
+fn em_ts_a_cadeia_de_bases_nao_se_sustenta_sozinha() {
+    // A base lida só porque alguém a pediu não pede a dela: deixando o `tsconfig.build.json` de estender, sai a cadeia.
+    let mut c = Cenario::novo(
+        "ts-cadeia-solta",
+        &[
+            ("package.json", r#"{"dependencies":{"@x/y":"1"}}"#),
+            ("tsconfig.build.json", r#"{"extends":"./config/base.json"}"#),
+            ("config/base.json", r#"{"extends":"./fundo.json"}"#),
+            ("config/fundo.json", r#"{"compilerOptions":{"paths":{"@x/*":["../nada/*"]}}}"#),
+            ("src/main.ts", "import '@x/y';\n"),
+        ],
+    );
+    let motivos = |r: &Rodada| r.resultado.diagnostico.nao_resolvidos.iter().map(|n| n.motivo.to_string()).collect::<Vec<_>>();
+    assert_eq!(motivos(&c.rodar()), ["casa com paths de tsconfig.build.json"]);
+    c.escrever("tsconfig.build.json", "{}");
+    assert!(motivos(&c.rodar()).is_empty());
 }

@@ -6,6 +6,11 @@ pub(crate) fn pasta_de(caminho: &str) -> &str {
     caminho.rfind('/').map_or("", |i| &caminho[..i])
 }
 
+/// O nome do arquivo ou da pasta, sem o que vem antes.
+pub(crate) fn nome_de(caminho: &str) -> &str {
+    caminho.rsplit('/').next().unwrap_or(caminho)
+}
+
 /// `nome` dentro de `pasta`.
 pub(crate) fn juntar(pasta: &str, nome: &str) -> String {
     if pasta.is_empty() {

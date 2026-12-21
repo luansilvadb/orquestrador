@@ -1,0 +1,1186 @@
+//! O que se tira de um arquivo TS/JS: os imports, o que o arquivo faz com o que cada um traz (conascência de Nome) e as
+//! chamadas longas (Posição). Só olha o próprio arquivo, e é o que fica em cache; para onde cada import aponta é outra
+//! etapa. Tudo aqui fala dos imports pelo índice.
+//!
+//! Para não inventar, o que um nome é vale pelo escopo: um parâmetro ou uma variável de mesmo nome encobre o import.
+//! Numa declaração de topo que a gramática não entendeu por inteiro, nada do que nela se usa dá nome nem destino certo.
+//! A travessia não é recursiva: código gerado aninha mais do que a pilha de uma thread aguenta.
+use super::super::leitor::{ImportBruto, Linhas, MUITOS_ARGUMENTOS};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tree_sitter::{Node, Parser, Tree};
+
+/// Como o import foi escrito, o que decide as condições de `exports` e se há caminho.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tipo {
+    /// `import … from` e `export … from`.
+    Estatico,
+    /// `require()` e `import x = require()`.
+    Require,
+    /// `import()`.
+    Dinamico,
+    /// `require(x)` ou `import(x)` com um caminho que não é literal.
+    NaoLiteral,
+    /// `require()` criado por `createRequire` para resolver de outro lugar.
+    RequireDeFora,
+}
+
+impl Tipo {
+    pub(super) fn codificar(self, caminho: &str) -> String {
+        let letra = match self {
+            Tipo::Estatico => 'i',
+            Tipo::Require => 'r',
+            Tipo::Dinamico => 'd',
+            Tipo::NaoLiteral => 'n',
+            Tipo::RequireDeFora => 'o',
+        };
+        format!("{letra} {caminho}")
+    }
+
+    pub(super) fn decodificar(especificador: &str) -> (Tipo, &str) {
+        let tipo = match especificador.as_bytes().first() {
+            Some(b'r') => Tipo::Require,
+            Some(b'd') => Tipo::Dinamico,
+            Some(b'n') => Tipo::NaoLiteral,
+            Some(b'o') => Tipo::RequireDeFora,
+            _ => Tipo::Estatico,
+        };
+        (tipo, especificador.get(2..).unwrap_or(""))
+    }
+}
+
+/// Um nome que o arquivo usa de um import; `None` é o próprio módulo.
+pub(super) struct Uso {
+    pub import: usize,
+    pub nome: Option<String>,
+    pub vezes: usize,
+}
+
+/// Para onde pode ir uma chamada.
+#[derive(Debug)]
+pub(super) enum Destino {
+    /// A função ou a classe `nome` do import; `None` é o próprio módulo, chamado.
+    Certo { import: usize, nome: Option<String> },
+    /// Passa por algum destes imports, sem se saber por onde.
+    Incerto(Vec<usize>),
+}
+
+pub(super) struct Chamada {
+    pub destino: Destino,
+    pub argumentos: usize,
+    pub linha: u32,
+    pub coluna: u32,
+}
+
+/// O que a conascência precisa do arquivo.
+#[derive(Default)]
+pub(super) struct Fonte {
+    pub nomes: Vec<Uso>,
+    /// Os imports cujos usos não se conhecem por inteiro, um por vez que isso acontece.
+    pub curingas: Vec<usize>,
+    pub chamadas: Vec<Chamada>,
+}
+
+thread_local! {
+    /// Um `Parser` por thread e por gramática, reaproveitado, como os do Rust e do Go.
+    static TS: RefCell<Parser> = RefCell::new(parser(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()));
+    static TSX: RefCell<Parser> = RefCell::new(parser(&tree_sitter_typescript::LANGUAGE_TSX.into()));
+}
+
+fn parser(gramatica: &tree_sitter::Language) -> Parser {
+    let mut parser = Parser::new();
+    parser.set_language(gramatica).expect("a gramática de TypeScript é da versão do tree-sitter");
+    parser
+}
+
+/// `.ts`, `.mts` e `.cts` têm `<T>x`, que a gramática com JSX não lê; o resto, JavaScript inclusive, é TSX.
+fn analisar(caminho: &str, texto: &str) -> Option<Tree> {
+    let extensao = caminho.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+    let gramatica = if matches!(extensao.as_str(), "ts" | "mts" | "cts") { &TS } else { &TSX };
+    gramatica.with_borrow_mut(|parser| parser.parse(texto, None))
+}
+
+/// Os imports do arquivo, o que ele usa deles e se a gramática o entendeu por inteiro.
+pub(super) fn ler(caminho: &str, texto: &str) -> (Vec<ImportBruto>, Fonte, bool) {
+    let Some(arvore) = analisar(caminho, texto) else { return (Vec::new(), Fonte::default(), true) };
+    let linhas = Linhas::de(texto);
+    let raiz = arvore.root_node();
+    let mut declaracoes = Declaracoes::de(texto, raiz);
+    declaracoes.classificar_requires();
+    // Só agora os imports têm índice: o `require` de um parâmetro não é o do módulo.
+    let mut indices = vec![None; declaracoes.imports.len()];
+    let mut imports = Vec::new();
+    for (i, achado) in declaracoes.imports.iter().enumerate().filter(|(_, a)| a.vale) {
+        indices[i] = Some(imports.len());
+        imports.push(linhas.import(achado.em, achado.tipo.codificar(&achado.caminho)));
+    }
+    let fonte = Usos { texto, linhas: &linhas, d: declaracoes, indices, fonte: Fonte::default(), chamadas: Vec::new() }.colher(raiz);
+    (imports, fonte, raiz.has_error())
+}
+
+/// O que um nome de um escopo é.
+#[derive(Clone, Debug, PartialEq)]
+enum Ligado {
+    Local,
+    /// `import { nome }` e o que é igual a isso: o import e o nome que ele exporta.
+    Nomeado(usize, String),
+    Padrao(usize),
+    /// `import * as x`: chamá-lo é erro.
+    Espaco(usize),
+    /// `const x = require()`, `await import()` e `import x = require()`: o módulo inteiro, que se pode chamar.
+    Modulo(usize),
+    /// Um valor que vem de imports (`const g = f`).
+    Derivado(Vec<usize>),
+}
+
+struct Declaracao {
+    ligado: Ligado,
+    vezes: usize,
+    /// Usado de um jeito que não diz que nome: `x` passado adiante, `x[k]`.
+    solto: bool,
+    /// `x.nome`, com as vezes.
+    nomes: BTreeMap<String, usize>,
+    reatribuido: bool,
+    /// Guarda um `require` de `createRequire`: chamar este nome é carregar um módulo.
+    require: Option<Require>,
+}
+
+struct Escopo {
+    pai: Option<usize>,
+    /// Onde um `var` fica: o próprio escopo, se é de função ou de módulo, senão o do pai.
+    funcao: usize,
+    nomes: HashMap<String, usize>,
+    /// De uma classe: os imports da classe de que ela herda, que é quem o `super(…)` chama.
+    pai_de_classe: Vec<usize>,
+    /// O `require` que o escopo declara, se declara um.
+    require: Option<Require>,
+}
+
+/// O que um `require` declarado no arquivo é.
+#[derive(Clone, Copy)]
+enum Require {
+    /// Qualquer outra coisa que não o do Node.
+    Local,
+    /// O de `createRequire`, para o próprio arquivo.
+    DoNode,
+    /// O de `createRequire`, para outro lugar.
+    DeOutroLugar,
+}
+
+struct ImportAchado {
+    em: usize,
+    tipo: Tipo,
+    caminho: String,
+    /// Falso quando o `require` chamado não é o do Node.
+    vale: bool,
+    /// É uma chamada a `require`, que o arquivo pode ter trocado; `import` é palavra da linguagem.
+    do_require: bool,
+    /// O escopo em que está.
+    escopo: usize,
+}
+
+/// A primeira passada: os escopos, o que cada um declara e os imports.
+struct Declaracoes<'a> {
+    texto: &'a str,
+    escopos: Vec<Escopo>,
+    declaracoes: Vec<Declaracao>,
+    imports: Vec<ImportAchado>,
+    /// O escopo que cada nó abre.
+    abre: HashMap<usize, usize>,
+    /// Os nós que dão um nome, e por isso não são uso de nenhum.
+    nomeiam: HashSet<usize>,
+    /// O import de cada chamada a `require` ou `import()`.
+    chamadas: HashMap<usize, usize>,
+    /// As funções passadas a um `.then` de um `import()`, cujo primeiro parâmetro recebe o módulo quando se abrirem.
+    retornos: HashMap<usize, usize>,
+    /// O que se usa sem passar por um nome local (`export { a } from`, `require("x").a`).
+    diretos: Vec<(usize, Option<String>)>,
+    curingas: Vec<usize>,
+}
+
+/// Os nós em volta de um valor que não mudam qual é ele.
+fn casca(tipo: &str) -> bool {
+    matches!(tipo, "parenthesized_expression" | "as_expression" | "satisfies_expression" | "non_null_expression" | "type_assertion" | "instantiation_expression")
+}
+
+/// O valor dentro das cascas e, com `espera`, dentro dos `await`.
+fn sem_casca(mut no: Node, espera: bool) -> Node {
+    loop {
+        if !casca(no.kind()) && !(espera && no.kind() == "await_expression") {
+            return no;
+        }
+        let mut cursor = no.walk();
+        let filhos: Vec<Node> = no.named_children(&mut cursor).filter(|f| !f.is_extra()).collect();
+        // `<T>x` escreve o tipo antes do valor; nas outras cascas o valor vem primeiro.
+        let dentro = if no.kind() == "type_assertion" { filhos.last() } else { filhos.first() };
+        match dentro {
+            Some(&dentro) => no = dentro,
+            None => return no,
+        }
+    }
+}
+
+/// Percorre a árvore sem recursão: `entra` vê cada nó antes dos filhos, com os de cima dele, e `sai`, depois deles.
+fn percorrer<'t, E>(raiz: Node<'t>, estado: &mut E, mut entra: impl FnMut(&mut E, Node<'t>, &[Node<'t>]), mut sai: impl FnMut(&mut E, Node<'t>)) {
+    let mut cursor = raiz.walk();
+    let mut acima: Vec<Node> = Vec::new();
+    loop {
+        let no = cursor.node();
+        entra(estado, no, &acima);
+        if cursor.goto_first_child() {
+            acima.push(no);
+            continue;
+        }
+        loop {
+            sai(estado, cursor.node());
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+            acima.pop();
+        }
+    }
+}
+
+impl<'a> Declaracoes<'a> {
+    fn de(texto: &'a str, raiz: Node) -> Declaracoes<'a> {
+        let mut d = Declaracoes {
+            texto,
+            escopos: vec![Escopo { pai: None, funcao: 0, nomes: HashMap::new(), pai_de_classe: Vec::new(), require: None }],
+            declaracoes: Vec::new(),
+            imports: Vec::new(),
+            abre: HashMap::new(),
+            nomeiam: HashSet::new(),
+            chamadas: HashMap::new(),
+            retornos: HashMap::new(),
+            diretos: Vec::new(),
+            curingas: Vec::new(),
+        };
+        let mut pilha = vec![0usize];
+        percorrer(
+            raiz,
+            &mut (&mut d, &mut pilha),
+            |(d, pilha), no, acima| {
+                if no.is_named() {
+                    d.entrar(no, acima, pilha);
+                }
+            },
+            |(d, pilha), no| {
+                if d.abre.contains_key(&no.id()) {
+                    pilha.pop();
+                }
+            },
+        );
+        d
+    }
+
+    fn de_texto(&self, no: Node) -> &'a str {
+        &self.texto[no.byte_range()]
+    }
+
+    fn declarar(&mut self, escopo: usize, no: Node, ligado: Ligado) {
+        self.nomeiam.insert(no.id());
+        let nome = self.de_texto(no).to_string();
+        if nome == "require" {
+            if let Some(require) = self.que_require(escopo, no) {
+                self.escopos[escopo].require = Some(require);
+            }
+        }
+        // Uma declaração que se repete (sobrecarga, `var` de novo, interface e valor de mesmo nome) não desfaz a anterior
+        // de import.
+        match self.escopos[escopo].nomes.get(&nome) {
+            Some(&i) if self.declaracoes[i].ligado == Ligado::Local => self.declaracoes[i].ligado = ligado,
+            Some(_) => {}
+            None => {
+                let i = self.declaracoes.len();
+                self.declaracoes.push(Declaracao { ligado, vezes: 0, solto: false, nomes: BTreeMap::new(), reatribuido: false, require: None });
+                self.escopos[escopo].nomes.insert(nome, i);
+            }
+        }
+    }
+
+    /// O que a declaração de um `require` faz dele; `None` quando só lhe dá tipo (`declare const require: any`).
+    fn que_require(&self, escopo: usize, nome: Node) -> Option<Require> {
+        let pai = nome.parent()?;
+        match pai.kind() {
+            "function_signature" | "interface_declaration" | "type_alias_declaration" => None,
+            // Subir a árvore custa; só um declarador pode estar num `declare`.
+            "variable_declarator" if std::iter::successors(pai.parent(), Node::parent).any(|no| no.kind() == "ambient_declaration") => None,
+            "variable_declarator" if pai.child_by_field_name("name") == Some(nome) => {
+                let criado = pai.child_by_field_name("value").and_then(|v| self.de_create_require(escopo, sem_casca(v, true)));
+                Some(criado.unwrap_or(Require::Local))
+            }
+            _ => Some(Require::Local),
+        }
+    }
+
+    /// `createRequire(…)`, `module.createRequire(…)` ou o nome que se deu a ele, e de onde o `require` que sai dali
+    /// resolve.
+    fn de_create_require(&self, escopo: usize, chamada: Node) -> Option<Require> {
+        let funcao = chamada.child_by_field_name("function").filter(|_| chamada.kind() == "call_expression")?;
+        let nome = match funcao.kind() {
+            "member_expression" => funcao.child_by_field_name("property")?,
+            _ => funcao,
+        };
+        let renomeado = || match self.ver(escopo, self.de_texto(nome)).map(|d| &d.ligado) {
+            Some(Ligado::Nomeado(i, exportado)) => {
+                exportado == "createRequire" && matches!(self.imports[*i].caminho.as_str(), "module" | "node:module")
+            }
+            _ => false,
+        };
+        if self.de_texto(nome) != "createRequire" && !renomeado() {
+            return None;
+        }
+        let argumentos = chamada.child_by_field_name("arguments")?;
+        let mut cursor = argumentos.walk();
+        let de = argumentos.named_children(&mut cursor).find(|a| !a.is_extra())?;
+        let daqui = matches!(self.de_texto(de), "import.meta.url" | "import.meta.filename" | "__filename");
+        Some(if daqui { Require::DoNode } else { Require::DeOutroLugar })
+    }
+
+    /// `const _require = createRequire(…)`: o nome novo também é um `require`. O próprio nome `require` é do escopo.
+    fn guardar_require(&mut self, onde: usize, escopo: usize, nome: Node, valor: Option<Node>) {
+        if nome.kind() != "identifier" || self.de_texto(nome) == "require" {
+            return;
+        }
+        let Some(criado) = valor.and_then(|v| self.de_create_require(escopo, sem_casca(v, true))) else { return };
+        if let Some(&i) = self.escopos[onde].nomes.get(self.de_texto(nome)) {
+            self.declaracoes[i].require = Some(criado);
+        }
+    }
+
+    /// Os nomes que um padrão de declaração dá (`a`, `{ b: c, ...d }`, `[e]`).
+    fn declarar_padrao(&mut self, escopo: usize, padrao: Node, ligado: &Ligado) {
+        let mut falta = vec![padrao];
+        while let Some(no) = falta.pop() {
+            match no.kind() {
+                "identifier" | "shorthand_property_identifier_pattern" => self.declarar(escopo, no, ligado.clone()),
+                "pair_pattern" => falta.extend(no.child_by_field_name("value")),
+                "assignment_pattern" | "object_assignment_pattern" => falta.extend(no.child_by_field_name("left")),
+                "object_pattern" | "array_pattern" | "rest_pattern" => {
+                    let mut cursor = no.walk();
+                    falta.extend(no.named_children(&mut cursor));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn novo_escopo(&mut self, no: Node, pilha: &mut Vec<usize>, de_funcao: bool) -> usize {
+        let pai = pilha[pilha.len() - 1];
+        let i = self.escopos.len();
+        let funcao = if de_funcao { i } else { self.escopos[pai].funcao };
+        let pai_de_classe = self.escopos[pai].pai_de_classe.clone();
+        self.escopos.push(Escopo { pai: Some(pai), funcao, nomes: HashMap::new(), pai_de_classe, require: None });
+        self.abre.insert(no.id(), i);
+        pilha.push(i);
+        if let Some(&import) = self.retornos.get(&no.id()) {
+            // Declarado antes dos parâmetros, que então não o desfazem.
+            match primeiro_parametro(no) {
+                Some(parametro) => self.ligar_padrao(i, parametro, import),
+                None => self.diretos.push((import, None)),
+            }
+        }
+        i
+    }
+
+    fn entrar(&mut self, no: Node, acima: &[Node], pilha: &mut Vec<usize>) {
+        let atual = pilha[pilha.len() - 1];
+        let nome = no.child_by_field_name("name");
+        match no.kind() {
+            // O nome da declaração é do escopo de fora; os parâmetros, do de dentro.
+            "function_declaration" | "generator_function_declaration" | "function_signature" => {
+                if let Some(nome) = nome {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+                self.novo_escopo(no, pilha, true);
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                if let Some(nome) = nome {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+                self.novo_escopo(no, pilha, false);
+            }
+            "interface_declaration" | "type_alias_declaration" => {
+                if let Some(nome) = nome {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+                self.novo_escopo(no, pilha, false);
+            }
+            "enum_declaration" => {
+                if let Some(nome) = nome {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+            }
+            // O nome de uma expressão só vale dentro dela.
+            "function_expression" | "generator_function" | "class" => {
+                let dentro = self.novo_escopo(no, pilha, true);
+                if let Some(nome) = nome {
+                    self.declarar(dentro, nome, Ligado::Local);
+                }
+            }
+            "arrow_function" => {
+                let dentro = self.novo_escopo(no, pilha, true);
+                if let Some(parametro) = no.child_by_field_name("parameter") {
+                    self.declarar_padrao(dentro, parametro, &Ligado::Local);
+                }
+            }
+            "method_definition" | "method_signature" | "function_type" | "constructor_type" | "call_signature" | "construct_signature" | "abstract_method_signature" => {
+                self.novo_escopo(no, pilha, true);
+            }
+            "statement_block" | "switch_body" | "for_statement" => {
+                self.novo_escopo(no, pilha, false);
+            }
+            "for_in_statement" => {
+                let dentro = self.novo_escopo(no, pilha, false);
+                if let (Some(tipo), Some(esquerda)) = (no.child_by_field_name("kind"), no.child_by_field_name("left")) {
+                    let onde = if self.de_texto(tipo) == "var" { self.escopos[dentro].funcao } else { dentro };
+                    self.declarar_padrao(onde, esquerda, &Ligado::Local);
+                }
+            }
+            "catch_clause" => {
+                let dentro = self.novo_escopo(no, pilha, false);
+                if let Some(parametro) = no.child_by_field_name("parameter") {
+                    self.declarar_padrao(dentro, parametro, &Ligado::Local);
+                }
+            }
+            "internal_module" | "module" => {
+                if let Some(nome) = nome.filter(|n| n.kind() == "identifier") {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+                self.novo_escopo(no, pilha, true);
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(padrao) = no.child_by_field_name("pattern") {
+                    self.declarar_padrao(atual, padrao, &Ligado::Local);
+                }
+            }
+            "type_parameter" | "mapped_type_clause" => {
+                if let Some(nome) = nome {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+            }
+            "infer_type" => {
+                if let Some(nome) = no.named_child(0) {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+            }
+            "variable_declarator" => {
+                let de_var = acima.last().is_some_and(|p| p.kind() == "variable_declaration");
+                let onde = if de_var { self.escopos[atual].funcao } else { atual };
+                if let Some(padrao) = nome {
+                    self.declarar_padrao(onde, padrao, &Ligado::Local);
+                    self.guardar_require(onde, atual, padrao, no.child_by_field_name("value"));
+                }
+            }
+            "import_alias" => {
+                if let Some(nome) = no.named_child(0) {
+                    self.declarar(atual, nome, Ligado::Local);
+                }
+            }
+            "import_statement" => self.import(no, atual),
+            "export_statement" => self.reexport(no, atual),
+            "call_expression" => self.chamada_de_import(no, acima, atual),
+            "extends_clause" => {
+                let pai = no.child_by_field_name("value").map(|v| sem_casca(v, false));
+                // Os imports já se declararam: vêm antes de qualquer classe que os estenda.
+                if let Some(pai) = pai.filter(|p| p.kind() == "identifier") {
+                    if let Some(ligado) = self.ver(atual, self.de_texto(pai)) {
+                        self.escopos[atual].pai_de_classe = imports_de(&ligado.ligado);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ver(&self, escopo: usize, nome: &str) -> Option<&Declaracao> {
+        self.procurar(escopo, nome).map(|i| &self.declaracoes[i])
+    }
+
+    /// A declaração que o nome alcança a partir do escopo.
+    fn procurar(&self, mut escopo: usize, nome: &str) -> Option<usize> {
+        loop {
+            if let Some(&i) = self.escopos[escopo].nomes.get(nome) {
+                return Some(i);
+            }
+            escopo = self.escopos[escopo].pai?;
+        }
+    }
+
+    /// O texto de um literal que é o caminho: uma string, ou um template sem `${}`. Uma string que passa de uma linha é
+    /// uma sem fim.
+    fn literal(&self, no: Node) -> Option<&'a str> {
+        let mut cursor = no.walk();
+        let serve = match no.kind() {
+            "string" => true,
+            "template_string" => !no.named_children(&mut cursor).any(|f| f.kind() == "template_substitution"),
+            _ => false,
+        };
+        let texto = self.de_texto(no);
+        let valor = texto.get(1..texto.len().checked_sub(1)?)?;
+        (serve && !valor.is_empty() && !valor.contains('\n')).then_some(valor)
+    }
+
+    fn achar(&mut self, origem: Node, tipo: Tipo, escopo: usize) -> Option<usize> {
+        let caminho = self.literal(origem)?.to_string();
+        self.imports.push(ImportAchado { em: origem.start_byte(), tipo, caminho, vale: true, do_require: false, escopo });
+        Some(self.imports.len() - 1)
+    }
+
+    fn import(&mut self, no: Node, escopo: usize) {
+        let mut cursor = no.walk();
+        let filhos: Vec<Node> = no.named_children(&mut cursor).collect();
+        // `import x = require("y")`.
+        if let Some(clausula) = filhos.iter().find(|f| f.kind() == "import_require_clause") {
+            let (Some(nome), Some(origem)) = (clausula.named_child(0), clausula.child_by_field_name("source")) else { return };
+            if let Some(i) = self.achar(origem, Tipo::Require, escopo) {
+                self.declarar(escopo, nome, Ligado::Modulo(i));
+            }
+            return;
+        }
+        let Some(origem) = no.child_by_field_name("source") else { return };
+        let Some(i) = self.achar(origem, Tipo::Estatico, escopo) else { return };
+        // Com erro no próprio `import`, pode haver nome que não se leu.
+        if no.has_error() {
+            self.curingas.push(i);
+        }
+        let Some(clausula) = filhos.iter().find(|f| f.kind() == "import_clause") else {
+            if !no.has_error() {
+                self.diretos.push((i, None));
+            }
+            return;
+        };
+        let mut falta: Vec<Node> = {
+            let mut cursor = clausula.walk();
+            clausula.named_children(&mut cursor).collect()
+        };
+        falta.reverse();
+        while let Some(parte) = falta.pop() {
+            match parte.kind() {
+                "identifier" => self.declarar(escopo, parte, Ligado::Padrao(i)),
+                "namespace_import" => {
+                    if let Some(nome) = parte.named_child(0) {
+                        self.declarar(escopo, nome, Ligado::Espaco(i));
+                    }
+                }
+                "named_imports" => {
+                    let mut cursor = parte.walk();
+                    for especificador in parte.named_children(&mut cursor).filter(|e| e.kind() == "import_specifier") {
+                        let Some(exportado) = especificador.child_by_field_name("name") else { continue };
+                        let local = especificador.child_by_field_name("alias").unwrap_or(exportado);
+                        self.nomeiam.insert(exportado.id());
+                        let exportado = self.de_texto(exportado).trim_matches(['"', '\'']).to_string();
+                        let ligado = if exportado == "default" { Ligado::Padrao(i) } else { Ligado::Nomeado(i, exportado) };
+                        self.declarar(escopo, local, ligado);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// O `require` de `createRequire`, quando é ele que se chama: pelo nome que o guardou, ou direto.
+    fn require_criado(&self, escopo: usize, funcao: Node) -> Option<Tipo> {
+        let criado = match funcao.kind() {
+            "identifier" => self.ver(escopo, self.de_texto(funcao))?.require,
+            "call_expression" => self.de_create_require(escopo, funcao),
+            _ => None,
+        };
+        match criado? {
+            Require::DoNode => Some(Tipo::Require),
+            Require::DeOutroLugar => Some(Tipo::RequireDeFora),
+            Require::Local => None,
+        }
+    }
+
+    /// `require("x")` e `import("x")`, e o que o arquivo dá de nome ao que eles trazem.
+    fn chamada_de_import(&mut self, no: Node, acima: &[Node], escopo: usize) {
+        let Some(funcao) = no.child_by_field_name("function") else { return };
+        // Só o `require` escrito assim pode ter sido trocado pelo arquivo.
+        let do_require = funcao.kind() == "identifier" && self.de_texto(funcao) == "require";
+        let tipo = match funcao.kind() {
+            "import" => Tipo::Dinamico,
+            _ if do_require => Tipo::Require,
+            _ => match self.require_criado(escopo, funcao) {
+                Some(tipo) => tipo,
+                None => return,
+            },
+        };
+        let Some(argumentos) = no.child_by_field_name("arguments").filter(|a| a.kind() == "arguments") else { return };
+        let mut cursor = argumentos.walk();
+        let Some(primeiro) = argumentos.named_children(&mut cursor).find(|a| !a.is_extra()) else { return };
+        let i = match self.achar(primeiro, tipo, escopo) {
+            Some(i) => i,
+            None => {
+                let caminho = self.de_texto(primeiro).lines().next().unwrap_or("").to_string();
+                self.imports.push(ImportAchado { em: primeiro.start_byte(), tipo: Tipo::NaoLiteral, caminho, vale: true, do_require, escopo });
+                if tipo != Tipo::Dinamico {
+                    self.chamadas.insert(no.id(), self.imports.len() - 1);
+                }
+                return;
+            }
+        };
+        self.imports[i].do_require = do_require;
+        self.chamadas.insert(no.id(), i);
+        self.destino_do_modulo(no, acima, escopo, i);
+    }
+
+    /// O que se faz com o módulo que um `require` ou `import()` traz: o que o nomeia vira binding, o que o usa sem nome
+    /// local já é uso, e o resto não diz que nomes são.
+    fn destino_do_modulo(&mut self, no: Node, acima: &[Node], escopo: usize, i: usize) {
+        // Sobe o que não muda o valor, até o nó que diz o que se faz com ele.
+        let (mut valor, mut k, mut esperado) = (no, acima.len(), false);
+        while k > 0 && (casca(acima[k - 1].kind()) || acima[k - 1].kind() == "await_expression") {
+            k -= 1;
+            valor = acima[k];
+            esperado |= valor.kind() == "await_expression";
+        }
+        // Sem `await`, o `import()` é uma Promise: o que se guarda dela ou se chama nela não é do módulo.
+        let promessa = !esperado && self.imports[i].tipo == Tipo::Dinamico;
+        let Some(&pai) = acima.get(k.wrapping_sub(1)) else { return };
+        let e = |no: &Node, campo: &str, filho: Node| no.child_by_field_name(campo).map(|f| f.id()) == Some(filho.id());
+        // O `var` de um declarador é do escopo de função.
+        let onde = |d: &Declaracoes, declarador: usize| {
+            let de_var = declarador > 0 && acima[declarador - 1].kind() == "variable_declaration";
+            if de_var { d.escopos[escopo].funcao } else { escopo }
+        };
+        match pai.kind() {
+            // `const x = require()`, e `{ a, b: c }` no lugar do `x`.
+            "variable_declarator" if e(&pai, "value", valor) && !promessa => {
+                if let Some(padrao) = pai.child_by_field_name("name") {
+                    let onde = onde(self, k - 1);
+                    self.ligar_padrao(onde, padrao, i);
+                }
+            }
+            "member_expression" if e(&pai, "object", valor) => {
+                let Some(propriedade) = pai.child_by_field_name("property") else { return self.curingas.push(i) };
+                let propriedade = self.de_texto(propriedade).to_string();
+                let avo = acima.get(k.wrapping_sub(2)).copied();
+                match avo {
+                    // `import("x").then(…)`: o parâmetro recebe o módulo.
+                    Some(chamada) if propriedade == "then" && chamada.kind() == "call_expression" && e(&chamada, "function", pai) => {
+                        match funcao_de_retorno(chamada) {
+                            Some(retorno) => {
+                                self.retornos.insert(retorno.id(), i);
+                            }
+                            None => self.curingas.push(i),
+                        }
+                    }
+                    _ if promessa && matches!(propriedade.as_str(), "catch" | "finally") => self.curingas.push(i),
+                    // `const f = require("x").f`.
+                    Some(declarador) if declarador.kind() == "variable_declarator" && e(&declarador, "value", pai) => {
+                        match declarador.child_by_field_name("name").filter(|n| n.kind() == "identifier") {
+                            Some(nome) => {
+                                let onde = onde(self, k - 2);
+                                self.religar(onde, nome, nomeado(i, propriedade));
+                            }
+                            None => self.diretos.push((i, Some(propriedade))),
+                        }
+                    }
+                    _ => self.diretos.push((i, Some(propriedade))),
+                }
+            }
+            // Só o efeito, ou o módulo chamado.
+            "expression_statement" => self.diretos.push((i, None)),
+            "call_expression" | "new_expression" if e(&pai, "function", valor) || e(&pai, "constructor", valor) => self.diretos.push((i, None)),
+            // Passado adiante, devolvido, atribuído: não se sabe o que dele se usa.
+            _ => self.curingas.push(i),
+        }
+    }
+
+    /// `export { a } from "x"` usa os nomes que repassa; `export * from`, não se sabe quais.
+    fn reexport(&mut self, no: Node, escopo: usize) {
+        let Some(origem) = no.child_by_field_name("source") else { return };
+        let Some(i) = self.achar(origem, Tipo::Estatico, escopo) else { return };
+        let mut cursor = no.walk();
+        let clausula = no.named_children(&mut cursor).find(|f| f.kind() == "export_clause");
+        let Some(clausula) = clausula.filter(|_| !no.has_error()) else { return self.curingas.push(i) };
+        let mut cursor = clausula.walk();
+        for especificador in clausula.named_children(&mut cursor).filter(|e| e.kind() == "export_specifier") {
+            if let Some(nome) = especificador.child_by_field_name("name") {
+                let nome = self.de_texto(nome).trim_matches(['"', '\'']).to_string();
+                self.diretos.push((i, Some(nome)));
+            }
+        }
+    }
+
+    /// Dá ao padrão de um `const` o que o import traz: `x` é o módulo, `{ a }` é o nome `a`.
+    fn ligar_padrao(&mut self, escopo: usize, padrao: Node, import: usize) {
+        match padrao.kind() {
+            "identifier" => self.religar(escopo, padrao, Ligado::Modulo(import)),
+            "object_pattern" => {
+                let mut cursor = padrao.walk();
+                let partes: Vec<Node> = padrao.named_children(&mut cursor).collect();
+                for parte in partes {
+                    match parte.kind() {
+                        "shorthand_property_identifier_pattern" => {
+                            let nome = self.de_texto(parte).to_string();
+                            self.religar(escopo, parte, nomeado(import, nome));
+                        }
+                        "object_assignment_pattern" => {
+                            if let Some(nome) = parte.child_by_field_name("left") {
+                                let exportado = self.de_texto(nome).to_string();
+                                self.religar(escopo, nome, nomeado(import, exportado));
+                            }
+                        }
+                        "pair_pattern" => {
+                            let (Some(chave), Some(valor)) = (parte.child_by_field_name("key"), parte.child_by_field_name("value")) else { continue };
+                            let exportado = self.de_texto(chave).trim_matches(['"', '\'']).to_string();
+                            if valor.kind() == "identifier" {
+                                self.religar(escopo, valor, nomeado(import, exportado));
+                            } else {
+                                self.curingas.push(import);
+                            }
+                        }
+                        "rest_pattern" => self.curingas.push(import),
+                        _ => {}
+                    }
+                }
+            }
+            _ => self.curingas.push(import),
+        }
+    }
+
+    /// Troca o que já se declarou: o declarador passou antes como um nome local.
+    fn religar(&mut self, escopo: usize, nome: Node, ligado: Ligado) {
+        self.declarar(escopo, nome, Ligado::Local);
+        if let Some(&i) = self.escopos[escopo].nomes.get(self.de_texto(nome)) {
+            self.declaracoes[i].ligado = ligado;
+        }
+    }
+
+    /// Um `require` que o arquivo declara (parâmetro, função, variável, import) não é o do Node: o que se ligou a ele é
+    /// local. O de `createRequire` é, e resolve daqui quando é criado para o próprio arquivo.
+    fn classificar_requires(&mut self) {
+        let mut locais = HashSet::new();
+        for (i, achado) in self.imports.iter_mut().enumerate().filter(|(_, a)| a.do_require) {
+            let acima = std::iter::successors(Some(achado.escopo), |&e| self.escopos[e].pai);
+            match acima.filter_map(|e| self.escopos[e].require).next() {
+                Some(Require::Local) => {
+                    achado.vale = false;
+                    locais.insert(i);
+                }
+                Some(Require::DeOutroLugar) if achado.tipo == Tipo::Require => achado.tipo = Tipo::RequireDeFora,
+                _ => {}
+            }
+        }
+        for declaracao in &mut self.declaracoes {
+            if imports_de(&declaracao.ligado).iter().any(|i| locais.contains(i)) {
+                declaracao.ligado = Ligado::Local;
+            }
+        }
+    }
+}
+
+/// Um nome trazido por `require` ou `import()`: `default` é a exportação padrão.
+fn nomeado(import: usize, exportado: String) -> Ligado {
+    if exportado == "default" {
+        Ligado::Padrao(import)
+    } else {
+        Ligado::Nomeado(import, exportado)
+    }
+}
+
+/// Os imports por onde um valor passa.
+fn imports_de(ligado: &Ligado) -> Vec<usize> {
+    match ligado {
+        Ligado::Local => Vec::new(),
+        Ligado::Nomeado(i, _) | Ligado::Padrao(i) | Ligado::Espaco(i) | Ligado::Modulo(i) => vec![*i],
+        Ligado::Derivado(is) => is.clone(),
+    }
+}
+
+/// A função passada a um `.then(…)`.
+fn funcao_de_retorno(chamada: Node) -> Option<Node> {
+    let argumentos = chamada.child_by_field_name("arguments")?;
+    let mut cursor = argumentos.walk();
+    let retorno = argumentos.named_children(&mut cursor).find(|a| !a.is_extra())?;
+    matches!(retorno.kind(), "arrow_function" | "function_expression").then_some(retorno)
+}
+
+fn primeiro_parametro(funcao: Node) -> Option<Node> {
+    if let Some(parametro) = funcao.child_by_field_name("parameter") {
+        return Some(parametro);
+    }
+    let parametros = funcao.child_by_field_name("parameters")?;
+    let mut cursor = parametros.walk();
+    let primeiro = parametros.named_children(&mut cursor).find(|p| !p.is_extra())?;
+    Some(primeiro.child_by_field_name("pattern").unwrap_or(primeiro))
+}
+
+/// Uma chamada vista, antes de se saber se o nome dela foi reatribuído mais adiante.
+struct ChamadaVista {
+    destino: Destino,
+    /// O nome local pelo qual ela passa.
+    declaracao: Option<usize>,
+    argumentos: usize,
+    linha: u32,
+    coluna: u32,
+}
+
+/// A segunda passada: o que se faz com cada nome e para onde vai cada chamada longa.
+struct Usos<'a> {
+    texto: &'a str,
+    linhas: &'a Linhas<'a>,
+    d: Declaracoes<'a>,
+    /// O índice final de cada import achado; `None` para o que não vale.
+    indices: Vec<Option<usize>>,
+    fonte: Fonte,
+    chamadas: Vec<ChamadaVista>,
+}
+
+struct Travessia {
+    escopos: Vec<usize>,
+    /// A declaração de topo em que se está não foi entendida por inteiro.
+    suspeito: bool,
+    /// Num fechamento de JSX, que repete o nome da abertura e não é outro uso.
+    fechando: bool,
+}
+
+impl<'a> Usos<'a> {
+    fn colher(mut self, raiz: Node) -> Fonte {
+        let travessia = Travessia { escopos: vec![0], suspeito: false, fechando: false };
+        percorrer(
+            raiz,
+            &mut (&mut self, travessia),
+            |(usos, t), no, acima| {
+                // Com a própria raiz em erro, nenhuma declaração de topo é de confiança.
+                if acima.len() == 1 {
+                    t.suspeito = no.has_error() || acima[0].is_error();
+                }
+                if let Some(&escopo) = usos.d.abre.get(&no.id()) {
+                    t.escopos.push(escopo);
+                }
+                t.fechando |= no.kind() == "jsx_closing_element";
+                if no.is_named() && !t.fechando {
+                    usos.entrar(no, acima, t.escopos[t.escopos.len() - 1], t.suspeito);
+                }
+            },
+            |(usos, t), no| {
+                t.fechando &= no.kind() != "jsx_closing_element";
+                if usos.d.abre.contains_key(&no.id()) {
+                    t.escopos.pop();
+                }
+            },
+        );
+        self.terminar()
+    }
+
+    fn de_texto(&self, no: Node) -> &'a str {
+        &self.texto[no.byte_range()]
+    }
+
+    /// A declaração de import que o nome alcança: `x` de `import * as x`, `a` de `import { a }`.
+    fn de_import(&self, escopo: usize, nome: &str) -> Option<usize> {
+        self.d.procurar(escopo, nome).filter(|&i| !matches!(self.d.declaracoes[i].ligado, Ligado::Local | Ligado::Derivado(_)))
+    }
+
+    /// A declaração do módulo inteiro (`import * as x`, `const x = require()`) que o nome alcança.
+    fn de_modulo(&self, escopo: usize, nome: &str) -> Option<usize> {
+        self.de_import(escopo, nome).filter(|&i| matches!(self.d.declaracoes[i].ligado, Ligado::Espaco(_) | Ligado::Modulo(_)))
+    }
+
+    fn entrar(&mut self, no: Node, acima: &[Node], escopo: usize, suspeito: bool) {
+        match no.kind() {
+            "identifier" | "type_identifier" | "shorthand_property_identifier" => self.referencia(no, acima, escopo, suspeito),
+            // `x.nome`: o `x` fica respondido aqui.
+            "member_expression" | "nested_identifier" => self.membro(no.child_by_field_name("object"), no.child_by_field_name("property"), escopo, suspeito),
+            "nested_type_identifier" => {
+                let nome = no.child_by_field_name("name");
+                if let Some(nome) = nome {
+                    self.d.nomeiam.insert(nome.id());
+                }
+                self.membro(no.child_by_field_name("module").filter(|m| m.kind() == "identifier"), nome, escopo, suspeito);
+            }
+            "subscript_expression" => {
+                let indice = no.child_by_field_name("index").filter(|i| i.kind() == "string");
+                self.membro(no.child_by_field_name("object"), indice, escopo, suspeito);
+            }
+            // As etiquetas de HTML não são nomes.
+            "jsx_opening_element" | "jsx_self_closing_element" => {
+                if let Some(nome) = no.child_by_field_name("name").filter(|n| n.kind() == "identifier") {
+                    if self.de_texto(nome).starts_with(|c: char| c.is_ascii_lowercase()) {
+                        self.d.nomeiam.insert(nome.id());
+                    }
+                }
+            }
+            "export_specifier" => {
+                if let Some(apelido) = no.child_by_field_name("alias") {
+                    self.d.nomeiam.insert(apelido.id());
+                }
+                let repasse = acima.len() >= 2 && acima[acima.len() - 2].child_by_field_name("source").is_some();
+                if let Some(nome) = no.child_by_field_name("name").filter(|_| repasse) {
+                    self.d.nomeiam.insert(nome.id());
+                }
+            }
+            "variable_declarator" => self.derivar(no, escopo),
+            "assignment_expression" | "augmented_assignment_expression" | "update_expression" => {
+                let alvo = no.child_by_field_name("left").or_else(|| no.child_by_field_name("argument"));
+                if let Some(alvo) = alvo.filter(|a| a.kind() == "identifier") {
+                    if let Some(i) = self.d.procurar(escopo, self.de_texto(alvo)) {
+                        self.d.declaracoes[i].reatribuido = true;
+                    }
+                }
+            }
+            "call_expression" | "new_expression" => self.chamada(no, escopo, suspeito),
+            _ => {}
+        }
+    }
+
+    fn referencia(&mut self, no: Node, acima: &[Node], escopo: usize, suspeito: bool) {
+        if self.d.nomeiam.contains(&no.id()) {
+            return;
+        }
+        let Some(i) = self.de_import(escopo, self.de_texto(no)) else { return };
+        let chamado = acima.last().is_some_and(|p| {
+            matches!(p.kind(), "call_expression" | "new_expression")
+                && p.child_by_field_name("function").or_else(|| p.child_by_field_name("constructor")).map(|f| f.id()) == Some(no.id())
+        });
+        let declaracao = &mut self.d.declaracoes[i];
+        let inteiro = matches!(declaracao.ligado, Ligado::Espaco(_) | Ligado::Modulo(_));
+        if suspeito || (inteiro && !chamado) {
+            declaracao.solto = true;
+        } else {
+            declaracao.vezes += 1;
+        }
+    }
+
+    fn membro(&mut self, objeto: Option<Node>, propriedade: Option<Node>, escopo: usize, suspeito: bool) {
+        let (Some(objeto), Some(propriedade)) = (objeto.filter(|o| o.kind() == "identifier"), propriedade) else { return };
+        let Some(i) = self.de_modulo(escopo, self.de_texto(objeto)) else { return };
+        self.d.nomeiam.insert(objeto.id());
+        let nome = self.de_texto(propriedade).trim_matches(['"', '\'']).to_string();
+        let declaracao = &mut self.d.declaracoes[i];
+        if suspeito {
+            declaracao.solto = true;
+        } else {
+            *declaracao.nomes.entry(nome).or_default() += 1;
+        }
+    }
+
+    /// Os imports por onde passa um valor que se copia: um nome, `x.nome`, ou a escolha entre eles.
+    fn origens(&self, valor: Node, escopo: usize) -> Vec<usize> {
+        let mut origens = Vec::new();
+        let mut falta = vec![valor];
+        while let Some(no) = falta.pop() {
+            let no = sem_casca(no, true);
+            match no.kind() {
+                "identifier" => {
+                    if let Some(i) = self.d.procurar(escopo, self.de_texto(no)) {
+                        origens.extend(imports_de(&self.d.declaracoes[i].ligado));
+                    }
+                }
+                "member_expression" => {
+                    let objeto = no.child_by_field_name("object").filter(|o| o.kind() == "identifier");
+                    if let Some(i) = objeto.and_then(|o| self.de_modulo(escopo, self.de_texto(o))) {
+                        origens.extend(imports_de(&self.d.declaracoes[i].ligado));
+                    }
+                }
+                "ternary_expression" => falta.extend([no.child_by_field_name("consequence"), no.child_by_field_name("alternative")].into_iter().flatten()),
+                "binary_expression" => {
+                    let operador = no.child_by_field_name("operator").map(|o| self.de_texto(o));
+                    if matches!(operador, Some("||" | "&&" | "??")) {
+                        falta.extend([no.child_by_field_name("left"), no.child_by_field_name("right")].into_iter().flatten());
+                    }
+                }
+                _ => {}
+            }
+        }
+        origens.sort_unstable();
+        origens.dedup();
+        origens
+    }
+
+    /// `const g = f` e `const { a } = x`: o nome novo passa a vir de onde o valor vem.
+    fn derivar(&mut self, declarador: Node, escopo: usize) {
+        let (Some(padrao), Some(valor)) = (declarador.child_by_field_name("name"), declarador.child_by_field_name("value")) else { return };
+        match padrao.kind() {
+            "identifier" => {
+                let origens = self.origens(valor, escopo);
+                if let Some(i) = self.d.procurar(escopo, self.de_texto(padrao)).filter(|_| !origens.is_empty()) {
+                    if matches!(self.d.declaracoes[i].ligado, Ligado::Local) {
+                        self.d.declaracoes[i].ligado = Ligado::Derivado(origens);
+                    }
+                }
+            }
+            "object_pattern" => {
+                let valor = sem_casca(valor, true);
+                let Some(i) = Some(valor).filter(|v| v.kind() == "identifier").and_then(|v| self.de_modulo(escopo, self.de_texto(v))) else { return };
+                let origens = imports_de(&self.d.declaracoes[i].ligado);
+                self.d.nomeiam.insert(valor.id());
+                let mut cursor = padrao.walk();
+                for parte in padrao.named_children(&mut cursor) {
+                    let (nome, local) = match parte.kind() {
+                        "shorthand_property_identifier_pattern" => (Some(parte), Some(parte)),
+                        "object_assignment_pattern" => (parte.child_by_field_name("left"), parte.child_by_field_name("left")),
+                        "pair_pattern" => (parte.child_by_field_name("key"), parte.child_by_field_name("value")),
+                        _ => (None, None),
+                    };
+                    let Some(nome) = nome else {
+                        self.d.declaracoes[i].solto = true;
+                        continue;
+                    };
+                    let nome = self.de_texto(nome).trim_matches(['"', '\'']).to_string();
+                    *self.d.declaracoes[i].nomes.entry(nome).or_default() += 1;
+                    if let Some(j) = local.filter(|l| l.kind() != "object_pattern").and_then(|l| self.d.procurar(escopo, self.de_texto(l))) {
+                        if matches!(self.d.declaracoes[j].ligado, Ligado::Local) {
+                            self.d.declaracoes[j].ligado = Ligado::Derivado(origens.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Uma chamada ou um `new` com muitos argumentos.
+    fn chamada(&mut self, no: Node, escopo: usize, suspeito: bool) {
+        // Um template etiquetado não tem lista de argumentos.
+        let Some(argumentos) = no.child_by_field_name("arguments").filter(|a| a.kind() == "arguments") else { return };
+        let mut cursor = argumentos.walk();
+        let quantos = argumentos.named_children(&mut cursor).filter(|a| !a.is_extra()).count();
+        if quantos < MUITOS_ARGUMENTOS {
+            return;
+        }
+        let Some(chamado) = no.child_by_field_name("function").or_else(|| no.child_by_field_name("constructor")) else { return };
+        let Some((mut destino, declaracao)) = self.destino(chamado, escopo) else { return };
+        if suspeito {
+            destino = incerto(destino);
+        }
+        let (linha, coluna) = self.linhas.posicao(no.start_byte());
+        self.chamadas.push(ChamadaVista { destino, declaracao, argumentos: quantos, linha, coluna });
+    }
+
+    /// Para onde vai a chamada, e o nome local por que passa; `None` quando ela não é candidata: nada do que se chama vem
+    /// de um import. Método sobre um valor não é candidato.
+    fn destino(&self, chamado: Node, escopo: usize) -> Option<(Destino, Option<usize>)> {
+        let chamado = sem_casca(chamado, true);
+        match chamado.kind() {
+            "identifier" => {
+                let nome = self.de_texto(chamado);
+                let i = self.d.procurar(escopo, nome)?;
+                let destino = match &self.d.declaracoes[i].ligado {
+                    Ligado::Nomeado(import, nome) => Destino::Certo { import: *import, nome: Some(nome.clone()) },
+                    Ligado::Padrao(import) => Destino::Certo { import: *import, nome: Some("default".into()) },
+                    Ligado::Modulo(import) => Destino::Certo { import: *import, nome: None },
+                    Ligado::Espaco(import) => Destino::Incerto(vec![*import]),
+                    Ligado::Derivado(imports) => Destino::Incerto(imports.clone()),
+                    // Um nome local igual a um import: quem sabe o que ele recebeu?
+                    Ligado::Local => {
+                        let de_fora = self.d.declaracoes[*self.d.escopos[0].nomes.get(nome)?].ligado.clone();
+                        Destino::Incerto(Some(imports_de(&de_fora)).filter(|i| !i.is_empty())?)
+                    }
+                };
+                Some((destino, Some(i)))
+            }
+            "member_expression" => {
+                let escrito = chamado.child_by_field_name("object")?;
+                let objeto = sem_casca(escrito, true);
+                let nome = self.de_texto(chamado.child_by_field_name("property")?).to_string();
+                if let Some(&import) = self.d.chamadas.get(&objeto.id()) {
+                    // Sem `await`, é um método da Promise do `import()`, que é um valor.
+                    let promessa = self.d.imports[import].tipo == Tipo::Dinamico && sem_casca(escrito, false).kind() != "await_expression";
+                    return (!promessa).then_some((Destino::Certo { import, nome: Some(nome) }, None));
+                }
+                let objeto = self.de_texto(Some(objeto).filter(|o| o.kind() == "identifier")?);
+                if let Some(i) = self.de_modulo(escopo, objeto) {
+                    let import = *imports_de(&self.d.declaracoes[i].ligado).first()?;
+                    return Some((Destino::Certo { import, nome: Some(nome) }, Some(i)));
+                }
+                // Um nome local que encobre o de um módulo importado.
+                let de_fora = *self.d.escopos[0].nomes.get(objeto)?;
+                let encobre = matches!(self.d.declaracoes[de_fora].ligado, Ligado::Espaco(_) | Ligado::Modulo(_))
+                    && self.d.procurar(escopo, objeto) != Some(de_fora);
+                encobre.then(|| (Destino::Incerto(imports_de(&self.d.declaracoes[de_fora].ligado)), None))
+            }
+            "call_expression" => {
+                if let Some(&import) = self.d.chamadas.get(&chamado.id()) {
+                    return Some((Destino::Certo { import, nome: None }, None));
+                }
+                // `f(x)(…)`: chama o que um import devolveu.
+                let mut dentro = chamado;
+                while dentro.kind() == "call_expression" {
+                    dentro = sem_casca(dentro.child_by_field_name("function")?, true);
+                }
+                let (destino, declaracao) = self.destino(dentro, escopo)?;
+                Some((incerto(destino), declaracao))
+            }
+            "super" => {
+                let imports = self.d.escopos[escopo].pai_de_classe.clone();
+                (!imports.is_empty()).then_some((Destino::Incerto(imports), None))
+            }
+            "ternary_expression" | "binary_expression" => {
+                let imports = self.origens(chamado, escopo);
+                (!imports.is_empty()).then_some((Destino::Incerto(imports), None))
+            }
+            _ => None,
+        }
+    }
+
+    /// Junta o que as declarações de import foram usadas e troca os índices pelos finais.
+    fn terminar(mut self) -> Fonte {
+        let Declaracoes { declaracoes, diretos, curingas, .. } = &self.d;
+        let indices = &self.indices;
+        let fonte = &mut self.fonte;
+        let mut usar = |import: usize, nome: Option<String>, vezes: usize| {
+            if let Some(import) = indices[import] {
+                fonte.nomes.push(Uso { import, nome, vezes });
+            }
+        };
+        for (import, nome) in diretos {
+            usar(*import, nome.clone(), 1);
+        }
+        let mut soltos = curingas.clone();
+        for declaracao in declaracoes {
+            match &declaracao.ligado {
+                // O import já é um uso, escreva-se o nome depois ou não.
+                Ligado::Nomeado(import, nome) => usar(*import, Some(nome.clone()), declaracao.vezes.max(1)),
+                Ligado::Padrao(import) => usar(*import, Some("default".into()), declaracao.vezes.max(1)),
+                Ligado::Espaco(import) | Ligado::Modulo(import) => {
+                    for (nome, vezes) in &declaracao.nomes {
+                        usar(*import, Some(nome.clone()), *vezes);
+                    }
+                    if declaracao.vezes > 0 {
+                        usar(*import, None, declaracao.vezes);
+                    }
+                    if declaracao.solto {
+                        soltos.push(*import);
+                    } else if declaracao.nomes.is_empty() && declaracao.vezes == 0 {
+                        usar(*import, None, 1);
+                    }
+                }
+                Ligado::Local | Ligado::Derivado(_) => {}
+            }
+        }
+        fonte.curingas = soltos.iter().filter_map(|&i| indices[i]).collect();
+        fonte.curingas.sort_unstable();
+        for vista in self.chamadas {
+            let reatribuido = vista.declaracao.is_some_and(|i| declaracoes[i].reatribuido);
+            let destino = match if reatribuido { incerto(vista.destino) } else { vista.destino } {
+                Destino::Certo { import, nome } => match indices[import] {
+                    Some(import) => Destino::Certo { import, nome },
+                    None => continue,
+                },
+                Destino::Incerto(imports) => {
+                    let imports: Vec<usize> = imports.iter().filter_map(|&i| indices[i]).collect();
+                    if imports.is_empty() {
+                        continue;
+                    }
+                    Destino::Incerto(imports)
+                }
+            };
+            fonte.chamadas.push(Chamada { destino, argumentos: vista.argumentos, linha: vista.linha, coluna: vista.coluna });
+        }
+        self.fonte
+    }
+}
+
+fn incerto(destino: Destino) -> Destino {
+    match destino {
+        Destino::Certo { import, .. } => Destino::Incerto(vec![import]),
+        incerto => incerto,
+    }
+}

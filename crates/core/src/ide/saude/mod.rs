@@ -21,6 +21,7 @@ mod testes_conascencia;
 #[cfg(test)]
 mod testes_incremental;
 mod texto;
+mod ts;
 
 pub use conascencia::{Conascencia, Contagem, Dupla, Forma, Localidade, Nome, Par, Posicao};
 pub use diagnostico::{Diagnostico, NaoResolvido};
@@ -28,7 +29,7 @@ pub use texto::texto_para_chat;
 
 use crate::ide::files;
 use crate::ide::search::{self, SkipReason, Skipped};
-use caminho::{alfabetica, ate_a_raiz, pasta_de};
+use caminho::{alfabetica, ate_a_raiz, nome_de, pasta_de};
 use conascencia::Registro;
 use julgamento::{Cena, Julgado};
 use leitor::{Extraido, Leitor, Preparado, Projeto};
@@ -199,16 +200,18 @@ pub struct Analisador {
     leitores: Vec<Box<dyn Leitor>>,
     codigo: HashMap<String, Guardado<Extraido>>,
     manifestos: HashMap<String, Guardado<Vec<Preparado>>>,
+    /// Os manifestos que outros mandam ler (`Leitor::manifestos_referidos`), e de qual leitor são.
+    referidos: HashMap<String, usize>,
     anterior: Option<Anterior>,
 }
 
 impl Analisador {
     pub fn novo(dir: impl Into<PathBuf>) -> Analisador {
-        Analisador::com_leitores(dir, vec![Box::new(go::Go), Box::new(rust::Rust)])
+        Analisador::com_leitores(dir, vec![Box::new(go::Go), Box::new(rust::Rust), Box::new(ts::Ts)])
     }
 
     fn com_leitores(dir: impl Into<PathBuf>, leitores: Vec<Box<dyn Leitor>>) -> Analisador {
-        Analisador { dir: dir.into(), leitores, codigo: HashMap::new(), manifestos: HashMap::new(), anterior: None }
+        Analisador { dir: dir.into(), leitores, codigo: HashMap::new(), manifestos: HashMap::new(), referidos: HashMap::new(), anterior: None }
     }
 
     /// Lista o projeto, lê o que mudou e acerta a resolução e as medidas com isso. `progresso(lidos, total)` conta os
@@ -231,10 +234,16 @@ impl Analisador {
         let excluidas = prefixos(&config.excluidas);
         let excluido = |caminho: &str| excluidas.iter().any(|p| caminho.starts_with(p.as_str()));
         let ativos: Vec<(&str, Carimbo)> = presentes.iter().copied().filter(|(rel, _)| !excluido(rel)).collect();
-        let codigo: Vec<(&str, Carimbo, usize)> = ativos.iter().filter_map(|&(rel, c)| Some((rel, c, self.leitor_de(rel)?))).collect();
-        let manifestos: Vec<(&str, Carimbo)> = ativos.iter().copied().filter(|(rel, _)| self.eh_manifesto(rel)).collect();
-        let lido = self.atualizar(&codigo, &manifestos, &mut progresso)?;
-        diagnostico.arquivos_lidos = lido.lidos;
+        let codigo: Vec<(&str, Carimbo, usize)> = (ativos.iter())
+            .filter_map(|&(rel, c)| Some((rel, c, self.leitor_de(rel)?)))
+            .filter(|&(rel, _, leitor)| !self.leitores[leitor].ignora(rel))
+            .collect();
+        // Os referidos já conhecidos entram desde o começo, para não serem relidos à toa; estes valem mesmo em pasta
+        // excluída, porque quem os estende pode não estar nela.
+        let mut manifestos: Vec<(&str, Carimbo)> = (presentes.iter().copied())
+            .filter(|&(rel, _)| self.referidos.contains_key(rel) || (!excluido(rel) && self.eh_manifesto(rel)))
+            .collect();
+        let mut lido = self.atualizar(&codigo, &manifestos, &mut progresso)?;
         let (_, leitura) = fase("leitura");
         let disco = leitura.mul_f64(lido.parte_do_disco);
         diagnostico.tempos.push(("leitura de disco", disco));
@@ -244,6 +253,7 @@ impl Analisador {
         // arquivos ou outras pastas excluídas, ela não serve.
         let anterior = self.anterior.take().filter(|a| a.excluidas == excluidas && a.presentes.iter().eq(presentes.iter().map(|p| p.0)));
         let nada_mudou = lido.mudados.is_empty() && lido.manifestos_mudados.is_empty();
+        diagnostico.arquivos_lidos = lido.lidos;
         if let Some(a) = anterior.as_ref().filter(|a| nada_mudou && a.limite == config.limite) {
             let mut resultado = a.resultado.clone();
             diagnostico.tempos.extend(["resolução", "conascência", "medidas"].map(&mut fase));
@@ -252,6 +262,13 @@ impl Analisador {
             self.anterior = anterior;
             return Ok(resultado);
         }
+
+        // Com os mesmos arquivos e manifestos, os pedidos são os de antes.
+        let projeto = match anterior {
+            Some(_) if lido.manifestos_mudados.is_empty() => None,
+            _ => Some(self.completar_manifestos(&presentes, &codigo, &mut manifestos, &mut lido)?),
+        };
+        diagnostico.arquivos_lidos = lido.lidos;
 
         // Os arquivos de código da análise por pasta e leitor: é o que um alvo pasta (o pacote) abrange.
         let mut pacotes: HashMap<(&str, usize), Vec<&str>> = HashMap::new();
@@ -264,7 +281,7 @@ impl Analisador {
             // Só o limite mudou: os julgamentos são os mesmos.
             Some(a) if nada_mudou => (a.julgados, a.indices),
             anterior => {
-                let projeto = self.projeto(&presentes);
+                let projeto = projeto.unwrap_or_else(|| self.projeto(&presentes));
                 let cena = Cena { leitores: &self.leitores, codigo: &self.codigo, projeto, excluidas: &excluidas, pacotes: &pacotes, com_pacote: &com_pacote };
                 julgar(cena, anterior, &codigo, &lido, || resolucao = Some(fase("resolução")))?
             }
@@ -329,6 +346,47 @@ impl Analisador {
         Ok(resultado)
     }
 
+    /// Lê os manifestos que os já lidos mandam ler (`Leitor::manifestos_referidos`), até não faltar nenhum, e devolve o
+    /// projeto com todos. Os que deixaram de ser pedidos saem.
+    fn completar_manifestos<'a>(
+        &mut self,
+        presentes: &[(&'a str, Carimbo)],
+        codigo: &[(&str, Carimbo, usize)],
+        manifestos: &mut Vec<(&'a str, Carimbo)>,
+        lido: &mut Atualizacao,
+    ) -> Result<Projeto, String> {
+        loop {
+            let projeto = self.projeto(presentes);
+            let (mut pedidos, mut faltam) = (HashMap::new(), false);
+            for (i, leitor) in self.leitores.iter().enumerate() {
+                for caminho in leitor.manifestos_referidos(&projeto) {
+                    // As duas listas vêm da mesma listagem, em ordem.
+                    let Ok(k) = presentes.binary_search_by(|p| p.0.cmp(&caminho)) else { continue };
+                    if !manifestos.iter().any(|m| m.0 == caminho) {
+                        manifestos.push(presentes[k]);
+                        faltam = true;
+                    }
+                    pedidos.insert(caminho, i);
+                }
+            }
+            self.referidos = pedidos;
+            if !faltam {
+                let antes = manifestos.len();
+                manifestos.retain(|&(rel, _)| self.referidos.contains_key(rel) || self.eh_manifesto(rel));
+                if manifestos.len() == antes {
+                    return Ok(projeto);
+                }
+                // O que saiu não pode ficar no que esta rodada vê: uma análise do zero não o teria lido.
+                let vivos: HashSet<&str> = manifestos.iter().map(|m| m.0).collect();
+                self.manifestos.retain(|rel, _| vivos.contains(rel.as_str()));
+                return Ok(self.projeto(presentes));
+            }
+            let mais = self.atualizar(codigo, manifestos, &mut |_, _| {})?;
+            lido.lidos += mais.lidos;
+            lido.manifestos_mudados.extend(mais.manifestos_mudados);
+        }
+    }
+
     /// O projeto como os leitores o veem para resolver, ainda sem os índices.
     fn projeto(&self, presentes: &[(&str, Carimbo)]) -> Projeto {
         let preparados: BTreeMap<String, Vec<Preparado>> = self
@@ -362,7 +420,9 @@ impl Analisador {
         pedidos.sort_by_key(|p| Reverse(p.carimbo.tamanho()));
         let total = pedidos.len();
         progresso(0, total);
-        let (dir, leitores) = (&self.dir, &self.leitores);
+        let (dir, leitores, referidos) = (&self.dir, &self.leitores, &self.referidos);
+        // De quem é um manifesto: de quem o reconhece pelo nome, e de quem o pediu.
+        let e_dele = |i: usize, leitor: &dyn Leitor, rel: &str| leitor.e_manifesto(rel) || referidos.get(rel) == Some(&i);
         let base = files::base_projeto(dir);
         // Em nanossegundos, somados entre as threads.
         let (disco, parsing) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -375,10 +435,10 @@ impl Analisador {
                 somar(&disco, inicio.elapsed());
                 let inicio = Instant::now();
                 let lido = match pedido.leitor {
-                    Some(leitor) => Lido::Codigo(texto.map(|t| leitores[leitor].extrair(&t))),
+                    Some(leitor) => Lido::Codigo(texto.map(|t| leitores[leitor].extrair(pedido.caminho, &t))),
                     None => Lido::Manifesto(texto.map(|t| {
-                        let nome = nome_de(pedido.caminho);
-                        leitores.iter().filter(|l| l.manifestos().contains(&nome)).filter_map(|l| l.preparar(pedido.caminho, &t)).collect()
+                        let donos = leitores.iter().enumerate().filter(|&(i, l)| e_dele(i, l.as_ref(), pedido.caminho));
+                        donos.filter_map(|(_, l)| l.preparar(pedido.caminho, &t)).collect()
                     })),
                 };
                 somar(&parsing, inicio.elapsed());
@@ -400,9 +460,8 @@ impl Analisador {
                 Lido::Manifesto(leitura) => {
                     let novo = Guardado::novo(pedido.carimbo, leitura);
                     if self.manifestos.get(&caminho).is_none_or(|g| !g.mesma_recusa(&novo)) {
-                        let nome = nome_de(&caminho);
-                        let donos = self.leitores.iter().enumerate().filter(|(_, l)| l.manifestos().contains(&nome));
-                        manifestos_mudados.extend(donos.map(|(i, _)| i));
+                        let donos = self.leitores.iter().enumerate().filter(|(_, l)| l.e_manifesto(&caminho)).map(|(i, _)| i);
+                        manifestos_mudados.extend(donos.chain(self.referidos.get(&caminho).copied()));
                     }
                     self.manifestos.insert(caminho, novo);
                 }
@@ -420,7 +479,7 @@ impl Analisador {
     }
 
     fn eh_manifesto(&self, caminho: &str) -> bool {
-        self.leitores.iter().any(|l| l.manifestos().contains(&nome_de(caminho)))
+        self.leitores.iter().any(|l| l.e_manifesto(caminho))
     }
 
     /// Por leitor, as pastas que têm um manifesto dele que descreve um pacote.
@@ -435,7 +494,8 @@ impl Analisador {
     /// Quantos arquivos há de cada extensão que nenhum leitor lê (os manifestos são lidos), da mais numerosa à menos.
     fn sem_leitor(&self, arquivos: &[&str]) -> Vec<(String, usize)> {
         let mut contagem: BTreeMap<String, usize> = BTreeMap::new();
-        for rel in arquivos.iter().filter(|rel| self.leitor_de(rel).is_none() && !self.eh_manifesto(rel)) {
+        let manifesto = |rel: &str| self.eh_manifesto(rel) || self.referidos.contains_key(rel);
+        for rel in arquivos.iter().filter(|rel| self.leitor_de(rel).is_none() && !manifesto(rel)) {
             *contagem.entry(extensao(rel)).or_default() += 1;
         }
         let mut contagem: Vec<(String, usize)> = contagem.into_iter().collect();
@@ -547,10 +607,6 @@ fn prefixos(excluidas: &[String]) -> Vec<String> {
         .filter(|p| !p.trim_matches('/').is_empty())
         .map(|p| format!("{}/", p.trim_end_matches('/')))
         .collect()
-}
-
-fn nome_de(caminho: &str) -> &str {
-    caminho.rsplit('/').next().unwrap_or(caminho)
 }
 
 /// A extensão em minúsculas, sem o ponto; "" sem extensão (`.gitignore` não tem).

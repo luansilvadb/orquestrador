@@ -29,7 +29,7 @@ impl Resolvidos {
         self.0
             .iter()
             .filter_map(|(de, import, r)| match r {
-                Resolucao::NaoResolvida(motivo) => Some((de.as_str(), import.linha, *motivo)),
+                Resolucao::NaoResolvida(motivo) => Some((de.as_str(), import.linha, motivo.as_ref())),
                 _ => None,
             })
             .collect()
@@ -39,7 +39,7 @@ impl Resolvidos {
 fn resolver(arquivos: &[(&str, &str)]) -> Resolvidos {
     let manifestos: BTreeMap<String, Vec<Preparado>> =
         arquivos.iter().filter(|(c, _)| c.ends_with("Cargo.toml")).map(|(c, t)| (c.to_string(), vec![Rust.preparar(c, t).unwrap()])).collect();
-    let extraidos: Vec<(&str, Extraido)> = arquivos.iter().filter(|(c, _)| c.ends_with(".rs")).map(|&(c, t)| (c, Rust.extrair(t))).collect();
+    let extraidos: Vec<(&str, Extraido)> = arquivos.iter().filter(|(c, _)| c.ends_with(".rs")).map(|&(c, t)| (c, Rust.extrair(c, t))).collect();
     let mut projeto = Projeto::novo(arquivos.iter().map(|&(c, _)| c), manifestos);
     let dados: Vec<(&str, &Preparado)> = extraidos.iter().filter_map(|(c, e)| Some((*c, e.dados.as_ref()?))).collect();
     let indice = Rust.indexar(&dados, &projeto).unwrap();
@@ -54,7 +54,7 @@ fn resolver(arquivos: &[(&str, &str)]) -> Resolvidos {
 
 /// Os caminhos extraídos, sem o bloco nem as marcas de `Citado`.
 fn especificadores(texto: &str) -> Vec<String> {
-    Rust.extrair(texto).imports.iter().map(|i| Citado::de(i.especificador.split_once(' ').unwrap().1).caminho.to_string()).collect()
+    Rust.extrair("lib.rs", texto).imports.iter().map(|i| Citado::de(i.especificador.split_once(' ').unwrap().1).caminho.to_string()).collect()
 }
 
 const BASE: &str = "[package]\nname = \"meu-base\"\n";
@@ -583,7 +583,7 @@ fn extrair_situa_cada_caminho_e_pula_comentarios() {
     let texto = "fn f() {\n\tlet é = crate::a::b(c::d, <E as f::G>::H, i::<j::K>::l);\n}\n/* sem fim crate::z::w";
     // O que vem depois de um genérico (`>::H`, `::<…>::l`) é item do que veio antes.
     assert_eq!(especificadores(texto), ["crate::a::b", "c::d", "f::G", "j::K"]);
-    let imports = Rust.extrair(texto).imports;
+    let imports = Rust.extrair("lib.rs", texto).imports;
     assert_eq!((imports[0].linha, imports[0].coluna, imports[0].trecho.as_str()), (2, 10, "let é = crate::a::b(c::d, <E as f::G>::H, i::<j::K>::l);"));
     // Visibilidade e captura de genéricos não são caminhos; `r#` é só o nome.
     assert_eq!(especificadores("pub(in crate::a) fn f() -> impl Sized + use<'static> { r#mod::x() }"), ["mod::x"]);
@@ -999,7 +999,9 @@ fn glob_de_fora_no_pai_so_nao_desvia_o_submodulo_que_se_usa_como_modulo() {
 #[ignore = "analisa o repositório inteiro e imprime o relatório"]
 fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declare() {
     let raiz = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-    let config = |limite| Config { limite, excluidas: ["vendor/", "crates/ui/assets/", "crates/editor/assets/"].map(String::from).to_vec() };
+    // Os assets são bibliotecas de fora, e os testes do editor são amostras que importam arquivos que não existem.
+    let fora = ["vendor/", "crates/ui/assets/", "crates/editor/assets/", "crates/editor/tests/"];
+    let config = |limite| Config { limite, excluidas: fora.map(String::from).to_vec() };
     let mut analisador = Analisador::novo(raiz);
     let mut rodada = |limite| {
         let inicio = Instant::now();

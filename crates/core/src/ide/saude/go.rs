@@ -76,7 +76,7 @@ impl Leitor for Go {
         caminho_do_modulo(texto).map(|modulo| Arc::new(GoMod { modulo }) as Preparado)
     }
 
-    fn extrair(&self, texto: &str) -> Extraido {
+    fn extrair(&self, _caminho: &str, texto: &str) -> Extraido {
         let Some(arvore) = analisar(texto) else { return Extraido { imports: Vec::new(), dados: None, com_erro: true } };
         let linhas = Linhas::de(texto);
         let (imports, apelidos) = imports(texto, &arvore, &linhas);
@@ -212,12 +212,12 @@ impl Leitor for Go {
             [unico] => Some(unico),
             varios => varios.iter().filter(|c| sob(arquivo, c.1)).max_by_key(|c| c.1.len()),
         };
-        let Some(&(_, raiz, resto)) = escolhido else { return Resolucao::NaoResolvida("mais de um go.mod com este caminho de módulo") };
+        let Some(&(_, raiz, resto)) = escolhido else { return Resolucao::NaoResolvida("mais de um go.mod com este caminho de módulo".into()) };
         let pasta = [raiz, resto].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
         if projeto.arquivos_de(&pasta).iter().any(|nome| nome.ends_with(".go")) {
             Resolucao::Interna(format!("{pasta}/"))
         } else {
-            Resolucao::NaoResolvida("pacote não encontrado")
+            Resolucao::NaoResolvida("pacote não encontrado".into())
         }
     }
 
@@ -439,7 +439,7 @@ mod tests {
     }
 
     fn especificadores(texto: &str) -> Vec<String> {
-        Go.extrair(texto).imports.into_iter().map(|i| i.especificador).collect()
+        Go.extrair("m.go", texto).imports.into_iter().map(|i| i.especificador).collect()
     }
 
     #[test]
@@ -513,7 +513,7 @@ mod tests {
         assert!(!m.coesao.avaliada && !m.coesao.viola && m.coesao.componentes.is_empty());
         assert_eq!(m.acoplamento.valor, 1);
         assert_eq!(r.diagnostico.dependencias_resolvidas, 3);
-        let nao: Vec<(&str, u32, &str)> = r.diagnostico.nao_resolvidos.iter().map(|n| (n.citacao.arquivo.as_str(), n.citacao.linha, n.motivo)).collect();
+        let nao: Vec<(&str, u32, &str)> = r.diagnostico.nao_resolvidos.iter().map(|n| (n.citacao.arquivo.as_str(), n.citacao.linha, &*n.motivo)).collect();
         assert_eq!(nao, [("m/b.go", 4, "pacote não encontrado"), ("z/z.go", 2, "pacote não encontrado")]);
         assert_eq!(r.diagnostico.coesao_nao_avaliada, ["", "m", "z"]);
     }
@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn grupo_com_aliases_e_string_crua() {
         let texto = "package m\r\n\r\nimport (\r\n\tn \"a\"\r\n\t_ \"b\"\r\n\t. \"c\"\r\n\t`d`; \"e\"\r\n)\r\nimport apelido `f`\r\nimport . \"g\"\r\n";
-        let achados = Go.extrair(texto).imports;
+        let achados = Go.extrair("m.go", texto).imports;
         assert_eq!(achados.iter().map(|i| i.especificador.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d", "e", "f", "g"]);
         assert_eq!((achados[0].linha, achados[0].coluna, achados[0].trecho.as_str()), (4, 4, "n \"a\""));
         assert_eq!((achados[4].linha, achados[4].coluna, achados[4].trecho.as_str()), (7, 7, "`d`; \"e\""));
