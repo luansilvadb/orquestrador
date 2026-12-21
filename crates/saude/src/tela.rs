@@ -1,0 +1,951 @@
+//! A tela Saúde: cabeçalho com "Adicionar tudo ao Chat" e a configuração, a lista das pastas com problema e o detalhe de
+//! uma delas. A análise roda no motor do core, fora da thread da interface, a cada rodada da sondagem.
+use crate::logica::{self, Ajustes, Estado, PreferenciaSaude};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::{
+    div, img, prelude::*, px, relative, rgb, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId,
+    EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Stateful, Task,
+    TestSupportExt, WeakEntity, Window,
+};
+use orquestrador_core::ide::saude::{texto_para_chat, Analisador, Modulo, Resultado};
+use orquestrador_ui::estado;
+use orquestrador_ui::icones_arquivo::icone_arquivo;
+use orquestrador_ui::sondagem::{Sondagem, RITMO, SEM_FOCO};
+use orquestrador_ui::tema::{self, cor};
+use orquestrador_ui::widgets::{botao_icone, icone, Medida, TooltipTexto};
+use orquestrador_ui::{barra, Gatilho};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+mod icones {
+    pub const CHAT: &str = "icons/message-square-plus.svg";
+    pub const CONFIGURAR: &str = "icons/sliders-horizontal.svg";
+    pub const SETA: &str = "icons/chevron-right.svg";
+    pub const VOLTAR: &str = "icons/chevron-left.svg";
+    pub const MENOS: &str = "icons/minus.svg";
+    pub const MAIS: &str = "icons/plus.svg";
+    pub const FECHAR: &str = "icons/x.svg";
+    pub const COPIAR: &str = "icons/copy.svg";
+}
+
+/// O que a bancada trata.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventoSaude {
+    /// Abre o arquivo na linha e na coluna (UTF-16, a partir de 1). Clique simples pede prévia; duplo, aba permanente.
+    AbrirArquivo { caminho: String, linha: u32, coluna: u32, permanente: bool },
+    /// O texto das violações escolhidas, para o rascunho do Orquestrador.
+    AdicionarAoChat(String),
+    /// O número de pastas com violação mudou: o badge da navegação.
+    Violacoes,
+    /// Mensagem curta para o usuário.
+    Aviso(String),
+}
+
+pub struct TelaSaude {
+    raiz: PathBuf,
+    /// O nome da pasta do projeto: o título da raiz.
+    nome: String,
+    ajustes: Ajustes,
+    /// Fica fora daqui enquanto uma rodada o usa; guarda o estado entre elas.
+    analisador: Option<Analisador>,
+    resultado: Option<Rc<Resultado>>,
+    erro: Option<String>,
+    andamento: Option<(usize, usize)>,
+    /// A pasta do detalhe aberto.
+    aberto: Option<String>,
+    /// As linhas expandidas do detalhe: "d" ou "g" e a posição.
+    expandidos: HashSet<String>,
+    /// A última pasta clicada na lista.
+    marcada: Option<String>,
+    config_aberta: bool,
+    sobre_config: Gatilho,
+    /// Viva só enquanto o projeto é o ativo.
+    sondagem: Option<Sondagem>,
+    rota_aberta: bool,
+    rolagem_lista: ScrollHandle,
+    rolagem_detalhe: ScrollHandle,
+    foco: FocusHandle,
+}
+
+impl EventEmitter<EventoSaude> for TelaSaude {}
+
+impl Focusable for TelaSaude {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.foco.clone()
+    }
+}
+
+impl TelaSaude {
+    /// `raiz` é a pasta do projeto. Nada é analisado antes de [`definir_ativa`](Self::definir_ativa).
+    pub fn new(raiz: PathBuf, cx: &mut Context<Self>) -> Self {
+        let nome = raiz.file_name().unwrap_or(raiz.as_os_str()).to_string_lossy().into_owned();
+        TelaSaude {
+            raiz,
+            nome,
+            ajustes: Ajustes::default(),
+            analisador: None,
+            resultado: None,
+            erro: None,
+            andamento: None,
+            aberto: None,
+            expandidos: HashSet::new(),
+            marcada: None,
+            config_aberta: false,
+            sobre_config: Gatilho::default(),
+            sondagem: None,
+            rota_aberta: false,
+            rolagem_lista: ScrollHandle::new(),
+            rolagem_detalhe: ScrollHandle::new(),
+            foco: cx.focus_handle(),
+        }
+    }
+
+    // ---------- API da bancada ----------
+
+    /// `projeto_ativo`: a sondagem só existe para o projeto à vista; ao trocar, o estado da análise é descartado.
+    /// `rota_aberta`: a tela está na faixa lateral (rodadas mais próximas).
+    pub fn definir_ativa(&mut self, projeto_ativo: bool, rota_aberta: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !projeto_ativo {
+            self.descartar(cx);
+            return;
+        }
+        let ritmo = if rota_aberta { RITMO } else { SEM_FOCO };
+        let abriu = rota_aberta && !self.rota_aberta;
+        self.rota_aberta = rota_aberta;
+        match &self.sondagem {
+            Some(s) => {
+                s.definir_ritmo(ritmo);
+                if abriu {
+                    s.cutucar();
+                }
+            }
+            None => {
+                let mut pref: PreferenciaSaude = estado::ler(cx);
+                self.ajustes = pref.projetos.remove(&self.chave()).unwrap_or_default();
+                self.sondagem = Some(Sondagem::iniciar(ritmo, |this: &mut Self, _, cx| this.rodada(cx), window, cx));
+            }
+        }
+    }
+
+    /// Lote terminado ou arquivo salvo: uma rodada já.
+    pub fn cutucar(&self) {
+        if let Some(s) = &self.sondagem {
+            s.cutucar();
+        }
+    }
+
+    /// Quantas pastas têm violação.
+    pub fn violacoes(&self) -> usize {
+        self.resultado.as_ref().map_or(0, |r| r.violacoes.len())
+    }
+
+    // ---------- análise ----------
+
+    fn descartar(&mut self, cx: &mut Context<Self>) {
+        // Largar a sondagem cancela a rodada em curso, e o analisador dela vai junto.
+        if self.sondagem.take().is_none() {
+            return;
+        }
+        self.analisador = None;
+        self.resultado = None;
+        self.erro = None;
+        self.andamento = None;
+        self.aberto = None;
+        self.expandidos.clear();
+        self.marcada = None;
+        self.config_aberta = false;
+        self.rota_aberta = false;
+        cx.notify();
+    }
+
+    fn rodada(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let mut analisador = self.analisador.take().unwrap_or_else(|| Analisador::novo(self.raiz.clone()));
+        let config = self.ajustes.config();
+        let (envio, recebo) = async_channel::unbounded();
+        let analise = cx.background_spawn(async move {
+            let resultado = analisador.analisar(&config, |feitos, total| {
+                let _ = envio.try_send((feitos, total));
+            });
+            drop(envio);
+            (analisador, resultado)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            // O canal fecha quando a análise acaba.
+            while let Ok(mut passo) = recebo.recv().await {
+                while let Ok(mais) = recebo.try_recv() {
+                    passo = mais;
+                }
+                if this.update(cx, |this, cx| this.avancar(passo, cx)).is_err() {
+                    return;
+                }
+            }
+            let (analisador, resultado) = analise.await;
+            let _ = this.update(cx, |this, cx| this.receber(analisador, resultado, cx));
+        })
+    }
+
+    fn avancar(&mut self, passo: (usize, usize), cx: &mut Context<Self>) {
+        self.andamento = Some(passo);
+        // Com resultado na tela, o andamento não aparece.
+        if self.resultado.is_none() {
+            cx.notify();
+        }
+    }
+
+    fn receber(&mut self, analisador: Analisador, resposta: Result<Resultado, String>, cx: &mut Context<Self>) {
+        self.analisador = Some(analisador);
+        self.andamento = None;
+        match resposta {
+            Ok(novo) => {
+                let antes = self.violacoes();
+                let igual = self.erro.is_none()
+                    && self.resultado.as_ref().is_some_and(|a| {
+                        a.violacoes == novo.violacoes && a.linguagem_suportada == novo.linguagem_suportada
+                    });
+                self.erro = None;
+                // Sempre o mais novo, pelo diagnóstico; a tela só redesenha quando muda o que ela mostra.
+                self.resultado = Some(Rc::new(novo));
+                if igual {
+                    return;
+                }
+                if self.aberto.as_ref().is_some_and(|m| self.modulo(m).is_none()) {
+                    self.voltar(cx);
+                }
+                if antes != self.violacoes() {
+                    cx.emit(EventoSaude::Violacoes);
+                }
+            }
+            Err(e) => {
+                if self.erro.as_ref() == Some(&e) {
+                    return;
+                }
+                self.erro = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn modulo(&self, caminho: &str) -> Option<&Modulo> {
+        self.resultado.as_ref()?.violacoes.iter().find(|m| m.caminho == caminho)
+    }
+
+    // ---------- ações ----------
+
+    fn chave(&self) -> String {
+        self.raiz.to_string_lossy().into_owned()
+    }
+
+    /// Muda os ajustes do projeto, grava e analisa de novo.
+    fn ajustar(&mut self, mudar: impl FnOnce(&mut Ajustes), cx: &mut Context<Self>) {
+        let antes = self.ajustes.clone();
+        mudar(&mut self.ajustes);
+        if self.ajustes == antes {
+            return;
+        }
+        let mut pref: PreferenciaSaude = estado::ler(cx);
+        pref.definir(&self.chave(), &self.ajustes);
+        estado::gravar(&pref, cx);
+        self.cutucar();
+        cx.notify();
+    }
+
+    fn abrir(&mut self, modulo: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.marcada = Some(modulo.clone());
+        self.aberto = Some(modulo);
+        self.expandidos.clear();
+        self.config_aberta = false;
+        self.rolagem_detalhe = ScrollHandle::new();
+        self.foco.focus(window, cx);
+        cx.notify();
+    }
+
+    fn voltar(&mut self, cx: &mut Context<Self>) {
+        self.aberto = None;
+        self.expandidos.clear();
+        cx.notify();
+    }
+
+    fn alternar(&mut self, chave: String, cx: &mut Context<Self>) {
+        if !self.expandidos.remove(&chave) {
+            self.expandidos.insert(chave);
+        }
+        cx.notify();
+    }
+
+    /// Todas as violações (`None`) ou a de uma pasta.
+    fn adicionar_ao_chat(&mut self, modulo: Option<&str>, cx: &mut Context<Self>) {
+        let Some(r) = &self.resultado else { return };
+        let violacoes: Vec<&Modulo> = r.violacoes.iter().filter(|m| modulo.is_none_or(|c| m.caminho == c)).collect();
+        if violacoes.is_empty() {
+            return;
+        }
+        let texto = texto_para_chat(&self.raiz, violacoes);
+        cx.emit(EventoSaude::AdicionarAoChat(texto));
+    }
+
+    fn copiar(&mut self, texto: String, aviso: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(texto));
+        cx.emit(EventoSaude::Aviso(aviso.to_string()));
+    }
+
+    fn excluir(&mut self, modulo: &str, cx: &mut Context<Self>) {
+        self.ajustar(|a| { logica::excluir(&mut a.excluidas, modulo); }, cx);
+        cx.emit(EventoSaude::Aviso(format!("{modulo}/ excluída da análise.")));
+    }
+
+    fn copiar_diagnostico(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = &self.resultado else { return };
+        let texto = r.diagnostico.texto();
+        self.config_aberta = false;
+        self.copiar(texto, "Diagnóstico copiado.", cx);
+        cx.notify();
+    }
+
+    fn tecla(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "escape" if self.config_aberta => {
+                self.config_aberta = false;
+                cx.notify();
+            }
+            "escape" | "backspace" if self.aberto.is_some() => self.voltar(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    // ---------- desenho ----------
+
+    fn cabecalho(&self, cx: &mut Context<Self>) -> Div {
+        let base = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .h(tema::FAIXA)
+            .pl(px(12.))
+            .pr(px(6.))
+            .border_b_1()
+            .border_color(cor::hairline());
+        if self.aberto.is_some() {
+            return base.child(
+                div()
+                    .id("saude-voltar")
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .h(px(26.))
+                    .pl(px(2.))
+                    .pr(px(8.))
+                    .ml(px(-6.))
+                    .rounded(tema::RAIO_SM)
+                    .text_size(tema::TEXTO_LABEL)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cor::text_secondary())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cor::fill_muted()).text_color(cor::text_primary()))
+                    .on_click(cx.listener(|this, _, _, cx| this.voltar(cx)))
+                    .child(icone(icones::VOLTAR, 15., cor::text_secondary()))
+                    .child("Saúde")
+                    .test_support(),
+            );
+        }
+        let acao = |id: &'static str, caminho: &'static str| {
+            botao_icone(id, icone(caminho, 15., cor::text_secondary()), Medida::Secao, true)
+        };
+        base.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(tema::TEXTO_LABEL)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cor::text_secondary())
+                .child("Saúde"),
+        )
+        .when(self.violacoes() > 0 && self.erro.is_none(), |d| {
+            d.child(
+                acao("saude-tudo", icones::CHAT)
+                    .tooltip_texto("Adicionar tudo ao Chat")
+                    .on_click(cx.listener(|this, _, _, cx| this.adicionar_ao_chat(None, cx)))
+                    .test_support(),
+            )
+        })
+        .child(
+            self.sobre_config
+                .marcar(acao("saude-configurar", icones::CONFIGURAR))
+                .tooltip_texto("Configuração")
+                .when(self.config_aberta, |d| d.bg(cor::fill_hover()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.config_aberta = !this.config_aberta;
+                    cx.notify();
+                }))
+                .test_support(),
+        )
+    }
+
+    fn lista(&self, cx: &mut Context<Self>) -> Div {
+        let violacoes = self.resultado.as_ref().map_or(&[][..], |r| &r.violacoes);
+        let eu = cx.weak_entity();
+        let mut lista = div().flex().flex_col();
+        for (i, item) in logica::lista(violacoes, &self.nome).into_iter().enumerate() {
+            let marcada = self.marcada.as_ref() == Some(&item.modulo);
+            let (modulo, titulo, eu) = (item.modulo.clone(), item.titulo.clone(), eu.clone());
+            lista = lista.child(
+                div()
+                    .id(("saude-item", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(cor::hairline_soft())
+                    .cursor_pointer()
+                    .when(marcada, |d| d.bg(cor::fill_hover()))
+                    .when(!marcada, |d| d.hover(|s| s.bg(cor::fill_muted())))
+                    .on_click(cx.listener(move |this, _, w, cx| this.abrir(modulo.clone(), w, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                caminho_cortado(item.titulo)
+                                    .text_size(tema::TEXTO_MENU)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cor::aba_ativa_texto()),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .truncate()
+                                    .text_size(tema::TEXTO_LABEL)
+                                    .text_color(cor::text_secondary())
+                                    .child(item.subtitulo),
+                            ),
+                    )
+                    .child(icone(icones::SETA, 15., cor::text_tertiary()))
+                    .test_support()
+                    .context_menu(move |m: PopupMenu, _, _| menu_do_item(m, &eu, &item.modulo, &titulo)),
+            );
+        }
+        lista
+    }
+
+    fn detalhe(&self, m: &Modulo, cx: &mut Context<Self>) -> Div {
+        let titulo = logica::titulo(&m.caminho, &self.nome);
+        let mut corpo = div().flex().flex_col().px(px(14.)).pt(px(16.)).pb(px(18.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pb(px(12.))
+                .border_b_1()
+                .border_color(cor::hairline())
+                .text_size(tema::TEXTO_MENU)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cor::aba_ativa_texto())
+                .child(img(icone_arquivo(&titulo, true, false)).size(px(15.)).flex_none())
+                .child(caminho_cortado(titulo.clone()).flex_1()),
+        );
+        if m.acoplamento.viola {
+            let frase = logica::frase_acoplamento(m.acoplamento.valor);
+            corpo = corpo
+                .child(secao(logica::ACOPLAMENTO, frase, logica::PORQUE_ACOPLAMENTO, "Dependências"))
+                .children(self.dependencias(m, cx));
+        }
+        if m.coesao.viola {
+            let frase = logica::frase_coesao(m.coesao.valor);
+            corpo = corpo
+                .when(m.acoplamento.viola, |d| d.child(div().mt(px(10.)).h(px(1.)).bg(cor::hairline())))
+                .child(secao(logica::COESAO, frase, logica::PORQUE_COESAO, "Arquivos"))
+                .children(self.grupos(m, &titulo, cx));
+        }
+        let modulo = m.caminho.clone();
+        corpo.child(
+            botao_largo("saude-chat", icones::CHAT, "Adicionar ao Chat")
+                .mt(px(20.))
+                .on_click(cx.listener(move |this, _, _, cx| this.adicionar_ao_chat(Some(&modulo), cx)))
+                .test_support(),
+        )
+    }
+
+    /// Uma linha por pasta de destino; expandida, os arquivos da pasta analisada que dependem dela.
+    fn dependencias(&self, m: &Modulo, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut linhas = Vec::new();
+        for (i, destino) in logica::destinos(m, &self.nome).into_iter().enumerate() {
+            let chave = format!("d{i}");
+            let aberta = self.expandidos.contains(&chave);
+            linhas.push(
+                linha(("saude-destino", i))
+                    .on_click(cx.listener(move |this, _, _, cx| this.alternar(chave.clone(), cx)))
+                    .child(img(icone_arquivo(&destino.titulo, true, false)).size(px(16.)).flex_none())
+                    .child(caminho_cortado(destino.titulo).flex_1())
+                    .test_support()
+                    .into_any_element(),
+            );
+            if !aberta {
+                continue;
+            }
+            for (j, c) in destino.arquivos.into_iter().enumerate() {
+                let dica = format!("{}:{}\n{}", c.arquivo, c.linha, c.trecho);
+                let caminho = c.arquivo.clone();
+                linhas.push(
+                    linha(SharedString::from(format!("saude-citante-{i}-{j}")))
+                        .pl(px(26.))
+                        .text_color(cor::text_secondary())
+                        .tooltip_texto(dica)
+                        .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
+                            cx.emit(EventoSaude::AbrirArquivo {
+                                caminho: caminho.clone(),
+                                linha: c.linha,
+                                coluna: c.coluna,
+                                permanente: ev.click_count() >= 2,
+                            })
+                        }))
+                        .child(img(icone_arquivo(&c.arquivo, false, false)).size(px(16.)).flex_none())
+                        .child(caminho_cortado(c.arquivo).flex_1())
+                        .test_support()
+                        .into_any_element(),
+                );
+            }
+        }
+        linhas
+    }
+
+    /// Uma linha por grupo, com a pasta; expandida, os nomes dos arquivos dele.
+    fn grupos(&self, m: &Modulo, titulo: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut linhas = Vec::new();
+        for (i, grupo) in logica::grupos(m).into_iter().enumerate() {
+            let chave = format!("g{i}");
+            let aberta = self.expandidos.contains(&chave);
+            linhas.push(
+                linha(("saude-grupo", i))
+                    .on_click(cx.listener(move |this, _, _, cx| this.alternar(chave.clone(), cx)))
+                    .child(img(icone_arquivo(titulo, true, false)).size(px(16.)).flex_none())
+                    .child(caminho_cortado(titulo.to_string()).flex_1())
+                    .test_support()
+                    .into_any_element(),
+            );
+            if !aberta {
+                continue;
+            }
+            for (j, membro) in grupo.into_iter().enumerate() {
+                let base = linha(SharedString::from(format!("saude-membro-{i}-{j}")))
+                    .pl(px(26.))
+                    .text_color(cor::text_secondary())
+                    .child(img(icone_arquivo(&membro.caminho, membro.pasta, false)).size(px(16.)).flex_none())
+                    .child(div().flex_1().min_w_0().truncate().child(membro.nome));
+                // Subpasta não abre no editor.
+                let base = if membro.pasta {
+                    base.cursor_default()
+                } else {
+                    let caminho = membro.caminho;
+                    base.on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
+                        cx.emit(EventoSaude::AbrirArquivo {
+                            caminho: caminho.clone(),
+                            linha: 1,
+                            coluna: 1,
+                            permanente: ev.click_count() >= 2,
+                        })
+                    }))
+                };
+                linhas.push(base.test_support().into_any_element());
+            }
+        }
+        linhas
+    }
+
+    fn conteudo(&self, cx: &mut Context<Self>) -> Div {
+        match logica::estado(self.resultado.as_deref(), self.erro.as_deref(), self.andamento) {
+            Estado::Aguardando => div(),
+            Estado::Analisando(feitos, total) => nota(logica::progresso(feitos, total)).child(
+                div()
+                    .mt(px(8.))
+                    .h(px(2.))
+                    .bg(cor::fill_muted())
+                    .child(div().h_full().w(relative(feitos as f32 / total as f32)).bg(rgb(0x555555))),
+            ),
+            Estado::Erro(e) => nota(e.to_string()).text_color(cor::signal_error()),
+            Estado::NaoSuportada => nota(logica::NAO_SUPORTADA),
+            Estado::SemProblemas => nota(logica::SEM_PROBLEMAS),
+            Estado::Lista => self.lista(cx),
+        }
+    }
+
+    /// O popover do ⚙.
+    fn configuracao(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let limite = self.ajustes.limite;
+        let passo = |id: &'static str, caminho: &'static str, habilitado: bool| {
+            botao_icone(id, icone(caminho, 13., cor::text_secondary()), Medida::Pequena, habilitado)
+                .border_1()
+                .border_color(cor::borda_botao())
+        };
+        let titulo = |t: &'static str| {
+            div().mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM).text_color(cor::text_secondary()).child(t)
+        };
+        let limites = div().child(titulo("Limite de dependências")).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(passo("saude-menos", icones::MENOS, limite > 1).when(limite > 1, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| this.ajustar(|a| a.limite -= 1, cx)))
+                }))
+                .child(
+                    div()
+                        .min_w(px(30.))
+                        .flex()
+                        .justify_center()
+                        .text_size(tema::TEXTO_BODY)
+                        .text_color(cor::text_primary())
+                        .child(limite.to_string()),
+                )
+                .child(
+                    passo("saude-mais", icones::MAIS, limite < logica::LIMITE_MAXIMO)
+                        .when(limite < logica::LIMITE_MAXIMO, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| this.ajustar(|a| a.limite += 1, cx)))
+                        })
+                        .test_support(),
+                )
+                .child(div().ml(px(4.)).text_size(px(11.5)).text_color(cor::text_tertiary()).child(format!(
+                    "padrão {}",
+                    Ajustes::default().limite
+                ))),
+        );
+        let mut excluidas = div().id("saude-excluidas").flex().flex_col().max_h(px(192.)).overflow_y_scroll();
+        for (i, pasta) in self.ajustes.excluidas.iter().enumerate() {
+            let alvo = pasta.clone();
+            excluidas = excluidas.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(24.))
+                    .font_family(tema::FONTE_MONO)
+                    .text_size(tema::TEXTO_LABEL)
+                    .child(caminho_cortado(pasta.clone()).flex_1())
+                    .child(
+                        botao_icone(("saude-incluir", i), icone(icones::FECHAR, 12., cor::text_secondary()), Medida::Secao, true)
+                            .size(px(20.))
+                            .tooltip_texto("Incluir de novo")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ajustar(|a| a.excluidas.retain(|p| *p != alvo), cx)
+                            })),
+                    ),
+            );
+        }
+        div()
+            .id("saude-config")
+            .absolute()
+            .top(px(40.))
+            .left(px(8.))
+            .right(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(12.))
+            .rounded(tema::RAIO_MD)
+            .bg(cor::raised_black())
+            .border_1()
+            .border_color(cor::hairline())
+            .text_size(px(12.5))
+            .text_color(cor::titlebar_text())
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if !this.sobre_config.sobre() {
+                    this.config_aberta = false;
+                    cx.notify();
+                }
+            }))
+            .child(limites)
+            .child(div().child(titulo("Pastas excluídas")).child(excluidas))
+            .child(
+                botao_largo("saude-diagnostico", icones::COPIAR, "Copiar diagnóstico")
+                    .when(self.resultado.is_none(), |d| d.opacity(0.35))
+                    .on_click(cx.listener(|this, _, _, cx| this.copiar_diagnostico(cx))),
+            )
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(cor::hairline())
+                    .text_size(px(11.5))
+                    .text_color(cor::text_tertiary())
+                    .child("Salvo no estado do app, por projeto."),
+            )
+    }
+}
+
+/// Item do menu de contexto que roda na tela.
+fn item_menu_tela(
+    eu: &WeakEntity<TelaSaude>,
+    rotulo: &'static str,
+    f: impl Fn(&mut TelaSaude, &mut Context<TelaSaude>) + 'static,
+) -> PopupMenuItem {
+    let eu = eu.clone();
+    PopupMenuItem::new(rotulo).on_click(move |_, _, cx| {
+        let _ = eu.update(cx, |t, cx| f(t, cx));
+    })
+}
+
+/// O clique direito num item da lista.
+fn menu_do_item(m: PopupMenu, eu: &WeakEntity<TelaSaude>, modulo: &str, titulo: &str) -> PopupMenu {
+    let (chat, excluir, caminho) = (modulo.to_string(), modulo.to_string(), titulo.to_string());
+    let m = m
+        .item(item_menu_tela(eu, "Adicionar ao Chat", move |t, cx| t.adicionar_ao_chat(Some(&chat), cx)))
+        .separator()
+        .item(item_menu_tela(eu, "Copiar caminho", move |t, cx| t.copiar(caminho.clone(), "Caminho copiado", cx)));
+    // Excluir a raiz seria excluir o projeto inteiro.
+    if modulo.is_empty() {
+        m
+    } else {
+        m.item(item_menu_tela(eu, "Excluir da análise", move |t, cx| t.excluir(&excluir, cx)))
+    }
+}
+
+/// O caminho numa linha só, cortado no começo ("…/terminal/escolha.rs"): o fim é o que diz qual é.
+fn caminho_cortado(caminho: String) -> Div {
+    div().min_w_0().truncate().text_ellipsis_start().child(caminho)
+}
+
+/// Linha clicável do detalhe; o fundo do hover passa 6 px do texto de cada lado.
+fn linha(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .px(px(6.))
+        .mx(px(-6.))
+        .rounded(tema::RAIO_MENU)
+        .text_size(px(12.5))
+        .text_color(cor::titlebar_text())
+        .cursor_pointer()
+        .hover(|s| s.bg(cor::fill_muted()))
+}
+
+/// O começo de uma seção do detalhe: o problema, a frase, o porquê e o título da lista.
+fn secao(problema: &'static str, frase: String, porque: &'static str, lista: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .pt(px(14.))
+        .child(div().text_size(tema::TEXTO_BODY).font_weight(FontWeight::SEMIBOLD).text_color(cor::ink_white()).child(problema))
+        .child(div().mt(px(8.)).text_size(px(12.5)).line_height(px(19.)).text_color(cor::titlebar_text()).child(frase))
+        .child(div().mt(px(4.)).text_size(px(12.5)).line_height(px(19.)).text_color(cor::text_tertiary()).child(porque))
+        .child(
+            div()
+                .mt(px(20.))
+                .mb(px(6.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cor::text_tertiary())
+                .child(lista),
+        )
+}
+
+/// O botão de largura inteira ("Adicionar ao Chat", "Copiar diagnóstico").
+fn botao_largo(id: &'static str, caminho: &'static str, rotulo: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .h(px(30.))
+        .rounded(tema::RAIO_SM)
+        .bg(cor::fill_muted())
+        .border_1()
+        .border_color(cor::borda_botao())
+        .text_size(px(12.5))
+        .text_color(cor::titlebar_text())
+        .cursor_pointer()
+        .hover(|s| s.bg(cor::fill_hover()))
+        .child(icone(caminho, 14., cor::titlebar_text()))
+        .child(rotulo)
+}
+
+/// A linha de estado no lugar da lista.
+fn nota(texto: impl Into<SharedString>) -> Div {
+    div().px(px(12.)).py(px(10.)).text_size(tema::TEXTO_LABEL).text_color(cor::text_tertiary()).child(texto.into())
+}
+
+impl Render for TelaSaude {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cabecalho = self.cabecalho(cx);
+        let detalhe = self.aberto.as_deref().filter(|_| self.erro.is_none()).and_then(|c| self.modulo(c).cloned());
+        let (rolagem, conteudo) = match &detalhe {
+            Some(m) => (self.rolagem_detalhe.clone(), self.detalhe(m, cx)),
+            None => (self.rolagem_lista.clone(), self.conteudo(cx)),
+        };
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(div().id("saude-conteudo").size_full().overflow_y_scroll().track_scroll(&rolagem).child(conteudo))
+            .child(barra::lista_vertical(&rolagem));
+        let config = self.config_aberta.then(|| self.configuracao(cx));
+        div()
+            .id("saude")
+            .relative()
+            .track_focus(&self.foco)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.tecla(ev, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .font_family(tema::FONTE)
+            .text_color(cor::text_primary())
+            .child(cabecalho)
+            .child(area)
+            .children(config)
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    /// Projeto TS com `src/pedidos` acima do limite de dependências (11) e `src/soltos` com dois assuntos sem relação.
+    fn projeto(tag: &str) -> PathBuf {
+        let raiz = std::env::temp_dir().join(format!("orq-saude-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let escrever = |caminho: &str, texto: &str| {
+            let p = raiz.join(caminho);
+            std::fs::create_dir_all(p.parent().expect("pasta")).expect("criar");
+            std::fs::write(p, texto).expect("gravar");
+        };
+        for i in 0..11 {
+            escrever(&format!("src/m{i}/x.ts"), "export const x = 1;\n");
+        }
+        let imports: String = (0..11).map(|i| format!("import {{ x as x{i} }} from '../m{i}/x';\n")).collect();
+        escrever("src/pedidos/criar.ts", &imports);
+        for par in ["a", "b"] {
+            escrever(&format!("src/soltos/{par}.ts"), &format!("export const {par} = 1;\n"));
+            escrever(&format!("src/soltos/usa-{par}.ts"), &format!("import {{ {par} }} from './{par}';\nexport const u{par} = {par};\n"));
+        }
+        raiz
+    }
+
+    type Eventos = Rc<RefCell<Vec<EventoSaude>>>;
+
+    fn montar<'a>(raiz: &Path, cx: &'a mut TestAppContext) -> (Entity<TelaSaude>, Eventos, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            orquestrador_ui::tema::aplicar(cx);
+            // Em memória: é o que guarda os ajustes por projeto entre a troca e a volta.
+            estado::instalar(Rc::new(RefCell::new(estado::Estado::abrir(None))), cx);
+        });
+        let raiz = raiz.to_path_buf();
+        let (tela, vcx) = cx.add_window_view(|_, cx| TelaSaude::new(raiz, cx));
+        let eventos = Eventos::default();
+        let e = eventos.clone();
+        vcx.update(|w, cx| {
+            cx.subscribe(&tela, move |_, ev: &EventoSaude, _| e.borrow_mut().push(ev.clone())).detach();
+            tela.update(cx, |t, cx| t.definir_ativa(true, true, w, cx));
+        });
+        desenhar(vcx);
+        (tela, eventos, vcx)
+    }
+
+    /// Deixa a rodada em curso acabar e redesenha.
+    fn desenhar(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+    }
+
+    fn clicar(vcx: &mut VisualTestContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        vcx.update(|w, cx| w.click(id, cx));
+        desenhar(vcx);
+    }
+
+    fn titulos(tela: &Entity<TelaSaude>, vcx: &mut VisualTestContext) -> Vec<String> {
+        vcx.update(|_, cx| {
+            let t = tela.read(cx);
+            let violacoes = t.resultado.as_ref().map_or(&[][..], |r| &r.violacoes);
+            logica::lista(violacoes, &t.nome).into_iter().map(|i| i.titulo).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn detalhe_abre_o_arquivo_na_linha_e_manda_ao_chat(cx: &mut TestAppContext) {
+        let raiz = projeto("detalhe");
+        let (tela, eventos, vcx) = montar(&raiz, cx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        assert_eq!(eventos.borrow().as_slice(), [EventoSaude::Violacoes], "o badge muda uma vez");
+
+        clicar(vcx, ("saude-item", 0_usize));
+        clicar(vcx, ("saude-destino", 0_usize));
+        clicar(vcx, "saude-citante-0-0");
+        let aberto = eventos.borrow().last().cloned();
+        assert_eq!(
+            aberto,
+            Some(EventoSaude::AbrirArquivo { caminho: "src/pedidos/criar.ts".into(), linha: 1, coluna: 25, permanente: false })
+        );
+
+        clicar(vcx, "saude-chat");
+        let ultimo = eventos.borrow().last().cloned();
+        let Some(EventoSaude::AdicionarAoChat(texto)) = ultimo else { panic!("{ultimo:?}") };
+        assert!(texto.contains("src/pedidos") && !texto.contains("src/soltos"), "só a pasta aberta:\n{texto}");
+
+        clicar(vcx, "saude-voltar");
+        clicar(vcx, "saude-tudo");
+        let ultimo = eventos.borrow().last().cloned();
+        let Some(EventoSaude::AdicionarAoChat(texto)) = ultimo else { panic!("{ultimo:?}") };
+        assert!(texto.contains("src/pedidos") && texto.contains("src/soltos"), "{texto}");
+
+        clicar(vcx, ("saude-item", 1_usize));
+        clicar(vcx, ("saude-grupo", 0_usize));
+        clicar(vcx, "saude-membro-0-0");
+        let ultimo = eventos.borrow().last().cloned();
+        assert!(
+            matches!(&ultimo, Some(EventoSaude::AbrirArquivo { caminho, linha: 1, .. }) if caminho.starts_with("src/soltos/")),
+            "{ultimo:?}"
+        );
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[gpui_kit::test]
+    fn ajustes_valem_por_projeto_e_trocar_de_projeto_descarta(cx: &mut TestAppContext) {
+        let raiz = projeto("ajustes");
+        let (tela, _, vcx) = montar(&raiz, cx);
+        clicar(vcx, "saude-configurar");
+        // Limite 11: as 11 dependências deixam de violar.
+        clicar(vcx, "saude-mais");
+        assert_eq!(titulos(&tela, vcx), ["src/soltos"]);
+
+        // Excluir a pasta do detalhe aberto: ela sai da lista, e o detalhe fecha.
+        clicar(vcx, ("saude-item", 0_usize));
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.excluir("src/soltos", cx)));
+        desenhar(vcx);
+        assert_eq!(titulos(&tela, vcx), Vec::<String>::new());
+        vcx.update(|_, cx| assert_eq!(tela.read(cx).aberto, None));
+
+        // Fechar ou trocar o projeto descarta; ao voltar, os ajustes gravados valem.
+        vcx.update(|w, cx| tela.update(cx, |t, cx| t.definir_ativa(false, false, w, cx)));
+        vcx.update(|_, cx| {
+            let t = tela.read(cx);
+            assert!(t.resultado.is_none() && t.analisador.is_none() && t.sondagem.is_none());
+        });
+        vcx.update(|w, cx| tela.update(cx, |t, cx| t.definir_ativa(true, false, w, cx)));
+        desenhar(vcx);
+        vcx.update(|_, cx| {
+            let t = tela.read(cx);
+            assert_eq!(t.ajustes, Ajustes { limite: 11, excluidas: vec!["src/soltos/".into()] });
+            assert_eq!(t.violacoes(), 0);
+            assert!(t.resultado.is_some(), "com a rota fechada a análise roda (o badge)");
+        });
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+}

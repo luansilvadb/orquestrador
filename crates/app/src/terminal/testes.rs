@@ -551,6 +551,55 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     std::env::remove_var("ORQ_FAKE_DELEGAR");
 }
 
+/// A rota Saúde de ponta a ponta: o badge e a lista saem da análise, e "Adicionar ao Chat" cola no rascunho do
+/// orquestrador com o bracketed paste que a CLI ligou (a sequência atravessa o ConPTY).
+#[gpui_kit::test]
+fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) {
+    let Some((fake, app)) = falsos() else {
+        panic!("falta examples\\fake_cli.exe e o executável do app em target (rode `cargo test --workspace`)");
+    };
+    let tmp = Tmp::new("gpui-term", "saude");
+    let pasta = tmp.0.join("projeto");
+    for i in 0..11 {
+        std::fs::create_dir_all(pasta.join(format!("src/m{i}"))).expect("pasta");
+        std::fs::write(pasta.join(format!("src/m{i}/x.ts")), "export const x = 1;\n").expect("x");
+    }
+    std::fs::create_dir_all(pasta.join("src/pedidos")).expect("pasta");
+    let imports: String = (0..11).map(|i| format!("import {{ x as x{i} }} from '../m{i}/x';\n")).collect();
+    std::fs::write(pasta.join("src/pedidos/criar.ts"), imports).expect("criar");
+    let exes = cli::Exes::new(fake.display().to_string(), fake.display().to_string(), app.display().to_string());
+    let (janela, b) = montar_com(cx, &tmp, exes);
+    b.update(cx, |b, cx| b.abrir(pasta.clone(), cx));
+    esperar(cx, janela, Duration::from_secs(10), |cx| cx.update(|cx| b.read(cx).ativa.is_some()));
+    let projeto = cx.update(|cx| b.read(cx).ativa.clone());
+    let id = projeto.clone().expect("ativa");
+    let t = terminais(cx, &b);
+    let saude = cx.update(|cx| b.read(cx).telas[&id].saude.clone());
+
+    desenhar(cx, janela);
+    cx.update_window(janela.into(), |_, window, cx| window.click("abrir-terminal", cx)).expect("janela");
+    esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
+    cx.update_window(janela.into(), |_, window, cx| window.click("ferramenta-claude", cx)).expect("janela");
+    desenhar(cx, janela);
+    cx.update_window(janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
+    let orq = chave(projeto.as_deref(), ORCHESTRATOR);
+    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).vistas.contains_key(&orq)));
+    let v = cx.update(|cx| t.read(cx).vistas[&orq].clone());
+    esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("orquestrador falso pronto"));
+
+    cx.update_window(janela.into(), |_, window, cx| window.click("nav-saude", cx)).expect("janela");
+    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| saude.read(cx).violacoes() == 1));
+    cx.update_window(janela.into(), |_, window, cx| {
+        assert!(window.find("tela-saude").visible());
+        window.click("saude-tudo", cx);
+    })
+    .expect("janela");
+    // A tela fica no fim do texto: a última dependência, na ordem do motor, é a de `src/m9`.
+    esperar(cx, janela, Duration::from_secs(10), |cx| texto_da_tela(cx, &v).contains("src/m9 (mesmo pacote)"));
+    let avisos: Vec<String> = cx.update(|cx| orquestrador_ui::avisos::visiveis(cx).iter().map(|a| a.titulo.to_string()).collect());
+    assert!(avisos.iter().any(|a| a == "Adicionado ao rascunho do Orquestrador."), "{avisos:?}");
+}
+
 #[gpui_kit::test]
 fn tab_no_terminal_fica_no_shell(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-term", "tab-shell");

@@ -15,6 +15,7 @@ pub mod janela;
 pub mod lista;
 pub(crate) mod quebra;
 pub mod recursos;
+pub mod sondagem;
 pub mod tema;
 pub mod widgets;
 

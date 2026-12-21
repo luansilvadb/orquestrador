@@ -6,7 +6,7 @@ use crate::comum::{self, acao, acao_secao, cor_tipo, letra, palavra, Alvo, Lado}
 use crate::fonte::{Branches, CommitDetail, CommitHoverDetail, Estado, Fonte, GitFile, GraphCommit, Kind, Status};
 use crate::grafo::LinhaGrafo;
 use crate::guarda::GuardaGit;
-use crate::sondagem::{Sondagem, RITMO};
+use orquestrador_ui::sondagem::{Sondagem, RITMO};
 use gpui_kit::base::ScrollbarHandle;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};

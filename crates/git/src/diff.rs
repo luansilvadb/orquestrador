@@ -7,7 +7,7 @@ use crate::comparar::{self, BlocoPatch, TipoUnidade};
 use crate::comum::{self, acao, botao, Alvo};
 use crate::fonte::{Diff, Fonte, HunkRef, ReviewDiff};
 use crate::guarda::GuardaGit;
-use crate::sondagem::Sondagem;
+use orquestrador_ui::sondagem::Sondagem;
 use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::WindowExt as _;

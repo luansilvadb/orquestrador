@@ -76,6 +76,7 @@ fn item_status(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
 impl Bancada {
     pub(crate) fn nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alterados = self.telas_ativas().and_then(|t| t.resumo()).map_or(0, |g| g.alterados);
+        let violacoes = self.telas_ativas().map_or(0, |t| t.saude.read(cx).violacoes());
         div()
             .id("nav")
             .flex()
@@ -88,16 +89,18 @@ impl Bancada {
             .bg(cor::panel_black())
             .border_r_1()
             .border_color(cor::hairline())
-            .child(self.botao_nav("nav-arquivos", Rota::Arquivos, ic::ARQUIVOS, 0, cx))
-            .child(self.botao_nav("nav-pesquisa", Rota::Pesquisa, ic::PESQUISAR, 0, cx))
-            .child(self.botao_nav("nav-git", Rota::Git, ic::GIT, alterados, cx))
+            .child(self.botao_nav("nav-arquivos", Rota::Arquivos, ic::ARQUIVOS, 0, None, cx))
+            .child(self.botao_nav("nav-pesquisa", Rota::Pesquisa, ic::PESQUISAR, 0, None, cx))
+            .child(self.botao_nav("nav-git", Rota::Git, ic::GIT, alterados, None, cx))
+            .child(self.botao_nav("nav-saude", Rota::Saude, ic::SAUDE, violacoes, Some("Saúde do código"), cx))
             // Os anéis de uso, que se encostam embaixo.
             .child(self.uso.clone())
     }
 
     /// Botão de 36 px com ícone de 20 px; o ativo tem fundo e filete de 2 px à esquerda, encostado na borda.
     fn botao_nav(
-        &self, id: &'static str, rota: Rota, caminho: &'static str, badge: usize, cx: &mut Context<Self>,
+        &self, id: &'static str, rota: Rota, caminho: &'static str, badge: usize, dica: Option<&'static str>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ativo = self.lateral_visivel() && self.vista.rota == rota;
         div()
@@ -121,6 +124,7 @@ impl Bancada {
                     .when(!ativo, |d| d.hover(|s| s.bg(cor::fill_muted())))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.ir(rota, cx)))
+                    .when_some(dica, |d, dica| d.tooltip_texto(dica))
                     .child(icone(caminho, 20., cor::text_tertiary()))
                     .when(badge > 0, |d| {
                         d.child(
@@ -152,11 +156,13 @@ impl Bancada {
             Rota::Arquivos => t.arvore.clone().into_any_element(),
             Rota::Pesquisa => t.pesquisa.clone().into_any_element(),
             Rota::Git => t.git.clone().into_any_element(),
+            Rota::Saude => t.saude.clone().into_any_element(),
         });
         let (id, titulo, convite) = match self.vista.rota {
             Rota::Arquivos => ("tela-arquivos", "Arquivos", "Abra uma pasta para explorar os arquivos."),
             Rota::Pesquisa => ("tela-pesquisa", "Pesquisar", "Abra uma pasta para pesquisar nos arquivos."),
             Rota::Git => ("tela-git", "Git", "Abra uma pasta para usar o Git."),
+            Rota::Saude => ("tela-saude", "Saúde", "Abra uma pasta para ver a saúde do código."),
         };
         div()
             .relative()

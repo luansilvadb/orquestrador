@@ -3,6 +3,8 @@
 //! rodada imediata mesmo sem foco; rajadas viram no máximo uma rodada pendente.
 use futures_lite::future;
 use gpui_kit::{AsyncWindowContext, Context, Subscription, Task, WeakEntity, Window};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub const RITMO: Duration = Duration::from_millis(1500);
@@ -13,11 +15,13 @@ enum Sinal {
     Foco,
     Desfoco,
     Cutucar,
+    Ritmo,
 }
 
 /// Laço vivo enquanto este valor existir.
 pub struct Sondagem {
     tx: async_channel::Sender<Sinal>,
+    ritmo: Rc<Cell<Duration>>,
     _laco: Task<()>,
     _foco: Subscription,
 }
@@ -35,6 +39,8 @@ impl Sondagem {
         let foco = cx.observe_window_activation(window, move |_, window, _| {
             let _ = tx_foco.try_send(if window.is_window_active() { Sinal::Foco } else { Sinal::Desfoco });
         });
+        let ritmo = Rc::new(Cell::new(ms));
+        let ms = ritmo.clone();
         let laco = cx.spawn_in(window, async move |this: WeakEntity<T>, cx: &mut AsyncWindowContext| loop {
             while rx.try_recv().is_ok() {}
             let Ok(tarefa) = this.update_in(cx, |this, window, cx| rodada(this, window, cx)) else { break };
@@ -47,9 +53,9 @@ impl Sondagem {
             if pendente {
                 continue;
             }
-            let ativa = cx.update(|window, _| window.is_window_active()).unwrap_or(true);
+            let mut ativa = cx.update(|window, _| window.is_window_active()).unwrap_or(true);
             let inicio = Instant::now();
-            let mut espera = if ativa { ms } else { SEM_FOCO };
+            let mut espera = if ativa { ms.get() } else { SEM_FOCO };
             loop {
                 let resto = espera.saturating_sub(inicio.elapsed());
                 let timer = cx.background_executor().timer(resto);
@@ -57,15 +63,30 @@ impl Sondagem {
                 match sinal {
                     None => break,
                     Some(Sinal::Foco | Sinal::Cutucar) => break,
-                    Some(Sinal::Desfoco) => espera = SEM_FOCO,
+                    Some(Sinal::Desfoco) => {
+                        ativa = false;
+                        espera = SEM_FOCO;
+                    }
+                    Some(Sinal::Ritmo) => {
+                        if ativa {
+                            espera = ms.get();
+                        }
+                    }
                 }
             }
         });
-        Sondagem { tx, _laco: laco, _foco: foco }
+        Sondagem { tx, ritmo, _laco: laco, _foco: foco }
     }
 
     /// Rodada imediata (evento de executor), mesmo sem foco.
     pub fn cutucar(&self) {
         let _ = self.tx.try_send(Sinal::Cutucar);
+    }
+
+    /// Troca o intervalo com a janela em foco; vale já para a espera em curso, sem largar a rodada que roda.
+    pub fn definir_ritmo(&self, ms: Duration) {
+        if self.ritmo.replace(ms) != ms {
+            let _ = self.tx.try_send(Sinal::Ritmo);
+        }
     }
 }

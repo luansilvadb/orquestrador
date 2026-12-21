@@ -27,6 +27,7 @@ pub enum Rota {
     Arquivos,
     Pesquisa,
     Git,
+    Saude,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +268,7 @@ impl Bancada {
                 };
                 if let (true, Some(p)) = (terminou, projeto) {
                     self.cutucar_git(p, cx);
+                    self.cutucar_saude(p, cx);
                 }
                 cx.notify();
             }

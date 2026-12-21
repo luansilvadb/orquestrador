@@ -454,6 +454,17 @@ impl VistaTerminal {
         self.colar_arquivos(self.cli, &caminhos, false, "", window, cx);
     }
 
+    /// Cola um texto no rascunho, sem Enter. `false` quando ele tem várias linhas e o terminal não está com bracketed
+    /// paste: cada quebra viraria um Enter e enviaria o texto aos pedaços.
+    pub fn colar_texto(&mut self, texto: &str, cx: &mut Context<Self>) -> bool {
+        let bracketed = self.modo().contains(TermMode::BRACKETED_PASTE);
+        if !bracketed && texto.contains('\n') {
+            return false;
+        }
+        self.digitar(&colar::texto_colado(texto, bracketed), cx);
+        true
+    }
+
     /// Escreve ou cola o que `colar::colagem` decidir para a CLI; o que não dá para colar vira aviso.
     fn colar_arquivos(
         &mut self, cli: Option<Cli>, arquivos: &[String], imagem: bool, texto: &str, window: &mut Window,

@@ -180,6 +180,8 @@ fn iso(t: i64) -> String {
 
 /// O orquestrador: ecoa o que for digitado; "sair" termina com código 7.
 fn orchestrator() -> ! {
+    // Como os CLIs reais, liga o bracketed paste: é o que deixa colar várias linhas sem enviar.
+    print!("\x1b[?2004h");
     println!("orquestrador falso pronto");
     if let Some(n) = std::env::var("ORQ_FAKE_DELEGAR").ok().and_then(|v| v.parse::<usize>().ok()) {
         let args: Vec<String> = std::env::args().collect();

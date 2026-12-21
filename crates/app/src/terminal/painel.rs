@@ -631,6 +631,21 @@ impl Terminais {
         }
     }
 
+    /// Cola um texto de várias linhas no rascunho do orquestrador, sem Enter ("Adicionar ao Chat" da Saúde). O erro diz
+    /// ao usuário por que não colou.
+    pub fn colar_texto_no_orquestrador(
+        &mut self, projeto: Option<String>, texto: &str, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let k = chave(projeto.as_deref(), ORCHESTRATOR);
+        let vista = self.vistas.get(&k).filter(|v| self.orquestrador_aberto(&projeto) && v.read(cx).vivo).cloned();
+        let Some(v) = vista else { return Err("O Orquestrador não está aberto.") };
+        if !v.update(cx, |v, cx| v.colar_texto(texto, cx)) {
+            return Err("O Orquestrador ainda não está pronto. Tente de novo em instantes.");
+        }
+        self.focar(&k, window, cx);
+        Ok(())
+    }
+
     // ---------- shells ----------
 
     /// Nova aba de shell: id novo e ativa. O shell abre quando o terminal é medido (`medido`).

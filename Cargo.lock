@@ -5883,6 +5883,7 @@ dependencies = [
  "orquestrador-git",
  "orquestrador-midia",
  "orquestrador-pesquisa",
+ "orquestrador-saude",
  "orquestrador-ui",
  "raw-window-handle",
  "rusty-leveldb",
@@ -5957,9 +5958,7 @@ dependencies = [
 name = "orquestrador-git"
 version = "0.4.4"
 dependencies = [
- "async-channel",
  "chrono",
- "futures-lite",
  "gpui-kit",
  "orquestrador-core",
  "orquestrador-editor",
@@ -6004,9 +6003,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "orquestrador-saude"
+version = "0.4.4"
+dependencies = [
+ "async-channel",
+ "gpui-kit",
+ "orquestrador-core",
+ "orquestrador-ui",
+ "serde",
+]
+
+[[package]]
 name = "orquestrador-ui"
 version = "0.4.4"
 dependencies = [
+ "async-channel",
+ "futures-lite",
  "gpui-kit",
  "icu_collator",
  "icu_locale_core",
@@ -10735,6 +10747,7 @@ name = "xtask"
 version = "0.4.4"
 dependencies = [
  "base64 0.22.1",
+ "orquestrador-core",
  "regex",
  "serde_json",
  "serde_yaml",

@@ -11,7 +11,6 @@ pub(crate) mod grafo;
 pub(crate) mod guarda;
 pub(crate) mod realce;
 pub mod simulado;
-pub(crate) mod sondagem;
 pub mod tela;
 mod tela_grafo;
 pub mod conflito;

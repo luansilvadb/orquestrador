@@ -1,4 +1,4 @@
-//! As telas de cada projeto (árvore, editor, pesquisa e Git) e as ligações entre elas, como `src/App.tsx` faz com
+//! As telas de cada projeto (árvore, editor, pesquisa, Git e Saúde) e as ligações entre elas, como `src/App.tsx` faz com
 //! `GitFilesScreen`, `SearchScreen`, `GitSidebar` e `EditorWorkspace`.
 use crate::bancada::{Bancada, Rota};
 use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, Context, Entity, Subscription, WeakEntity, Window};
@@ -11,6 +11,7 @@ use orquestrador_git::{
 };
 use orquestrador_midia::{EventoMidia, VisaoMidia};
 use orquestrador_pesquisa::{EventoPesquisa, TelaPesquisa};
+use orquestrador_saude::{EventoSaude, TelaSaude};
 use orquestrador_ui::avisos::{self, Aviso};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -31,6 +32,7 @@ struct Aplicado {
     projeto_ativo: bool,
     arquivos: bool,
     git: bool,
+    saude: bool,
     travado: bool,
     chat: bool,
 }
@@ -41,6 +43,7 @@ pub struct Telas {
     pub editor: Entity<AreaEditor>,
     pub pesquisa: Entity<TelaPesquisa>,
     pub git: Entity<TelaGit>,
+    pub saude: Entity<TelaSaude>,
     pub guarda: GuardaGit,
     pub fonte: Fonte,
     /// O último estado que a tela Git publicou (badge, barra de status, árvore).
@@ -289,6 +292,7 @@ impl Bancada {
         let editor = cx.new(|cx| AreaEditor::new("", window, cx));
         let pesquisa = cx.new(|cx| TelaPesquisa::new(Some(PathBuf::from(&raiz)), window, cx));
         let git = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
+        let saude = cx.new(|cx| TelaSaude::new(PathBuf::from(&raiz), cx));
         let conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>> = Default::default();
         let travado: Rc<Cell<bool>> = Default::default();
         let eu = cx.weak_entity();
@@ -329,6 +333,10 @@ impl Bancada {
         subs.push(cx.subscribe_in(&git, window, move |this, _, e: &EventoGit, window, cx| {
             this.evento_git(&p, e, window, cx)
         }));
+        let p = id.clone();
+        subs.push(cx.subscribe_in(&saude, window, move |this, _, e: &EventoSaude, window, cx| {
+            this.evento_saude(&p, e, window, cx)
+        }));
         subs.extend(self.ligar_editor(Some(id.clone()), &editor, window, cx));
         self.telas.insert(
             id,
@@ -338,6 +346,7 @@ impl Bancada {
                 editor: editor.clone(),
                 pesquisa,
                 git,
+                saude,
                 guarda,
                 fonte,
                 estado_git: None,
@@ -518,6 +527,33 @@ impl Bancada {
         }
     }
 
+    fn evento_saude(&mut self, p: &str, e: &EventoSaude, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.telas.get(p) else { return };
+        match e {
+            EventoSaude::AbrirArquivo { caminho, linha, coluna, permanente } => {
+                let op = Abertura {
+                    permanente: *permanente,
+                    linha: Some(*linha as u64),
+                    coluna: Some(*coluna as u64),
+                    lado: None,
+                };
+                t.editor.update(cx, |ed, cx| ed.abrir_arquivo(caminho, op, window, cx));
+            }
+            EventoSaude::AdicionarAoChat(texto) => {
+                let projeto = Some(p.to_string());
+                let colado = self
+                    .terminais
+                    .update(cx, |t, cx| t.colar_texto_no_orquestrador(projeto, texto.trim_end(), window, cx));
+                match colado {
+                    Ok(()) => avisos::mostrar(Aviso::sucesso("Adicionado ao rascunho do Orquestrador.", 3000), cx),
+                    Err(motivo) => avisos::mostrar(Aviso::erro(motivo, 7000), cx),
+                }
+            }
+            EventoSaude::Violacoes => cx.notify(),
+            EventoSaude::Aviso(texto) => avisos::mostrar(Aviso::sucesso(texto.clone(), 3000), cx),
+        }
+    }
+
     fn evento_editor(&mut self, p: Option<&str>, e: &EventoEditor, window: &mut Window, cx: &mut Context<Self>) {
         match e {
             EventoEditor::AbaAtiva(alvo) => {
@@ -534,6 +570,7 @@ impl Bancada {
             EventoEditor::Salvo => {
                 if let Some(t) = self.telas_de(p) {
                     t.pesquisa.update(cx, |s, cx| s.atualizar_apos_gravar(cx));
+                    t.saude.read(cx).cutucar();
                 }
             }
             EventoEditor::AtualizarGit => {
@@ -635,6 +672,7 @@ impl Bancada {
                 projeto_ativo,
                 arquivos: projeto_ativo && self.vista.rota == Rota::Arquivos,
                 git: projeto_ativo && self.vista.rota == Rota::Git,
+                saude: projeto_ativo && self.vista.rota == Rota::Saude,
                 travado,
                 chat,
             };
@@ -652,6 +690,9 @@ impl Bancada {
             }
             if mudou(|a| a.git) {
                 t.git.update(cx, |g, cx| g.definir_ativa(novo.git, cx));
+            }
+            if mudou(|a| a.saude) || mudou(|a| a.projeto_ativo) {
+                t.saude.update(cx, |s, cx| s.definir_ativa(novo.projeto_ativo, novo.saude, window, cx));
             }
             if mudou(|a| a.travado) {
                 t.git.update(cx, |g, cx| g.definir_travado(novo.travado, cx));
@@ -718,6 +759,13 @@ impl Bancada {
     pub(crate) fn cutucar_git(&self, projeto: &str, cx: &mut Context<Self>) {
         if let Some(t) = self.telas.get(projeto) {
             t.git.read(cx).cutucar();
+        }
+    }
+
+    /// Lote terminado: a Saúde analisa já (só o projeto ativo tem análise).
+    pub(crate) fn cutucar_saude(&self, projeto: &str, cx: &App) {
+        if let Some(t) = self.telas.get(projeto) {
+            t.saude.read(cx).cutucar();
         }
     }
 
