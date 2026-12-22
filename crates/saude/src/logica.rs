@@ -14,7 +14,7 @@ pub const ACOPLAMENTO: &str = "Acoplamento";
 pub const COESAO: &str = "Coesão";
 /// O que a medida conta, sem dizer se é muito.
 pub const PORQUE_ACOPLAMENTO: &str =
-    "Uma área é uma pasta de fora, com as subpastas dela. As que quase todo o projeto usa não entram na conta.";
+    "Uma área é uma pasta de fora, com as subpastas dela. As mais usadas no projeto não entram na conta.";
 pub const PORQUE_COESAO: &str = "Nenhum arquivo de um grupo importa um arquivo do outro.";
 /// O rótulo do número no ⚙: o limite filtra o que se mostra, não julga. Em duas partes, para a quebra de linha não deixar
 /// uma palavra sozinha.
@@ -343,7 +343,7 @@ mod testes {
         assert_eq!((ACOPLAMENTO, COESAO), ("Acoplamento", "Coesão"));
         assert_eq!(
             PORQUE_ACOPLAMENTO,
-            "Uma área é uma pasta de fora, com as subpastas dela. As que quase todo o projeto usa não entram na conta."
+            "Uma área é uma pasta de fora, com as subpastas dela. As mais usadas no projeto não entram na conta."
         );
         assert_eq!(PORQUE_COESAO, "Nenhum arquivo de um grupo importa um arquivo do outro.");
         assert_eq!(LIMITE.join(" "), "Mostrar pastas que dependem de mais de");
