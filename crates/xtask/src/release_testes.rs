@@ -3,8 +3,6 @@ use super::*;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::json;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 const WORDS: &str = "Texto concreto sobre a mudança, com o comportamento real do app e o que muda para quem usa. A descrição diz o que o usuário vê, o que mudou por baixo e qualquer limite que continua valendo depois da atualização.";
 
@@ -39,197 +37,36 @@ fn contem(s: &str, re: &str) -> bool {
     regex::Regex::new(re).unwrap().is_match(s)
 }
 
-// ---------------------------------------------------------------- CI
-
-fn ci_sha() -> String {
-    "a".repeat(40)
-}
-
-fn ci_run(over: Value) -> Value {
-    let mut r = json!({
-        "attempt": 1, "conclusion": "success", "createdAt": "2026-10-30T10:00:00Z", "databaseId": 100, "event": "push",
-        "headBranch": "main", "headSha": ci_sha(), "startedAt": "2026-10-30T10:00:05Z", "status": "completed",
-        "updatedAt": "2026-10-30T10:01:00Z", "workflowDatabaseId": 20, "workflowName": "ci",
-    });
-    for (k, v) in over.as_object().unwrap() {
-        r[k] = v.clone();
-    }
-    r
-}
-
-fn saida(runs: &[Value]) -> String {
-    serde_json::to_string(runs).unwrap()
-}
-
-/// `exec` fixo, relógio parado e sem espera.
-fn ci_fixo(out: R<String>) -> Ci<'static> {
-    Ci {
-        exec: Box::new(move |_, _| out.clone()),
-        now: Box::new(|| 0.),
-        sleep: Box::new(|_| {}),
-        timeout_ms: CI_WAIT_MS,
-        poll_ms: 15_000.,
-    }
-}
-
-fn ci_com(runs: &[Value]) -> R<String> {
-    wait_for_ci(&ci_sha(), ci_fixo(Ok(saida(runs))))
-}
+// ---------------------------------------------------------------- workflow
 
 #[test]
-fn ci_so_aceita_push_de_ci_yml_em_main_para_o_sha_exato() {
-    let visto: RefCell<Option<(Vec<String>, u64)>> = RefCell::new(None);
-    let ci = Ci {
-        exec: Box::new(|a, t| {
-            *visto.borrow_mut() = Some((a.to_vec(), t));
-            Ok(saida(&[ci_run(json!({}))]))
-        }),
-        ..ci_fixo(Ok(String::new()))
-    };
-    let msg = wait_for_ci(&ci_sha(), ci).unwrap();
-    assert!(msg.contains(&ci_sha()));
-    let (args, timeout) = visto.into_inner().unwrap();
-    assert_eq!(&args[..3], ["run", "list", "--repo"]);
-    let depois = |f: &str| args.iter().position(|a| a == f).map(|i| args[i + 1].clone());
-    assert_eq!(depois("--workflow").as_deref(), Some("ci.yml"));
-    assert_eq!(depois("--commit"), Some(ci_sha()));
-    assert_eq!(depois("--branch").as_deref(), Some("main"));
-    assert_eq!(depois("--event").as_deref(), Some("push"));
-    assert_eq!(depois("--limit").as_deref(), Some("1000"));
-    assert!(args.iter().any(|a| a == "--json"));
-    assert!(!args.iter().any(|a| a == "--status") && timeout > 0 && timeout as f64 <= CI_WAIT_MS);
-}
-
-#[test]
-fn workflow_permissoes_e_gates_precedem_alteracoes_remotas_e_publicacao() {
+fn workflow_so_pede_contents_write_e_so_publica_no_ultimo_passo_depois_de_conferir_o_rascunho() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let texto = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     let wf: serde_yaml::Value = serde_yaml::from_str(&texto).unwrap();
-    assert_eq!(wf["permissions"]["actions"].as_str(), Some("read"));
+    let permissoes = wf["permissions"].as_mapping().unwrap();
+    assert_eq!(permissoes.len(), 1);
+    assert_eq!(wf["permissions"]["contents"].as_str(), Some("write"));
+    assert!(!texto.contains("wait-ci"));
+
     let steps = wf["jobs"]["release"]["steps"].as_sequence().unwrap();
-    let run = |s: &serde_yaml::Value| s["run"].as_str().unwrap_or("").to_string();
-    let gate = |r: &str| r.rfind("cargo xtask release wait-ci $sha");
-    assert_eq!(texto.matches("wait-ci").count(), 1);
-    let gates: Vec<usize> =
-        (0..steps.len()).filter(|&i| run(&steps[i]).contains("git rev-parse HEAD") && gate(&run(&steps[i])).is_some()).collect();
-    assert_eq!(gates.len(), 1);
+    let runs: Vec<&str> = steps.iter().map(|s| s["run"].as_str().unwrap_or("")).collect();
+    let ultimo = runs.len() - 1;
     let publica = regex::Regex::new(r"--draft=false|--latest").unwrap();
-    let publicacoes: Vec<usize> = (0..steps.len()).filter(|&i| publica.is_match(&run(&steps[i]))).collect();
-    assert_eq!(publicacoes, gates);
-    let publish = run(&steps[gates[0]]);
-    let cmd = publish.find("gh release edit").unwrap();
-    assert!(publish[cmd..].contains("--draft=false --latest"));
-    assert!(gate(&publish).unwrap() < cmd && publica.find(&publish).unwrap().start() > gate(&publish).unwrap());
-}
+    let publicacoes: Vec<usize> = (0..runs.len()).filter(|&i| publica.is_match(runs[i])).collect();
+    assert_eq!(publicacoes, [ultimo]);
+    let cmd = runs[ultimo].find("gh release edit").unwrap();
+    assert!(runs[ultimo][cmd..].contains("--draft=false --latest"));
 
-#[test]
-fn ci_aguarda_execucao_ausente_ou_pendente_e_so_retorna_apos_sucesso() {
-    let previous = ci_run(json!({}));
-    let queued = ci_run(json!({"databaseId": 101, "createdAt": "2026-10-30T11:00:00Z", "updatedAt": "2026-10-30T11:00:01Z", "status": "queued", "conclusion": "", "startedAt": "0001-01-01T00:00:00Z"}));
-    let mut queued_success = queued.clone();
-    for (k, v) in json!({"startedAt": "2026-10-30T11:00:05Z", "updatedAt": "2026-10-30T11:01:00Z", "status": "completed", "conclusion": "success"}).as_object().unwrap() {
-        queued_success[k] = v.clone();
-    }
-    let in_progress = ci_run(json!({"databaseId": 102, "createdAt": "2026-10-30T10:59:00Z", "startedAt": "2026-10-30T11:00:05Z", "updatedAt": "2026-10-30T11:00:10Z", "status": "in_progress", "conclusion": ""}));
-    let mut in_progress_success = in_progress.clone();
-    in_progress_success["updatedAt"] = "2026-10-30T11:01:00Z".into();
-    in_progress_success["status"] = "completed".into();
-    in_progress_success["conclusion"] = "success".into();
-    let casos = vec![
-        (vec![], vec![ci_run(json!({}))]),
-        (vec![queued.clone()], vec![queued_success.clone()]),
-        (vec![previous.clone(), queued], vec![previous, queued_success]),
-        (vec![in_progress], vec![in_progress_success]),
+    let conferencia = [
+        "verify-manifest",
+        "orquestrador-assinador.exe verificar",
+        "orquestrador-compat-tauri.exe verificar",
+        "verify-body",
     ];
-    for (first, second) in casos {
-        let calls = Cell::new(0);
-        let clock = Rc::new(Cell::new(0.));
-        let (c1, c2) = (clock.clone(), clock.clone());
-        let ci = Ci {
-            exec: Box::new(|_, _| {
-                let n = calls.get();
-                calls.set(n + 1);
-                Ok(saida(if n == 0 { &first } else { &second }))
-            }),
-            now: Box::new(move || c1.get()),
-            sleep: Box::new(move |ms| c2.set(c2.get() + ms)),
-            timeout_ms: 100.,
-            poll_ms: 20.,
-        };
-        wait_for_ci(&ci_sha(), ci).unwrap();
-        assert_eq!(calls.get(), 2);
-    }
-}
-
-#[test]
-fn ci_conclusao_terminal_incoerente_ou_ausente_bloqueia() {
-    assert!(erro(ci_com(&[ci_run(json!({"status": "in_progress", "conclusion": "success"}))])).contains("conclusão inesperada"));
-    assert!(erro(ci_com(&[ci_run(json!({"conclusion": ""}))])).contains("conclusão ausente"));
-}
-
-#[test]
-fn ci_sha_branch_evento_ou_workflow_diferentes_bloqueiam() {
-    for over in [json!({"headSha": "b".repeat(40)}), json!({"headBranch": "release"}), json!({"event": "pull_request"}), json!({"workflowName": "outro"})] {
-        assert!(erro(ci_com(&[ci_run(over)])).contains("diferente do esperado"));
-    }
-}
-
-#[test]
-fn ci_falha_da_tentativa_mais_recente_nao_e_mascarada_por_sucesso_anterior() {
-    let previous = ci_run(json!({"databaseId": 101, "createdAt": "2026-10-30T09:00:00Z", "startedAt": "2026-10-30T09:00:05Z", "updatedAt": "2026-10-30T09:01:00Z"}));
-    for conclusion in ["failure", "cancelled", "skipped"] {
-        let latest = ci_run(json!({"attempt": 2, "databaseId": 102, "createdAt": "2026-10-30T11:00:00Z", "startedAt": "2026-10-30T11:00:05Z", "updatedAt": "2026-10-30T11:01:00Z", "conclusion": conclusion}));
-        assert!(erro(ci_com(&[previous.clone(), latest])).contains("tentativa 2"));
-    }
-}
-
-#[test]
-fn ci_tentativa_reexecutada_mais_recente_vence_run_criado_depois() {
-    let newer = ci_run(json!({"databaseId": 103, "createdAt": "2026-10-30T10:00:00Z", "startedAt": "2026-10-30T10:00:05Z", "updatedAt": "2026-10-30T10:01:00Z"}));
-    let rerun = ci_run(json!({"attempt": 2, "databaseId": 104, "createdAt": "2026-10-30T09:00:00Z", "startedAt": "2026-10-30T11:00:05Z", "updatedAt": "2026-10-30T11:01:00Z", "conclusion": "failure"}));
-    assert!(erro(ci_com(&[newer, rerun])).contains("tentativa 2"));
-}
-
-#[test]
-fn ci_api_json_e_campos_invalidos_bloqueiam_sem_aguardar() {
-    assert!(erro(wait_for_ci(&ci_sha(), ci_fixo(Err("gh indisponível".into())))).contains("gh indisponível"));
-    assert!(erro(wait_for_ci(&ci_sha(), ci_fixo(Ok("{".into())))).contains("JSON inválido"));
-    assert!(erro(wait_for_ci(&ci_sha(), ci_fixo(Ok("{}".into())))).contains("não retornou uma lista"));
-    assert!(erro(ci_com(&[ci_run(json!({"updatedAt": "inválido"}))])).contains("updatedAt inválido"));
-    assert!(erro(ci_com(&[ci_run(json!({"conclusion": 0}))])).contains("conclusion inválida"));
-    assert!(erro(ci_com(&[ci_run(json!({"headSha": 42}))])).contains("diferente do esperado"));
-}
-
-#[test]
-fn ci_ausencia_ou_pendencia_persistente_e_sucesso_depois_do_prazo_expiram() {
-    for out in ["[]".to_string(), saida(&[ci_run(json!({"status": "in_progress", "conclusion": ""}))])] {
-        let clock = Rc::new(Cell::new(0.));
-        let (c1, c2) = (clock.clone(), clock.clone());
-        let ci = Ci {
-            exec: Box::new(move |_, _| Ok(out.clone())),
-            now: Box::new(move || c1.get()),
-            sleep: Box::new(move |ms| c2.set(c2.get() + ms)),
-            timeout_ms: 50.,
-            poll_ms: 25.,
-        };
-        assert!(erro(wait_for_ci(&ci_sha(), ci)).contains("30 minutos"));
-    }
-    let clock = Rc::new(Cell::new(0.));
-    let calls = Cell::new(0);
-    let (c1, c2) = (clock.clone(), clock.clone());
-    let ci = Ci {
-        exec: Box::new(|_, timeout| {
-            calls.set(calls.get() + 1);
-            c1.set(c1.get() + timeout as f64 + 1.);
-            Ok(saida(&[ci_run(json!({}))]))
-        }),
-        now: Box::new(move || c2.get()),
-        sleep: Box::new(|_| {}),
-        timeout_ms: 50.,
-        poll_ms: 15_000.,
-    };
-    assert!(erro(wait_for_ci(&ci_sha(), ci)).contains("30 minutos"));
-    assert_eq!(calls.get(), 1);
+    let conferencias: Vec<usize> = (0..runs.len()).filter(|&i| conferencia.iter().all(|c| runs[i].contains(c))).collect();
+    assert_eq!(conferencias.len(), 1);
+    assert!(conferencias[0] < ultimo);
 }
 
 // ---------------------------------------------------------------- notas, versões e manifesto
@@ -395,12 +232,4 @@ fn corpo_da_release_igual_as_notas_e_alteracoes_recusadas() {
     ] {
         assert!(erro(verify_body(&ruim, &n)).contains("sem o título"));
     }
-}
-
-#[test]
-fn data_iso_como_date_parse() {
-    assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0.));
-    assert_eq!(parse_iso("2026-10-30T10:00:05Z"), Some(1_793_354_405_000.));
-    assert_eq!(parse_iso("2026-10-30T10:00:05.5+01:00"), Some(1_793_354_405_500. - 3_600_000.));
-    assert_eq!(parse_iso("inválido"), None);
 }

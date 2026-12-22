@@ -47,7 +47,7 @@ Tabela: área, versão anterior, versão nova. Cite a versão anterior pelo nome
 
 1. Suba a versão em `Cargo.toml` (`[workspace.package]`) e no `Cargo.lock` (`orquestrador-core` e `orquestrador-app`).
 2. Escreva `releases/vX.Y.Z.md` a partir do modelo.
-3. Confira localmente: `cargo xtask release check-versions X.Y.Z`, `cargo xtask release check-notes X.Y.Z <versão anterior>`, `cargo test -p xtask` e `cargo test --workspace`.
+3. Confira localmente: `cargo xtask release check-versions X.Y.Z`, `cargo xtask release check-notes X.Y.Z <versão anterior>`, `cargo test -p xtask`, `cargo test --workspace` e `cargo clippy --workspace --all-targets -- -D warnings`. Nada no GitHub roda os testes: só essa conferência local garante que eles passaram antes da tag.
 4. Faça o commit, crie a tag `vX.Y.Z` e envie a tag. Commit e tag são do mantenedor; o workflow `.github/workflows/release.yml` faz o resto.
 5. Confira a última release publicada pela API: `gh api repos/luansilvadb/orquestrador/releases/latest --jq .tag_name`. Não use o `isLatest` de `gh release view`.
 
@@ -75,6 +75,6 @@ Não mexa em tag, instalador, `.sig`, `latest.json`, versão nem nos flags de pu
 
 ## Se algo der errado
 
-- **Antes da publicação** (checks, build, conferência do rascunho ou CI não verde): a release fica em rascunho ou nem é criada, e o app não a vê. Corrija a causa e rode o job de novo. Se o código mudou, o mantenedor pode mover a tag enquanto não houver release publicada.
+- **Antes da publicação** (checks, build ou conferência do rascunho): a release fica em rascunho ou nem é criada, e o app não a vê. Corrija a causa e rode o job de novo. Se o código mudou, o mantenedor pode mover a tag enquanto não houver release publicada.
 - **Durante a publicação** (`gh release edit --draft=false --latest`): a release pode já estar publicada mesmo com o job falho. Não rode o job de novo nem mova a tag; confira `releases/latest` na API e o `latest.json` público. Se apontam para a tag, ela está publicada e a correção vira versão nova.
 - **Chave de assinatura ausente**: o build do instalador falha. O secret e o backup estão em [Chave de assinatura](#chave-de-assinatura). Não escreva a chave em arquivo versionado.

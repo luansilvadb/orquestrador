@@ -4,7 +4,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
 
 pub const REPO: &str = "luansilvadb/orquestrador";
 pub const REQUIRED_SECTIONS: [&str; 7] = [
@@ -24,281 +23,12 @@ static SEMVER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$").unwrap());
 const MIN_NOTES_CHARS: usize = 1500;
 const MIN_SECTION_CHARS: usize = 60;
-pub const CI_WAIT_MS: f64 = 30. * 60. * 1000.;
-const CI_POLL_MS: f64 = 15_000.;
-const CI_RUN_LIMIT: usize = 1000;
-const CI_RUN_FIELDS: &str =
-    "attempt,conclusion,createdAt,databaseId,event,headBranch,headSha,status,workflowDatabaseId,workflowName,startedAt,updatedAt";
-const PENDENTES: [&str; 5] = ["queued", "in_progress", "requested", "waiting", "pending"];
 
 pub type R<T> = Result<T, String>;
 
 /// Tamanho como o `length` do JavaScript (unidades UTF-16), para os mínimos valerem igual.
 fn len16(s: &str) -> usize {
     s.encode_utf16().count()
-}
-
-// ---------------------------------------------------------------- CI
-
-/// `Date.parse` de ISO 8601 (`AAAA-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`) em ms desde a época.
-fn parse_iso(s: &str) -> Option<f64> {
-    let b = s.as_bytes();
-    let num = |a: usize, n: usize| -> Option<i64> {
-        let t = s.get(a..a + n)?;
-        t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok())?
-    };
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 2)?, num(8, 2)?, num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
-        return None;
-    }
-    let mut i = 19;
-    let mut frac = 0.;
-    if b.get(i) == Some(&b'.') {
-        let ini = i + 1;
-        i = ini;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == ini {
-            return None;
-        }
-        frac = format!("0.{}", &s[ini..i]).parse::<f64>().ok()? * 1000.;
-    }
-    let off = match &s[i..] {
-        "Z" => 0,
-        r if r.len() == 6 && (r.starts_with('+') || r.starts_with('-')) && &r[3..4] == ":" => {
-            let v = num(i + 1, 2)? * 60 + num(i + 4, 2)?;
-            if r.starts_with('-') {
-                -v
-            } else {
-                v
-            }
-        }
-        _ => return None,
-    };
-    // Dias desde a época (algoritmo de Howard Hinnant).
-    let (yy, m) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let doy = (153 * m + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let dias = era * 146097 + doe - 719468;
-    let seg = dias * 86400 + h * 3600 + mi * 60 + se - off * 60;
-    Some(seg as f64 * 1000. + frac)
-}
-
-fn ci_run_time(run: &Value) -> R<f64> {
-    let parse = |field: &str, optional: bool| -> R<Option<f64>> {
-        let v = &run[field];
-        if optional && (v.is_null() || v.as_str() == Some("0001-01-01T00:00:00Z")) {
-            return Ok(None);
-        }
-        match v.as_str().and_then(parse_iso) {
-            Some(t) if t > 0. => Ok(Some(t)),
-            _ => Err(format!("CI retornou {field} inválido.")),
-        }
-    };
-    let created = parse("createdAt", false)?.unwrap();
-    let updated = parse("updatedAt", false)?.unwrap();
-    let started = parse("startedAt", true)?;
-    let status = run["status"].as_str().unwrap_or("");
-    let pending = PENDENTES.contains(&status);
-    if (status == "in_progress" || status == "completed") && started.is_none() {
-        return Err("CI retornou startedAt ausente para uma execução iniciada.".into());
-    }
-    Ok(if pending && status != "in_progress" { updated } else { started.unwrap_or(created) })
-}
-
-/// Inteiro seguro e positivo, como `Number.isSafeInteger(x) && x >= 1`.
-fn inteiro(v: &Value) -> Option<i64> {
-    if let Some(i) = v.as_i64() {
-        return Some(i);
-    }
-    let f = v.as_f64()?;
-    (f.fract() == 0. && f.abs() <= 9007199254740991.).then_some(f as i64)
-}
-
-struct Execucao {
-    attempt: i64,
-    conclusion: String,
-    database_id: i64,
-    status: String,
-    current_at: f64,
-}
-
-fn validate_ci_run(run: &Value, sha: &str) -> R<Execucao> {
-    const FIELDS: [&str; 12] = [
-        "attempt", "conclusion", "createdAt", "databaseId", "event", "headBranch", "headSha", "status",
-        "workflowDatabaseId", "workflowName", "startedAt", "updatedAt",
-    ];
-    let Some(obj) = run.as_object() else { return Err("CI retornou uma execução incompleta ou inválida.".into()) };
-    if FIELDS.iter().any(|f| !obj.contains_key(*f)) {
-        return Err("CI retornou uma execução incompleta ou inválida.".into());
-    }
-    let pos = |f: &str| inteiro(&run[f]).filter(|&i| i >= 1);
-    let (Some(attempt), Some(database_id), Some(_)) = (pos("attempt"), pos("databaseId"), pos("workflowDatabaseId")) else {
-        return Err("CI retornou identificadores ou tentativa inválidos.".into());
-    };
-    if run["workflowName"] != "ci"
-        || run["event"] != "push"
-        || run["headBranch"] != "main"
-        || !run["headSha"].as_str().is_some_and(|s| s.to_lowercase() == sha.to_lowercase())
-    {
-        return Err("CI retornou workflow, evento, branch ou SHA diferente do esperado.".into());
-    }
-    let conclusion = &run["conclusion"];
-    if !conclusion.is_null() && !conclusion.is_string() {
-        return Err("CI retornou conclusion inválida.".into());
-    }
-    let current_at = ci_run_time(run)?;
-    let status = run["status"].as_str().unwrap_or("").to_string();
-    let conclusion = conclusion.as_str().unwrap_or("").to_string();
-    if PENDENTES.contains(&status.as_str()) {
-        if !conclusion.is_empty() {
-            return Err("CI pendente retornou uma conclusão inesperada.".into());
-        }
-    } else if status != "completed" {
-        return Err(format!("CI retornou status desconhecido: {}.", run["status"].as_str().map_or(run["status"].to_string(), String::from)));
-    }
-    Ok(Execucao { attempt, conclusion, database_id, status, current_at })
-}
-
-/// O `gh` de `wait_for_ci`: argumentos e prazo em ms.
-pub type Exec<'a> = Box<dyn FnMut(&[String], u64) -> R<String> + 'a>;
-
-/// O que `wait_for_ci` usa do mundo: o `gh` (argumentos e prazo em ms), o relógio em ms e a espera.
-pub struct Ci<'a> {
-    pub exec: Exec<'a>,
-    pub now: Box<dyn FnMut() -> f64 + 'a>,
-    pub sleep: Box<dyn FnMut(f64) + 'a>,
-    pub timeout_ms: f64,
-    pub poll_ms: f64,
-}
-
-impl Ci<'static> {
-    pub fn real() -> Self {
-        let inicio = Instant::now();
-        Ci {
-            exec: Box::new(gh),
-            now: Box::new(move || inicio.elapsed().as_secs_f64() * 1000.),
-            sleep: Box::new(|ms| std::thread::sleep(Duration::from_secs_f64(ms / 1000.))),
-            timeout_ms: CI_WAIT_MS,
-            poll_ms: CI_POLL_MS,
-        }
-    }
-}
-
-/// `gh` com prazo: passou dele, o processo morre e volta erro.
-fn gh(args: &[String], timeout: u64) -> R<String> {
-    use std::io::Read;
-    let mut filho = std::process::Command::new("gh")
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("gh indisponível: {e}"))?;
-    let mut saida = filho.stdout.take().unwrap();
-    let mut erro = filho.stderr.take().unwrap();
-    let leitor = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = saida.read_to_end(&mut s);
-        s
-    });
-    let leitor_erro = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = erro.read_to_end(&mut s);
-        s
-    });
-    let fim = Instant::now() + Duration::from_millis(timeout);
-    let status = loop {
-        if let Some(s) = filho.try_wait().map_err(|e| e.to_string())? {
-            break s;
-        }
-        if Instant::now() >= fim {
-            let _ = filho.kill();
-            return Err(format!("gh {} excedeu o prazo de {timeout} ms.", args.join(" ")));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let s = leitor.join().unwrap_or_default();
-    let e = leitor_erro.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("gh falhou ({status}): {}", String::from_utf8_lossy(&e).trim()));
-    }
-    if s.len() > 1024 * 1024 {
-        return Err("gh run list retornou mais de 1 MiB.".into());
-    }
-    String::from_utf8(s).map_err(|_| "gh run list retornou uma resposta inválida.".into())
-}
-
-pub fn wait_for_ci(sha: &str, mut ci: Ci) -> R<String> {
-    let sha_ok = sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit());
-    if !sha_ok {
-        return Err("wait-ci exige o SHA de commit completo retornado por git rev-parse HEAD.".into());
-    }
-    if !ci.timeout_ms.is_finite() || ci.timeout_ms <= 0. || !ci.poll_ms.is_finite() || ci.poll_ms <= 0. {
-        return Err("Prazo ou intervalo de espera inválido.".into());
-    }
-    let expirou = || format!("CI de {sha} não concluiu com sucesso em até 30 minutos.");
-    let deadline = (ci.now)() + ci.timeout_ms;
-    let args: Vec<String> = [
-        "run", "list", "--repo", REPO, "--workflow", "ci.yml", "--commit", sha, "--branch", "main", "--event", "push",
-        "--limit", &CI_RUN_LIMIT.to_string(), "--json", CI_RUN_FIELDS,
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    loop {
-        let remaining = deadline - (ci.now)();
-        if remaining <= 0. {
-            return Err(expirou());
-        }
-        let output = (ci.exec)(&args, remaining.floor().max(1.) as u64)?;
-        if deadline - (ci.now)() <= 0. {
-            return Err(expirou());
-        }
-        let runs: Value = serde_json::from_str(&output).map_err(|_| "gh run list retornou JSON inválido.".to_string())?;
-        if deadline - (ci.now)() <= 0. {
-            return Err(expirou());
-        }
-        let Some(runs) = runs.as_array() else { return Err("gh run list não retornou uma lista de execuções.".into()) };
-        if runs.len() >= CI_RUN_LIMIT {
-            return Err("CI retornou execuções demais para determinar a tentativa mais recente.".into());
-        }
-        let mut ids = std::collections::HashSet::new();
-        let mut validated = Vec::new();
-        for run in runs {
-            let r = validate_ci_run(run, sha)?;
-            if !ids.insert(r.database_id) {
-                return Err("CI retornou a mesma execução mais de uma vez.".into());
-            }
-            validated.push(r);
-        }
-        validated.sort_by(|a, b| b.current_at.total_cmp(&a.current_at));
-        if let Some(latest) = validated.first() {
-            if validated.get(1).is_some_and(|s| s.current_at == latest.current_at) {
-                return Err("CI tem execuções mais recentes com horário ambíguo.".into());
-            }
-            if latest.status == "completed" {
-                if latest.conclusion != "success" {
-                    let c = if latest.conclusion.is_empty() { "conclusão ausente" } else { &latest.conclusion };
-                    return Err(format!("CI da tentativa {} terminou com {c}.", latest.attempt));
-                }
-                if deadline - (ci.now)() <= 0. {
-                    return Err(expirou());
-                }
-                return Ok(format!("CI aprovada para {sha} (push em main, tentativa {}).", latest.attempt));
-            }
-        }
-        let wait = deadline - (ci.now)();
-        if wait <= 0. {
-            return Err(expirou());
-        }
-        (ci.sleep)(ci.poll_ms.min(wait));
-    }
 }
 
 // ---------------------------------------------------------------- versões
@@ -500,19 +230,13 @@ pub fn verify_body(body: &str, notes: &str) -> R<String> {
 
 // ---------------------------------------------------------------- comandos
 
-const USO: &str = "comandos: wait-ci <SHA>, check-versions [X.Y.Z], check-notes X.Y.Z [anterior], verify-manifest X.Y.Z latest.json arquivo.sig [notas.md], release-body X.Y.Z corpo.md, verify-body corpo.md notas.md";
+const USO: &str = "comandos: check-versions [X.Y.Z], check-notes X.Y.Z [anterior], verify-manifest X.Y.Z latest.json arquivo.sig [notas.md], release-body X.Y.Z corpo.md, verify-body corpo.md notas.md";
 
 pub fn run(root: &Path, args: &[String]) -> R<String> {
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
     let arg = |i: usize| args.get(i).map(String::as_str);
     let precisa = |n: usize| if args.len() > n { Ok(()) } else { Err(USO.to_string()) };
     match arg(0) {
-        Some("wait-ci") => {
-            if args.len() != 2 {
-                return Err("uso: wait-ci <SHA de git rev-parse HEAD>".into());
-            }
-            wait_for_ci(&args[1], Ci::real())
-        }
         Some("check-versions") => {
             let v = manifest_versions(root)?;
             let expected = match arg(1) {

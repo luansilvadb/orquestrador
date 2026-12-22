@@ -1,6 +1,6 @@
 # Release de uma tag vX.Y.Z: gera o instalador NSIS (cargo-packager) assinado e o latest.json, confere tudo e só então publica como a última release estável.
-# Ordem: tag, versões e notas -> instalador em rascunho -> notas e latest.json -> conferência -> CI verde do SHA -> publicação.
-# O build corre em paralelo à CI (ci.yml, que roda os testes); só a publicação espera por ela.
+# Ordem: tag, versões e notas -> instalador em rascunho -> notas e latest.json -> conferência -> publicação.
+# Nenhum workflow roda os testes: quem garante que passaram é a conferência local antes da tag (releases/README.md).
 # Falha em qualquer passo deixa a release em rascunho (ou nem a cria). Rerun para uma tag já publicada para antes de alterar qualquer coisa.
 name: release
 
@@ -10,7 +10,6 @@ on:
       - 'v*.*.*'
 
 permissions:
-  actions: read
   contents: write
 
 concurrency:
@@ -127,13 +126,11 @@ jobs:
           [System.IO.File]::WriteAllText($bodyFile, [string]$release.body)
           cargo xtask release verify-body $bodyFile "releases/v$($env:VERSAO).md"
 
-      # Último passo: exige CI verde de push em main para o SHA da tag (espera até 30 min) e a release vira a latest estável, que é o endereço que os apps consultam. Só chega aqui se a conferência passou.
+      # Último passo: a release vira a latest estável, que é o endereço que os apps consultam. Só chega aqui se a conferência passou.
       - name: Publicar como a última release estável
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $sha = (& git rev-parse HEAD).Trim()
-          cargo xtask release wait-ci $sha
 
           & gh release edit $env:TAG --draft=false --latest
           $json = & gh release view $env:TAG --json isDraft,isPrerelease

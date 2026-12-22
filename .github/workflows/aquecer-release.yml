@@ -1,6 +1,5 @@
 # Aquece em main o cache que o release.yml restaura: cache salvo numa tag só é lido pela própria tag, e o de main é lido por todas.
-# Compila o que a release compila (xtask, app em release, assinador e compat-tauri) e guarda o cargo-packager. Fora do ci.yml
-# para não atrasar o wait-ci.
+# Compila o que a release compila (xtask, app em release, assinador e compat-tauri) e guarda o cargo-packager.
 # Sem segredos, sem assinatura, sem publicação.
 name: aquecer-release
 

@@ -70,7 +70,7 @@ $nome = "${Produto}_${Versao}_x64-setup.exe"
 if ($exe.Name -cne $nome) { $exe = Rename-Item $exe.FullName $nome -PassThru }
 if (-not $Url) { $Url = "https://github.com/luansilvadb/orquestrador/releases/download/v$Versao/$nome" }
 
-# Target próprio do workspace do assinador, fora do CARGO_TARGET_DIR: o cache da CI guarda cada workspace separado.
+# Target próprio do workspace do assinador, fora do CARGO_TARGET_DIR: o cache da release guarda cada workspace separado.
 $alvoAssinador = Join-Path $aqui 'assinador\target'
 $assinador = Join-Path $alvoAssinador 'release\orquestrador-assinador.exe'
 cargo build --release --locked --manifest-path (Join-Path $aqui 'assinador\Cargo.toml') --target-dir $alvoAssinador

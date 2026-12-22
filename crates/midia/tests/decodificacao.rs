@@ -125,7 +125,7 @@ fn volume_mudo_e_velocidade() {
     assert!(inicio.elapsed() < Duration::from_millis(900), "velocidade 2x: {:?}", inicio.elapsed());
 }
 
-/// Sem saída de áudio (a CI não tem uma), o áudio toca sem som pelo relógio e o vídeo toca com o áudio desligado.
+/// Numa máquina sem saída de áudio, o áudio toca sem som pelo relógio e o vídeo toca com o áudio desligado.
 #[test]
 fn sem_saida_de_audio() {
     struct Volta;
