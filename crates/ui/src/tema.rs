@@ -44,9 +44,19 @@ pub mod cor {
     pub fn aba_ativa_texto() -> Hsla { rgb(0xececec).into() }
     pub fn aba_inativa_texto() -> Hsla { rgb(0x999999).into() }
     pub fn badge_git() -> Hsla { rgb(0x307e9f).into() }
-    /// Anéis de uso, no tom normal: o de fora (Sessão e Memória), verde-água.
+    /// Anéis de uso: os dois arcos têm a cor do dono do anel, para ele se reconhecer de relance. Máquina, verde.
+    pub fn medidor_maquina() -> Hsla { rgb(0x31cf76).into() }
+    /// Codex, lilás; o do Claude é o [`marca_claude`].
+    pub fn medidor_codex() -> Hsla { rgb(0xd6adf2).into() }
+    /// O arco em aviso, de qualquer anel; as barras do cartão usam o mesmo.
+    pub fn medidor_aviso() -> Hsla { rgb(0xff9412).into() }
+    /// O arco no crítico, idem.
+    pub fn medidor_critico() -> Hsla { rgb(0xfd2f3b).into() }
+    /// O ícone no centro do anel da máquina, um cinza mais claro que o texto secundário.
+    pub fn medidor_maquina_icone() -> Hsla { rgb(0xdcdcdc).into() }
+    /// Barras do cartão no tom normal: Sessão e Memória, verde-água.
     pub fn medidor_externo() -> Hsla { rgb(0x3ecf8e).into() }
-    /// O anel de dentro (Semana e CPU), lilás.
+    /// Barras do cartão no tom normal: semanas e CPU, lilás.
     pub fn medidor_interno() -> Hsla { rgb(0xa594f9).into() }
     /// O laranja do logo do Claude.
     pub fn marca_claude() -> Hsla { rgb(0xd97757).into() }

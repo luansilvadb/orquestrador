@@ -195,13 +195,13 @@ fn tres_aneis_na_ordem_no_rodape_da_navegacao(cx: &mut TestAppContext) {
     .expect("janela");
     assert_eq!(falso.chamadas(), (1, 1));
     assert_eq!(cartao(cx, janela), None);
-    // Máquina: o uso; CLIs: o que resta, a sessão por fora e a semana por dentro.
-    let duplo = |fora: f32, dentro: f32| {
-        Some(Desenho::Duplo { fora: Some((fora, cor::medidor_externo())), dentro: Some((dentro, cor::medidor_interno())) })
+    // Máquina: o uso; CLIs: o que resta, a sessão por fora e a semana por dentro. Os dois arcos na cor do dono.
+    let duplo = |fora: f32, dentro: f32, dono| {
+        Some(Desenho::Duplo { fora: Some((fora, dono)), dentro: Some((dentro, dono)) })
     };
-    assert_eq!(desenho(cx, &bancada, Qual::Maquina), duplo(0.55, 0.16));
-    assert_eq!(desenho(cx, &bancada, Qual::Claude), duplo(0.9, 0.6));
-    assert_eq!(desenho(cx, &bancada, Qual::Codex), duplo(0.97, 0.75));
+    assert_eq!(desenho(cx, &bancada, Qual::Maquina), duplo(0.55, 0.16, cor::medidor_maquina()));
+    assert_eq!(desenho(cx, &bancada, Qual::Claude), duplo(0.9, 0.6, cor::marca_claude()));
+    assert_eq!(desenho(cx, &bancada, Qual::Codex), duplo(0.97, 0.75, cor::medidor_codex()));
 }
 
 #[gpui_kit::test]
@@ -219,11 +219,35 @@ fn aneis_mudam_de_cor_no_aviso_e_no_critico(cx: &mut TestAppContext) {
     let duplo = |fora, dentro| Some(Desenho::Duplo { fora: Some(fora), dentro: Some(dentro) });
     assert_eq!(
         desenho(cx, &bancada, Qual::Claude),
-        duplo((0.25, cor::signal_warning()), (0.1, cor::signal_error()))
+        duplo((0.25, cor::medidor_aviso()), (0.1, cor::medidor_critico()))
     );
     assert_eq!(
         desenho(cx, &bancada, Qual::Maquina),
-        duplo((0.75, cor::signal_warning()), (0.9, cor::signal_error()))
+        duplo((0.75, cor::medidor_aviso()), (0.9, cor::medidor_critico()))
+    );
+}
+
+#[gpui_kit::test]
+fn arco_em_aviso_ou_critico_nao_muda_a_cor_do_outro(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-uso", "tom-por-arco");
+    let falso = Falso::new();
+    // Aviso só por fora no Claude, crítico só por dentro no Codex e na máquina.
+    *falso.claude.lock().unwrap() = plano(&[("Sessão", TipoJanela::Sessao, 75.), ("Semana", TipoJanela::Semana, 40.)]);
+    *falso.codex.lock().unwrap() = plano(&[("Sessão", TipoJanela::Sessao, 3.), ("Semana", TipoJanela::Semana, 90.)]);
+    *falso.maquina.lock().unwrap() = maquina(55, 90.);
+    let (_janela, bancada) = montar(cx, &tmp, &falso);
+    let duplo = |fora, dentro| Some(Desenho::Duplo { fora: Some(fora), dentro: Some(dentro) });
+    assert_eq!(
+        desenho(cx, &bancada, Qual::Claude),
+        duplo((0.25, cor::medidor_aviso()), (0.6, cor::marca_claude()))
+    );
+    assert_eq!(
+        desenho(cx, &bancada, Qual::Codex),
+        duplo((0.97, cor::medidor_codex()), (0.1, cor::medidor_critico()))
+    );
+    assert_eq!(
+        desenho(cx, &bancada, Qual::Maquina),
+        duplo((0.55, cor::medidor_maquina()), (0.9, cor::medidor_critico()))
     );
 }
 

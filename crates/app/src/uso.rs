@@ -128,8 +128,8 @@ impl UsoDoCli {
 fn cor_do_resto(restante: f32, normal: Hsla) -> Hsla {
     match plano::tom_restante(restante) {
         plano::Tom::Normal => normal,
-        plano::Tom::Aviso => cor::signal_warning(),
-        plano::Tom::Critico => cor::signal_error(),
+        plano::Tom::Aviso => cor::medidor_aviso(),
+        plano::Tom::Critico => cor::medidor_critico(),
     }
 }
 
@@ -137,8 +137,8 @@ fn cor_do_resto(restante: f32, normal: Hsla) -> Hsla {
 fn cor_do_uso(pct: f32, normal: Hsla) -> Hsla {
     match maquina::tom_uso(pct) {
         maquina::Tom::Normal => normal,
-        maquina::Tom::Aviso => cor::signal_warning(),
-        maquina::Tom::Critico => cor::signal_error(),
+        maquina::Tom::Aviso => cor::medidor_aviso(),
+        maquina::Tom::Critico => cor::medidor_critico(),
     }
 }
 
@@ -363,23 +363,23 @@ impl PainelUso {
 
     /// O anel de `qual` agora; `None` sem anel.
     fn desenho(&self, qual: Qual, agora: i64) -> Option<Desenho> {
+        // A cor dos dois arcos no tom normal; o aviso e o crítico valem para cada arco, pelo próprio valor.
+        let dono = match qual {
+            Qual::Maquina => cor::medidor_maquina(),
+            Qual::Claude => cor::marca_claude(),
+            Qual::Codex => cor::medidor_codex(),
+        };
         let Some(cli) = qual.cli() else {
             let r = self.recursos.as_ref().filter(|_| self.anel_da_maquina())?;
-            let arco = |pct: f32, normal| (pct / 100.0, cor_do_uso(pct, normal));
-            return Some(Desenho::Duplo {
-                fora: r.memoria_pct().map(|p| arco(p, cor::medidor_externo())),
-                dentro: r.cpu.map(|p| arco(p, cor::medidor_interno())),
-            });
+            let arco = |pct: f32| (pct / 100.0, cor_do_uso(pct, dono));
+            return Some(Desenho::Duplo { fora: r.memoria_pct().map(arco), dentro: r.cpu.map(arco) });
         };
         match self.do_cli(cli).situacao(agora) {
             Situacao::Ausente => None,
             Situacao::SemLogin | Situacao::Falha => Some(Desenho::Tracejado),
             Situacao::Numeros { leitura, .. } => {
-                let arco = |j: &plano::Janela, normal| (j.restante() / 100.0, cor_do_resto(j.restante(), normal));
-                Some(Desenho::Duplo {
-                    fora: leitura.sessao().map(|j| arco(j, cor::medidor_externo())),
-                    dentro: leitura.semana_do_anel().map(|j| arco(j, cor::medidor_interno())),
-                })
+                let arco = |j: &plano::Janela| (j.restante() / 100.0, cor_do_resto(j.restante(), dono));
+                Some(Desenho::Duplo { fora: leitura.sessao().map(arco), dentro: leitura.semana_do_anel().map(arco) })
             }
         }
     }
@@ -515,9 +515,9 @@ impl PainelUso {
     /// O botão redondo de 36 px com o anel e o logo; aberto, traz o cartão ancorado à direita da barra.
     fn botao_anel(&self, qual: Qual, desenho: Desenho, agora: i64, cx: &mut Context<Self>) -> impl IntoElement {
         let (id, caminho, tinta) = match qual {
-            Qual::Maquina => ("uso-maquina", ic::MEDIDOR, cor::text_secondary()),
+            Qual::Maquina => ("uso-maquina", ic::MEDIDOR, cor::medidor_maquina_icone()),
             Qual::Claude => ("uso-claude", ic::CLAUDE, cor::marca_claude()),
-            Qual::Codex => ("uso-codex", ic::CODEX, cor::ink_white()),
+            Qual::Codex => ("uso-codex", ic::CODEX, cor::text_primary()),
         };
         let aberto = self.aberto == Some(qual);
         div()
