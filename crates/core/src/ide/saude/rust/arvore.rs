@@ -220,6 +220,15 @@ impl Indice {
         em_uso.is_none().then(pasta).flatten().unwrap_or_else(|| self.nos[em_uso.unwrap_or(no)].arquivo.clone())
     }
 
+    /// O caminho do módulo `no` dentro do arquivo dele: vazio no módulo que é o arquivo, `a::b` num `mod b` escrito em
+    /// `mod a`. Sem a crate nem o que está acima do arquivo, para ser o mesmo em todas as árvores em que ele está.
+    pub(super) fn escrito_em(&self, no: usize) -> String {
+        let acima = std::iter::successors(Some(no), |&acima| self.nos[acima].pai);
+        let mut nomes: Vec<&str> = acima.take_while(|&no| self.nos[no].escopo != 0).map(|no| self.nos[no].nome.as_str()).collect();
+        nomes.reverse();
+        nomes.join("::")
+    }
+
     /// O `CARGO_MANIFEST_DIR` com que `arquivo` se compila: a pasta do pacote que o carrega ou, fora de toda árvore, a do
     /// mais próximo acima dele. `None` quando não há um só.
     pub(super) fn pasta_do_manifesto<'a>(&'a self, arquivo: &'a str, projeto: &Projeto) -> Option<&'a str> {

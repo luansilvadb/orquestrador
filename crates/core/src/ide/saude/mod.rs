@@ -7,6 +7,7 @@ mod acoplamento;
 mod assunto;
 mod caminho;
 mod conascencia;
+mod cru;
 mod diagnostico;
 mod go;
 mod julgamento;
@@ -28,6 +29,8 @@ mod testes_coesao;
 #[cfg(test)]
 mod testes_conascencia;
 #[cfg(test)]
+mod testes_cru;
+#[cfg(test)]
 mod testes_incremental;
 mod texto;
 mod ts;
@@ -41,6 +44,7 @@ use crate::ide::files;
 use crate::ide::search::{self, reason_text, SkipReason};
 use caminho::{alfabetica, ate_a_raiz, nome_de, pasta_de};
 use conascencia::Registro;
+use cru::Cruas;
 use julgamento::{Cena, Julgado};
 use leitor::{Extraido, Leitor, Preparado, Projeto};
 use leitura::{carimbo, em_paralelo, ler, Carimbo};
@@ -51,7 +55,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// O que o usuário ajusta na rota.
@@ -220,6 +224,8 @@ struct Anterior {
     /// Um por página (`Leitor::paginas`), na ordem delas.
     paginas: Vec<Julgado>,
     resultado: Resultado,
+    /// Só quando pedidas (`analisar_com_cruas`): a tela não as usa.
+    cruas: Option<Arc<Cruas>>,
 }
 
 /// O que a leitura de uma rodada trouxe.
@@ -258,7 +264,18 @@ impl Analisador {
 
     /// Lista o projeto, lê o que mudou e acerta a resolução e as medidas com isso. `progresso(lidos, total)` conta os
     /// arquivos a ler nesta rodada e roda nesta mesma thread. Demora o que o disco demorar: chame de uma thread de fundo.
-    pub fn analisar(&mut self, config: &Config, mut progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
+    pub fn analisar(&mut self, config: &Config, progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
+        self.rodar(config, false, progresso)
+    }
+
+    /// `analisar` e as medidas cruas da mesma leitura.
+    fn analisar_com_cruas(&mut self, config: &Config) -> Result<(Resultado, Arc<Cruas>), String> {
+        let resultado = self.rodar(config, true, |_, _| {})?;
+        // A rodada que deu certo sempre as deixa ali.
+        Ok((resultado, self.anterior.as_ref().and_then(|a| a.cruas.clone()).unwrap_or_default()))
+    }
+
+    fn rodar(&mut self, config: &Config, com_cruas: bool, mut progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
         let mut relogio = Instant::now();
         let mut fase = |nome: &'static str| -> (&'static str, Duration) {
             let inicio = std::mem::replace(&mut relogio, Instant::now());
@@ -297,7 +314,8 @@ impl Analisador {
         let anterior = self.anterior.take().filter(|a| a.excluidas == excluidas && a.presentes.iter().eq(presentes.iter().map(|p| p.0)));
         let nada_mudou = lido.mudados.is_empty() && lido.manifestos_mudados.is_empty();
         diagnostico.arquivos_lidos = lido.lidos;
-        if let Some(a) = anterior.as_ref().filter(|a| nada_mudou && a.limite == config.limite) {
+        let responde = |a: &&Anterior| nada_mudou && a.limite == config.limite && (a.cruas.is_some() || !com_cruas);
+        if let Some(a) = anterior.as_ref().filter(responde) {
             let mut resultado = a.resultado.clone();
             diagnostico.tempos.extend(["resolução", "conascência", "medidas"].map(&mut fase));
             resultado.diagnostico.arquivos_lidos = diagnostico.arquivos_lidos;
@@ -412,8 +430,9 @@ impl Analisador {
             .filter(|((_, leitor), _)| self.leitores[*leitor].pacote_implicito())
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
-        let mut violacoes =
-            medidas::violacoes(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida, config.limite, &mut diagnostico);
+        let grafo = medidas::grafo(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida);
+        let mut violacoes = medidas::violacoes(&grafo, config.limite, &mut diagnostico);
+        let cruas = com_cruas.then(|| Arc::new(cru::medir(&grafo, de_codigo.iter().copied().zip(&julgados))));
         let medidas = fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
         (diagnostico.conascencia_de_nome, diagnostico.conascencia_de_posicao) = conascencia::anexar(&mut violacoes, &registro, localidade);
@@ -433,7 +452,7 @@ impl Analisador {
         diagnostico.sem_leitor = self.sem_leitor(&arquivos);
         let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), diagnostico };
         let presentes = presentes.iter().map(|p| p.0.to_string()).collect();
-        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, paginas: das_paginas, resultado: resultado.clone() });
+        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, paginas: das_paginas, resultado: resultado.clone(), cruas });
         Ok(resultado)
     }
 

@@ -69,8 +69,10 @@ pub(crate) const MUITOS_ARGUMENTOS: usize = 4;
 /// dela, não vai como alvo certo: não se sabe se ele cruza.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ligacao {
-    /// O nome de um item do alvo, ou o do próprio módulo, e quantas vezes o arquivo o usa.
-    Nome { alvo: String, nome: String, usos: usize },
+    /// O nome de um item do alvo, ou o do próprio módulo, e quantas vezes o arquivo o usa. `modulo` é o módulo escrito
+    /// dentro do alvo em que o nome está (o `a::b` de um `mod a { mod b { … } }`, em Rust): dois deles podem ter o mesmo
+    /// nome no mesmo arquivo. Vazio quando o alvo é o próprio módulo.
+    Nome { alvo: String, modulo: String, nome: String, usos: usize },
     /// Uma chamada com `MUITOS_ARGUMENTOS` ou mais e destino certo.
     Chamada { alvo: String, funcao: String, argumentos: usize, linha: u32, coluna: u32 },
     /// Uma chamada dessas sem destino certo; `alvos` são os arquivos (ou pastas) por onde o nome pode passar, e `None`

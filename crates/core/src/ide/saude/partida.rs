@@ -1,40 +1,47 @@
 //! A partida de uma pasta enviada ao chat: os números de antes do trabalho, que o Orquestrador compara com os de depois.
-//! O Ce não distingue desfazer uma dependência de escondê-la (fachada, função que só repassa, arquivo absorvido na
-//! pasta): a rota não julga isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi ao chat e
-//! mede de novo quando pedido, no fim de cada lote.
-use super::caminho::sob;
+//! São os da medida crua (`cru`), para mover ou renomear não parecer trabalho feito. Mesmo ela não distingue desfazer uma
+//! dependência de escondê-la (fachada, função que só repassa, arquivo absorvido na pasta): a rota não julga isso, ela dá os
+//! números e ele julga. O `Acompanhamento` guarda a partida do que foi ao chat e mede de novo quando pedido, no fim de cada
+//! lote.
+use super::caminho::{ate_a_raiz, pasta_de, sob};
+use super::cru::{Crua, Cruas};
 use super::texto::{montar, nome_do_modulo};
 use super::{prefixos, Analisador, Config, Modulo, Resultado};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Os números de uma pasta num momento.
+/// Os números de uma pasta quando foi ao chat.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Partida {
-    /// O Ce: as áreas que contam (`acoplamento`).
-    pub modulos_externos: usize,
-    /// Pares distintos (módulo externo, nome) da conascência de Nome, nos módulos das áreas que contam.
+    pub pastas_externas: usize,
     pub nomes_externos: usize,
-    /// Os arquivos de código sob a pasta que entram na análise: o mesmo escopo do Ce.
+    /// Os arquivos de código sob a pasta que entram na análise.
     pub arquivos: usize,
-    /// O LCOM4, só quando a pasta tem mais de um grupo.
+    /// Os grupos só por import, quando a tela mostra a pasta pelos grupos dela: são outra conta, e o número pode diferir.
     pub grupos: Option<usize>,
 }
 
 impl Partida {
     pub(super) fn linha(&self) -> String {
-        let grupos = self.grupos.map_or(String::new(), |g| format!("; grupos {g}"));
-        let (modulos, nomes, arquivos) = (self.modulos_externos, self.nomes_externos, self.arquivos);
-        format!("módulos externos {modulos}; nomes externos {nomes}; arquivos {arquivos}{grupos}")
+        let grupos = self.grupos.map_or(String::new(), |g| format!("; grupos por import {g}"));
+        let (pastas, nomes, arquivos) = (self.pastas_externas, self.nomes_externos, self.arquivos);
+        format!("pastas externas {pastas}; nomes externos {nomes}; arquivos {arquivos}{grupos}")
     }
 }
 
-/// O que numa configuração muda o que se mede, para saber se duas partidas se comparam.
-fn criterio(config: &Config) -> (usize, BTreeSet<String>) {
-    (config.limite, prefixos(&config.excluidas).into_iter().collect())
+/// Os arquivos de código da análise e o tamanho de cada um.
+type Arquivos = BTreeMap<String, u64>;
+
+/// O projeto numa medida.
+#[derive(Clone, Default)]
+struct Foto {
+    /// O que a tela mostra, como (pasta, medida).
+    mostradas: BTreeSet<(String, &'static str)>,
+    cruas: Arc<Cruas>,
+    arquivos: Arc<Arquivos>,
 }
 
 /// O que o "Adicionar ao Chat" registrou de um projeto, para comparar com o estado de depois.
@@ -49,14 +56,22 @@ pub(crate) struct Acompanhamento {
 /// O registro de um envio que ainda não chegou ao chat. Largado, nada muda.
 type Pendente = Box<dyn FnOnce(&Acompanhamento) + Send>;
 
+/// Uma pasta que foi ao chat.
+#[derive(Clone)]
+struct Enviada {
+    partida: Partida,
+    /// Os do projeto naquela medida, para achar a pasta se ela mudar de lugar.
+    arquivos: Arc<Arquivos>,
+}
+
 /// O que já chegou ao chat.
 #[derive(Clone, Default)]
 struct Enviado {
     config: Config,
     /// Por pasta enviada; reenviada, é atualizada.
-    partidas: BTreeMap<String, Partida>,
-    /// O que a rota mostrava no projeto inteiro no último envio, como (pasta, medida).
-    violacoes: BTreeSet<(String, &'static str)>,
+    pastas: BTreeMap<String, Enviada>,
+    /// O projeto inteiro no último envio.
+    foto: Foto,
 }
 
 impl Acompanhamento {
@@ -75,30 +90,28 @@ impl Acompanhamento {
         &self, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>,
     ) -> Result<(String, Pendente), String> {
         let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
-        let mut analisador = travar(&self.analisador);
-        let agora = self.medir(&mut analisador, config)?;
-        let arquivos: Vec<String> = analisador.codigo.keys().cloned().collect();
-        drop(analisador);
-        let partidas: Vec<Partida> = violacoes.iter().map(|m| partida(&agora, &arquivos, &m.caminho)).collect();
+        let foto = self.medir(&mut travar(&self.analisador), config)?;
+        let partidas: Vec<Partida> = violacoes.iter().map(|m| foto.partida(&m.caminho)).collect();
         let texto = montar(&self.projeto, &violacoes, &partidas.iter().copied().map(Some).collect::<Vec<_>>());
         let enviadas: Vec<(String, Partida)> = violacoes.iter().map(|m| m.caminho.clone()).zip(partidas).collect();
         let config = config.clone();
-        Ok((texto, Box::new(move |registro: &Acompanhamento| registro.registrar(config, &agora, &arquivos, enviadas))))
+        Ok((texto, Box::new(move |registro: &Acompanhamento| registro.registrar(config, foto, enviadas))))
     }
 
     /// Junta um envio que chegou ao chat ao que já havia. Só mexe na memória.
-    fn registrar(&self, config: Config, agora: &Resultado, arquivos: &[String], enviadas: Vec<(String, Partida)>) {
+    fn registrar(&self, config: Config, foto: Foto, enviadas: Vec<(String, Partida)>) {
         let mut enviado = travar(&self.enviado);
         // A pasta que passou a ser excluída sairia da comparação como se o trabalho a tivesse zerado.
-        let excluidas = prefixos(&config.excluidas);
-        enviado.partidas.retain(|pasta, _| !excluidas.iter().any(|e| format!("{pasta}/").starts_with(e.as_str())));
-        // Contra o que se mediu com outra configuração, a comparação mostraria uma queda que ninguém fez: as que já
-        // estavam são medidas de novo.
-        if criterio(&config) != criterio(&enviado.config) {
-            enviado.partidas = enviado.partidas.keys().map(|pasta| (pasta.clone(), partida(agora, arquivos, pasta))).collect();
+        let excluidas: BTreeSet<String> = prefixos(&config.excluidas).into_iter().collect();
+        enviado.pastas.retain(|pasta, _| !excluidas.iter().any(|e| format!("{pasta}/").starts_with(e.as_str())));
+        let com = |partida| Enviada { partida, arquivos: foto.arquivos.clone() };
+        // Contra o que se mediu com outras pastas excluídas, a comparação mostraria uma queda que ninguém fez: as que já
+        // estavam são medidas de novo. O limite só escolhe o que a tela mostra, e a medida crua não olha para ele.
+        if excluidas != prefixos(&enviado.config.excluidas).into_iter().collect() {
+            enviado.pastas = enviado.pastas.keys().map(|pasta| (pasta.clone(), com(foto.partida(pasta)))).collect();
         }
-        enviado.partidas.extend(enviadas);
-        enviado.violacoes = violacoes_de(agora, config.limite);
+        enviado.pastas.extend(enviadas.into_iter().map(|(pasta, partida)| (pasta, com(partida))));
+        enviado.foto = foto;
         enviado.config = config;
     }
 
@@ -107,7 +120,7 @@ impl Acompanhamento {
     pub(crate) fn comparar(&self) -> Option<String> {
         // Uma cópia: um envio que chegue durante a medida não espera por ela.
         let enviado = travar(&self.enviado).clone();
-        if enviado.partidas.is_empty() {
+        if enviado.pastas.is_empty() {
             return None;
         }
         let mut analisador = travar(&self.analisador);
@@ -115,42 +128,72 @@ impl Acompanhamento {
             Ok(agora) => agora,
             Err(e) => return Some(format!("não foi possível medir: {e}\n")),
         };
-        let arquivos: Vec<String> = analisador.codigo.keys().cloned().collect();
         let mut t = String::new();
+        // As enviadas que mudaram de lugar, do novo para o antigo.
+        let mut mudadas: HashMap<&str, &str> = HashMap::new();
         // `writeln!` numa `String` não falha.
-        for (pasta, antes) in &enviado.partidas {
-            let nome = nome_do_modulo(&self.projeto, pasta);
-            if !existe(&analisador, pasta) {
-                let _ = writeln!(t, "{nome}: não existe mais");
+        for (pasta, Enviada { partida: antes, arquivos }) in &enviado.pastas {
+            let _ = write!(t, "{}: ", nome_do_modulo(&self.projeto, pasta));
+            // Sem código nela, o que ela tinha pode só ter mudado de lugar.
+            let mudou = if agora.crua(pasta).arquivos == 0 { para_onde(pasta, arquivos, &agora.arquivos) } else { None };
+            if let Some(Mudou { para, achados, de }) = mudou {
+                mudadas.insert(para, pasta);
+                let para = nome_do_modulo(&self.projeto, para);
+                let _ = write!(t, "agora em {para} ({achados} de {de} arquivos, pelo nome e pelo tamanho): ");
+            } else if !existe(&analisador, pasta) {
+                t.push_str("não existe mais\n");
                 continue;
             }
-            let depois = partida(&agora, &arquivos, pasta);
-            let _ = write!(t, "{nome}: módulos externos {} → {}", antes.modulos_externos, depois.modulos_externos);
-            let _ = write!(t, "; nomes externos {} → {}", antes.nomes_externos, depois.nomes_externos);
+            let depois = agora.crua(mudou.map_or(pasta, |m| m.para));
+            let _ = write!(t, "pastas externas {} → {}", antes.pastas_externas, depois.pastas);
+            let _ = write!(t, "; nomes externos {} → {}", antes.nomes_externos, depois.nomes);
             let _ = write!(t, "; arquivos {} → {}", antes.arquivos, depois.arquivos);
             if let Some(grupos) = antes.grupos {
-                let _ = write!(t, "; grupos {grupos} → {}", grupos_agora(&agora, pasta));
+                let _ = write!(t, "; grupos por import {grupos} → {}", quantos_grupos(&depois));
             }
             t.push('\n');
         }
-        let novas: Vec<String> = violacoes_de(&agora, enviado.config.limite)
-            .difference(&enviado.violacoes)
-            .map(|(pasta, tipo)| format!("{} ({tipo})", nome_do_modulo(&self.projeto, pasta)))
-            .collect();
+        let novas = self.passaram_a_aparecer(&enviado.foto, &agora, &mudadas);
         let novas = if novas.is_empty() { "nenhuma".to_string() } else { novas.join(", ") };
         let _ = writeln!(t, "Pastas que passaram a aparecer: {novas}");
         Some(t)
     }
 
-    /// A análise com limite 0: assim toda pasta que depende de outra vem medida, com os nomes, passe ou não do limite. O
-    /// pânico vira erro, para não derrubar o lote de quem pediu.
-    fn medir(&self, analisador: &mut Analisador, config: &Config) -> Result<Resultado, String> {
-        let tudo = Config { limite: 0, excluidas: config.excluidas.clone() };
-        catch_unwind(AssertUnwindSafe(|| analisador.analisar(&tudo, |_, _| {}))).unwrap_or_else(|_| {
+    /// O que a tela mostra agora e não mostrava em `antes`, cada pasta com os números crus: ela também passa a aparecer por
+    /// causa das outras (uma área que deixou de ser comum) ou de um nome de arquivo, e só eles dizem se algo nela mudou.
+    /// `mudadas` são as pastas que já se sabe que só mudaram de lugar, da nova para a antiga.
+    fn passaram_a_aparecer(&self, antes: &Foto, agora: &Foto, mudadas: &HashMap<&str, &str>) -> Vec<String> {
+        let mut novas = Vec::new();
+        for (pasta, tipo) in agora.mostradas.difference(&antes.mostradas) {
+            // A que não havia pode ser uma que só mudou de lugar.
+            let de_antes = match mudadas.get(pasta.as_str()) {
+                Some(antiga) => antiga,
+                None if antes.cruas.contains_key(pasta) => pasta.as_str(),
+                None => para_onde(pasta, &agora.arquivos, &antes.arquivos).map_or(pasta.as_str(), |m| m.para),
+            };
+            if antes.mostradas.contains(&(de_antes.to_string(), *tipo)) {
+                continue;
+            }
+            let (a, d) = (antes.crua(de_antes), agora.crua(pasta));
+            let numeros = match *tipo {
+                COESAO => format!("grupos por import {} → {}", quantos_grupos(&a), quantos_grupos(&d)),
+                _ => format!("pastas externas {} → {}; nomes externos {} → {}", a.pastas, d.pastas, a.nomes, d.nomes),
+            };
+            novas.push(format!("{} ({tipo}: {numeros})", nome_do_modulo(&self.projeto, pasta)));
+        }
+        novas
+    }
+
+    /// O pânico vira erro, para não derrubar o lote de quem pediu.
+    fn medir(&self, analisador: &mut Analisador, config: &Config) -> Result<Foto, String> {
+        let medido = catch_unwind(AssertUnwindSafe(|| analisador.analisar_com_cruas(config))).unwrap_or_else(|_| {
             // O estado dele pode ter ficado pela metade.
             *analisador = Analisador::novo(&self.projeto);
             Err("falha interna na análise".into())
-        })
+        });
+        let (resultado, cruas) = medido?;
+        let tamanhos = analisador.codigo.iter().map(|(rel, g)| (rel.clone(), g.carimbo.map_or(0, |c| c.tamanho())));
+        Ok(Foto { mostradas: mostradas(&resultado), cruas, arquivos: Arc::new(tamanhos.collect()) })
     }
 }
 
@@ -159,20 +202,30 @@ fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Os números de `pasta` em `agora`, que veio de `Acompanhamento::medir`, com os `arquivos` de código da mesma análise.
-/// A pasta que `agora` não traz não depende de nenhuma área que conte.
-fn partida(agora: &Resultado, arquivos: &[String], pasta: &str) -> Partida {
-    let arquivos = arquivos.iter().filter(|arquivo| sob(arquivo, pasta)).count();
-    match agora.violacoes.iter().find(|m| m.caminho == pasta) {
-        // Com limite 0, quem depende de alguma área que conte viola o acoplamento e vem com os nomes.
-        Some(m) => Partida {
-            modulos_externos: m.acoplamento.valor,
-            nomes_externos: m.acoplamento.dependencias().map(|d| d.nomes.len()).sum(),
-            arquivos,
-            grupos: m.coesao.viola.then_some(m.coesao.valor),
-        },
-        None => Partida { modulos_externos: 0, nomes_externos: 0, arquivos, grupos: None },
+impl Foto {
+    /// Os números de `pasta`; zerados, e sem grupo, para a que não tem arquivo na análise.
+    fn crua(&self, pasta: &str) -> Crua {
+        self.cruas.get(pasta).copied().unwrap_or(Crua { grupos: Some(0), ..Crua::default() })
     }
+
+    fn partida(&self, pasta: &str) -> Partida {
+        let Crua { pastas, nomes, arquivos, grupos } = self.crua(pasta);
+        let pelos_grupos = self.mostradas.contains(&(pasta.to_string(), COESAO));
+        Partida { pastas_externas: pastas, nomes_externos: nomes, arquivos, grupos: grupos.filter(|_| pelos_grupos) }
+    }
+}
+
+const ACOPLAMENTO: &str = "acoplamento";
+const COESAO: &str = "coesão";
+
+/// O que a tela mostra, como (pasta, medida).
+fn mostradas(r: &Resultado) -> BTreeSet<(String, &'static str)> {
+    let de = |m: &Modulo| {
+        let tipos = [m.acoplamento.viola.then_some(ACOPLAMENTO), m.coesao.viola.then_some(COESAO)];
+        let caminho = m.caminho.clone();
+        tipos.into_iter().flatten().map(move |tipo| (caminho.clone(), tipo))
+    };
+    r.violacoes.iter().flat_map(de).collect()
 }
 
 /// Se ainda há algum arquivo sob a pasta: a que ficou vazia, para o Git, não existe.
@@ -180,23 +233,37 @@ fn existe(analisador: &Analisador, pasta: &str) -> bool {
     analisador.anterior.as_ref().is_some_and(|a| a.presentes.iter().any(|arquivo| sob(arquivo, pasta)))
 }
 
-/// O LCOM4 de agora, para uma pasta que tinha mais de um grupo. Fora de `agora` ela não os tem nem depende de ninguém, e
-/// só se sabe que são no máximo 1.
-fn grupos_agora(agora: &Resultado, pasta: &str) -> String {
-    if agora.diagnostico.coesao_nao_avaliada.iter().any(|p| p == pasta) {
-        return "não avaliados".into();
-    }
-    agora.violacoes.iter().find(|m| m.caminho == pasta).map_or("no máximo 1".into(), |m| m.coesao.valor.to_string())
+fn quantos_grupos(crua: &Crua) -> String {
+    crua.grupos.map_or("não avaliados".into(), |g| g.to_string())
 }
 
-/// O que uma análise com `limite` mostraria, como (pasta, medida), tirado de uma com limite 0.
-fn violacoes_de(agora: &Resultado, limite: usize) -> BTreeSet<(String, &'static str)> {
-    let de = |m: &Modulo| {
-        let tipos = [(m.acoplamento.valor > limite).then_some("acoplamento"), m.coesao.viola.then_some("coesão")];
-        let caminho = m.caminho.clone();
-        tipos.into_iter().flatten().map(move |tipo| (caminho.clone(), tipo))
-    };
-    agora.violacoes.iter().flat_map(de).collect()
+/// O novo lugar de uma pasta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mudou<'a> {
+    para: &'a str,
+    /// Quantos dos arquivos dela estão lá, e quantos ela tinha.
+    achados: usize,
+    de: usize,
+}
+
+/// A pasta que em `agora` tem mais da metade dos arquivos que `pasta` tinha em `antes`: nos mesmos lugares dentro dela, com
+/// tamanho parecido (mudar de lugar mexe nos imports) e que não estavam lá.
+fn para_onde<'a>(pasta: &str, antes: &Arquivos, agora: &'a Arquivos) -> Option<Mudou<'a>> {
+    let dentro_de = |arquivo: &'_ str, acima: &str| if acima.is_empty() { 0 } else { acima.len() + 1 }.min(arquivo.len());
+    let dela: HashMap<&str, u64> =
+        antes.iter().filter(|(arquivo, _)| sob(arquivo, pasta)).map(|(arquivo, &n)| (&arquivo[dentro_de(arquivo, pasta)..], n)).collect();
+    let parecido = |a: u64, b: u64| a.min(b) * 4 >= a.max(b) * 3;
+    let mut achados: BTreeMap<&str, usize> = BTreeMap::new();
+    for (arquivo, &tamanho) in agora.iter().filter(|(arquivo, _)| !antes.contains_key(*arquivo)) {
+        for acima in ate_a_raiz(pasta_de(arquivo)) {
+            if dela.get(&arquivo[dentro_de(arquivo, acima)..]).is_some_and(|&n| parecido(n, tamanho)) {
+                *achados.entry(acima).or_default() += 1;
+            }
+        }
+    }
+    // No empate, a primeira em ordem de caminho.
+    let (para, achados) = achados.into_iter().rev().max_by_key(|&(_, n)| n)?;
+    (achados * 2 > dela.len()).then_some(Mudou { para, achados, de: dela.len() })
 }
 
 #[cfg(test)]
@@ -242,7 +309,7 @@ mod tests {
     }
 
     fn partidas(a: &Acompanhamento) -> BTreeMap<String, Partida> {
-        travar(&a.enviado).partidas.clone()
+        travar(&a.enviado).pastas.iter().map(|(pasta, e)| (pasta.clone(), e.partida)).collect()
     }
 
     #[test]
@@ -266,12 +333,12 @@ mod tests {
     fn os_quatro_numeros_de_cada_pasta_enviada() {
         let t = pequeno("partida");
         let (a, texto) = registrado(&t, &LIMITE_1);
-        let app = Partida { modulos_externos: 2, nomes_externos: 3, arquivos: 2, grupos: None };
-        // Sem violar o acoplamento, os nomes também são medidos.
-        let loja = Partida { modulos_externos: 1, nomes_externos: 1, arquivos: 6, grupos: Some(2) };
+        let app = Partida { pastas_externas: 2, nomes_externos: 3, arquivos: 2, grupos: None };
+        // Sem passar do limite, as pastas e os nomes também são medidos.
+        let loja = Partida { pastas_externas: 1, nomes_externos: 1, arquivos: 6, grupos: Some(2) };
         assert_eq!(partidas(&a), BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
-        assert!(texto.contains("\napp\nPartida: módulos externos 2; nomes externos 3; arquivos 2\n"), "{texto}");
-        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 6; grupos 2\n"), "{texto}");
+        assert!(texto.contains("\napp\nPartida: pastas externas 2; nomes externos 3; arquivos 2\n"), "{texto}");
+        assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; arquivos 6; grupos por import 2\n"), "{texto}");
     }
 
     #[test]
@@ -289,9 +356,9 @@ mod tests {
         write(&t.0, "z/z.go", "package z\nfunc Z() {}\n");
         assert_eq!(
             a.comparar().unwrap(),
-            "app: módulos externos 2 → 1; nomes externos 3 → 1; arquivos 2 → 3\n\
+            "app: pastas externas 2 → 1; nomes externos 3 → 1; arquivos 2 → 3\n\
              loja: não existe mais\n\
-             Pastas que passaram a aparecer: x (acoplamento)\n"
+             Pastas que passaram a aparecer: x (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2)\n"
         );
     }
 
@@ -302,14 +369,14 @@ mod tests {
         // Um import liga os dois grupos: resta um, e a pasta ainda depende de `y`, então vem medida.
         write(&t.0, "loja/b_nota/b.go", "package b\nimport (\n\t\"ex.com/app/loja/c_frete\"\n\t\"ex.com/app/y\"\n)\nfunc B() { y.H(); c.C() }\n");
         let ligada = a.comparar().unwrap();
-        assert!(ligada.contains("loja: módulos externos 1 → 1; nomes externos 1 → 1; arquivos 6 → 6; grupos 2 → 1\n"), "{ligada}");
-        // Sem depender de ninguém e sem violar, o motor não a traz.
+        assert!(ligada.contains("loja: pastas externas 1 → 1; nomes externos 1 → 1; arquivos 6 → 6; grupos por import 2 → 1\n"), "{ligada}");
+        // Sem depender de ninguém e com um grupo só, a tela não a mostra, e o número continua exato.
         write(&t.0, "loja/b_nota/b.go", "package b\nfunc B() {}\n");
         for pasta in ["c_frete", "d_frete", "f_frete"] {
             std::fs::remove_dir_all(t.0.join("loja").join(pasta)).unwrap();
         }
         let solta = a.comparar().unwrap();
-        assert!(solta.contains("loja: módulos externos 1 → 0; nomes externos 1 → 0; arquivos 6 → 3; grupos 2 → no máximo 1\n"), "{solta}");
+        assert!(solta.contains("loja: pastas externas 1 → 0; nomes externos 1 → 0; arquivos 6 → 3; grupos por import 2 → 1\n"), "{solta}");
     }
 
     #[test]
@@ -321,7 +388,7 @@ mod tests {
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         let texto = super::super::texto_para_chat(&t.0, &config, &r.violacoes);
         // Sem a pasta excluída nos arquivos, e com os nomes da pasta que só viola a coesão.
-        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 6; grupos 2\n"), "{texto}");
+        assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; arquivos 6; grupos por import 2\n"), "{texto}");
         assert_eq!(texto, registro);
         assert!(texto.ends_with("- frete: d_frete/, c_frete/, f_frete/\n"), "o texto acaba nos números e nos lugares: {texto}");
     }
@@ -334,7 +401,18 @@ mod tests {
         let config = Config { limite: 1, excluidas: vec!["y".into()] };
         enviar(&a, &t, &config, |pasta| pasta == "loja");
         let texto = a.comparar().unwrap();
-        assert!(texto.starts_with("app: módulos externos 1 → 1; nomes externos 2 → 2; arquivos 2 → 2\n"), "{texto}");
+        assert!(texto.starts_with("app: pastas externas 1 → 1; nomes externos 2 → 2; arquivos 2 → 2\n"), "{texto}");
+    }
+
+    /// O limite só escolhe o que a tela mostra: mudá-lo no meio do trabalho não pode apagar o antes.
+    #[test]
+    fn mudar_so_o_limite_guarda_a_partida_das_pastas_ja_enviadas() {
+        let t = pequeno("partida-limite");
+        let (a, _) = registrado(&t, &LIMITE_1);
+        write(&t.0, "app/a.go", "package app\nimport \"ex.com/app/x\"\nfunc A() { x.F() }\n");
+        enviar(&a, &t, &Config { limite: 0, excluidas: Vec::new() }, |pasta| pasta == "loja");
+        let texto = a.comparar().unwrap();
+        assert!(texto.starts_with("app: pastas externas 2 → 1; nomes externos 3 → 1; arquivos 2 → 2\n"), "{texto}");
     }
 
     #[test]
@@ -369,7 +447,7 @@ mod tests {
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         drop(a.preparar(&config, &r.violacoes).unwrap());
         assert_eq!(partidas(&a), antes.0);
-        assert!(a.comparar().unwrap().contains("app: módulos externos 2 → 2; nomes externos 3 → 3; arquivos 2 → 3\n"));
+        assert!(a.comparar().unwrap().contains("app: pastas externas 2 → 2; nomes externos 3 → 3; arquivos 2 → 3\n"));
     }
 
     #[test]

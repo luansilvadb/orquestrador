@@ -81,9 +81,9 @@ fn o_grupo_sem_nome_em_comum_nao_conta_e_vai_para_os_isolados() {
     let c = &modulo(&r, "m").coesao;
     assert_eq!((caminhos(&r), c.valor, caladas(&r)), (vec!["m"], 2, (vec![], vec![])));
     assert_eq!(nomes(&c.isolados), ["m/data.ts", "m/moeda.ts", "m/texto.ts"]);
-    // O número, a partida e o texto falam dos mesmos dois grupos.
+    // O número e o texto falam dos mesmos dois grupos; a partida conta também o sem marca, que os imports formam.
     let texto = texto_para_chat(&tmp.0, &Config::default(), &r.violacoes);
-    assert!(texto.contains("; arquivos 9; grupos 2\n"), "{texto}");
+    assert!(texto.contains("; arquivos 9; grupos por import 3\n"), "{texto}");
     let grupos = "Coesão (LCOM4): 2 componentes.\n\
                   - pedido: pedidoItem.ts, pedido.ts, pedidoTotal.ts\n\
                   - usuario: usuarioPerfil.ts, usuario.ts, usuarioSessao.ts\n";
@@ -287,7 +287,7 @@ fn medidas_de(arquivos: &[&str], arestas: &[(&str, &str)]) -> (Option<Coesao>, D
         .collect();
     let refs: Vec<&Aresta> = arestas.iter().collect();
     let mut d = Diagnostico::default();
-    let modulos = medidas::violacoes(arquivos, arquivos, &refs, &[], &[], &HashSet::new(), 10, &mut d);
+    let modulos = medidas::violacoes(&medidas::grafo(arquivos, arquivos, &refs, &[], &[], &HashSet::new()), 10, &mut d);
     (modulos.into_iter().find(|m| m.caminho == "m").map(|m| m.coesao), d)
 }
 

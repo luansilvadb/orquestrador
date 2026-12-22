@@ -156,7 +156,7 @@ fn o_que_deixa_de_ser_grupo_vai_para_os_isolados() {
     assert_eq!((c.valor, nomes(&c.isolados)), (2, vec!["m/botao.css".to_string(), "m/botao.ts".to_string()]));
     // A partida diz o mesmo número.
     let texto = texto_para_chat(&tmp.0, &Config::default(), &r.violacoes);
-    assert!(texto.contains("; arquivos 7; grupos 2\n"), "{texto}");
+    assert!(texto.contains("; arquivos 7; grupos por import 2\n"), "{texto}");
 }
 
 #[test]
@@ -464,6 +464,11 @@ fn filho(arquivo: &'static str) -> &'static str {
 
 /// A coesão de `m` pela regra nova, pela porta do módulo. A aresta para fora, com limite 0, a traz violando ou não.
 fn nova(caso: &Caso) -> Coesao {
+    nova_com(caso, |_| {})
+}
+
+/// `nova`, que também entrega os grupos só por import de `m`, os da medida crua.
+fn nova_com(caso: &Caso, mut por_import: impl FnMut(usize)) -> Coesao {
     let fora = ("m/cupom-h.ts", "fora/y.ts");
     let arestas: Vec<Aresta> = caso
         .arestas
@@ -480,7 +485,10 @@ fn nova(caso: &Caso) -> Coesao {
     let paginas: Vec<Pagina> =
         caso.paginas.iter().zip(PAGINAS).map(|(citados, caminho)| Pagina { caminho, citados: citados.clone(), ausentes: &[] }).collect();
     let refs: Vec<&Aresta> = arestas.iter().collect();
-    let modulos = medidas::violacoes(&arquivos, &codigo, &refs, &implicitos, &paginas, &HashSet::new(), 0, &mut Diagnostico::default());
+    let em_duvida = HashSet::new();
+    let grafo = medidas::grafo(&arquivos, &codigo, &refs, &implicitos, &paginas, &em_duvida);
+    por_import(grafo.grupos_por_import("m").expect("sem dúvida"));
+    let modulos = medidas::violacoes(&grafo, 0, &mut Diagnostico::default());
     modulos.into_iter().find(|m| m.caminho == "m").expect("`m` depende de fora").coesao
 }
 
@@ -593,4 +601,26 @@ fn sem_acompanhante_nem_nome_repetido_a_regra_e_a_dos_imports_com_o_minimo() {
         *por_tamanho.entry(esperado.len()).or_insert(0usize) += 1;
     }
     assert!(por_tamanho.len() > 2, "{por_tamanho:?}");
+}
+
+/// Os grupos da medida crua contra a conta direta: três ou mais itens que contam ligados por import, sem olhar nome nenhum.
+#[test]
+fn os_grupos_por_import_sao_so_os_dos_imports() {
+    let mut s = Sorteio(0xc4u64);
+    let mut por_quantos = BTreeMap::new();
+    let mut diferem = 0usize;
+    for caso_n in 0..20_000 {
+        let caso = sortear(&mut s, &POOL);
+        let mut achados = None;
+        let da_tela = nova_com(&caso, |n| achados = Some(n)).valor;
+        let (formados, _) = so_imports(&Caso { paginas: Vec::new(), ..caso.clone() }, 2);
+        let formados: Vec<_> = formados.into_iter().filter(|g| g.iter().filter(|i| conta(i)).count() >= medidas::MINIMO_DE_ITENS).collect();
+        let (grupos, _) = so_imports(&caso, 2);
+        let esperado = grupos.iter().filter(|g| formados.iter().any(|f| f.is_subset(g))).count();
+        assert_eq!(achados, Some(esperado), "caso {caso_n}: {formados:?} em {grupos:?}");
+        *por_quantos.entry(esperado).or_insert(0usize) += 1;
+        diferem += usize::from(da_tela != esperado);
+    }
+    // O sorteio tem de passar por zero, um e vários grupos, e pelos casos em que o nome muda a conta da tela.
+    assert!(por_quantos.len() > 2 && diferem > 100, "{por_quantos:?}, {diferem}");
 }

@@ -2,6 +2,7 @@
 use super::acoplamento::{self, Externos};
 use super::caminho::pasta_de;
 use super::medidas::{self, Alvo, Aresta};
+use super::texto::SOBRE_A_PARTIDA;
 use super::testes::{analisar, caminhos, modulo};
 use super::testes_conascencia::{projeto, GO_MOD};
 use super::*;
@@ -116,7 +117,7 @@ fn em_go_o_pacote_da_raiz_que_as_pastas_importam_e_comum() {
     // No texto, a raiz vai pelo nome da pasta do projeto.
     let projeto = t.0.file_name().unwrap().to_string_lossy();
     let texto = texto_para_chat(&t.0, &config, &r.violacoes);
-    assert!(texto.contains(&format!("\nComuns ao projeto, fora da conta: {projeto}\n")), "{texto}");
+    assert!(texto.contains(&format!("\nComuns ao projeto, fora da conta de áreas: {projeto}\n")), "{texto}");
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
             .collect();
         let refs: Vec<&Aresta> = arestas.iter().collect();
         let mut diagnostico = Diagnostico::default();
-        let modulos = medidas::violacoes(&POOL, &POOL, &refs, &[], &[], &Default::default(), 0, &mut diagnostico);
+        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &refs, &[], &[], &Default::default()), 0, &mut diagnostico);
 
         let mut todas_as_comuns = BTreeMap::new();
         for (&pasta, destinos) in &por_pasta {
@@ -396,8 +397,8 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
     assert_eq!((a.valor, a.comuns.clone()), (3, vec!["comum".to_string()]));
 
     let de_m = "m\n\
-                Partida: módulos externos 3; nomes externos 4; arquivos 4\n\
-                Acoplamento eferente (Ce): 3 módulos externos.\n\
+                Partida: pastas externas 5; nomes externos 5; arquivos 4\n\
+                Acoplamento eferente (Ce): 3 áreas.\n\
                 - ui:\n\
                 \x20 - ui/a (mesmo pacote): m.go:3, sub/s.go:3\n\
                 \x20   Nome, grau 1: a\n\
@@ -407,20 +408,20 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
                 \x20 Nome, grau 1: x\n\
                 - y (mesmo pacote): sub/s.go:5\n\
                 \x20 Nome, grau 1: y\n\
-                Comuns ao projeto, fora da conta: comum\n";
+                Comuns ao projeto, fora da conta de áreas: comum\n";
     // Em `m/sub`, o que `m` detalha só se cita; a área de dentro de `m` é só dela.
     let de_sub = "m/sub\n\
-                  Partida: módulos externos 3; nomes externos 4; arquivos 1\n\
-                  Acoplamento eferente (Ce): 3 módulos externos.\n\
+                  Partida: pastas externas 5; nomes externos 5; arquivos 1\n\
+                  Acoplamento eferente (Ce): 3 áreas.\n\
                   Ligações detalhadas em m: ui/a, y (2)\n\
                   - m/irmao:\n\
                   \x20 - m/irmao/i1 (mesmo pacote): s.go:6\n\
                   \x20   Nome, grau 1: i1\n\
                   \x20 - m/irmao/i2 (mesmo pacote): s.go:7\n\
                   \x20   Nome, grau 1: i2\n\
-                  Comuns ao projeto, fora da conta: comum\n";
+                  Comuns ao projeto, fora da conta de áreas: comum\n";
     let texto = texto_para_chat(&t.0, &config, &r.violacoes);
-    let esperado = format!("Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n\n{de_m}\n{de_sub}");
+    let esperado = format!("Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n{SOBRE_A_PARTIDA}\n{de_m}\n{de_sub}");
     assert_eq!(texto, esperado);
 
     // Sozinha, a área de uma pasta só, mais funda que ela, também diz as duas.
@@ -437,22 +438,4 @@ fn o_diagnostico_diz_as_comuns_e_a_conascencia_delas_fica_fora_das_violacoes() {
     assert!(texto.contains("\nÁreas comuns ao projeto, fora da conta do acoplamento: 1\n  comum  (usada por 100% das pastas)\n"), "{texto}");
     // Treze pares de Nome no projeto; os seis que não aparecem são os de `comum`.
     assert_eq!(r.diagnostico.conascencia_de_nome, Contagem { total: 13, fora_das_violacoes: 6 });
-}
-
-#[test]
-fn a_partida_conta_areas_e_o_numero_cai_quando_uma_vira_comum() {
-    let t = com_areas("acoplamento-partida");
-    let config = Config { limite: 1, ..Config::default() };
-    let acompanhamento = Acompanhamento::novo(&t.0);
-    let (_, registrar) = acompanhamento.preparar(&config, &analisar(&t.0, &config).violacoes).unwrap();
-    registrar(&acompanhamento);
-    // Três pastas novas passam a usar `y`; `m` não muda.
-    for p in ["p5", "p6", "p7"] {
-        crate::testutil::write(&t.0, &format!("{p}/p.go"), "package p\nimport \"ex.com/app/y\"\n");
-    }
-    let texto = acompanhamento.comparar().unwrap();
-    let esperado = "m: módulos externos 3 → 2; nomes externos 4 → 3; arquivos 4 → 4\n\
-                    m/sub: módulos externos 3 → 2; nomes externos 4 → 3; arquivos 1 → 1\n\
-                    Pastas que passaram a aparecer: nenhuma\n";
-    assert_eq!(texto, esperado);
 }

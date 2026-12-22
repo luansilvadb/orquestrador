@@ -203,7 +203,7 @@ impl Leitor for Ts {
         for uso in &fonte.nomes {
             let Some(alvo) = certo(uso.import) else { continue };
             let nome = uso.nome.clone().unwrap_or_else(|| modulo(uso.import, &alvo));
-            ligacoes.push(Ligacao::Nome { alvo, nome, usos: uso.vezes });
+            ligacoes.push(Ligacao::Nome { alvo, modulo: String::new(), nome, usos: uso.vezes });
         }
         ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: certo(i)? })));
         for chamada in &fonte.chamadas {

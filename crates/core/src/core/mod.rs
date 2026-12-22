@@ -2378,7 +2378,7 @@ mod tests {
 
         enviar_ao_chat(&core, &["app"]);
         let secao = core.secao_saude();
-        assert!(secao.contains("app: módulos externos 2 → 2; nomes externos 2 → 2; arquivos 1 → 1\n"), "{secao}");
+        assert!(secao.contains("app: pastas externas 2 → 2; nomes externos 2 → 2; arquivos 1 → 1\n"), "{secao}");
         // Um segundo envio que não chega ao chat deixa a partida do primeiro.
         write(&repo, "app/b.go", "package app\n");
         drop(calcular_envio(&core, &["app"]));
@@ -2416,7 +2416,7 @@ mod tests {
         assert!(!texto.contains("SAÚDE"), "{texto}");
 
         let chat = enviar_ao_chat(&core, &["app", "velha"]);
-        assert!(chat.contains("\napp\nPartida: módulos externos 2; nomes externos 2; arquivos 1\n"), "{chat}");
+        assert!(chat.contains("\napp\nPartida: pastas externas 2; nomes externos 2; arquivos 1\n"), "{chat}");
 
         let b = delegate::publish(&session, &["Mexa".to_string()]).unwrap();
         volta(&core);
@@ -2428,9 +2428,9 @@ mod tests {
         concluir(&core, "Mexa", "feito");
         assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
         let secao = "--- SAÚDE ---\n\
-            app: módulos externos 2 → 1; nomes externos 2 → 1; arquivos 1 → 2\n\
+            app: pastas externas 2 → 1; nomes externos 2 → 1; arquivos 1 → 2\n\
             velha: não existe mais\n\
-            Pastas que passaram a aparecer: nova (acoplamento)\n";
+            Pastas que passaram a aparecer: nova (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2)\n";
         let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
         assert!(prompt.contains(secao.trim_end()), "{prompt}");
         let texto = fechar_lote(&core, &session, &b);

@@ -22,6 +22,16 @@ Tela Saúde: as medidas de acoplamento e coesão por pasta, achadas pelo motor d
 
 A análise roda em tarefa de fundo; o `Analisador` guarda o estado entre as rodadas, e a tela só redesenha quando muda o que ela mostra. O `Adicionar ao Chat` e a seção `SAÚDE` do resultado do lote medem por conta própria no core, com a rota aberta ou não.
 
+## Duas medidas
+
+A área, a área comum e a palavra em comum escolhem o que a tela mostra. A linha `Partida` do texto do chat e a seção `SAÚDE` usam outra medida, a crua (`ide::saude::cru` no core), para que mover ou renomear um arquivo não pareça trabalho feito:
+
+- `pastas externas`: as pastas reais de que se depende, também as comuns ao projeto. É só contexto: juntar arquivos numa pasta baixa o número.
+- `nomes externos`: cada nome usado de fora, pelo lugar onde está definido (o arquivo em TypeScript e JavaScript, o módulo em Rust, o pacote em Go).
+- `grupos por import`: sem juntar por nome-base nem por palavra em comum. Pôr cada grupo na sua subpasta resolve, e o número cai.
+
+A pasta enviada que mudou de lugar é procurada pelos arquivos dela, e as que passaram a aparecer na tela saem com os números crus. O que a medida crua não vê: a reexportação não é seguida (o nome que passa por uma fachada é o da fachada), e um import sem nome, como o curinga, só conta nas pastas.
+
 Preferência (o limite de áreas e as pastas excluídas, por projeto) na seção `saude` do `estado` (`PreferenciaSaude`).
 
 ## Eventos (`EventoSaude`)

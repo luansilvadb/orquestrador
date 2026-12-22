@@ -7,6 +7,10 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 
+/// O que a partida conta, que não é o que as linhas de baixo contam.
+pub(super) const SOBRE_A_PARTIDA: &str = "Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, \
+                               cada nome pelo lugar onde está definido e os grupos só pelos imports.\n";
+
 /// O texto das pastas de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz, e
 /// `config`, a da análise de onde elas vieram. As
 /// citações `arquivo:linha` são relativas ao módulo da vez. Uma pasta dentro de outra que está no texto não repete as
@@ -39,6 +43,9 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
     // `writeln!` numa `String` não falha.
     let modulos = quantos(violacoes.len(), "módulo", "módulos");
     let _ = writeln!(t, "Saúde do código: medidas de {modulos}. São números, não problemas apontados.");
+    if partidas.iter().any(Option::is_some) {
+        t.push_str(SOBRE_A_PARTIDA);
+    }
     for (&m, partida) in violacoes.iter().zip(partidas) {
         let relativo = |caminho: &str| {
             let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));
@@ -50,8 +57,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
         }
         let a = &m.acoplamento;
         if a.viola {
-            let externos = quantos(a.valor, "módulo externo", "módulos externos");
-            let _ = writeln!(t, "Acoplamento eferente (Ce): {externos}.");
+            let _ = writeln!(t, "Acoplamento eferente (Ce): {}.", quantos(a.valor, "área", "áreas"));
             let acima = detalhadas_acima(violacoes, m);
             for (pasta, modulos) in &acima {
                 let lista: Vec<String> = modulos.iter().map(|modulo| nome(modulo)).collect();
@@ -101,7 +107,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
         }
         if a.viola && !a.comuns.is_empty() {
             let comuns: Vec<String> = a.comuns.iter().map(|area| nome(area)).collect();
-            let _ = writeln!(t, "Comuns ao projeto, fora da conta: {}", comuns.join(", "));
+            let _ = writeln!(t, "Comuns ao projeto, fora da conta de áreas: {}", comuns.join(", "));
         }
     }
     t

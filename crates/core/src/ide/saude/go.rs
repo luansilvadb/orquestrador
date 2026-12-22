@@ -151,7 +151,7 @@ impl Leitor for Go {
             let destino = projeto.indice::<Pacotes>().and_then(|p| p.0.get(alvo.trim_end_matches('/')));
             let declarado = destino.and_then(|d| d.nome.clone());
             let pacote = declarado.clone().unwrap_or_else(|| ultimo.to_string());
-            let so_o_pacote = || Ligacao::Nome { alvo: alvo.clone(), nome: pacote.clone(), usos: 1 };
+            let so_o_pacote = || Ligacao::Nome { alvo: alvo.clone(), modulo: String::new(), nome: pacote.clone(), usos: 1 };
             match apelido.as_deref() {
                 Some(".") => {
                     ligacoes.push(Ligacao::Curinga { alvo: alvo.clone() });
@@ -186,7 +186,7 @@ impl Leitor for Go {
                             ligacoes.extend(longa.then(incerta));
                             continue;
                         }
-                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome: uso.nome.clone(), usos: 1 });
+                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), modulo: String::new(), nome: uso.nome.clone(), usos: 1 });
                         if longa {
                             let funcao = format!("{pacote}.{}", uso.nome);
                             let Uso { argumentos, linha, coluna, .. } = *uso;

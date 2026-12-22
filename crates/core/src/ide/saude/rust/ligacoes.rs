@@ -16,16 +16,24 @@ use std::collections::{BTreeMap, HashSet};
 /// `use` que leva a `use` além disto não se segue: ciclo, ou coisa que ninguém escreve.
 pub(super) const SALTOS: usize = 8;
 
-/// Os nomes usados, como (arquivo alvo, nome), e quantas vezes cada um.
-type Nomes = BTreeMap<(String, String), usize>;
+/// Os nomes usados, como (arquivo alvo, módulo escrito nele, nome), e quantas vezes cada um.
+type Nomes = BTreeMap<(String, String, String), usize>;
 
 /// Onde um caminho termina.
 #[derive(PartialEq)]
 struct Destino {
     arquivo: String,
+    /// O módulo escrito no arquivo em que o nome está (`Indice::escrito_em`).
+    dentro: String,
     nome: String,
     /// O caminho inteiro são módulos.
     modulo: bool,
+}
+
+impl Destino {
+    fn chave(&self) -> (String, String, String) {
+        (self.arquivo.clone(), self.dentro.clone(), self.nome.clone())
+    }
 }
 
 /// Um arquivo e a árvore em que se resolve o que ele escreve.
@@ -61,13 +69,13 @@ pub(super) fn de(indice: &Indice, nome: &str, fonte: &Fonte, imports: &[ImportBr
     arquivo.usos(&mut nomes);
     for uso in fonte.usos.iter().filter(|u| u.nome.is_none() && !u.de_macro) {
         match arquivo.glob(uso) {
-            Some(Ligacao::Nome { alvo, nome, .. }) => {
-                nomes.entry((alvo, nome)).or_insert(1);
+            Some(Ligacao::Nome { alvo, modulo, nome, .. }) => {
+                nomes.entry((alvo, modulo, nome)).or_insert(1);
             }
             outro => ligacoes.extend(outro),
         }
     }
-    ligacoes.extend(nomes.into_iter().map(|((alvo, nome), usos)| Ligacao::Nome { alvo, nome, usos }));
+    ligacoes.extend(nomes.into_iter().map(|((alvo, modulo, nome), usos)| Ligacao::Nome { alvo, modulo, nome, usos }));
     for chamada in &fonte.chamadas {
         let Chamada { argumentos, linha, coluna, .. } = *chamada;
         match arquivo.certeza(chamada) {
@@ -91,7 +99,7 @@ impl Arquivo<'_> {
             let Resolucao::Interna(alvo) = resolucao else { continue };
             if import.especificador.starts_with(INCLUIDO) {
                 let nome = alvo.rsplit('/').next().unwrap_or(alvo);
-                *nomes.entry((alvo.clone(), nome.to_string())).or_default() += 1;
+                *nomes.entry((alvo.clone(), String::new(), nome.to_string())).or_default() += 1;
                 continue;
             }
             let Some((bloco, resto)) = import.especificador.split_once(' ') else { continue };
@@ -102,7 +110,7 @@ impl Arquivo<'_> {
                 continue;
             }
             if let Some(destino) = self.destino(bloco, &citado.caminho, citado.fim, false).filter(|d| d.arquivo == *alvo) {
-                *nomes.entry((destino.arquivo, destino.nome)).or_default() += 1;
+                *nomes.entry(destino.chave()).or_default() += 1;
             }
         }
     }
@@ -119,27 +127,27 @@ impl Arquivo<'_> {
             let Some(Some(destino)) = achados.next() else { continue };
             // Mais de um `use` com o nome, com destinos diferentes (variantes de `cfg`): não se sabe qual é.
             if !destino.modulo && achados.all(|d| d == Some(destino)) {
-                *nomes.entry((destino.arquivo.clone(), destino.nome.clone())).or_default() += vezes;
+                *nomes.entry(destino.chave()).or_default() += vezes;
             }
         }
         for destino in destinos.iter().flatten().filter(|d| !d.modulo) {
-            nomes.entry((destino.arquivo.clone(), destino.nome.clone())).or_insert(1);
+            nomes.entry(destino.chave()).or_insert(1);
         }
         for (bloco, caminho) in &fonte.anonimos {
             if let Some(destino) = self.destino(*bloco, caminho, Fim::Use, true) {
-                nomes.entry((destino.arquivo, destino.nome)).or_insert(1);
+                nomes.entry(destino.chave()).or_insert(1);
             }
         }
         // O módulo é o próprio nome só quando nada dele é citado: nem por `modulo::…` no código, nem aberto por um
         // `use modulo::*`, nem por outro nome no arquivo.
-        let com_item: HashSet<String> = nomes.keys().map(|(alvo, _)| alvo.clone()).collect();
+        let com_item: HashSet<String> = nomes.keys().map(|(alvo, _, _)| alvo.clone()).collect();
         for (uso, destino) in fonte.usos.iter().zip(destinos) {
             let Some(destino) = destino.filter(|d| d.modulo) else { continue };
             let Some(nome) = &uso.nome else { continue };
             let como_caminho = fonte.caminhos.iter().any(|(_, primeiro)| primeiro == nome);
             let aberto = fonte.usos.iter().any(|u| u.nome.is_none() && u.caminho.segmentos.first() == Some(nome));
             if !como_caminho && !aberto && !com_item.contains(&destino.arquivo) {
-                nomes.entry((destino.arquivo, destino.nome)).or_insert(1);
+                nomes.entry(destino.chave()).or_insert(1);
             }
         }
     }
@@ -148,7 +156,7 @@ impl Arquivo<'_> {
     fn glob(&self, uso: &Uso) -> Option<Ligacao> {
         let mut ligacoes = self.nos(uso.escopo).iter().map(|&no| match self.indice.seguir(no, uso.escopo, &uso.caminho, Fim::Prefixo, true) {
             Alvo::Item(modulo) => match uso.caminho.segmentos.last().filter(|nome| self.indice.e_enum(modulo, nome)) {
-                Some(nome) => Some(Ligacao::Nome { alvo: self.indice.alvo_de(modulo, no), nome: nome.clone(), usos: 1 }),
+                Some(nome) => Some(Ligacao::Nome { alvo: self.indice.alvo_de(modulo, no), modulo: self.indice.escrito_em(modulo), nome: nome.clone(), usos: 1 }),
                 None => Some(Ligacao::Curinga { alvo: self.indice.alvo_de(modulo, no) }),
             },
             Alvo::Modulo(modulo) | Alvo::Oculto(modulo) | Alvo::Incerto(modulo) => Some(Ligacao::Curinga { alvo: self.indice.alvo_de(modulo, no) }),
@@ -161,10 +169,14 @@ impl Arquivo<'_> {
     /// O destino do caminho, se é o mesmo em todas as árvores em que o arquivo está.
     fn destino(&self, bloco: usize, caminho: &Caminho, fim: Fim, de_use: bool) -> Option<Destino> {
         let mut destinos = self.nos(bloco).iter().map(|&no| match self.indice.seguir(no, bloco, caminho, fim, de_use) {
-            Alvo::Modulo(modulo) => Some(Destino { arquivo: self.indice.alvo_de(modulo, no), nome: self.indice.nos[modulo].nome.clone(), modulo: true }),
+            Alvo::Modulo(modulo) => {
+                let nome = self.indice.nos[modulo].nome.clone();
+                Some(Destino { arquivo: self.indice.alvo_de(modulo, no), dentro: self.indice.escrito_em(modulo), nome, modulo: true })
+            }
             Alvo::Item(modulo) => {
                 let (caminho, i) = self.item(no, bloco, caminho, de_use)?;
-                Some(Destino { arquivo: self.indice.alvo_de(modulo, no), nome: caminho.segmentos[i].clone(), modulo: false })
+                let nome = caminho.segmentos[i].clone();
+                Some(Destino { arquivo: self.indice.alvo_de(modulo, no), dentro: self.indice.escrito_em(modulo), nome, modulo: false })
             }
             _ => None,
         });

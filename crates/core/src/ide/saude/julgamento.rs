@@ -44,6 +44,9 @@ pub(super) struct Julgado {
     /// As pastas que o arquivo cita de dentro delas, cada uma com a primeira citação.
     pub citadas_de_dentro: Vec<(String, Citacao)>,
     pub arestas: Vec<Aresta>,
+    /// Os nomes que o arquivo usa de fora da pasta dele, como (lugar onde está definido, nome): o que a medida crua conta
+    /// (`cru`). O lugar é o arquivo, mais o módulo escrito nele em Rust, ou a pasta do pacote, com "/" no fim, em Go.
+    pub nomes: Vec<(String, String)>,
     /// Os de Nome e de Posição, na ordem em que o leitor os deu.
     pub achados: Vec<Conascencia>,
     pub chamadas_incertas: usize,
@@ -135,7 +138,14 @@ impl Cena<'_> {
         };
         for ligacao in ledor.ligacoes(rel, extraido, resolucoes, &self.projeto) {
             let (destino, forma) = match ligacao {
-                Ligacao::Nome { alvo, nome, usos } => (cruza(&alvo), Forma::Nome(Nome { nome, usos })),
+                Ligacao::Nome { alvo, modulo, nome, usos } => {
+                    let destino = cruza(&alvo);
+                    if destino.is_some() {
+                        let lugar = if modulo.is_empty() { alvo } else { format!("{alvo}::{modulo}") };
+                        julgado.nomes.push((lugar, nome.clone()));
+                    }
+                    (destino, Forma::Nome(Nome { nome, usos }))
+                }
                 Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna } => {
                     (cruza(&alvo), Forma::Posicao(Posicao { funcao, argumentos, arquivo: rel.to_string(), linha, coluna }))
                 }

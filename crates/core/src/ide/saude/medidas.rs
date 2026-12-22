@@ -84,34 +84,48 @@ pub(super) struct Pagina<'a> {
 /// Os filhos diretos de uma pasta (caminho e se é pasta).
 type Filhos<'a> = BTreeMap<&'a str, bool>;
 
-/// Os módulos a mostrar: os que passam do limite, do que depende de mais áreas ao que depende de menos; depois os que só
-/// têm os grupos, pelo número deles; no empate, o caminho. `arquivos` são os da análise,
-/// toda ponta de aresta está neles, `codigo` são os deles que têm leitor, `implicitos` são os pacotes implícitos (cada um,
-/// os arquivos de uma pasta), `paginas` são as páginas e `em_duvida`, as pastas que ficam sem coesão avaliada. As que o
-/// nome dos itens deixa de mostrar pelos grupos vão ao `diagnostico`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn violacoes(
-    arquivos: &[&str],
-    codigo: &[&str],
-    arestas: &[&Aresta],
-    implicitos: &[&[&str]],
-    paginas: &[Pagina],
-    em_duvida: &HashSet<&str>,
-    limite: usize,
-    diagnostico: &mut Diagnostico,
-) -> Vec<Modulo> {
+/// Pares de filhos de uma pasta que algo une, por pasta.
+type Pares<'a> = HashMap<&'a str, Vec<(&'a str, &'a str)>>;
+
+/// As dependências do projeto vistas de cada pasta. Dele saem as medidas da tela (`violacoes`) e as cruas (`cru`).
+pub(super) struct Grafo<'a> {
+    pastas: BTreeMap<&'a str, Filhos<'a>>,
+    /// O que está numa ponta de alguma aresta, e toda pasta acima dele.
+    participa: HashSet<&'a str>,
+    externos: Externos<'a>,
+    /// Os pares que um import une, os que ficam unidos sem import e os que uma página cita juntos ou um arquivo lê como
+    /// dado.
+    unioes: Pares<'a>,
+    juntos: Pares<'a>,
+    das_paginas: Pares<'a>,
+    /// Os caminhos das páginas: a que o código cita liga o que passa por ela, e não é item.
+    de_pagina: HashSet<&'a str>,
+    /// O que forma grupo (`que_contam`).
+    contam: HashSet<&'a str>,
+    em_duvida: &'a HashSet<&'a str>,
+}
+
+/// O grafo do projeto. `arquivos` são os da análise, toda ponta de aresta está neles, `codigo` são os deles que têm leitor,
+/// `implicitos` são os pacotes implícitos (cada um, os arquivos de uma pasta), `paginas` são as páginas e `em_duvida`, as
+/// pastas que ficam sem coesão avaliada.
+pub(super) fn grafo<'a>(
+    arquivos: &[&'a str],
+    codigo: &[&'a str],
+    arestas: &[&'a Aresta],
+    implicitos: &[&[&'a str]],
+    paginas: &[Pagina<'a>],
+    em_duvida: &'a HashSet<&'a str>,
+) -> Grafo<'a> {
     let pastas = filhos_de_cada_pasta(arquivos);
-    // Participa o que está numa ponta de alguma aresta, e toda pasta acima dele.
     let mut participa: HashSet<&str> = HashSet::new();
-    // Por pasta, as citações que a ligam a cada módulo de fora, e os pares de filhos que uma aresta une.
     let mut externos = Externos::new();
-    let mut unioes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut unioes = Pares::new();
     // Os pares (arquivo, o que ele usa só como dado).
     let mut lidos: Vec<(&str, &str)> = Vec::new();
     for aresta in arestas {
         let origem = aresta.citacao.arquivo.as_str();
         // O módulo de que se depende, o que diz se uma pasta contém o alvo e os caminhos dele.
-        let (modulo, dentro, alvos): (&str, &str, &[String]) = match &aresta.alvo {
+        let (modulo, dentro, alvos): (&'a str, &'a str, &'a [String]) = match &aresta.alvo {
             // O que se lê como dado não é dependência: vai com o que as páginas citam, mais abaixo.
             Alvo::SoLiga(alvos) => {
                 lidos.extend(alvos.iter().map(|alvo| (origem, alvo.as_str())));
@@ -144,7 +158,7 @@ pub(super) fn violacoes(
         }
     }
     // Os arquivos de um pacote implícito participam e ficam juntos na pasta deles, sem que um cite o outro.
-    let mut juntos: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut juntos = Pares::new();
     for pacote in implicitos {
         participa.extend(pacote.iter().copied());
         for par in pacote.windows(2) {
@@ -170,7 +184,7 @@ pub(super) fn violacoes(
     // O que uma página cita fica junto em cada pasta que o contém: um par do primeiro filho citado a cada outro. O filho em
     // que a própria página está entra também, se já é item ali (nela mesma, quando o código a cita): o que ele é depende do
     // que ela carrega.
-    let mut das_paginas: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut das_paginas = Pares::new();
     for juntas in ligadas.values() {
         let mut primeiro: HashMap<&str, &str> = HashMap::new();
         let proprias = juntas.iter().map(|p| (p.caminho, true));
@@ -196,22 +210,28 @@ pub(super) fn violacoes(
         }
     }
 
+    let de_pagina = paginas.iter().map(|p| p.caminho).collect();
+    Grafo { pastas, participa, externos, unioes, juntos, das_paginas, de_pagina, contam: que_contam(codigo), em_duvida }
+}
+
+/// Os módulos a mostrar: os que passam do limite, do que depende de mais áreas ao que depende de menos; depois os que só
+/// têm os grupos, pelo número deles; no empate, o caminho. As que o nome dos itens deixa de mostrar pelos grupos vão ao
+/// `diagnostico`.
+pub(super) fn violacoes(grafo: &Grafo, limite: usize, diagnostico: &mut Diagnostico) -> Vec<Modulo> {
     // O comum se sabe do projeto inteiro, antes de medir cada pasta.
-    let comuns = acoplamento::comuns(&externos);
+    let comuns = acoplamento::comuns(&grafo.externos);
     diagnostico.areas_comuns = comuns.iter().map(|(&area, comum)| (area.to_string(), comum.porcentagem)).collect();
     diagnostico.areas_comuns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| alfabetica(&a.0, &b.0)));
 
-    let de_pagina: HashSet<&str> = paginas.iter().map(|p| p.caminho).collect();
-    let contam = que_contam(codigo);
+    let nenhum = HashMap::new();
     let mut modulos = Vec::new();
-    for (&caminho, filhos) in &pastas {
-        let externos = externos.remove(caminho).unwrap_or_default();
-        let (coesao, calada) = if em_duvida.contains(caminho) {
+    for &caminho in grafo.pastas.keys() {
+        let externos = grafo.externos.get(caminho).unwrap_or(&nenhum);
+        let (coesao, calada) = if grafo.em_duvida.contains(caminho) {
             let vazia = Coesao { avaliada: false, valor: 0, viola: false, componentes: Vec::new(), marcas: Vec::new(), isolados: Vec::new() };
             (vazia, None)
         } else {
-            let de = |pares: &HashMap<&str, Vec<_>>| pares.get(caminho).cloned().unwrap_or_default();
-            coesao(filhos, &participa, &de(&unioes), &de(&juntos), &de(&das_paginas), &de_pagina, &contam)
+            grafo.coesao(caminho)
         };
         match calada {
             Some(Calada::NomeEmComum) => diagnostico.caladas_pelo_nome.push(caminho.to_string()),
@@ -286,90 +306,133 @@ pub(super) fn nome_base(caminho: &str) -> String {
     base.to_lowercase()
 }
 
-/// `unioes` são os pares de filhos que um import une; `juntos`, os que ficam unidos sem import; `paginas`, os que uma
-/// página cita juntos ou um arquivo lê como dado. Uma página (`de_pagina`) que o código cita liga o que passa por ela, e não é item. `contam` são os
-/// que formam grupo.
-///
-/// Os itens de mesmo nome-base ficam juntos, e um grupo precisa de `MINIMO_DE_ITENS` nomes-base entre os que contam. Ele
-/// tem ainda de conter itens que os imports já ligavam (dois bastam, o mínimo é do grupo inteiro): o nome em comum só
-/// junta e a conta só tira, então nunca há mais grupos do que os imports dão. As páginas só unem: é grupo só o que contém
-/// um já formado sem elas, por tudo isso, então com elas nunca há mais grupos do que sem elas.
-///
-/// Depois vem o assunto (`assunto::juntar`), que também só tira. O segundo valor é por que os grupos deixaram de aparecer.
-fn coesao(
-    filhos: &Filhos,
-    participa: &HashSet<&str>,
-    unioes: &[(&str, &str)],
-    juntos: &[(&str, &str)],
-    paginas: &[(&str, &str)],
-    de_pagina: &HashSet<&str>,
-    contam: &HashSet<&str>,
-) -> (Coesao, Option<Calada>) {
-    // O que só uma página cita entra para poder ser puxado a um grupo, ou servir de ponte entre dois.
-    let citados: HashSet<&str> = paginas.iter().flat_map(|&(de, para)| [de, para]).collect();
-    let do_item = |(caminho, _): &(&&str, &bool)| participa.contains(**caminho) || citados.contains(**caminho);
-    let itens: Vec<(&str, bool)> = filhos.iter().filter(do_item).map(|(&c, &p)| (c, p)).collect();
-    let posicao: HashMap<&str, usize> = itens.iter().enumerate().map(|(i, &(caminho, _))| (caminho, i)).collect();
-    let mut acima: Vec<usize> = (0..itens.len()).collect();
-    let mut citado = vec![0usize; itens.len()];
-    for (de, para) in unioes {
-        unir(&mut acima, posicao[de], posicao[para]);
-        citado[posicao[para]] += 1;
+/// Os itens de uma pasta.
+struct Itens<'a> {
+    /// Caminho e se é pasta, em ordem de caminho.
+    itens: Vec<(&'a str, bool)>,
+    posicao: HashMap<&'a str, usize>,
+}
+
+impl<'a> Grafo<'a> {
+    /// Por pasta, os módulos de fora de que ela depende.
+    pub(super) fn externos(&self) -> &Externos<'a> {
+        &self.externos
     }
-    for (de, para) in juntos {
-        unir(&mut acima, posicao[de], posicao[para]);
+
+    pub(super) fn pastas(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.pastas.keys().copied()
     }
-    let e_item = |&i: &usize| !de_pagina.contains(itens[i].0);
-    let conta = |&i: &usize| contam.contains(itens[i].0);
-    let bases: Vec<String> = itens.iter().map(|&(caminho, _)| nome_base(caminho)).collect();
-    // O que os imports ligam, antes do nome em comum: este, sozinho, não faz o que eles não fizeram.
-    let dos_imports = marcar(&mut acima, e_item, |grupo| grupo.len() > 1);
-    // O que só uma página cita não existe sem ela: não empresta o nome-base a grupo nenhum.
-    unir_por_base(&mut acima, &bases, |i| participa.contains(itens[i].0));
-    let formado = marcar(&mut acima, e_item, |grupo| {
-        let nomes: HashSet<&String> = grupo.iter().copied().filter(conta).map(|i| &bases[i]).collect();
-        grupo.iter().any(|&i| dos_imports[i]) && nomes.len() >= MINIMO_DE_ITENS
-    });
-    let sem_paginas = separar(&mut acima);
-    for (de, para) in paginas {
-        unir(&mut acima, posicao[de], posicao[para]);
+
+    /// Os itens de `caminho`: o que participa e o que só uma página cita, que entra para poder ser puxado a um grupo, ou
+    /// servir de ponte entre dois.
+    fn itens(&self, caminho: &str) -> Itens<'a> {
+        let citados: HashSet<&str> = de(&self.das_paginas, caminho).iter().flat_map(|&(de, para)| [de, para]).collect();
+        let do_item = |(caminho, _): &(&&str, &bool)| self.participa.contains(**caminho) || citados.contains(**caminho);
+        let filhos = self.pastas.get(caminho).into_iter().flatten();
+        let itens: Vec<(&str, bool)> = filhos.filter(do_item).map(|(&c, &p)| (c, p)).collect();
+        let posicao = itens.iter().enumerate().map(|(i, &(caminho, _))| (caminho, i)).collect();
+        Itens { itens, posicao }
     }
-    unir_por_base(&mut acima, &bases, |_| true);
-    let e_grupo = |grupo: &Vec<usize>| grupo.iter().any(|&i| formado[i]);
-    // Pastas antes de arquivos, cada grupo em ordem alfabética.
-    let ordem = |&a: &usize, &b: &usize| itens[b].1.cmp(&itens[a].1).then_with(|| alfabetica(itens[a].0, itens[b].0));
-    let item = |i: usize| Item { caminho: itens[i].0.to_string(), pasta: itens[i].1 };
-    let (componentes, outros): (Vec<Vec<usize>>, Vec<Vec<usize>>) =
-        separar(&mut acima).into_iter().map(|grupo| grupo.into_iter().filter(e_item).collect()).partition(e_grupo);
-    let nome = |i: usize| (formado[i] && conta(&i)).then_some(itens[i]);
-    let assunto::Assuntos { mut grupos, sem_marca, calada } = assunto::juntar(componentes, &sem_paginas, nome);
-    for (componente, _) in &mut grupos {
-        componente.sort_by(ordem);
-        // Dos que contam, o mais citado vai à frente; no empate, o primeiro em ordem alfabética.
-        let principal = (0..componente.len())
-            .filter(|&k| conta(&componente[k]))
-            .min_by(|&a, &b| {
-                let (a, b) = (componente[a], componente[b]);
-                citado[b].cmp(&citado[a]).then_with(|| alfabetica(itens[a].0, itens[b].0))
-            })
-            .unwrap_or(0);
-        componente[..=principal].rotate_right(1);
+
+    /// Quantos grupos de `MINIMO_DE_ITENS` ou mais itens de código `caminho` tem só pelos imports, ou `None` se a coesão
+    /// dela está em dúvida. É a conta da medida crua (`cru`): nem o nome-base nem a palavra em comum juntam ou tiram nada, e
+    /// por isso renomear não a muda. A subpasta é um item só: pôr cada grupo na sua resolve a coesão da pasta.
+    pub(super) fn grupos_por_import(&self, caminho: &str) -> Option<usize> {
+        if self.em_duvida.contains(caminho) {
+            return None;
+        }
+        let Itens { itens, posicao } = self.itens(caminho);
+        let mut acima: Vec<usize> = (0..itens.len()).collect();
+        for (de, para) in de(&self.unioes, caminho).iter().chain(de(&self.juntos, caminho)) {
+            unir(&mut acima, posicao[de], posicao[para]);
+        }
+        let e_item = |&i: &usize| !self.de_pagina.contains(itens[i].0);
+        let formado = marcar(&mut acima, e_item, |grupo| {
+            grupo.iter().filter(|&&i| self.contam.contains(itens[i].0)).count() >= MINIMO_DE_ITENS
+        });
+        for (de, para) in de(&self.das_paginas, caminho) {
+            unir(&mut acima, posicao[de], posicao[para]);
+        }
+        Some(separar(&mut acima).iter().filter(|grupo| grupo.iter().any(|&i| formado[i])).count())
     }
-    grupos.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| alfabetica(itens[a[0]].0, itens[b[0]].0)));
-    let (componentes, marcas): (Vec<Vec<usize>>, Vec<Vec<String>>) = grupos.into_iter().unzip();
-    // O que só uma página cita e não entrou em grupo não participa de import nenhum.
-    let soltos = outros.into_iter().flatten().chain(sem_marca);
-    let mut isolados: Vec<usize> = soltos.filter(|&i| participa.contains(itens[i].0)).collect();
-    isolados.sort_by(ordem);
-    let coesao = Coesao {
-        avaliada: true,
-        valor: componentes.len(),
-        viola: componentes.len() > 1,
-        componentes: componentes.into_iter().map(|c| c.into_iter().map(item).collect()).collect(),
-        marcas,
-        isolados: isolados.into_iter().map(item).collect(),
-    };
-    (coesao, calada)
+
+    /// A coesão de `caminho` como a tela a mostra.
+    ///
+    /// Os itens de mesmo nome-base ficam juntos, e um grupo precisa de `MINIMO_DE_ITENS` nomes-base entre os que contam. Ele
+    /// tem ainda de conter itens que os imports já ligavam (dois bastam, o mínimo é do grupo inteiro): o nome em comum só
+    /// junta e a conta só tira, então nunca há mais grupos do que os imports dão. As páginas só unem: é grupo só o que contém
+    /// um já formado sem elas, por tudo isso, então com elas nunca há mais grupos do que sem elas.
+    ///
+    /// Depois vem o assunto (`assunto::juntar`), que também só tira. O segundo valor é por que os grupos deixaram de aparecer.
+    fn coesao(&self, caminho: &str) -> (Coesao, Option<Calada>) {
+        let Grafo { participa, de_pagina, contam, .. } = self;
+        let Itens { itens, posicao } = self.itens(caminho);
+        let mut acima: Vec<usize> = (0..itens.len()).collect();
+        let mut citado = vec![0usize; itens.len()];
+        for (de, para) in de(&self.unioes, caminho) {
+            unir(&mut acima, posicao[de], posicao[para]);
+            citado[posicao[para]] += 1;
+        }
+        for (de, para) in de(&self.juntos, caminho) {
+            unir(&mut acima, posicao[de], posicao[para]);
+        }
+        let e_item = |&i: &usize| !de_pagina.contains(itens[i].0);
+        let conta = |&i: &usize| contam.contains(itens[i].0);
+        let bases: Vec<String> = itens.iter().map(|&(caminho, _)| nome_base(caminho)).collect();
+        // O que os imports ligam, antes do nome em comum: este, sozinho, não faz o que eles não fizeram.
+        let dos_imports = marcar(&mut acima, e_item, |grupo| grupo.len() > 1);
+        // O que só uma página cita não existe sem ela: não empresta o nome-base a grupo nenhum.
+        unir_por_base(&mut acima, &bases, |i| participa.contains(itens[i].0));
+        let formado = marcar(&mut acima, e_item, |grupo| {
+            let nomes: HashSet<&String> = grupo.iter().copied().filter(conta).map(|i| &bases[i]).collect();
+            grupo.iter().any(|&i| dos_imports[i]) && nomes.len() >= MINIMO_DE_ITENS
+        });
+        let sem_paginas = separar(&mut acima);
+        for (de, para) in de(&self.das_paginas, caminho) {
+            unir(&mut acima, posicao[de], posicao[para]);
+        }
+        unir_por_base(&mut acima, &bases, |_| true);
+        let e_grupo = |grupo: &Vec<usize>| grupo.iter().any(|&i| formado[i]);
+        // Pastas antes de arquivos, cada grupo em ordem alfabética.
+        let ordem = |&a: &usize, &b: &usize| itens[b].1.cmp(&itens[a].1).then_with(|| alfabetica(itens[a].0, itens[b].0));
+        let item = |i: usize| Item { caminho: itens[i].0.to_string(), pasta: itens[i].1 };
+        let (componentes, outros): (Vec<Vec<usize>>, Vec<Vec<usize>>) =
+            separar(&mut acima).into_iter().map(|grupo| grupo.into_iter().filter(e_item).collect()).partition(e_grupo);
+        let nome = |i: usize| (formado[i] && conta(&i)).then_some(itens[i]);
+        let assunto::Assuntos { mut grupos, sem_marca, calada } = assunto::juntar(componentes, &sem_paginas, nome);
+        for (componente, _) in &mut grupos {
+            componente.sort_by(ordem);
+            // Dos que contam, o mais citado vai à frente; no empate, o primeiro em ordem alfabética.
+            let principal = (0..componente.len())
+                .filter(|&k| conta(&componente[k]))
+                .min_by(|&a, &b| {
+                    let (a, b) = (componente[a], componente[b]);
+                    citado[b].cmp(&citado[a]).then_with(|| alfabetica(itens[a].0, itens[b].0))
+                })
+                .unwrap_or(0);
+            componente[..=principal].rotate_right(1);
+        }
+        grupos.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| alfabetica(itens[a[0]].0, itens[b[0]].0)));
+        let (componentes, marcas): (Vec<Vec<usize>>, Vec<Vec<String>>) = grupos.into_iter().unzip();
+        // O que só uma página cita e não entrou em grupo não participa de import nenhum.
+        let soltos = outros.into_iter().flatten().chain(sem_marca);
+        let mut isolados: Vec<usize> = soltos.filter(|&i| participa.contains(itens[i].0)).collect();
+        isolados.sort_by(ordem);
+        let coesao = Coesao {
+            avaliada: true,
+            valor: componentes.len(),
+            viola: componentes.len() > 1,
+            componentes: componentes.into_iter().map(|c| c.into_iter().map(item).collect()).collect(),
+            marcas,
+            isolados: isolados.into_iter().map(item).collect(),
+        };
+        (coesao, calada)
+    }
+}
+
+/// Os pares de `pasta`.
+fn de<'p, 'a>(pares: &'p Pares<'a>, pasta: &str) -> &'p [(&'a str, &'a str)] {
+    pares.get(pasta).map_or(&[], Vec::as_slice)
 }
 
 /// Os itens dos grupos do union-find que passam na prova, que recebe cada grupo só com os itens (`e_item`).

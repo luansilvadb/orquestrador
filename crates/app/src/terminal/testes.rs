@@ -681,7 +681,7 @@ fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) 
     esperar(cx, s.janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("src/m9 (mesmo pacote)"));
     s.esperar_aviso(cx, ADICIONADO, 1);
     let secao = s.secao(cx);
-    assert!(secao.contains("src/pedidos: módulos externos 11 → 11; nomes externos 11 → 11; arquivos 1 → 1\n"), "{secao}");
+    assert!(secao.contains("src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; arquivos 1 → 1\n"), "{secao}");
 }
 
 /// A partida só é registrada quando o texto chega ao chat: a colagem que falha, o projeto que fecha e o orquestrador
@@ -703,11 +703,11 @@ fn saude_so_registra_a_partida_do_que_chegou_ao_chat(cx: &mut TestAppContext) {
     s.adicionar_ao_chat(cx);
     s.esperar_aviso(cx, ADICIONADO, 1);
     let secao = s.secao(cx);
-    assert!(secao.contains("src/pedidos: módulos externos 11 → 11; nomes externos 11 → 11; arquivos 1 → 1\n"), "{secao}");
+    assert!(secao.contains("src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; arquivos 1 → 1\n"), "{secao}");
 
     // Daqui em diante um envio registrado poria a partida em 2 arquivos; a do primeiro tem 1.
     std::fs::write(s.pasta.join("src/pedidos/outro.ts"), "export const y = 1;\n").expect("outro");
-    let anterior = "src/pedidos: módulos externos 11 → 11; nomes externos 11 → 11; arquivos 1 → 2\n";
+    let anterior = "src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; arquivos 1 → 2\n";
 
     // O projeto em fechamento: nem cola nem registra, e não há o que avisar.
     s.adicionar_ao_chat(cx);
@@ -756,7 +756,7 @@ fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
     esperar(cx, s.janela, Duration::from_secs(120), |_| resultado.is_file());
     let texto = std::fs::read_to_string(&resultado).expect("resultado");
     let secao = "--- SAÚDE ---\n\
-        src/pedidos: módulos externos 11 → 2; nomes externos 11 → 2; arquivos 1 → 2\n\
+        src/pedidos: pastas externas 11 → 2; nomes externos 11 → 2; arquivos 1 → 2\n\
         Pastas que passaram a aparecer: nenhuma\n\
         --- REVISÃO ---\n";
     assert!(texto.contains(secao), "{texto}");

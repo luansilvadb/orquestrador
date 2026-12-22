@@ -86,13 +86,13 @@ pub(super) fn comuns<'a>(externos: &Externos<'a>) -> HashMap<&'a str, Comum> {
 /// `conascencia::anexar`.
 pub(super) fn medir(
     pasta: &str,
-    destinos: HashMap<&str, Vec<&Citacao>>,
+    destinos: &HashMap<&str, Vec<&Citacao>>,
     comuns: &HashMap<&str, Comum>,
     limite: usize,
 ) -> Acoplamento {
     let mut por_area: BTreeMap<&str, Vec<Dependencia>> = BTreeMap::new();
     let mut fora_da_conta = BTreeSet::new();
-    for (modulo, citacoes) in destinos {
+    for (&modulo, citacoes) in destinos {
         let area = area(pasta, modulo);
         if comuns.get(area).is_some_and(|comum| comum.vale(pasta, area)) {
             fora_da_conta.insert(area);
@@ -100,7 +100,7 @@ pub(super) fn medir(
         }
         por_area.entry(area).or_default().push(Dependencia {
             modulo: modulo.to_string(),
-            citacoes: citacoes.into_iter().cloned().collect(),
+            citacoes: citacoes.iter().copied().cloned().collect(),
             localidade: Localidade::MesmoPacote,
             posicoes: Vec::new(),
             nomes: Vec::new(),
