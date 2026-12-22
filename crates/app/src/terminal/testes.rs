@@ -499,6 +499,31 @@ fn so_update_libera_na_hora_com_as_notificacoes(cx: &mut TestAppContext) {
     assert_eq!(titulos, ["u"]);
 }
 
+/// O repositório Git com um commit vazio, para as fotos dos lotes.
+fn iniciar_git(pasta: &std::path::Path) {
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(pasta).output().expect("git");
+    git(&["init", "-q", "-b", "main"]);
+    git(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"]);
+}
+
+/// Abre o orquestrador do projeto pelo botão e pelo formulário de escolha e espera a CLI falsa ficar pronta.
+fn abrir_orquestrador(
+    cx: &mut TestAppContext, janela: WindowHandle<Root>, b: &Entity<Bancada>, projeto: Option<&str>,
+) -> Entity<VistaTerminal> {
+    let t = terminais(cx, b);
+    desenhar(cx, janela);
+    cx.update_window(janela.into(), |_, window, cx| window.click("abrir-terminal", cx)).expect("janela");
+    esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
+    cx.update_window(janela.into(), |_, window, cx| window.click("ferramenta-claude", cx)).expect("janela");
+    desenhar(cx, janela);
+    cx.update_window(janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
+    let orq = chave(projeto, ORCHESTRATOR);
+    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).vistas.contains_key(&orq)));
+    let v = cx.update(|cx| t.read(cx).vistas[&orq].clone());
+    esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("orquestrador falso pronto"));
+    v
+}
+
 /// O fluxo inteiro com o CLI falso: abrir o orquestrador, escolher, ver os executores em abas aguardando a escolha, escolher
 /// e ver as abas fecharem com o lote entregue.
 #[gpui_kit::test]
@@ -509,10 +534,7 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-term", "fluxo");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
-    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&pasta).output().expect("git");
-    git(&["init", "-q", "-b", "main"]);
-    git(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"]);
-    std::env::set_var("ORQ_FAKE_DELEGAR", "2");
+    iniciar_git(&pasta);
     let exes = cli::Exes::new(fake.display().to_string(), fake.display().to_string(), app.display().to_string());
     let (janela, b) = montar_com(cx, &tmp, exes);
     b.update(cx, |b, cx| b.abrir(pasta.clone(), cx));
@@ -520,16 +542,8 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     let projeto = cx.update(|cx| b.read(cx).ativa.clone());
     let t = terminais(cx, &b);
 
-    desenhar(cx, janela);
-    cx.update_window(janela.into(), |_, window, cx| window.click("abrir-terminal", cx)).expect("janela");
-    esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
-    cx.update_window(janela.into(), |_, window, cx| {
-        window.click("ferramenta-claude", cx);
-    })
-    .expect("janela");
-    desenhar(cx, janela);
-    cx.update_window(janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
-    let orq = chave(projeto.as_deref(), ORCHESTRATOR);
+    let v = abrir_orquestrador(cx, janela, &b, projeto.as_deref());
+    v.update(cx, |v, _| v.escrever("!delegar 2\r"));
     esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).projetos[&projeto].executores.len() == 2));
     let estados: Vec<String> = cx.update(|cx| t.read(cx).projetos[&projeto].executores.iter().map(|e| e.estado.clone()).collect());
     assert_eq!(estados, vec!["awaiting-choice", "awaiting-choice"]);
@@ -543,71 +557,177 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
             p.executores.is_empty() && p.escolha_executores.is_some()
         })
     });
-    let v = cx.update(|cx| t.read(cx).vistas[&orq].clone());
     esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("lote entregue"));
     // Digitar no orquestrador chega ao CLI.
     v.update(cx, |v, _| v.escrever("ola\r"));
     esperar(cx, janela, Duration::from_secs(10), |cx| texto_da_tela(cx, &v).contains("eco:ola"));
-    std::env::remove_var("ORQ_FAKE_DELEGAR");
 }
 
-/// A rota Saúde de ponta a ponta: o badge e a lista saem da análise, e "Adicionar ao Chat" registra a partida no core e
-/// cola o texto no rascunho do orquestrador com o bracketed paste que a CLI ligou (a sequência atravessa o ConPTY).
-#[gpui_kit::test]
-fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) {
+// Rota Saúde pelo app.
+
+const ADICIONADO: &str = "Adicionado ao rascunho do Orquestrador.";
+const SEM_ORQUESTRADOR: &str = "O Orquestrador não está aberto.";
+
+/// Um projeto TS em que `src/pedidos` depende de 11 pastas, acima do limite de 10, aberto na rota Saúde com a CLI falsa.
+struct NaSaude {
+    janela: WindowHandle<Root>,
+    b: Entity<Bancada>,
+    id: String,
+    pasta: PathBuf,
+    /// Some por último, com a pasta do projeto.
+    _tmp: Tmp,
+}
+
+/// Faz `src/pedidos/criar.ts` importar `n` das pastas.
+fn importar(pasta: &std::path::Path, n: usize) {
+    let imports: String = (0..n).map(|i| format!("import {{ x as x{i} }} from '../m{i}/x';\n")).collect();
+    std::fs::write(pasta.join("src/pedidos/criar.ts"), imports).expect("criar");
+}
+
+fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
     let Some((fake, app)) = falsos() else {
         panic!("falta examples\\fake_cli.exe e o executável do app em target (rode `cargo test --workspace`)");
     };
-    let tmp = Tmp::new("gpui-term", "saude");
+    let tmp = Tmp::new("gpui-term", tag);
     let pasta = tmp.0.join("projeto");
     for i in 0..11 {
         std::fs::create_dir_all(pasta.join(format!("src/m{i}"))).expect("pasta");
         std::fs::write(pasta.join(format!("src/m{i}/x.ts")), "export const x = 1;\n").expect("x");
     }
     std::fs::create_dir_all(pasta.join("src/pedidos")).expect("pasta");
-    let imports: String = (0..11).map(|i| format!("import {{ x as x{i} }} from '../m{i}/x';\n")).collect();
-    std::fs::write(pasta.join("src/pedidos/criar.ts"), imports).expect("criar");
+    importar(&pasta, 11);
+    iniciar_git(&pasta);
     let exes = cli::Exes::new(fake.display().to_string(), fake.display().to_string(), app.display().to_string());
     let (janela, b) = montar_com(cx, &tmp, exes);
     b.update(cx, |b, cx| b.abrir(pasta.clone(), cx));
     esperar(cx, janela, Duration::from_secs(10), |cx| cx.update(|cx| b.read(cx).ativa.is_some()));
-    let projeto = cx.update(|cx| b.read(cx).ativa.clone());
-    let id = projeto.clone().expect("ativa");
-    let t = terminais(cx, &b);
+    let id = cx.update(|cx| b.read(cx).ativa.clone()).expect("ativa");
     let saude = cx.update(|cx| b.read(cx).telas[&id].saude.clone());
-    let avisos = |cx: &mut TestAppContext, texto: &str| {
-        cx.update(|cx| orquestrador_ui::avisos::visiveis(cx).iter().filter(|a| a.titulo == texto).count())
-    };
-
-    // Sem orquestrador, o envio para no aviso, e o botão volta a valer.
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, cx| window.click("nav-saude", cx)).expect("janela");
     esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| saude.read(cx).violacoes() == 1));
-    for vezes in 1..=2 {
-        cx.update_window(janela.into(), |_, window, cx| window.click("saude-tudo", cx)).expect("janela");
-        desenhar(cx, janela);
-        assert_eq!(avisos(cx, "O Orquestrador não está aberto."), vezes);
+    NaSaude { janela, b, id, pasta, _tmp: tmp }
+}
+
+impl NaSaude {
+    /// "Adicionar tudo ao Chat". O cálculo roda em tarefa de fundo: até o próximo `run_until_parked` (o do
+    /// `esperar`), nada foi colado.
+    fn adicionar_ao_chat(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.janela.into(), |_, window, cx| window.click("saude-tudo", cx)).expect("janela");
     }
 
-    cx.update_window(janela.into(), |_, window, cx| window.click("abrir-terminal", cx)).expect("janela");
-    esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
-    cx.update_window(janela.into(), |_, window, cx| window.click("ferramenta-claude", cx)).expect("janela");
-    desenhar(cx, janela);
-    cx.update_window(janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
-    let orq = chave(projeto.as_deref(), ORCHESTRATOR);
-    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).vistas.contains_key(&orq)));
-    let v = cx.update(|cx| t.read(cx).vistas[&orq].clone());
-    esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("orquestrador falso pronto"));
+    #[track_caller]
+    fn esperar_aviso(&self, cx: &mut TestAppContext, texto: &str, vezes: usize) {
+        esperar(cx, self.janela, Duration::from_secs(30), |cx| avisos_com(cx, texto) == vezes);
+    }
 
-    cx.update_window(janela.into(), |_, window, cx| {
-        assert!(window.find("tela-saude").visible());
-        window.click("saude-tudo", cx);
-    })
-    .expect("janela");
-    // A tela fica no fim do texto: a última dependência, na ordem do motor, é a de `src/m9`. Antes de colar, o registro
-    // analisa o projeto.
-    esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("src/m9 (mesmo pacote)"));
-    esperar(cx, janela, Duration::from_secs(10), |cx| avisos(cx, "Adicionado ao rascunho do Orquestrador.") == 1);
+    /// O que o resultado de um lote diria agora do que está registrado no core.
+    fn secao(&self, cx: &mut TestAppContext) -> String {
+        let core = cx.update(|cx| self.b.read(cx).backend.projetos.core(&self.id)).expect("core");
+        core.secao_saude()
+    }
+}
+
+fn avisos_com(cx: &mut TestAppContext, texto: &str) -> usize {
+    cx.update(|cx| orquestrador_ui::avisos::visiveis(cx).iter().filter(|a| a.titulo == texto).count())
+}
+
+/// A rota Saúde de ponta a ponta: o badge e a lista saem da análise, e "Adicionar ao Chat" cola o texto no rascunho do
+/// orquestrador com o bracketed paste que a CLI ligou (a sequência atravessa o ConPTY) e registra a partida no core.
+#[gpui_kit::test]
+fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) {
+    let s = na_saude(cx, "saude");
+    // Sem orquestrador, o envio para no aviso, e o botão volta a valer.
+    for vezes in 1..=2 {
+        s.adicionar_ao_chat(cx);
+        desenhar(cx, s.janela);
+        assert_eq!(avisos_com(cx, SEM_ORQUESTRADOR), vezes);
+    }
+
+    let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
+    cx.update_window(s.janela.into(), |_, window, _| assert!(window.find("tela-saude").visible())).expect("janela");
+    s.adicionar_ao_chat(cx);
+    // A tela fica no fim do texto: a última dependência, na ordem do motor, é a de `src/m9`.
+    esperar(cx, s.janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("src/m9 (mesmo pacote)"));
+    s.esperar_aviso(cx, ADICIONADO, 1);
+    let secao = s.secao(cx);
+    assert!(secao.contains("src/pedidos: módulos externos 11 → 11; nomes externos 11 → 11; arquivos 1 → 1\n"), "{secao}");
+}
+
+/// A partida só é registrada quando o texto chega ao chat: a colagem que falha, o projeto que fecha e o orquestrador
+/// que sai no meio do cálculo não registram nada nem mexem na partida anterior.
+#[gpui_kit::test]
+fn saude_so_registra_a_partida_do_que_chegou_ao_chat(cx: &mut TestAppContext) {
+    let s = na_saude(cx, "saude-falha");
+    abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
+    let t = terminais(cx, &s.b);
+    let registro = cx.update(|cx| s.b.read(cx).backend.terminais.clone());
+
+    // A colagem falha: a CLI desliga o bracketed paste enquanto o core calcula.
+    s.adicionar_ao_chat(cx);
+    registro.receber(Some(&s.id), ORCHESTRATOR, b"\x1b[?2004l");
+    s.esperar_aviso(cx, "O Orquestrador ainda não está pronto. Tente de novo em instantes.", 1);
+    assert_eq!(s.secao(cx), "");
+    registro.receber(Some(&s.id), ORCHESTRATOR, b"\x1b[?2004h");
+
+    s.adicionar_ao_chat(cx);
+    s.esperar_aviso(cx, ADICIONADO, 1);
+    let secao = s.secao(cx);
+    assert!(secao.contains("src/pedidos: módulos externos 11 → 11; nomes externos 11 → 11; arquivos 1 → 1\n"), "{secao}");
+
+    // Daqui em diante um envio registrado poria a partida em 2 arquivos; a do primeiro tem 1.
+    std::fs::write(s.pasta.join("src/pedidos/outro.ts"), "export const y = 1;\n").expect("outro");
+    let anterior = "src/pedidos: módulos externos 11 → 11; nomes externos 11 → 11; arquivos 1 → 2\n";
+
+    // O projeto em fechamento: nem cola nem registra, e não há o que avisar.
+    s.adicionar_ao_chat(cx);
+    s.b.update(cx, |b, _| b.fechando = Some(s.id.clone()));
+    cx.run_until_parked();
+    s.b.update(cx, |b, _| b.fechando = None);
+    assert_eq!(avisos_com(cx, ADICIONADO), 1);
+    let secao = s.secao(cx);
+    assert!(secao.contains(anterior), "{secao}");
+
+    // O orquestrador sai no meio. O envio anterior acabou, então o botão voltou a valer.
+    s.adicionar_ao_chat(cx);
+    let saiu = serde_json::json!({ "project": s.id, "code": 0 });
+    t.update(cx, |t, cx| t.receber("orchestrator-exit", &saiu, cx));
+    s.esperar_aviso(cx, SEM_ORQUESTRADOR, 1);
+    let secao = s.secao(cx);
+    assert!(secao.contains(anterior), "{secao}");
+    assert_eq!(avisos_com(cx, ADICIONADO), 1);
+}
+
+/// O caminho inteiro pelo app: "Adicionar ao Chat", um lote delegado pelo orquestrador e, no resultado que ele recebe,
+/// a seção SAÚDE com os números de antes e de depois.
+#[gpui_kit::test]
+fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
+    let s = na_saude(cx, "saude-lote");
+    let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
+    let t = terminais(cx, &s.b);
+    s.adicionar_ao_chat(cx);
+    s.esperar_aviso(cx, ADICIONADO, 1);
+
+    // O trabalho: `pedidos` passa a depender de duas pastas e ganha um arquivo. Feito antes do lote, que assim não
+    // altera nada e dispensa o revisor.
+    importar(&s.pasta, 2);
+    std::fs::write(s.pasta.join("src/pedidos/outro.ts"), "export const y = 1;\n").expect("outro");
+    v.update(cx, |v, _| v.escrever("!delegar 1\r"));
+    let projeto = Some(s.id.clone());
+    esperar(cx, s.janela, Duration::from_secs(60), |cx| {
+        cx.update(|cx| t.read(cx).projetos[&projeto].executores.len() == 1)
+    });
+    esperar(cx, s.janela, Duration::from_secs(60), |cx| cx.update_window(s.janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
+    cx.update_window(s.janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
+
+    let resultado = s.pasta.join("lote.txt");
+    esperar(cx, s.janela, Duration::from_secs(120), |_| resultado.is_file());
+    let texto = std::fs::read_to_string(&resultado).expect("resultado");
+    let secao = "--- SAÚDE ---\n\
+        src/pedidos: módulos externos 11 → 2; nomes externos 11 → 2; arquivos 1 → 2\n\
+        Violações novas: nenhuma\n\
+        --- REVISÃO ---\n";
+    assert!(texto.contains(secao), "{texto}");
 }
 
 #[gpui_kit::test]

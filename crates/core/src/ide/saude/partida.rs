@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Os números de uma pasta num momento.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,8 +40,18 @@ fn criterio(config: &Config) -> (usize, BTreeSet<String>) {
 /// O que o "Adicionar ao Chat" registrou de um projeto, para comparar com o estado de depois.
 pub(crate) struct Acompanhamento {
     projeto: PathBuf,
-    /// Guardado para as medidas seguintes só relerem o que mudou.
-    analisador: Analisador,
+    /// Guardado para as medidas seguintes só relerem o que mudou. Lock próprio: medir lê o disco.
+    analisador: Mutex<Analisador>,
+    /// Lock à parte e curto: registrar um envio, na thread da janela, não espera uma medida.
+    enviado: Mutex<Enviado>,
+}
+
+/// O registro de um envio que ainda não chegou ao chat. Largado, nada muda.
+type Pendente = Box<dyn FnOnce(&Acompanhamento) + Send>;
+
+/// O que já chegou ao chat.
+#[derive(Clone, Default)]
+struct Enviado {
     config: Config,
     /// Por pasta enviada; reenviada, é atualizada.
     partidas: BTreeMap<String, Partida>,
@@ -52,54 +63,68 @@ impl Acompanhamento {
     pub(crate) fn novo(projeto: &Path) -> Acompanhamento {
         Acompanhamento {
             projeto: projeto.to_path_buf(),
-            analisador: Analisador::novo(projeto),
-            config: Config::default(),
-            partidas: BTreeMap::new(),
-            violacoes: BTreeSet::new(),
+            analisador: Mutex::new(Analisador::novo(projeto)),
+            enviado: Mutex::default(),
         }
     }
 
-    /// Mede o projeto, guarda a partida das pastas de `violacoes` e as violações de agora, e devolve o texto para o
-    /// chat. Numa falha da análise, nada muda.
-    pub(crate) fn registrar<'a>(&mut self, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>) -> Result<String, String> {
+    /// Mede o projeto e devolve o texto para o chat e o registro pendente: a partida das pastas de `violacoes` e as
+    /// violações desta medida, a aplicar só depois que o texto chegar ao chat. Até lá, e numa falha da análise, o que
+    /// está registrado não muda.
+    pub(crate) fn preparar<'a>(
+        &self, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>,
+    ) -> Result<(String, Pendente), String> {
         let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
-        let agora = self.medir(config)?;
-        let partidas: Vec<Option<Partida>> = violacoes.iter().map(|m| Some(self.partida(&agora, &m.caminho))).collect();
-        let texto = montar(&self.projeto, &violacoes, &partidas);
+        let mut analisador = travar(&self.analisador);
+        let agora = self.medir(&mut analisador, config)?;
+        let arquivos: Vec<String> = analisador.codigo.keys().cloned().collect();
+        drop(analisador);
+        let partidas: Vec<Partida> = violacoes.iter().map(|m| partida(&agora, &arquivos, &m.caminho)).collect();
+        let texto = montar(&self.projeto, &violacoes, &partidas.iter().copied().map(Some).collect::<Vec<_>>());
+        let enviadas: Vec<(String, Partida)> = violacoes.iter().map(|m| m.caminho.clone()).zip(partidas).collect();
+        let config = config.clone();
+        Ok((texto, Box::new(move |registro: &Acompanhamento| registro.registrar(config, &agora, &arquivos, enviadas))))
+    }
+
+    /// Junta um envio que chegou ao chat ao que já havia. Só mexe na memória.
+    fn registrar(&self, config: Config, agora: &Resultado, arquivos: &[String], enviadas: Vec<(String, Partida)>) {
+        let mut enviado = travar(&self.enviado);
         // A pasta que passou a ser excluída sairia da comparação como se o trabalho a tivesse zerado.
         let excluidas = prefixos(&config.excluidas);
-        self.partidas.retain(|pasta, _| !excluidas.iter().any(|e| format!("{pasta}/").starts_with(e.as_str())));
+        enviado.partidas.retain(|pasta, _| !excluidas.iter().any(|e| format!("{pasta}/").starts_with(e.as_str())));
         // Contra o que se mediu com outra configuração, a comparação mostraria uma queda que ninguém fez: as que já
         // estavam são medidas de novo.
-        if criterio(config) != criterio(&self.config) {
-            self.partidas = self.partidas.keys().map(|pasta| (pasta.clone(), self.partida(&agora, pasta))).collect();
+        if criterio(&config) != criterio(&enviado.config) {
+            enviado.partidas = enviado.partidas.keys().map(|pasta| (pasta.clone(), partida(agora, arquivos, pasta))).collect();
         }
-        self.partidas.extend(violacoes.iter().map(|m| m.caminho.clone()).zip(partidas.into_iter().flatten()));
-        self.violacoes = violacoes_de(&agora, config.limite);
-        self.config = config.clone();
-        Ok(texto)
+        enviado.partidas.extend(enviadas);
+        enviado.violacoes = violacoes_de(agora, config.limite);
+        enviado.config = config;
     }
 
     /// Cada pasta registrada, antes e depois, e as violações que surgiram; ou por que não deu para medir. `None` sem
     /// pasta registrada.
-    pub(crate) fn comparar(&mut self) -> Option<String> {
-        if self.partidas.is_empty() {
+    pub(crate) fn comparar(&self) -> Option<String> {
+        // Uma cópia: um envio que chegue durante a medida não espera por ela.
+        let enviado = travar(&self.enviado).clone();
+        if enviado.partidas.is_empty() {
             return None;
         }
-        let config = self.config.clone();
-        let agora = match self.medir(&config) {
+        let mut analisador = travar(&self.analisador);
+        let agora = match self.medir(&mut analisador, &enviado.config) {
             Ok(agora) => agora,
             Err(e) => return Some(format!("não foi possível medir: {e}\n")),
         };
+        let arquivos: Vec<String> = analisador.codigo.keys().cloned().collect();
         let mut t = String::new();
         // `writeln!` numa `String` não falha.
-        for (pasta, antes) in &self.partidas {
+        for (pasta, antes) in &enviado.partidas {
             let nome = nome_do_modulo(&self.projeto, pasta);
-            if !self.existe(pasta) {
+            if !existe(&analisador, pasta) {
                 let _ = writeln!(t, "{nome}: não existe mais");
                 continue;
             }
-            let depois = self.partida(&agora, pasta);
+            let depois = partida(&agora, &arquivos, pasta);
             let _ = write!(t, "{nome}: módulos externos {} → {}", antes.modulos_externos, depois.modulos_externos);
             let _ = write!(t, "; nomes externos {} → {}", antes.nomes_externos, depois.nomes_externos);
             let _ = write!(t, "; arquivos {} → {}", antes.arquivos, depois.arquivos);
@@ -108,8 +133,8 @@ impl Acompanhamento {
             }
             t.push('\n');
         }
-        let novas: Vec<String> = violacoes_de(&agora, config.limite)
-            .difference(&self.violacoes)
+        let novas: Vec<String> = violacoes_de(&agora, enviado.config.limite)
+            .difference(&enviado.violacoes)
             .map(|(pasta, tipo)| format!("{} ({tipo})", nome_do_modulo(&self.projeto, pasta)))
             .collect();
         let novas = if novas.is_empty() { "nenhuma".to_string() } else { novas.join(", ") };
@@ -119,35 +144,40 @@ impl Acompanhamento {
 
     /// A análise com limite 0: assim toda pasta que depende de outra vem medida, com os nomes, viole ou não. O pânico
     /// vira erro, para não derrubar o lote de quem pediu.
-    fn medir(&mut self, config: &Config) -> Result<Resultado, String> {
+    fn medir(&self, analisador: &mut Analisador, config: &Config) -> Result<Resultado, String> {
         let tudo = Config { limite: 0, excluidas: config.excluidas.clone() };
-        let analisador = &mut self.analisador;
         catch_unwind(AssertUnwindSafe(|| analisador.analisar(&tudo, |_, _| {}))).unwrap_or_else(|_| {
             // O estado dele pode ter ficado pela metade.
-            self.analisador = Analisador::novo(&self.projeto);
+            *analisador = Analisador::novo(&self.projeto);
             Err("falha interna na análise".into())
         })
     }
+}
 
-    /// Os números de `pasta` em `agora`, que veio de `medir`. A pasta que ele não traz não depende de nenhuma outra.
-    fn partida(&self, agora: &Resultado, pasta: &str) -> Partida {
-        let arquivos = self.analisador.codigo.keys().filter(|arquivo| sob(arquivo, pasta)).count();
-        match agora.violacoes.iter().find(|m| m.caminho == pasta) {
-            // Com limite 0, quem depende de outra pasta viola o acoplamento e vem com os nomes.
-            Some(m) => Partida {
-                modulos_externos: m.acoplamento.valor,
-                nomes_externos: m.acoplamento.dependencias.iter().map(|d| d.nomes.len()).sum(),
-                arquivos,
-                grupos: m.coesao.viola.then_some(m.coesao.valor),
-            },
-            None => Partida { modulos_externos: 0, nomes_externos: 0, arquivos, grupos: None },
-        }
-    }
+/// Trava mesmo envenenado: o pânico da análise não sai de `medir`, e o que se guarda nunca fica pela metade.
+fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-    /// Se ainda há algum arquivo sob a pasta: a que ficou vazia, para o Git, não existe.
-    fn existe(&self, pasta: &str) -> bool {
-        self.analisador.anterior.as_ref().is_some_and(|a| a.presentes.iter().any(|arquivo| sob(arquivo, pasta)))
+/// Os números de `pasta` em `agora`, que veio de `Acompanhamento::medir`, com os `arquivos` de código da mesma análise.
+/// A pasta que `agora` não traz não depende de nenhuma outra.
+fn partida(agora: &Resultado, arquivos: &[String], pasta: &str) -> Partida {
+    let arquivos = arquivos.iter().filter(|arquivo| sob(arquivo, pasta)).count();
+    match agora.violacoes.iter().find(|m| m.caminho == pasta) {
+        // Com limite 0, quem depende de outra pasta viola o acoplamento e vem com os nomes.
+        Some(m) => Partida {
+            modulos_externos: m.acoplamento.valor,
+            nomes_externos: m.acoplamento.dependencias.iter().map(|d| d.nomes.len()).sum(),
+            arquivos,
+            grupos: m.coesao.viola.then_some(m.coesao.valor),
+        },
+        None => Partida { modulos_externos: 0, nomes_externos: 0, arquivos, grupos: None },
     }
+}
+
+/// Se ainda há algum arquivo sob a pasta: a que ficou vazia, para o Git, não existe.
+fn existe(analisador: &Analisador, pasta: &str) -> bool {
+    analisador.anterior.as_ref().is_some_and(|a| a.presentes.iter().any(|arquivo| sob(arquivo, pasta)))
 }
 
 /// O LCOM4 de agora, para uma pasta que violava a coesão. Fora de `agora` ela não viola nem depende de ninguém, e só se
@@ -197,10 +227,21 @@ mod tests {
     }
 
     fn registrado(t: &Tmp, config: &Config) -> (Acompanhamento, String) {
-        let r = Analisador::novo(&t.0).analisar(config, |_, _| {}).unwrap();
-        let mut a = Acompanhamento::novo(&t.0);
-        let texto = a.registrar(config, &r.violacoes).unwrap();
+        let a = Acompanhamento::novo(&t.0);
+        let texto = enviar(&a, t, config, |_| true);
         (a, texto)
+    }
+
+    /// Um envio das pastas que `quais` aceitar, colado e registrado.
+    fn enviar(a: &Acompanhamento, t: &Tmp, config: &Config, quais: impl Fn(&str) -> bool) -> String {
+        let r = Analisador::novo(&t.0).analisar(config, |_, _| {}).unwrap();
+        let (texto, pendente) = a.preparar(config, r.violacoes.iter().filter(|m| quais(&m.caminho))).unwrap();
+        pendente(a);
+        texto
+    }
+
+    fn partidas(a: &Acompanhamento) -> BTreeMap<String, Partida> {
+        travar(&a.enviado).partidas.clone()
     }
 
     #[test]
@@ -210,7 +251,7 @@ mod tests {
         let app = Partida { modulos_externos: 2, nomes_externos: 3, arquivos: 2, grupos: None };
         // Sem violar o acoplamento, os nomes também são medidos.
         let loja = Partida { modulos_externos: 1, nomes_externos: 1, arquivos: 4, grupos: Some(2) };
-        assert_eq!(a.partidas, BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
+        assert_eq!(partidas(&a), BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
         assert!(texto.contains("\napp\nPartida: módulos externos 2; nomes externos 3; arquivos 2\n"), "{texto}");
         assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 4; grupos 2\n"), "{texto}");
     }
@@ -218,7 +259,7 @@ mod tests {
     #[test]
     fn a_comparacao_diz_o_antes_e_o_depois_o_que_sumiu_e_o_que_surgiu() {
         let t = pequeno("partida-comparacao");
-        let (mut a, _) = registrado(&t, &LIMITE_1);
+        let (a, _) = registrado(&t, &LIMITE_1);
         let igual = a.comparar().unwrap();
         assert!(igual.ends_with("Violações novas: nenhuma\n"), "{igual}");
 
@@ -239,7 +280,7 @@ mod tests {
     #[test]
     fn os_grupos_de_depois_sao_exatos_ou_dizem_o_que_nao_se_sabe() {
         let t = pequeno("partida-grupos");
-        let (mut a, _) = registrado(&t, &LIMITE_1);
+        let (a, _) = registrado(&t, &LIMITE_1);
         // Um import liga os dois grupos: resta um, e a pasta ainda depende de `y`, então vem medida.
         write(&t.0, "loja/b/b.go", "package b\nimport (\n\t\"ex.com/app/loja/c\"\n\t\"ex.com/app/y\"\n)\nfunc B() { y.H(); c.C() }\n");
         let ligada = a.comparar().unwrap();
@@ -270,11 +311,10 @@ mod tests {
     #[test]
     fn mudar_a_configuracao_refaz_a_partida_das_pastas_ja_enviadas() {
         let t = pequeno("partida-config");
-        let (mut a, _) = registrado(&t, &LIMITE_1);
+        let (a, _) = registrado(&t, &LIMITE_1);
         // Com `y` excluída, `app` depende de menos uma pasta sem que ninguém tenha mexido em nada.
         let config = Config { limite: 1, excluidas: vec!["y".into()] };
-        let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
-        a.registrar(&config, r.violacoes.iter().filter(|m| m.caminho == "loja")).unwrap();
+        enviar(&a, &t, &config, |pasta| pasta == "loja");
         let texto = a.comparar().unwrap();
         assert!(texto.starts_with("app: módulos externos 1 → 1; nomes externos 2 → 2; arquivos 2 → 2\n"), "{texto}");
     }
@@ -282,14 +322,49 @@ mod tests {
     #[test]
     fn reenviar_atualiza_a_partida_e_falha_na_analise_vira_uma_linha() {
         let t = pequeno("partida-reenvio");
-        let (mut a, _) = registrado(&t, &LIMITE_1);
+        let (a, _) = registrado(&t, &LIMITE_1);
         write(&t.0, "app/c.go", "package app\n");
-        let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();
-        a.registrar(&LIMITE_1, r.violacoes.iter().filter(|m| m.caminho == "app")).unwrap();
-        assert_eq!((a.partidas["app"].arquivos, a.partidas.len()), (3, 2), "a outra pasta continua registrada");
+        enviar(&a, &t, &LIMITE_1, |pasta| pasta == "app");
+        let registradas = partidas(&a);
+        assert_eq!((registradas["app"].arquivos, registradas.len()), (3, 2), "a outra pasta continua registrada");
 
         std::fs::remove_dir_all(&t.0).unwrap();
         let texto = a.comparar().unwrap();
         assert!(texto.starts_with("não foi possível medir: ") && texto.ends_with('\n'), "{texto}");
+    }
+
+    #[test]
+    fn calcular_nao_registra_e_o_pendente_largado_deixa_a_partida_anterior() {
+        let t = pequeno("partida-pendente");
+        let a = Acompanhamento::novo(&t.0);
+        let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();
+        let (texto, pendente) = a.preparar(&LIMITE_1, &r.violacoes).unwrap();
+        assert!(texto.contains("\napp\nPartida: "), "{texto}");
+        assert_eq!(a.comparar(), None, "sem colar, não há pasta a acompanhar");
+        drop(pendente);
+
+        enviar(&a, &t, &LIMITE_1, |_| true);
+        let antes = (partidas(&a), a.comparar().unwrap());
+        // Um segundo envio, com outra configuração e o projeto já mexido, que não chega ao chat.
+        write(&t.0, "app/c.go", "package app\n");
+        let config = Config { limite: 2, excluidas: vec!["loja".into()] };
+        let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
+        drop(a.preparar(&config, &r.violacoes).unwrap());
+        assert_eq!(partidas(&a), antes.0);
+        assert!(a.comparar().unwrap().contains("app: módulos externos 2 → 2; nomes externos 3 → 3; arquivos 2 → 3\n"));
+    }
+
+    #[test]
+    fn dois_envios_calculados_antes_de_colar_se_somam_na_ordem_em_que_sao_colados() {
+        let t = pequeno("partida-dois");
+        let a = Acompanhamento::novo(&t.0);
+        let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();
+        let (_, primeiro) = a.preparar(&LIMITE_1, &r.violacoes).unwrap();
+        write(&t.0, "app/c.go", "package app\n");
+        let (_, segundo) = a.preparar(&LIMITE_1, r.violacoes.iter().filter(|m| m.caminho == "app")).unwrap();
+        primeiro(&a);
+        segundo(&a);
+        let registradas = partidas(&a);
+        assert_eq!((registradas["app"].arquivos, registradas["loja"].arquivos), (3, 4), "vale o último colado, sem perder o outro");
     }
 }

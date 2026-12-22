@@ -19,7 +19,7 @@ Preferência (limite de dependências e pastas excluídas, por projeto) na seç�
 ## Eventos (`EventoSaude`)
 
 - `AbrirArquivo { caminho, linha, coluna, permanente }`: coluna UTF-16 a partir de 1; clique pede prévia, duplo clique pede aba permanente.
-- `AdicionarAoChat { config, violacoes }`: as violações escolhidas e a configuração da análise na tela. Quem trata chama `Core::registrar_saude` fora da thread da interface, cola o texto no rascunho do Orquestrador e chama `envio_terminado`.
+- `AdicionarAoChat { config, violacoes }`: as violações escolhidas e a configuração da análise na tela. Quem trata chama `Core::preparar_saude` fora da thread da interface, cola o texto no rascunho do Orquestrador, registra a `PartidaPendente` só se a colagem deu certo e chama `envio_terminado`.
 - `Violacoes`: o número de pastas com problema mudou.
 - `Aviso(String)`: mensagem curta (cópia feita).
 

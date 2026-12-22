@@ -652,7 +652,10 @@ impl Terminais {
             return Err(motivo);
         }
         let k = chave(projeto.as_deref(), ORCHESTRATOR);
-        self.vistas[&k].clone().update(cx, |v, cx| v.colar_texto(texto, cx));
+        // `Ok` é o que autoriza registrar o que foi ao chat: o "não colou" da vista não se perde.
+        if !self.vistas[&k].clone().update(cx, |v, cx| v.colar_texto(texto, cx)) {
+            return Err("Não foi possível colar no rascunho do Orquestrador.");
+        }
         if focar {
             self.focar(&k, window, cx);
         }

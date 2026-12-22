@@ -19,12 +19,12 @@ Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.
 /// citações `arquivo:linha` são relativas ao módulo violado. Uma pasta dentro de outra que está no texto não repete as
 /// ligações que a de cima detalha: só diz quais são (`detalhadas_acima`).
 ///
-/// A partida é a de `Core::registrar_saude`, num registro que se descarta, e por isso analisa o projeto. Se a análise
-/// falhar, o texto sai sem ela.
+/// A partida é a de `Core::preparar_saude`, sem registrar nada, e por isso analisa o projeto. Se a análise falhar, o
+/// texto sai sem ela.
 pub fn texto_para_chat<'a>(projeto: &Path, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>) -> String {
     let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
-    let medido = Acompanhamento::novo(projeto).registrar(config, violacoes.iter().copied());
-    medido.unwrap_or_else(|_| montar(projeto, &violacoes, &vec![None; violacoes.len()]))
+    let medido = Acompanhamento::novo(projeto).preparar(config, violacoes.iter().copied());
+    medido.map_or_else(|_| montar(projeto, &violacoes, &vec![None; violacoes.len()]), |(texto, _)| texto)
 }
 
 /// O nome de um módulo no texto: o caminho, ou o nome da pasta do projeto para a raiz.

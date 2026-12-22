@@ -9,6 +9,8 @@ pub mod pty;
 mod saude;
 pub mod validacao;
 
+pub use saude::PartidaPendente;
+
 use crate::agents::cli::{self, Exes};
 use crate::agents::roles;
 use crate::agents::commit as pedido_commit;
@@ -412,8 +414,8 @@ struct Inner {
     /// A foto do fim do último lote (ou a da sessão): a base do que mudou fora de lote.
     ultima_foto: Arc<Git>,
     /// O que a rota Saúde mandou ao chat neste projeto (`saude.rs`). Atravessa as sessões do orquestrador e some com o
-    /// projeto. Lock próprio: medir lê o disco e não pode segurar o do `Core`.
-    saude: Option<Arc<Mutex<Acompanhamento>>>,
+    /// projeto. Locks próprios: medir lê o disco e não pode segurar o do `Core`.
+    saude: Option<Arc<Acompanhamento>>,
     /// Os comandos de validação de um projeto; os testes trocam.
     detectar: fn(&Path) -> Vec<String>,
 }
@@ -1845,6 +1847,14 @@ mod tests {
         (emit, eventos)
     }
 
+    /// `start_shell_in` para os testes que digitam no shell: ele é o de verdade, e o PSReadLine guardaria cada linha no
+    /// histórico do usuário. A primeira linha desliga a gravação, e o `# secret` faz o PSReadLine não guardar nem ela.
+    fn shell_sem_historico(core: &Core, id: &str, cols: u16, rows: u16) -> String {
+        let programa = core.start_shell_in(id, cols, rows, None).unwrap();
+        core.term_write(id, "Set-PSReadLineOption -HistorySaveStyle SaveNothing # secret\r").unwrap();
+        programa
+    }
+
     fn vivo(core: &Core, id: &str) -> bool {
         core.inner.lock().unwrap().slots.get(id).is_some_and(|s| s.term.is_some())
     }
@@ -1853,7 +1863,7 @@ mod tests {
     fn shell_abre_recusa_o_mesmo_id_sai_com_exit_e_volta_a_abrir() {
         let (emit, eventos) = gravador();
         let (core, _root) = git_core_with("shell", emit);
-        let programa = core.start_shell_in("shell-1", 80, 24, None).unwrap();
+        let programa = shell_sem_historico(&core, "shell-1", 80, 24);
         assert!(crate::platform::SHELLS.contains(&programa.as_str()), "{programa} não está em platform::SHELLS");
         assert_eq!(core.start_shell_in("shell-1", 80, 24, None).unwrap_err(), "Já há um shell aberto com este id.");
         assert!(!core.has_running().unwrap(), "o shell vivo não faz o app pedir confirmação");
@@ -1871,7 +1881,7 @@ mod tests {
     #[test]
     fn term_write_nao_espera_o_lock_do_core() {
         let (core, _root) = git_core("write-sem-lock");
-        core.start_shell_in("shell-1", 80, 24, None).unwrap();
+        shell_sem_historico(&core, "shell-1", 80, 24);
         let preso = core.inner.lock().unwrap();
         let (c, (tx, rx)) = (core.clone(), std::sync::mpsc::channel());
         std::thread::spawn(move || tx.send(c.term_write("shell-1", "echo oi
@@ -1899,7 +1909,7 @@ mod tests {
         });
         let linhas: String = (1..=4000).map(|n| format!("linha-{n} çãõ\n")).collect();
         write(&root.0.join("repo"), "grande.txt", &linhas);
-        core.start_shell_in("shell-1", 120, 30, None).unwrap();
+        shell_sem_historico(&core, "shell-1", 120, 30);
         // `-Raw` escreve o arquivo de uma vez: linha a linha, são 4000 escritas no console, que sob carga passam do
         // prazo de `espera`.
         core.term_write("shell-1", "Get-Content -Raw -Encoding utf8 grande.txt\r").unwrap();
@@ -1932,7 +1942,7 @@ mod tests {
         let (core, root) = git_core("shell-cli");
         let fake = root.0.join("codex.exe");
         std::fs::copy(r"C:\Windows\System32\PING.EXE", &fake).unwrap();
-        core.start_shell_in("shell-1", 80, 24, None).unwrap();
+        shell_sem_historico(&core, "shell-1", 80, 24);
         core.start_shell_in("shell-2", 80, 24, None).unwrap();
         core.term_write("shell-1", "# codex\r").unwrap();
         std::thread::sleep(Duration::from_secs(2));
@@ -1958,7 +1968,7 @@ mod tests {
     fn exit_de_um_shell_emite_o_id_dele_e_o_outro_segue_vivo() {
         let (emit, eventos) = gravador();
         let (core, _root) = git_core_with("shell-exit-um", emit);
-        core.start_shell_in("shell-1", 80, 24, None).unwrap();
+        shell_sem_historico(&core, "shell-1", 80, 24);
         core.start_shell_in("shell-2", 80, 24, None).unwrap();
         core.term_write("shell-1", "exit\r").unwrap();
         assert!(espera(|| eventos.lock().unwrap().iter().any(|(ev, _)| ev == "shell-exit")), "shell-exit não chegou");
@@ -2338,12 +2348,49 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "do revisor", "o app não desfaz o que o revisor fez");
     }
 
-    /// A análise do projeto como a tela Saúde a faria, e o registro das pastas `enviadas` dela.
-    fn enviar_ao_chat(core: &Core, enviadas: &[&str]) -> String {
+    /// A análise do projeto como a tela Saúde a faria, e o envio das pastas `enviadas` dela, ainda sem registrar.
+    fn calcular_envio(core: &Core, enviadas: &[&str]) -> (String, PartidaPendente) {
         use crate::ide::saude::{Analisador, Config};
         let config = Config { limite: 1, excluidas: Vec::new() };
         let r = Analisador::novo(core.repo().unwrap()).analisar(&config, |_, _| {}).unwrap();
-        core.registrar_saude(&config, r.violacoes.iter().filter(|m| enviadas.contains(&m.caminho.as_str()))).unwrap()
+        core.preparar_saude(&config, r.violacoes.iter().filter(|m| enviadas.contains(&m.caminho.as_str()))).unwrap()
+    }
+
+    /// Um envio que chegou ao chat.
+    fn enviar_ao_chat(core: &Core, enviadas: &[&str]) -> String {
+        let (texto, partida) = calcular_envio(core, enviadas);
+        partida.registrar();
+        texto
+    }
+
+    #[test]
+    fn a_saude_so_registra_o_que_chegou_ao_chat() {
+        let (core, _root) = git_core("saude-pendente");
+        let repo = core.repo().unwrap();
+        write(&repo, "go.mod", "module ex.com/app\n");
+        write(&repo, "app/a.go", "package app\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\nfunc F() { x.F(); y.F() }\n");
+        write(&repo, "x/x.go", "package x\nfunc F() {}\n");
+        write(&repo, "y/y.go", "package y\nfunc F() {}\n");
+
+        // Calculado e largado sem colar: nada a acompanhar.
+        drop(calcular_envio(&core, &["app"]));
+        assert_eq!(core.secao_saude(), "");
+
+        enviar_ao_chat(&core, &["app"]);
+        let secao = core.secao_saude();
+        assert!(secao.contains("app: módulos externos 2 → 2; nomes externos 2 → 2; arquivos 1 → 1\n"), "{secao}");
+        // Um segundo envio que não chega ao chat deixa a partida do primeiro.
+        write(&repo, "app/b.go", "package app\n");
+        drop(calcular_envio(&core, &["app"]));
+        let secao = core.secao_saude();
+        assert!(secao.contains("arquivos 1 → 2\n"), "{secao}");
+
+        // Projeto fechado entre o cálculo e a colagem: registrar já não alcança o projeto reaberto.
+        let (_, partida) = calcular_envio(&core, &["app"]);
+        core.close_project().unwrap();
+        core.set_project(&repo).unwrap();
+        partida.registrar();
+        assert_eq!(core.secao_saude(), "");
     }
 
     /// Com pasta enviada ao chat, o resultado do lote compara a partida com o projeto de agora, e o revisor vê a mesma

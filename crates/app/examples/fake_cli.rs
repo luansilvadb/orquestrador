@@ -9,6 +9,7 @@
 // de rodada ~300 ms depois, como o `notify`, que dispara o hook sem esperar.
 // Para o `cargo xtask medir`, opcionais e desligados sem as variáveis: ORQ_FAKE_DELEGAR=<n> faz o orquestrador delegar n
 // tarefas pelo servidor MCP do `--mcp-config`; ORQ_FAKE_SEGUNDOS=<s> faz o executor desenhar uma TUI por s segundos antes do fim de rodada.
+// Os testes pedem o lote digitando "!delegar <n>" no orquestrador, sem variável.
 // Para tests/uso.rs, com `--input-format stream-json` (Claude) ou `app-server` (Codex) ele responde a leitura do uso do plano.
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
@@ -178,18 +179,26 @@ fn iso(t: i64) -> String {
     format!("{ano:04}-{mes:02}-{dia:02}T{:02}:{:02}:{:02}.000000+00:00", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// O orquestrador: ecoa o que for digitado; "sair" termina com código 7.
+/// O orquestrador: ecoa o que for digitado; "sair" termina com código 7 e "!delegar <n>" delega n tarefas.
 fn orchestrator() -> ! {
     // Como os CLIs reais, liga o bracketed paste: é o que deixa colar várias linhas sem enviar.
     print!("\x1b[?2004h");
     println!("orquestrador falso pronto");
+    let args: Vec<String> = std::env::args().collect();
+    let config = args.iter().position(|a| a == "--mcp-config").map(|i| args[i + 1].clone());
     if let Some(n) = std::env::var("ORQ_FAKE_DELEGAR").ok().and_then(|v| v.parse::<usize>().ok()) {
-        let args: Vec<String> = std::env::args().collect();
-        let config = args.iter().position(|a| a == "--mcp-config").map(|i| args[i + 1].clone()).expect("--mcp-config");
-        std::thread::spawn(move || delegate(&config, n));
+        let config = config.clone().expect("--mcp-config");
+        std::thread::spawn(move || delegate(&config, n, None));
     }
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap_or_default();
+        // O pedido de um teste, na hora que ele quer e sem variável de ambiente (que valeria para o processo de teste
+        // inteiro). Pode vir na mesma linha do fim de um rascunho colado.
+        if let Some((_, n)) = line.split_once("!delegar ") {
+            let (config, n) = (config.clone().expect("--mcp-config"), n.trim().parse().expect("quantas tarefas"));
+            std::thread::spawn(move || delegate(&config, n, Some("lote.txt")));
+            continue;
+        }
         if line.trim() == "sair" {
             std::process::exit(7);
         }
@@ -229,8 +238,9 @@ fn permission(settings: Option<&serde_json::Value>) -> String {
 }
 
 /// O que o orquestrador faz pelo servidor MCP: sobe o comando do `mcp.json`, inicia a conversa e delega `n` tarefas num lote,
-/// em JSON-RPC por linha como `tests/lote.rs`. A resposta só chega quando o lote acaba; o servidor fica vivo até lá.
-fn delegate(config: &str, n: usize) {
+/// em JSON-RPC por linha como `tests/lote.rs`. A resposta só chega quando o lote acaba; o servidor fica vivo até lá. Com
+/// `resultado`, o texto entregue vai para esse arquivo da pasta do projeto.
+fn delegate(config: &str, n: usize, resultado: Option<&str>) {
     let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
     let server = &mcp["mcpServers"]["orquestrador"];
     let args: Vec<String> = serde_json::from_value(server["args"].clone()).unwrap();
@@ -249,6 +259,12 @@ fn delegate(config: &str, n: usize) {
     println!("delegou {n} tarefas");
     for line in lines.map_while(Result::ok) {
         if line.contains("\"id\":2") {
+            if let Some(arquivo) = resultado {
+                let resposta: serde_json::Value = serde_json::from_str(&line).unwrap();
+                // Temporário e `rename`: quem espera o arquivo não o lê pela metade.
+                std::fs::write("lote.tmp", resposta["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+                std::fs::rename("lote.tmp", arquivo).unwrap();
+            }
             println!("lote entregue");
         }
     }

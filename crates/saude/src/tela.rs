@@ -1,6 +1,7 @@
 //! A tela Saúde: cabeçalho com "Adicionar tudo ao Chat" e a configuração, a lista das pastas com problema e o detalhe de
 //! uma delas. A análise roda no motor do core, fora da thread da interface, a cada rodada da sondagem.
 use crate::logica::{self, Ajustes, Estado, PreferenciaSaude};
+use gpui_kit::base::{ObservedTextElement, TestTextExt};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::{
     div, img, prelude::*, px, relative, rgb, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId,
@@ -742,9 +743,11 @@ fn menu_do_item(m: PopupMenu, eu: &WeakEntity<TelaSaude>, modulo: &str, titulo: 
     }
 }
 
-/// O caminho numa linha só, cortado no começo ("…/terminal/escolha.rs"): o fim é o que diz qual é.
-fn caminho_cortado(caminho: String) -> Div {
-    div().min_w_0().truncate().text_ellipsis_start().child(caminho)
+/// O caminho numa linha só, cortado no começo ("…/terminal/escolha.rs"): o fim é o que diz qual é. Os testes leem o
+/// que foi desenhado.
+fn caminho_cortado(caminho: String) -> ObservedTextElement<Div> {
+    let caminho = SharedString::from(caminho);
+    div().min_w_0().truncate().text_ellipsis_start().child(caminho.clone()).test_text(caminho)
 }
 
 /// Linha clicável do detalhe; o fundo do hover passa 6 px do texto de cada lado.
@@ -847,6 +850,7 @@ impl Render for TelaSaude {
 #[cfg(test)]
 mod testes {
     use super::*;
+    use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
@@ -961,6 +965,28 @@ mod testes {
             matches!(&ultimo, Some(EventoSaude::AbrirArquivo { caminho, linha: 1, .. }) if caminho.starts_with("src/soltos/")),
             "{ultimo:?}"
         );
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Os textos desenhados dentro do elemento `id`.
+    fn textos_em(vcx: &mut VisualTestContext, id: impl Into<ElementId>) -> Vec<String> {
+        let id = id.into();
+        vcx.update(|w, _| {
+            let dentro = texts(w).into_iter().filter(|t| t.path().contains(&id));
+            dentro.map(|t| t.text().to_string()).collect()
+        })
+    }
+
+    /// A linha do grupo mostra o item mais citado dele, e não a pasta analisada, que seria a mesma em todas.
+    #[gpui_kit::test]
+    fn a_linha_do_grupo_mostra_o_item_mais_citado(cx: &mut TestAppContext) {
+        let raiz = projeto("rotulo");
+        let (_, _, vcx) = montar(&raiz, cx);
+        clicar(vcx, ("saude-item", 1_usize));
+        for (i, rotulo) in [(0_usize, "src/soltos/a.ts"), (1, "src/soltos/b.ts")] {
+            let textos = textos_em(vcx, ("saude-grupo", i));
+            assert!(!textos.is_empty() && textos.iter().all(|t| t == rotulo), "grupo {i}: {textos:?}");
+        }
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
