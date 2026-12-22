@@ -506,7 +506,7 @@ impl TelaSaude {
         )
     }
 
-    /// Uma linha por pasta de destino; expandida, os arquivos da pasta analisada que dependem dela.
+    /// Uma linha por área de destino; expandida, os arquivos da pasta analisada que dependem dela.
     fn dependencias(&self, m: &Modulo, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut linhas = Vec::new();
         for (i, destino) in logica::destinos(m, &self.nome).into_iter().enumerate() {
@@ -856,7 +856,8 @@ mod testes {
     use std::cell::RefCell;
     use std::path::Path;
 
-    /// Projeto TS com `src/pedidos` acima do limite de dependências (11) e `src/soltos` com dois assuntos sem relação.
+    /// Projeto TS com `src/pedidos` acima do limite de dependências (11) e `src/soltos` com dois assuntos sem relação, cada um
+    /// com o seu nome em comum: sem ele a rota não acusa.
     fn projeto(tag: &str) -> PathBuf {
         let raiz = std::env::temp_dir().join(format!("orq-saude-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&raiz);
@@ -870,7 +871,7 @@ mod testes {
         }
         let imports: String = (0..11).map(|i| format!("import {{ x as x{i} }} from '../m{i}/x';\n")).collect();
         escrever("src/pedidos/criar.ts", &imports);
-        for par in ["a", "b"] {
+        for par in ["aviso", "boleto"] {
             escrever(&format!("src/soltos/{par}.ts"), &format!("export const {par} = 1;\n"));
             escrever(&format!("src/soltos/usa-{par}.ts"), &format!("import {{ {par} }} from './{par}';\nexport const u{par} = {par};\n"));
             // O terceiro do grupo: com dois não há grupo.
@@ -985,7 +986,7 @@ mod testes {
         let raiz = projeto("rotulo");
         let (_, _, vcx) = montar(&raiz, cx);
         clicar(vcx, ("saude-item", 1_usize));
-        for (i, rotulo) in [(0_usize, "src/soltos/a.ts"), (1, "src/soltos/b.ts")] {
+        for (i, rotulo) in [(0_usize, "src/soltos/aviso.ts"), (1, "src/soltos/boleto.ts")] {
             let textos = textos_em(vcx, ("saude-grupo", i));
             assert!(!textos.is_empty() && textos.iter().all(|t| t == rotulo), "grupo {i}: {textos:?}");
         }

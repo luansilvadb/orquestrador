@@ -2,7 +2,8 @@
 //! inteiro no disco, e a comparação com a regra de antes em grafos aleatórios.
 use super::medidas::{self, e_de_teste, nome_base, Alvo, Aresta, Pagina};
 use super::testes::{analisar, caminhos, modulo, nomes};
-use super::{texto_para_chat, Citacao, Coesao, Config, Resultado};
+use super::testes_assunto::fechar;
+use super::{texto_para_chat, Citacao, Coesao, Config, Diagnostico, Resultado};
 use crate::testutil::{write, Tmp};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -295,16 +296,16 @@ fn o_item_principal_e_o_mais_citado_dos_que_contam() {
     let r = medir(
         "principal",
         &[
-            ("m/a.ts", "import './b';\nimport './tema.scss';\n"),
-            ("m/b.ts", "import './tema.scss';\n"),
-            ("m/c.ts", "import './tema.scss';\n"),
+            ("m/a-nota.ts", "import './b-nota';\nimport './tema.scss';\n"),
+            ("m/b-nota.ts", "import './tema.scss';\n"),
+            ("m/c-nota.ts", "import './tema.scss';\n"),
             ("m/tema.scss", ""),
-            ("m/x.ts", "import './y';\n"),
-            ("m/y.ts", ""),
-            ("m/w.ts", "import './y';\n"),
+            ("m/x-frete.ts", "import './y-frete';\n"),
+            ("m/y-frete.ts", ""),
+            ("m/w-frete.ts", "import './y-frete';\n"),
         ],
     );
-    assert_eq!(grupos(&r, "m"), [vec!["m/b.ts", "m/a.ts", "m/c.ts", "m/tema.scss"], vec!["m/y.ts", "m/w.ts", "m/x.ts"]]);
+    assert_eq!(grupos(&r, "m"), [vec!["m/b-nota.ts", "m/a-nota.ts", "m/c-nota.ts", "m/tema.scss"], vec!["m/y-frete.ts", "m/w-frete.ts", "m/x-frete.ts"]]);
 }
 
 /// Um grupo de três e um par.
@@ -362,7 +363,7 @@ fn o_nome_em_comum_pode_completar_os_tres() {
         ("m/tela.ts", "import './pedido.css';\n"),
         ("m/pedido.css", ""),
     ];
-    arquivos.extend([("m/a.ts", "import './b';\nimport './c';\n"), ("m/b.ts", ""), ("m/c.ts", "")]);
+    arquivos.extend([("m/a-nota.ts", "import './b-nota';\nimport './c-nota';\n"), ("m/b-nota.ts", ""), ("m/c-nota.ts", "")]);
     let r = medir("nome-completa", &arquivos);
     let principais: Vec<usize> = modulo(&r, "m").coesao.componentes.iter().map(Vec::len).collect();
     assert_eq!((caminhos(&r), principais), (vec!["m"], vec![4, 3]));
@@ -402,18 +403,19 @@ fn o_nome_base_vai_ate_o_primeiro_ponto() {
 
 // A comparação com a regra só dos imports.
 
-/// Os arquivos que um caso aleatório pode ter, todos sob `m/`.
+/// Os arquivos que um caso aleatório pode ter, todos sob `m/`. A palavra antes do traço é o assunto do nome: com ela há
+/// grupos com marca, grupos que o nome junta e grupos sem marca.
 const POOL: [&str; 24] = [
-    "m/a.ts", "m/a.test.ts", "m/a.css", "m/b.ts", "m/B.spec.tsx", "m/b.scss", "m/c.ts", "m/c.stories.tsx", "m/d.ts", "m/d.svg",
-    "m/.rc.js", "m/e.ts", "m/f.ts", "m/foo.ts", "m/foo/w.ts", "m/sub/x.ts", "m/__tests__/y.ts", "m/estilos/z.css", "m/g.html",
-    "m/h.ts", "m/i.ts", "m/j.ts", "m/k.ts", "m/l.ts",
+    "m/pedido-a.ts", "m/pedido-a.test.ts", "m/pedido-a.css", "m/pedido-b.ts", "m/pedido-B.spec.tsx", "m/pedido-b.scss", "m/pedido-c.ts", "m/pedido-c.stories.tsx", "m/frete-d.ts", "m/frete-d.svg",
+    "m/.rc.js", "m/frete-e.ts", "m/frete-f.ts", "m/cupom-foo.ts", "m/cupom-foo/w.ts", "m/sub/x.ts", "m/__tests__/y.ts", "m/estilos/z.css", "m/g.html",
+    "m/cupom-h.ts", "m/cupom-i.ts", "m/frete-j.ts", "m/pedido-k.ts", "m/cupom-l.ts",
 ];
 
 /// Um sorteio reproduzível (xorshift), sem dependência nova.
-struct Sorteio(u64);
+pub(super) struct Sorteio(pub(super) u64);
 
 impl Sorteio {
-    fn ate(&mut self, n: usize) -> usize {
+    pub(super) fn ate(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -462,7 +464,7 @@ fn filho(arquivo: &'static str) -> &'static str {
 
 /// A coesão de `m` pela regra nova, pela porta do módulo. A aresta para fora, com limite 0, a traz violando ou não.
 fn nova(caso: &Caso) -> Coesao {
-    let fora = ("m/h.ts", "fora/y.ts");
+    let fora = ("m/cupom-h.ts", "fora/y.ts");
     let arestas: Vec<Aresta> = caso
         .arestas
         .iter()
@@ -478,7 +480,7 @@ fn nova(caso: &Caso) -> Coesao {
     let paginas: Vec<Pagina> =
         caso.paginas.iter().zip(PAGINAS).map(|(citados, caminho)| Pagina { caminho, citados: citados.clone(), ausentes: &[] }).collect();
     let refs: Vec<&Aresta> = arestas.iter().collect();
-    let modulos = medidas::violacoes(&arquivos, &codigo, &refs, &implicitos, &paginas, &HashSet::new(), 0);
+    let modulos = medidas::violacoes(&arquivos, &codigo, &refs, &implicitos, &paginas, &HashSet::new(), 0, &mut Diagnostico::default());
     modulos.into_iter().find(|m| m.caminho == "m").expect("`m` depende de fora").coesao
 }
 
@@ -493,7 +495,7 @@ fn so_imports(caso: &Caso, minimo: usize) -> (Vec<BTreeSet<&'static str>>, BTree
         .collect();
     let das_paginas: Vec<(&str, &str)> = caso.paginas.iter().flat_map(|p| p.windows(2).map(|w| (filho(w[0]), filho(w[1])))).collect();
     let mut participa: BTreeSet<&str> = pares.iter().flat_map(|&(a, b)| [a, b]).collect();
-    participa.insert("m/h.ts");
+    participa.insert("m/cupom-h.ts");
     let citados = caso.paginas.iter().flatten().map(|&c| filho(c));
     let itens: BTreeSet<&str> = participa.iter().copied().chain(citados).collect();
     let componentes = |pares: &[(&str, &str)]| {
@@ -553,23 +555,42 @@ fn nunca_ha_mais_grupos_do_que_os_imports_dao() {
         caiu[usize::from(depois.len() < antes.len())] += 1;
     }
     // O sorteio exercita os dois lados: casos em que a regra tira grupos e casos em que não, e páginas que juntam dois.
-    assert!(caiu[0] > 1000 && caiu[1] > 1000 && uniram > 100, "{caiu:?}, {uniram}");
+    assert!(caiu[0] > 1000 && caiu[1] > 1000 && uniram > 30, "{caiu:?}, {uniram}");
+}
+
+/// O assunto do jeito mais direto, para os nomes deste arquivo (`tema-letra`, em que a letra é curta demais para ser
+/// palavra): a marca é o tema de dois ou mais itens e de um terço deles; junta quem tem a marca do outro em dois itens; o
+/// que fica sem marca sai. Só os grupos que já havia sem as páginas emprestam palavras aos que elas formam.
+fn pelo_assunto(caso: &Caso) -> BTreeSet<BTreeSet<&'static str>> {
+    let (formados, _) = so_imports(&Caso { paginas: Vec::new(), ..caso.clone() }, medidas::MINIMO_DE_ITENS);
+    let (grupos, _) = so_imports(caso, medidas::MINIMO_DE_ITENS);
+    let tema = |item: &'static str| item[2..].split_once('-').map_or("sub", |(tema, _)| tema);
+    let quantos = |grupo: &BTreeSet<&'static str>, t: &str| grupo.iter().filter(|&&i| tema(i) == t).count();
+    let marcado = |grupo: &BTreeSet<&'static str>, t: &str| quantos(grupo, t) >= 2 && quantos(grupo, t) * 3 >= grupo.len();
+    let dentro = |g: usize| formados.iter().filter(|f| f.is_subset(&grupos[g])).collect::<Vec<_>>();
+    let marcas = |g: usize| -> BTreeSet<&str> {
+        dentro(g).into_iter().flat_map(|f| f.iter().map(|&i| tema(i)).filter(|t| marcado(f, t))).collect()
+    };
+    let junta = |a: usize, b: usize| marcas(a).iter().any(|m| dentro(b).iter().map(|f| quantos(f, m)).sum::<usize>() >= 2);
+    let classes = fechar((0..grupos.len()).map(|g| vec![g]).collect(), |a: &[usize], b| a.iter().any(|&x| b.iter().any(|&y| junta(x, y))));
+    let com_marca = classes.into_iter().filter(|classe| classe.iter().any(|&g| !marcas(g).is_empty()));
+    com_marca.map(|classe| classe.into_iter().flat_map(|g| grupos[g].iter().copied()).collect()).collect()
 }
 
 #[test]
 fn sem_acompanhante_nem_nome_repetido_a_regra_e_a_dos_imports_com_o_minimo() {
     let so_codigo = [
-        "m/a.ts", "m/b.ts", "m/c.ts", "m/d.ts", "m/e.ts", "m/f.ts", "m/foo/w.ts", "m/sub/x.ts", "m/h.ts", "m/i.ts", "m/j.ts",
-        "m/k.ts", "m/l.ts",
+        "m/pedido-a.ts", "m/pedido-b.ts", "m/pedido-c.ts", "m/frete-d.ts", "m/frete-e.ts", "m/frete-f.ts", "m/cupom-foo/w.ts", "m/sub/x.ts", "m/cupom-h.ts", "m/cupom-i.ts", "m/frete-j.ts",
+        "m/pedido-k.ts", "m/cupom-l.ts",
     ];
     let mut s = Sorteio(0xc0de);
     let mut por_tamanho = BTreeMap::new();
     for caso_n in 0..5_000 {
         let caso = sortear(&mut s, &so_codigo);
-        let (antes, _) = so_imports(&caso, medidas::MINIMO_DE_ITENS);
-        let antes: BTreeSet<BTreeSet<&str>> = antes.into_iter().collect();
-        assert_eq!(como_conjuntos(&nova(&caso)), antes, "caso {caso_n}");
-        *por_tamanho.entry(antes.len()).or_insert(0usize) += 1;
+        let esperado = pelo_assunto(&caso);
+        let coesao = nova(&caso);
+        assert_eq!(como_conjuntos(&coesao), esperado, "caso {caso_n}");
+        *por_tamanho.entry(esperado.len()).or_insert(0usize) += 1;
     }
     assert!(por_tamanho.len() > 2, "{por_tamanho:?}");
 }

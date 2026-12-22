@@ -7,7 +7,7 @@ use crate::testutil::Tmp;
 
 /// As funções de Posição de todo o projeto, como (função, arquivo, linha), em ordem de arquivo e linha.
 fn certas(r: &Resultado) -> Vec<(&str, &str, u32)> {
-    let dependencias = r.violacoes.iter().flat_map(|m| &m.acoplamento.dependencias);
+    let dependencias = r.violacoes.iter().flat_map(|m| m.acoplamento.dependencias());
     let mut certas: Vec<_> = dependencias.flat_map(|d| &d.posicoes).map(|p| (p.funcao.as_str(), p.arquivo.as_str(), p.linha)).collect();
     certas.sort_by_key(|&(_, arquivo, linha)| (arquivo, linha));
     certas.dedup();

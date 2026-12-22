@@ -3,6 +3,8 @@
 //! dúvida, não acusa. Ela só relata: não sugere correção.
 //!
 //! O motor lê o disco e não tem interface: quem usa o chama de uma thread de fundo.
+mod acoplamento;
+mod assunto;
 mod caminho;
 mod conascencia;
 mod diagnostico;
@@ -15,6 +17,10 @@ mod partida;
 mod rust;
 #[cfg(test)]
 mod testes;
+#[cfg(test)]
+mod testes_acoplamento;
+#[cfg(test)]
+mod testes_assunto;
 #[cfg(test)]
 mod testes_chamadas;
 #[cfg(test)]
@@ -50,7 +56,7 @@ use std::time::{Duration, Instant};
 /// O que o usuário ajusta na rota.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// De quantos módulos de fora uma pasta pode depender sem violar o acoplamento.
+    /// De quantas áreas de fora (`Area`) uma pasta pode depender sem violar o acoplamento.
     pub limite: usize,
     /// Pastas fora da análise, como prefixos terminados em "/".
     pub excluidas: Vec<String>,
@@ -81,14 +87,35 @@ pub struct Modulo {
     pub coesao: Coesao,
 }
 
-/// Acoplamento eferente: de quantos módulos de fora os arquivos da pasta (e das subpastas) dependem.
+/// Acoplamento eferente: de quantas áreas de fora os arquivos da pasta (e das subpastas) dependem. O que é comum ao
+/// projeto não conta (`acoplamento`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Acoplamento {
+    /// Quantas são as `areas`.
     pub valor: usize,
     pub limite: usize,
     pub viola: bool,
-    /// Numa violação: outro pacote antes do mesmo; em cada grupo, quem tem Posição, depois o maior grau de Nome, depois o
-    /// caminho. Sem violação: do módulo mais citado ao menos, empate pelo caminho.
+    /// As que contam. Numa violação: outro pacote antes do mesmo; em cada grupo, quem tem Posição, depois o maior grau de
+    /// Nome, depois o caminho. Sem violação: da mais citada à menos, empate pelo caminho.
+    pub areas: Vec<Area>,
+    /// As áreas de que a pasta depende e que ficam fora da conta por serem comuns ao projeto, em ordem alfabética.
+    pub comuns: Vec<String>,
+}
+
+impl Acoplamento {
+    /// As pastas de fora das áreas que contam, na ordem delas.
+    pub fn dependencias(&self) -> impl Iterator<Item = &Dependencia> + Clone {
+        self.areas.iter().flat_map(|a| &a.dependencias)
+    }
+}
+
+/// Um pedaço do projeto de que se depende: um nível abaixo do que ele tem em comum com a pasta que depende, ou a própria
+/// pasta de que se depende quando ela está acima. É o que se conta.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Area {
+    /// A pasta que a delimita; "" é a raiz.
+    pub caminho: String,
+    /// As pastas de que se depende dentro dela (ou ela mesma), ordenadas como as áreas.
     pub dependencias: Vec<Dependencia>,
 }
 
@@ -121,7 +148,7 @@ pub struct Citacao {
 
 /// Coesão: quantos grupos de itens (filhos diretos da pasta) que não dependem uns dos outros há nela. Mais de um viola.
 /// Os arquivos de um pacote implícito (Go) e os de mesmo nome-base estão sempre no mesmo grupo. Teste, story e o que não é
-/// código não formam grupo (`medidas`).
+/// código não formam grupo (`medidas`). Grupos de nome em comum são um só, e o que não tem um não conta (`assunto`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Coesao {
     /// Falso quando há dúvida sobre algum import de dentro da pasta: então não viola e o resto vem vazio.
@@ -129,11 +156,13 @@ pub struct Coesao {
     /// Quantos componentes.
     pub valor: usize,
     pub viola: bool,
-    /// Grupos com o mínimo de itens de código que contam (`medidas::MINIMO_DE_ITENS`), do maior ao menor, cada um com os
-    /// acompanhantes; em cada um, o mais citado dos que contam vem primeiro.
+    /// Grupos com o mínimo de itens de código que contam (`medidas::MINIMO_DE_ITENS`) e com nome em comum, do maior ao
+    /// menor, cada um com os acompanhantes; em cada um, o mais citado dos que contam vem primeiro.
     pub componentes: Vec<Vec<Item>>,
+    /// As palavras que dizem o assunto de cada componente, na ordem deles, da mais frequente à menos. Nunca é vazia.
+    pub marcas: Vec<Vec<String>>,
     /// Itens que dependem de algo (ou de que algo depende), ou o arquivo único de um pacote implícito, e que não chegam a
-    /// grupo: sozinhos, em par, com ou sem os acompanhantes. Não contam.
+    /// grupo (sozinhos, em par, com ou sem os acompanhantes) ou são de um grupo sem nome em comum. Não contam.
     pub isolados: Vec<Item>,
 }
 
@@ -382,7 +411,8 @@ impl Analisador {
             .filter(|((_, leitor), _)| self.leitores[*leitor].pacote_implicito())
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
-        let mut violacoes = medidas::violacoes(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida, config.limite);
+        let mut violacoes =
+            medidas::violacoes(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida, config.limite, &mut diagnostico);
         let medidas = fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
         (diagnostico.conascencia_de_nome, diagnostico.conascencia_de_posicao) = conascencia::anexar(&mut violacoes, &registro, localidade);

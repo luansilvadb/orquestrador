@@ -150,7 +150,7 @@ fn um_projeto_real() {
     fora.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     println!("\nExternos não declarados em package.json acima ({}): {:?}", fora.len(), &fora[..fora.len().min(40)]);
 
-    let dependencias = tudo.violacoes.iter().flat_map(|m| m.acoplamento.dependencias.iter().map(move |d| (m, d)));
+    let dependencias = tudo.violacoes.iter().flat_map(|m| m.acoplamento.dependencias().map(move |d| (m, d)));
     // Todos os nomes e todas as chamadas, para conferir por fora do motor.
     if let Ok(saida) = std::env::var("ORQ_SAUDE_CONASCENCIA") {
         let mut texto = String::new();

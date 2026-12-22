@@ -527,7 +527,7 @@ fn em_ts_o_pacote_sem_build_passa_a_arquivo_quando_o_build_aparece_e_volta() {
     );
     let destino = |r: &Rodada| {
         let app = r.resultado.violacoes.iter().find(|m| m.caminho == "p/app").unwrap();
-        let modulos: Vec<String> = app.acoplamento.dependencias.iter().map(|d| d.modulo.clone()).collect();
+        let modulos: Vec<String> = app.acoplamento.dependencias().map(|d| d.modulo.clone()).collect();
         let linha = "Imports resolvidos só até o pacote (sem build): ";
         let ate_o_pacote = r.resultado.diagnostico.texto().lines().find_map(|l| l.strip_prefix(linha).map(str::to_string));
         (modulos, ate_o_pacote.unwrap_or_default())
@@ -568,8 +568,8 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     let mut c = Cenario::novo(
         "html",
         &[
-            ("app/a.js", "import './x';\n"), ("app/x.js", ""), ("app/c.js", "import './x';\n"),
-            ("app/b.js", "import './y';\n"), ("app/y.js", ""), ("app/d.js", "import './y';\n"),
+            ("app/a-nota.js", "import './x-nota';\n"), ("app/x-nota.js", ""), ("app/c-nota.js", "import './x-nota';\n"),
+            ("app/b-frete.js", "import './y-frete';\n"), ("app/y-frete.js", ""), ("app/d-frete.js", "import './y-frete';\n"),
         ],
     );
     let vistos = |r: &Rodada| {
@@ -579,7 +579,7 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     };
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
     // Criado: une os dois grupos.
-    let pagina = "<script src=\"/app/a.js\"></script>\n<script type=\"module\">import '../app/b'</script>\n";
+    let pagina = "<script src=\"/app/a-nota.js\"></script>\n<script type=\"module\">import '../app/b-frete'</script>\n";
     c.escrever("web/index.html", pagina);
     assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
     // Sem mudança, o que se guardou vale, também quando só o limite muda.
@@ -588,20 +588,20 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
     c.config.limite = 0;
     // Um arquivo citado sai: dúvida. Volta com outra extensão, e o import sem extensão o acha.
-    c.apagar("app/b.js");
+    c.apagar("app/b-frete.js");
     assert_eq!(vistos(&c.rodar()), (false, 2, 1, 1));
-    c.escrever("app/b.ts", "import './y';\n");
+    c.escrever("app/b-frete.ts", "import './y-frete';\n");
     assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
-    c.apagar("app/a.js");
+    c.apagar("app/a-nota.js");
     assert_eq!(vistos(&c.rodar()), (false, 2, 1, 1));
     // O caminho absoluto passa a valer numa pasta mais perto do HTML.
-    c.escrever("web/app/a.js", "");
+    c.escrever("web/app/a-nota.js", "");
     assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
-    c.apagar("web/app/a.js");
-    c.escrever("app/a.js", "import './x';\n");
+    c.apagar("web/app/a-nota.js");
+    c.escrever("app/a-nota.js", "import './x-nota';\n");
     assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
     // O HTML muda: deixa de unir, sem julgar de novo nenhum arquivo de código; ilegível; e some.
-    c.escrever("web/index.html", "<script src=\"/app/a.js\"></script>\n");
+    c.escrever("web/index.html", "<script src=\"/app/a-nota.js\"></script>\n");
     let r = c.rodar();
     assert_eq!((vistos(&r), r.julgados), ((true, 0, 1, 0), Vec::<String>::new()));
     c.escrever("web/index.html", "\0");
@@ -612,11 +612,11 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
     // Sem código JavaScript, o HTML deixa de se ler; com ele de volta, volta.
     c.escrever("web/index.html", pagina);
-    for arquivo in ["app/a.js", "app/x.js", "app/c.js", "app/b.ts", "app/y.js", "app/d.js"] {
+    for arquivo in ["app/a-nota.js", "app/x-nota.js", "app/c-nota.js", "app/b-frete.ts", "app/y-frete.js", "app/d-frete.js"] {
         c.apagar(arquivo);
     }
     assert_eq!(vistos(&c.rodar()), (false, 0, 0, 0));
-    c.escrever("app/a.js", "");
+    c.escrever("app/a-nota.js", "");
     assert_eq!(c.rodar().resultado.diagnostico.paginas_lidas, 1);
 }
 
@@ -651,13 +651,13 @@ fn em_ts_a_public_e_o_recurso_que_so_e_duvida_com_um_arquivo_do_nome_saem_como_d
 #[test]
 fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer_pasta_sai_como_do_zero() {
     let arquivos = [
-        ("app/a.js", "import './x';\n"),
-        ("app/x.js", ""),
-        ("app/b.js", "import './y';\n"),
-        ("app/y.js", ""),
-        ("app/c.js", "import './x';\n"),
-        ("app/d.js", "import './y';\n"),
-        ("app/um.html", "<script src=\"a.js\"></script><link href=\"tema.css\">\n"),
+        ("app/a-nota.js", "import './x-nota';\n"),
+        ("app/x-nota.js", ""),
+        ("app/b-frete.js", "import './y-frete';\n"),
+        ("app/y-frete.js", ""),
+        ("app/c-nota.js", "import './x-nota';\n"),
+        ("app/d-frete.js", "import './y-frete';\n"),
+        ("app/um.html", "<script src=\"a-nota.js\"></script><link href=\"tema.css\">\n"),
         ("app/package.json", r#"{"name":"app"}"#),
     ];
     let mut c = Cenario::novo("recurso", &arquivos);
@@ -673,12 +673,12 @@ fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer
     c.apagar("fundo/do/poco/tema.css");
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
     // O absoluto do código que não se acha é dúvida, até estar na `public/` do pacote.
-    c.escrever("app/b.js", "import './y';\nimport logo from '/logo.svg';\n");
+    c.escrever("app/b-frete.js", "import './y-frete';\nimport logo from '/logo.svg';\n");
     assert_eq!(vistos(&c.rodar()), (false, 2, 1, 0));
     c.escrever("app/public/logo.svg", "");
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
     // A segunda página que cita o mesmo nome que não há liga o que as duas carregam; sem ela, volta.
-    c.escrever("app/dois.html", "<script src=\"b.js\"></script><link href=\"/tema.css\">\n");
+    c.escrever("app/dois.html", "<script src=\"b-frete.js\"></script><link href=\"/tema.css\">\n");
     assert_eq!(vistos(&c.rodar()), (false, 0, 0, 0));
     c.apagar("app/dois.html");
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
@@ -754,21 +754,45 @@ fn a_pagina_que_so_une_chega_muda_e_sai_como_numa_analise_do_zero() {
     let mut c = Cenario::novo(
         "pagina-e-grupos",
         &[
-            ("m/a.js", "import './a.css';\nimport './h.js';\n"), ("m/a.css", ""), ("m/h.js", ""), ("m/b.js", ""),
-            ("m/c.js", "import './d.js';\nimport './f.js';\n"), ("m/d.js", ""), ("m/f.js", ""),
+            ("m/a-nota.js", "import './a-nota.css';\nimport './h-nota.js';\n"), ("m/a-nota.css", ""), ("m/h-nota.js", ""), ("m/b-cupom.js", ""),
+            ("m/c-frete.js", "import './d-frete.js';\nimport './f-frete.js';\n"), ("m/d-frete.js", ""), ("m/f-frete.js", ""),
         ],
     );
     // Cada rodada confere o incremental com a análise do zero.
     let grupos = |r: Rodada| r.resultado.violacoes.iter().find(|m| m.caminho == "m").map_or(0, |m| m.coesao.valor);
     assert_eq!(grupos(c.rodar()), 0);
-    c.escrever("index.html", "<script src=\"m/a.js\"></script><script src=\"m/b.js\"></script>\n");
+    c.escrever("index.html", "<script src=\"m/a-nota.js\"></script><script src=\"m/b-cupom.js\"></script>\n");
     assert_eq!(grupos(c.rodar()), 0, "o par não completa um grupo com o que a página cita");
-    c.escrever("m/b.js", "import './e.js';\nimport './g.js';\n");
-    c.escrever("m/e.js", "");
-    c.escrever("m/g.js", "");
+    c.escrever("m/b-cupom.js", "import './e-cupom.js';\nimport './g-cupom.js';\n");
+    c.escrever("m/e-cupom.js", "");
+    c.escrever("m/g-cupom.js", "");
     assert_eq!(grupos(c.rodar()), 2);
-    c.escrever("index.html", "<script src=\"m/b.js\"></script><script src=\"m/c.js\"></script>\n");
+    c.escrever("index.html", "<script src=\"m/b-cupom.js\"></script><script src=\"m/c-frete.js\"></script>\n");
     assert_eq!(grupos(c.rodar()), 0, "a página une os dois");
     c.apagar("index.html");
     assert_eq!(grupos(c.rodar()), 2);
+}
+
+#[test]
+fn a_area_vira_comum_e_deixa_de_ser_por_outra_pasta_e_sai_como_do_zero() {
+    let usa = "package p\nimport \"ex.com/app/base/c\"\n";
+    let outras: Vec<String> = (1..=12).map(|i| format!("q{i:02}/q.go")).collect();
+    let outra = "package q\nimport \"ex.com/app/outra\"\n";
+    let mut arquivos = vec![("go.mod", "module ex.com/app\n"), ("base/c/c.go", "package c\n"), ("outra/o.go", "package outra\n")];
+    arquivos.extend(["m/m.go", "p1/p.go", "p2/p.go", "p3/p.go"].map(|caminho| (caminho, usa)));
+    arquivos.extend(outras.iter().map(|caminho| (caminho.as_str(), outra)));
+    let mut c = Cenario::novo("comum", &arquivos);
+    // A conta de `m`, que nenhuma das mudanças toca. Cada rodada confere o incremental com a análise do zero.
+    let conta = |r: Rodada| r.resultado.violacoes.iter().find(|m| m.caminho == "m").map_or(0, |m| m.acoplamento.valor);
+    assert_eq!(conta(c.rodar()), 1, "quatro pastas usando não fazem `base` comum");
+    c.escrever("p4/p.go", usa);
+    assert_eq!(conta(c.rodar()), 1, "cinco de dezessete são 29%");
+    // Sai uma pasta que nem usa `base`: a porcentagem sobe.
+    c.apagar("q12/q.go");
+    assert_eq!(conta(c.rodar()), 0, "cinco de dezesseis são 31%");
+    c.escrever("q12/q.go", outra);
+    assert_eq!(conta(c.rodar()), 1);
+    c.apagar("q12/q.go");
+    c.apagar("p4/p.go");
+    assert_eq!(conta(c.rodar()), 1);
 }

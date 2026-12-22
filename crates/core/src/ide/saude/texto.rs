@@ -2,7 +2,7 @@
 //! A rota não sugere o que fazer: dá a partida de cada pasta e o critério para julgar o depois (`partida.rs`).
 use super::caminho::sob;
 use super::partida::{Acompanhamento, Partida};
-use super::{Config, Localidade, Modulo, Posicao};
+use super::{Config, Dependencia, Localidade, Modulo, Posicao};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -64,33 +64,50 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
                 let _ = writeln!(t, "Ligações detalhadas em {}: {} ({})", nome(pasta), lista.join(", "), lista.len());
             }
             let ja: HashSet<&str> = acima.iter().flat_map(|(_, modulos)| modulos.iter().copied()).collect();
-            for d in a.dependencias.iter().filter(|d| !ja.contains(d.modulo.as_str())) {
-                let onde = match d.localidade {
-                    Localidade::MesmoPacote => "mesmo pacote",
-                    Localidade::OutroPacote => "outro pacote",
+            for area in &a.areas {
+                let novas: Vec<&Dependencia> = area.dependencias.iter().filter(|d| !ja.contains(d.modulo.as_str())).collect();
+                // A área que é a própria pasta citada vai numa linha só; as outras encabeçam as pastas de dentro.
+                let recuo = match novas[..] {
+                    [] => continue,
+                    [so] if so.modulo == area.caminho => "",
+                    _ => {
+                        let _ = writeln!(t, "- {}:", nome(&area.caminho));
+                        "  "
+                    }
                 };
-                let mut citacoes: Vec<String> = d.citacoes.iter().map(|c| format!("{}:{}", relativo(&c.arquivo), c.linha)).collect();
-                citacoes.dedup();
-                let _ = writeln!(t, "- {} ({onde}): {}", nome(&d.modulo), citacoes.join(", "));
-                // As chamadas à mesma função com a mesma contagem vão numa linha só.
-                for chamadas in d.posicoes.chunk_by(|a, b| (&a.funcao, a.argumentos) == (&b.funcao, b.argumentos)) {
-                    let mut locais: Vec<String> = chamadas.iter().map(|p| format!("{}:{}", relativo(&p.arquivo), p.linha)).collect();
-                    locais.dedup();
-                    let Posicao { funcao, argumentos, .. } = &chamadas[0];
-                    let _ = writeln!(t, "  Posição: {funcao} com {argumentos} argumentos posicionais, em {}", locais.join(", "));
-                }
-                if !d.nomes.is_empty() {
-                    let nomes: Vec<&str> = d.nomes.iter().map(|n| n.nome.as_str()).collect();
-                    let _ = writeln!(t, "  Nome, grau {}: {}", nomes.len(), nomes.join(", "));
+                for d in novas {
+                    let onde = match d.localidade {
+                        Localidade::MesmoPacote => "mesmo pacote",
+                        Localidade::OutroPacote => "outro pacote",
+                    };
+                    let mut citacoes: Vec<String> = d.citacoes.iter().map(|c| format!("{}:{}", relativo(&c.arquivo), c.linha)).collect();
+                    citacoes.dedup();
+                    let _ = writeln!(t, "{recuo}- {} ({onde}): {}", nome(&d.modulo), citacoes.join(", "));
+                    // As chamadas à mesma função com a mesma contagem vão numa linha só.
+                    for chamadas in d.posicoes.chunk_by(|a, b| (&a.funcao, a.argumentos) == (&b.funcao, b.argumentos)) {
+                        let mut locais: Vec<String> = chamadas.iter().map(|p| format!("{}:{}", relativo(&p.arquivo), p.linha)).collect();
+                        locais.dedup();
+                        let Posicao { funcao, argumentos, .. } = &chamadas[0];
+                        let _ = writeln!(t, "{recuo}  Posição: {funcao} com {argumentos} argumentos posicionais, em {}", locais.join(", "));
+                    }
+                    if !d.nomes.is_empty() {
+                        let nomes: Vec<&str> = d.nomes.iter().map(|n| n.nome.as_str()).collect();
+                        let _ = writeln!(t, "{recuo}  Nome, grau {}: {}", nomes.len(), nomes.join(", "));
+                    }
                 }
             }
         }
         if m.coesao.viola {
             let _ = writeln!(t, "Coesão (LCOM4): {}, limite 1.", quantos(m.coesao.valor, "componente", "componentes"));
-            for componente in &m.coesao.componentes {
+            for (componente, marcas) in m.coesao.componentes.iter().zip(&m.coesao.marcas) {
                 let itens: Vec<String> = componente.iter().map(|i| relativo(&i.caminho) + if i.pasta { "/" } else { "" }).collect();
-                let _ = writeln!(t, "- {}", itens.join(", "));
+                // O assunto na frente: até três das marcas, da mais frequente à menos.
+                let _ = writeln!(t, "- {}: {}", marcas[..marcas.len().min(3)].join(", "), itens.join(", "));
             }
+        }
+        if a.viola && !a.comuns.is_empty() {
+            let comuns: Vec<String> = a.comuns.iter().map(|area| nome(area)).collect();
+            let _ = writeln!(t, "Comuns ao projeto, fora da conta: {}", comuns.join(", "));
         }
     }
     t.push_str(CRITERIO);
@@ -105,11 +122,11 @@ fn detalhadas_acima<'a>(violacoes: &[&'a Modulo], m: &'a Modulo) -> Vec<(&'a str
     let mut de_cima: Vec<&Modulo> = violacoes.iter().copied().filter(e_de_cima).collect();
     // Todas são começo do caminho de `m`: a mais curta é a mais distante.
     de_cima.sort_by_key(|x| x.caminho.len());
-    let mut resta: HashSet<&str> = m.acoplamento.dependencias.iter().map(|d| d.modulo.as_str()).collect();
+    let mut resta: HashSet<&str> = m.acoplamento.dependencias().map(|d| d.modulo.as_str()).collect();
     let mut achadas: Vec<(&str, Vec<&str>)> = de_cima
         .into_iter()
         .map(|x| {
-            let dela = x.acoplamento.dependencias.iter().map(|d| d.modulo.as_str());
+            let dela = x.acoplamento.dependencias().map(|d| d.modulo.as_str());
             (x.caminho.as_str(), dela.filter(|modulo| resta.remove(modulo)).collect::<Vec<_>>())
         })
         .filter(|(_, modulos)| !modulos.is_empty())

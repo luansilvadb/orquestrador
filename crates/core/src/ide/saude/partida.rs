@@ -14,9 +14,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Os números de uma pasta num momento.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Partida {
-    /// O Ce.
+    /// O Ce: as áreas que contam (`acoplamento`).
     pub modulos_externos: usize,
-    /// Pares distintos (módulo externo, nome) da conascência de Nome.
+    /// Pares distintos (módulo externo, nome) da conascência de Nome, nos módulos das áreas que contam.
     pub nomes_externos: usize,
     /// Os arquivos de código sob a pasta que entram na análise: o mesmo escopo do Ce.
     pub arquivos: usize,
@@ -160,14 +160,14 @@ fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Os números de `pasta` em `agora`, que veio de `Acompanhamento::medir`, com os `arquivos` de código da mesma análise.
-/// A pasta que `agora` não traz não depende de nenhuma outra.
+/// A pasta que `agora` não traz não depende de nenhuma área que conte.
 fn partida(agora: &Resultado, arquivos: &[String], pasta: &str) -> Partida {
     let arquivos = arquivos.iter().filter(|arquivo| sob(arquivo, pasta)).count();
     match agora.violacoes.iter().find(|m| m.caminho == pasta) {
-        // Com limite 0, quem depende de outra pasta viola o acoplamento e vem com os nomes.
+        // Com limite 0, quem depende de alguma área que conte viola o acoplamento e vem com os nomes.
         Some(m) => Partida {
             modulos_externos: m.acoplamento.valor,
-            nomes_externos: m.acoplamento.dependencias.iter().map(|d| d.nomes.len()).sum(),
+            nomes_externos: m.acoplamento.dependencias().map(|d| d.nomes.len()).sum(),
             arquivos,
             grupos: m.coesao.viola.then_some(m.coesao.valor),
         },
@@ -216,12 +216,12 @@ mod tests {
                 ("go.mod", GO_MOD),
                 ("app/a.go", "package app\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\nfunc A() { x.F(); x.G(); y.H() }\n"),
                 ("app/b.go", "package app\n"),
-                ("loja/a/a.go", "package a\nimport \"ex.com/app/loja/b\"\nfunc A() { b.B() }\n"),
-                ("loja/b/b.go", "package b\nimport \"ex.com/app/y\"\nfunc B() { y.H() }\n"),
-                ("loja/c/c.go", "package c\nimport \"ex.com/app/loja/d\"\nfunc C() { d.D() }\n"),
-                ("loja/d/d.go", "package d\nfunc D() {}\n"),
-                ("loja/e/e.go", "package e\nimport \"ex.com/app/loja/b\"\nfunc E() { b.B() }\n"),
-                ("loja/f/f.go", "package f\nimport \"ex.com/app/loja/d\"\nfunc F() { d.D() }\n"),
+                ("loja/a_nota/a.go", "package a\nimport \"ex.com/app/loja/b_nota\"\nfunc A() { b.B() }\n"),
+                ("loja/b_nota/b.go", "package b\nimport \"ex.com/app/y\"\nfunc B() { y.H() }\n"),
+                ("loja/c_frete/c.go", "package c\nimport \"ex.com/app/loja/d_frete\"\nfunc C() { d.D() }\n"),
+                ("loja/d_frete/d.go", "package d\nfunc D() {}\n"),
+                ("loja/e_nota/e.go", "package e\nimport \"ex.com/app/loja/b_nota\"\nfunc E() { b.B() }\n"),
+                ("loja/f_frete/f.go", "package f\nimport \"ex.com/app/loja/d_frete\"\nfunc F() { d.D() }\n"),
                 ("x/x.go", "package x\nfunc F() {}\nfunc G() {}\n"),
                 ("y/y.go", "package y\nfunc H() {}\n"),
             ],
@@ -284,12 +284,12 @@ mod tests {
         let t = pequeno("partida-grupos");
         let (a, _) = registrado(&t, &LIMITE_1);
         // Um import liga os dois grupos: resta um, e a pasta ainda depende de `y`, então vem medida.
-        write(&t.0, "loja/b/b.go", "package b\nimport (\n\t\"ex.com/app/loja/c\"\n\t\"ex.com/app/y\"\n)\nfunc B() { y.H(); c.C() }\n");
+        write(&t.0, "loja/b_nota/b.go", "package b\nimport (\n\t\"ex.com/app/loja/c_frete\"\n\t\"ex.com/app/y\"\n)\nfunc B() { y.H(); c.C() }\n");
         let ligada = a.comparar().unwrap();
         assert!(ligada.contains("loja: módulos externos 1 → 1; nomes externos 1 → 1; arquivos 6 → 6; grupos 2 → 1\n"), "{ligada}");
         // Sem depender de ninguém e sem violar, o motor não a traz.
-        write(&t.0, "loja/b/b.go", "package b\nfunc B() {}\n");
-        for pasta in ["c", "d", "f"] {
+        write(&t.0, "loja/b_nota/b.go", "package b\nfunc B() {}\n");
+        for pasta in ["c_frete", "d_frete", "f_frete"] {
             std::fs::remove_dir_all(t.0.join("loja").join(pasta)).unwrap();
         }
         let solta = a.comparar().unwrap();

@@ -25,12 +25,13 @@ pub(super) fn tudo(t: &Tmp) -> Resultado {
 }
 
 pub(super) fn dependencia<'a>(r: &'a Resultado, de: &str, para: &str) -> &'a Dependencia {
-    let dependencias = &modulo(r, de).acoplamento.dependencias;
-    dependencias.iter().find(|d| d.modulo == para).unwrap_or_else(|| panic!("{de} não depende de {para}: {dependencias:?}"))
+    let areas = &modulo(r, de).acoplamento.areas;
+    let achada = modulo(r, de).acoplamento.dependencias().find(|d| d.modulo == para);
+    achada.unwrap_or_else(|| panic!("{de} não depende de {para}: {areas:?}"))
 }
 
 fn externos<'a>(r: &'a Resultado, de: &str) -> Vec<&'a str> {
-    modulo(r, de).acoplamento.dependencias.iter().map(|d| d.modulo.as_str()).collect()
+    modulo(r, de).acoplamento.dependencias().map(|d| d.modulo.as_str()).collect()
 }
 
 fn usos(d: &Dependencia) -> Vec<(&str, usize)> {
@@ -357,7 +358,7 @@ fn localidade_e_o_pacote_do_manifesto_mais_proximo() {
     );
     let localidades = |t: &Tmp, de: &str| {
         let r = tudo(t);
-        modulo(&r, de).acoplamento.dependencias.iter().map(|d| (d.modulo.clone(), d.localidade)).collect::<Vec<_>>()
+        modulo(&r, de).acoplamento.dependencias().map(|d| (d.modulo.clone(), d.localidade)).collect::<Vec<_>>()
     };
     use Localidade::{MesmoPacote, OutroPacote};
     assert_eq!(localidades(&rust, "a/src/ui"), [("b/src".to_string(), OutroPacote), ("a/src/base".to_string(), MesmoPacote)]);
@@ -419,8 +420,9 @@ fn outro_pacote_antes_depois_posicao_grau_e_caminho() {
     let texto = texto_para_chat(&t.0, &limite(0), [modulo(&r, "app/src/ui")]);
     assert!(
         texto.contains(
-            "- lib/src/longe_posicao (outro pacote): mod.rs:11\n  \
-             Posição: longe_posicao::p com 4 argumentos posicionais, em mod.rs:11\n  \
+            "- lib:\n  \
+             - lib/src/longe_posicao (outro pacote): mod.rs:11\n    \
+             Posição: longe_posicao::p com 4 argumentos posicionais, em mod.rs:11\n    \
              Nome, grau 1: p\n"
         ),
         "{texto}"
@@ -438,13 +440,13 @@ pub(super) fn invariante(tag: &str) -> Tmp {
             // Viola o acoplamento: o que é dela aparece.
             ("src/a/mod.rs", "pub fn f() {\n    crate::x::fx();\n    crate::x::q(1, 2, 3, 4);\n    crate::y::fy();\n}\n"),
             // Só viola a coesão: não aparece.
-            ("src/b/mod.rs", "pub mod cinco;\npub mod dois;\npub mod quatro;\npub mod seis;\npub mod tres;\npub mod um;\n"),
-            ("src/b/cinco.rs", "use super::dois;\n"),
-            ("src/b/seis.rs", "use super::quatro;\n"),
-            ("src/b/um.rs", "use super::dois;\npub fn f() {\n    dois::g();\n    crate::x::q(1, 2, 3, 4);\n}\n"),
-            ("src/b/dois.rs", "pub fn g() {}\n"),
-            ("src/b/tres.rs", "use super::quatro;\npub fn f() {\n    quatro::g();\n}\n"),
-            ("src/b/quatro.rs", "pub fn g() {}\n"),
+            ("src/b/mod.rs", "pub mod cinco_nota;\npub mod dois_nota;\npub mod quatro_frete;\npub mod seis_frete;\npub mod tres_frete;\npub mod um_nota;\n"),
+            ("src/b/cinco_nota.rs", "use super::dois_nota;\n"),
+            ("src/b/seis_frete.rs", "use super::quatro_frete;\n"),
+            ("src/b/um_nota.rs", "use super::dois_nota;\npub fn f() {\n    dois_nota::g();\n    crate::x::q(1, 2, 3, 4);\n}\n"),
+            ("src/b/dois_nota.rs", "pub fn g() {}\n"),
+            ("src/b/tres_frete.rs", "use super::quatro_frete;\npub fn f() {\n    quatro_frete::g();\n}\n"),
+            ("src/b/quatro_frete.rs", "pub fn g() {}\n"),
             // Sem violação: também não.
             ("src/c/mod.rs", "pub fn f() {\n    crate::y::fy();\n}\n"),
         ],
@@ -458,8 +460,8 @@ fn total_e_o_que_se_mostra_mais_o_que_fica_fora_das_violacoes() {
     assert_eq!(caminhos(&r), ["src/a", "src/b"]);
     let b = modulo(&r, "src/b");
     assert!(b.coesao.viola && !b.acoplamento.viola);
-    assert!(b.acoplamento.dependencias.iter().all(|d| d.nomes.is_empty() && d.posicoes.is_empty()));
-    let exibidos = |forma: fn(&Dependencia) -> usize| modulo(&r, "src/a").acoplamento.dependencias.iter().map(forma).sum::<usize>();
+    assert!(b.acoplamento.dependencias().all(|d| d.nomes.is_empty() && d.posicoes.is_empty()));
+    let exibidos = |forma: fn(&Dependencia) -> usize| modulo(&r, "src/a").acoplamento.dependencias().map(forma).sum::<usize>();
     let (nome, posicao) = (r.diagnostico.conascencia_de_nome, r.diagnostico.conascencia_de_posicao);
     assert_eq!(nome, Contagem { total: 5, fora_das_violacoes: 2 });
     assert_eq!(posicao, Contagem { total: 2, fora_das_violacoes: 1 });
@@ -492,7 +494,7 @@ pub(super) fn chat(tag: &str) -> Tmp {
             ("crates/app/src/lib.rs", "pub mod loja;\npub mod painel;\npub mod terminal;\n"),
             (
                 "crates/app/src/painel/mod.rs",
-                "pub mod exportar;\npub mod imprimir;\npub mod itens;\npub mod paineis;\npub mod pedido;\npub mod relatorio;\npub mod sub;\npub mod total;\n",
+                "pub mod exportar_nota;\npub mod imprimir_nota;\npub mod itens_pedido;\npub mod paineis;\npub mod pedido;\npub mod relatorio_nota;\npub mod sub;\npub mod total_pedido;\n",
             ),
             (
                 "crates/app/src/painel/paineis.rs",
@@ -511,19 +513,19 @@ pub(super) fn chat(tag: &str) -> Tmp {
             ),
             ("crates/app/src/painel/sub/mod.rs", "pub mod telas;\n"),
             ("crates/app/src/painel/sub/telas.rs", "pub fn g() {\n    ui::widgets::icone();\n}\n"),
-            ("crates/app/src/painel/total.rs", "pub fn t() {}\n"),
-            ("crates/app/src/painel/itens.rs", "use super::total;\npub fn f() {\n    total::t();\n}\n"),
-            ("crates/app/src/painel/pedido.rs", "use super::total;\npub fn f() {\n    total::t();\n}\n"),
-            ("crates/app/src/painel/exportar.rs", "pub fn e() {}\n"),
-            ("crates/app/src/painel/relatorio.rs", "use super::exportar;\npub fn f() {\n    exportar::e();\n}\n"),
-            ("crates/app/src/painel/imprimir.rs", "use super::exportar;\npub fn f() {\n    exportar::e();\n}\n"),
-            ("crates/app/src/loja/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\npub mod f;\n"),
-            ("crates/app/src/loja/e.rs", "use super::b;\n"),
-            ("crates/app/src/loja/f.rs", "use super::d;\n"),
-            ("crates/app/src/loja/a.rs", "use super::b;\n"),
-            ("crates/app/src/loja/b.rs", "pub fn f() {}\n"),
-            ("crates/app/src/loja/c.rs", "use super::d;\n"),
-            ("crates/app/src/loja/d.rs", "pub fn f() {}\n"),
+            ("crates/app/src/painel/total_pedido.rs", "pub fn t() {}\n"),
+            ("crates/app/src/painel/itens_pedido.rs", "use super::total_pedido;\npub fn f() {\n    total_pedido::t();\n}\n"),
+            ("crates/app/src/painel/pedido.rs", "use super::total_pedido;\npub fn f() {\n    total_pedido::t();\n}\n"),
+            ("crates/app/src/painel/exportar_nota.rs", "pub fn e() {}\n"),
+            ("crates/app/src/painel/relatorio_nota.rs", "use super::exportar_nota;\npub fn f() {\n    exportar_nota::e();\n}\n"),
+            ("crates/app/src/painel/imprimir_nota.rs", "use super::exportar_nota;\npub fn f() {\n    exportar_nota::e();\n}\n"),
+            ("crates/app/src/loja/mod.rs", "pub mod a_nota;\npub mod b_nota;\npub mod c_frete;\npub mod d_frete;\npub mod e_nota;\npub mod f_frete;\n"),
+            ("crates/app/src/loja/e_nota.rs", "use super::b_nota;\n"),
+            ("crates/app/src/loja/f_frete.rs", "use super::d_frete;\n"),
+            ("crates/app/src/loja/a_nota.rs", "use super::b_nota;\n"),
+            ("crates/app/src/loja/b_nota.rs", "pub fn f() {}\n"),
+            ("crates/app/src/loja/c_frete.rs", "use super::d_frete;\n"),
+            ("crates/app/src/loja/d_frete.rs", "pub fn f() {}\n"),
             ("crates/app/src/terminal/mod.rs", "pub fn abrir() {}\npub fn fechar() {}\n"),
             ("crates/ui/Cargo.toml", "[package]\nname = \"ui\"\n"),
             ("crates/ui/src/lib.rs", "pub mod widgets;\n"),
@@ -551,20 +553,21 @@ fn texto_para_o_chat_no_formato_exato() {
                     crates/app/src/painel\n\
                     Partida: módulos externos 2; nomes externos 6; arquivos 10; grupos 2\n\
                     Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
-                    - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
-                    \x20 Posição: widgets::alca com 5 argumentos posicionais, em paineis.rs:9\n\
-                    \x20 Nome, grau 4: tema, alca, cor, icone\n\
+                    - crates/ui:\n\
+                    \x20 - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
+                    \x20   Posição: widgets::alca com 5 argumentos posicionais, em paineis.rs:9\n\
+                    \x20   Nome, grau 4: tema, alca, cor, icone\n\
                     - crates/app/src/terminal (mesmo pacote): paineis.rs:1\n\
                     \x20 Nome, grau 2: abrir, fechar\n\
                     Coesão (LCOM4): 2 componentes, limite 1.\n\
-                    - exportar.rs, imprimir.rs, relatorio.rs\n\
-                    - total.rs, itens.rs, pedido.rs\n\
+                    - nota: exportar_nota.rs, imprimir_nota.rs, relatorio_nota.rs\n\
+                    - pedido: total_pedido.rs, itens_pedido.rs, pedido.rs\n\
                     \n\
                     crates/app/src/loja\n\
                     Partida: módulos externos 0; nomes externos 0; arquivos 7; grupos 2\n\
                     Coesão (LCOM4): 2 componentes, limite 1.\n\
-                    - b.rs, a.rs, e.rs\n\
-                    - d.rs, c.rs, f.rs\n";
+                    - nota: b_nota.rs, a_nota.rs, e_nota.rs\n\
+                    - frete: d_frete.rs, c_frete.rs, f_frete.rs\n";
     assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{esperado}{CRITERIO}"));
 
     // Uma violação escolhida sozinha.
@@ -584,10 +587,10 @@ fn aninhadas(tag: &str) -> Tmp {
             ("m/sub/fundo/f.go", "package fundo\nimport (\n\t\"ex.com/app/fora\"\n\t\"ex.com/app/m/irmao\"\n\t\"ex.com/app/m/sub/perto\"\n)\n"),
             ("m/sub/perto/p.go", "package perto\n"),
             ("m/irmao/i.go", "package irmao\n"),
-            ("m/g1/g.go", "package g1\nimport \"ex.com/app/m/g2\"\n"),
+            ("m/g1_nota/g.go", "package g1\nimport \"ex.com/app/m/g2\"\n"),
             ("m/g2/g.go", "package g2\n"),
-            ("m/g3/g.go", "package g3\nimport \"ex.com/app/m/g2\"\n"),
-            ("m/vizinho/v.go", "package vizinho\nimport \"ex.com/app/m/irmao\"\n"),
+            ("m/g3_nota/g.go", "package g3\nimport \"ex.com/app/m/g2\"\n"),
+            ("m/irmao_vizinho/v.go", "package vizinho\nimport \"ex.com/app/m/irmao\"\n"),
             ("fora/f.go", "package fora\n"),
             ("longe/l.go", "package longe\n"),
         ],
@@ -607,8 +610,8 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                 - longe (mesmo pacote): sub/s.go:4\n\
                 \x20 Nome, grau 1: longe\n\
                 Coesão (LCOM4): 2 componentes, limite 1.\n\
-                - g2/, g1/, g3/\n\
-                - irmao/, sub/, vizinho/\n";
+                - nota: g2/, g1_nota/, g3_nota/\n\
+                - irmao: irmao/, irmao_vizinho/, sub/\n";
     // O Ce continua o da própria pasta; `m/irmao`, que `m` não detalha por ser de dentro dela, sai por extenso.
     let de_sub = "m/sub\n\
                   Partida: módulos externos 3; nomes externos 3; arquivos 3\n\

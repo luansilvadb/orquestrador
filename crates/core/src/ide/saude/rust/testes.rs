@@ -664,30 +664,31 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     let t = Tmp::new("orq-saude-rust", "ponta");
     for (caminho, texto) in duas_crates(&[
         ("app/src/lib.rs", "pub mod m;\n"),
-        ("app/src/m/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\npub mod f;\n"),
-        ("app/src/m/e.rs", "use super::b;\n"),
-        ("app/src/m/f.rs", "fn f() {\n    crate::m::d::f();\n}\n"),
-        ("app/src/m/a.rs", "use super::b;\nuse nucleo::ide::git;\n"),
-        ("app/src/m/b.rs", "pub fn f() {\n    nucleo::util::aviso();\n}\n"),
-        ("app/src/m/c.rs", "fn f() {\n    crate::m::d::f();\n}\n"),
-        ("app/src/m/d.rs", "pub fn f() {}\n"),
+        ("app/src/m/mod.rs", "pub mod a_nota;\npub mod b_nota;\npub mod c_frete;\npub mod d_frete;\npub mod e_nota;\npub mod f_frete;\n"),
+        ("app/src/m/e_nota.rs", "use super::b_nota;\n"),
+        ("app/src/m/f_frete.rs", "fn f() {\n    crate::m::d_frete::f();\n}\n"),
+        ("app/src/m/a_nota.rs", "use super::b_nota;\nuse nucleo::ide::git;\n"),
+        ("app/src/m/b_nota.rs", "pub fn f() {\n    nucleo::util::aviso();\n}\n"),
+        ("app/src/m/c_frete.rs", "fn f() {\n    crate::m::d_frete::f();\n}\n"),
+        ("app/src/m/d_frete.rs", "pub fn f() {}\n"),
     ]) {
         write(&t.0, caminho, texto);
     }
     write(&t.0, "Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\"]\n");
-    let r = analisar(&t.0, &Config { limite: 1, ..Config::default() });
+    let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
     assert!(r.linguagem_suportada);
     assert!(r.diagnostico.nao_resolvidos.is_empty());
     // `mod.rs` declara os seis sem usar nenhum: há dois grupos.
     let m = modulo(&r, "app/src/m");
     assert!(m.coesao.viola);
-    let componentes = [["app/src/m/b.rs", "app/src/m/a.rs", "app/src/m/e.rs"], ["app/src/m/d.rs", "app/src/m/c.rs", "app/src/m/f.rs"]];
+    let componentes = [["app/src/m/b_nota.rs", "app/src/m/a_nota.rs", "app/src/m/e_nota.rs"], ["app/src/m/d_frete.rs", "app/src/m/c_frete.rs", "app/src/m/f_frete.rs"]];
     assert_eq!(m.coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), componentes);
-    assert_eq!((m.acoplamento.valor, m.acoplamento.viola), (2, true));
-    let alvos: Vec<&str> = m.acoplamento.dependencias.iter().map(|d| d.modulo.as_str()).collect();
+    // `base/src` e `base/src/ide` são uma área só, `base`.
+    assert_eq!((m.acoplamento.valor, m.acoplamento.viola, m.acoplamento.areas[0].caminho.as_str()), (1, true, "base"));
+    let alvos: Vec<&str> = m.acoplamento.dependencias().map(|d| d.modulo.as_str()).collect();
     assert_eq!(alvos, ["base/src", "base/src/ide"]);
-    let citacao = &m.acoplamento.dependencias[0].citacoes[0];
-    assert_eq!((citacao.arquivo.as_str(), citacao.linha, citacao.coluna, citacao.trecho.as_str()), ("app/src/m/b.rs", 2, 5, "nucleo::util::aviso();"));
+    let citacao = &m.acoplamento.areas[0].dependencias[0].citacoes[0];
+    assert_eq!((citacao.arquivo.as_str(), citacao.linha, citacao.coluna, citacao.trecho.as_str()), ("app/src/m/b_nota.rs", 2, 5, "nucleo::util::aviso();"));
     assert_eq!(caminhos(&r), ["app/src/m", "app", "app/src"]);
 
     // Com a base fora da análise, depender dela não conta nem vira dúvida.
@@ -701,12 +702,12 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     let config = Config { limite: 1, ..Config::default() };
     analisador.analisar(&config, |_, _| {}).unwrap();
     assert_eq!(analisador.analisar(&config, |_, _| {}).unwrap().diagnostico.arquivos_lidos, 0);
-    write(&t.0, "app/src/m/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod e;\npub mod f;\n");
+    write(&t.0, "app/src/m/mod.rs", "pub mod a_nota;\npub mod b_nota;\npub mod c_frete;\npub mod e_nota;\npub mod f_frete;\n");
     let r = analisador.analisar(&config, |_, _| {}).unwrap();
     assert_eq!(r.diagnostico.arquivos_lidos, 1);
-    // Sem o `mod d;`, `crate::m::d` vira item do `mod.rs`.
+    // Sem o `mod d_frete;`, `crate::m::d` vira item do `mod.rs`.
     assert!(r.diagnostico.nao_resolvidos.is_empty());
-    let componentes = [["app/src/m/b.rs", "app/src/m/a.rs", "app/src/m/e.rs"], ["app/src/m/mod.rs", "app/src/m/c.rs", "app/src/m/f.rs"]];
+    let componentes = [["app/src/m/b_nota.rs", "app/src/m/a_nota.rs", "app/src/m/e_nota.rs"], ["app/src/m/mod.rs", "app/src/m/c_frete.rs", "app/src/m/f_frete.rs"]];
     assert_eq!(modulo(&r, "app/src/m").coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), componentes);
 }
 
@@ -1015,17 +1016,16 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
     let (completa, tempo) = rodada(10);
     let (segunda, tempo_da_segunda) = rodada(10);
     assert_eq!((segunda.diagnostico.arquivos_lidos, &segunda.violacoes), (0, &completa.violacoes));
-    // Com limite 0, todo módulo com alguma dependência de fora aparece: a pasta de cada crate junta as da crate inteira.
-    let (tudo, _) = rodada(0);
-    let da_crate = |modulo: &str| modulo.strip_prefix("crates/").map(|resto| resto.split('/').next().unwrap_or(resto).to_string());
+    let acusadas: Vec<&str> = completa.violacoes.iter().filter(|m| m.acoplamento.viola).map(|m| m.caminho.as_str()).collect();
+    assert!(acusadas.is_empty(), "contando por área, nenhuma pasta passa do limite: {acusadas:?}");
+    let da_crate = |caminho: &str| caminho.strip_prefix("crates/").map(|resto| resto.split('/').next().unwrap_or(resto).to_string());
+    // Das arestas que a análise resolveu, e não do acoplamento: nele o que é comum ao projeto não aparece.
     let mut achados = BTreeMap::new();
-    for m in &tudo.violacoes {
-        let Some(de) = da_crate(&m.caminho).filter(|de| m.caminho == format!("crates/{de}")) else { continue };
-        for dependencia in &m.acoplamento.dependencias {
-            if let Some(para) = da_crate(&dependencia.modulo) {
-                let c = &dependencia.citacoes[0];
-                achados.entry((de.clone(), para)).or_insert_with(|| format!("{}:{}  {}", c.arquivo, c.linha, c.trecho));
-            }
+    for aresta in analisador.anterior.iter().flat_map(|a| &a.julgados).flat_map(|j| &j.arestas) {
+        let c = &aresta.citacao;
+        let Some(de) = da_crate(&c.arquivo) else { continue };
+        for para in aresta.caminhos().iter().filter_map(|alvo| da_crate(alvo)).filter(|para| *para != de) {
+            achados.entry((de.clone(), para)).or_insert_with(|| format!("{}:{}  {}", c.arquivo, c.linha, c.trecho));
         }
     }
     let mut declarados = BTreeSet::new();
@@ -1050,9 +1050,10 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
         let (a, c) = (&m.acoplamento, &m.coesao);
         println!("{}  acoplamento {}{}  coesão {}{}", m.caminho, a.valor, if a.viola { " VIOLA" } else { "" }, c.valor, if c.viola { " VIOLA" } else { "" });
         if a.viola {
-            for d in &a.dependencias {
+            for d in a.dependencias() {
                 println!("    depende de {} ({})", d.modulo, d.citacoes.len());
             }
+            println!("    comuns: {}", a.comuns.join(", "));
         }
         for componente in c.componentes.iter().filter(|_| c.viola) {
             println!("    grupo: {}", nomes(componente).join(", "));

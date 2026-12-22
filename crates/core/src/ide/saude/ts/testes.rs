@@ -716,7 +716,7 @@ fn monorepo_pelo_motor_conta_acoplamento_coesao_e_nao_resolvidos() {
     // O import não resolvido em `src/e` desliga a coesão de toda a cadeia acima, que sem isso violaria em `src`.
     let src = modulo(&r, "packages/app/src");
     assert!(!src.coesao.avaliada && !src.coesao.viola);
-    assert_eq!(src.acoplamento.dependencias[0].modulo, "packages/lib");
+    assert_eq!(src.acoplamento.areas[0].dependencias[0].modulo, "packages/lib");
     assert!(caminhos(&r).contains(&"packages/app"));
 }
 
@@ -770,8 +770,8 @@ fn projeto_sem_nada_de_manifesto_tambem_se_analisa() {
 fn ponte(tag: &str, especificador: &str, extras: &[(&str, &str)]) -> Tmp {
     let b = format!("import '{especificador}';\n");
     // Três itens de cada lado: sem o import de `b.ts`, são dois grupos.
-    let mut arquivos = vec![("src/a.ts", "import './b';\n"), ("src/b.ts", b.as_str()), ("src/e.ts", "import './core/c';\n"), ("src/core/c.ts", "")];
-    arquivos.extend([("src/g.ts", "import './a';\n"), ("src/h.ts", "import './e';\n")]);
+    let mut arquivos = vec![("src/a-nota.ts", "import './b-nota';\n"), ("src/b-nota.ts", b.as_str()), ("src/e-frete.ts", "import './core/c';\n"), ("src/core/c.ts", "")];
+    arquivos.extend([("src/g-nota.ts", "import './a-nota';\n"), ("src/h-frete.ts", "import './e-frete';\n")]);
     arquivos.extend_from_slice(extras);
     projeto(tag, &arquivos)
 }
@@ -926,13 +926,13 @@ fn a_implementacao_vence_a_declaracao_ao_lado() {
         "declaracao-ao-lado",
         &[
             // Três itens de cada lado: sem o `main.js` chegar ao `a`, são dois grupos.
-            ("src/main.js", "require('./a');\nrequire('./b');\nrequire('./c');\n"),
-            ("src/a.js", "require('./x');\nrequire('./y');\n"),
-            ("src/a.d.ts", ""),
-            ("src/x.js", ""),
-            ("src/y.js", ""),
-            ("src/b.js", ""),
-            ("src/c.js", ""),
+            ("src/main.js", "require('./a-frete');\nrequire('./b-nota');\nrequire('./c-nota');\n"),
+            ("src/a-frete.js", "require('./x-frete');\nrequire('./y-frete');\n"),
+            ("src/a-frete.d.ts", ""),
+            ("src/x-frete.js", ""),
+            ("src/y-frete.js", ""),
+            ("src/b-nota.js", ""),
+            ("src/c-nota.js", ""),
         ],
     );
     assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
@@ -1003,12 +1003,12 @@ fn o_require_de_create_require_vale_com_o_nome_que_tiver() {
         let t = projeto(
             tag,
             &[
-                ("src/a.mjs", "import './b.mjs';\n"),
-                ("src/b.mjs", b),
-                ("src/e.mjs", "import './core/c.js';\n"),
+                ("src/a-nota.mjs", "import './b-nota.mjs';\n"),
+                ("src/b-nota.mjs", b),
+                ("src/e-frete.mjs", "import './core/c.js';\n"),
                 ("src/core/c.js", ""),
-                ("src/g.mjs", "import './a.mjs';\n"),
-                ("src/h.mjs", "import './e.mjs';\n"),
+                ("src/g-nota.mjs", "import './a-nota.mjs';\n"),
+                ("src/h-frete.mjs", "import './e-frete.mjs';\n"),
             ],
         );
         assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new(), "{tag}");
@@ -1181,7 +1181,7 @@ fn apelido_de_tsconfig_referenciado_vale_so_para_o_arquivo_coberto() {
     );
     em_duvida(&t, "casa com paths de tsconfig.app.json");
     // Fora do `include`.
-    let fora = app(r#""include":["src/a.ts","src/core"]"#);
+    let fora = app(r#""include":["src/a-nota.ts","src/core"]"#);
     em_duvida(&ponte("ref-include", "@app/core/c", &[SOLUCAO, ("tsconfig.app.json", &fora)]), "casa com paths de tsconfig.app.json");
     // Coberto, o apelido resolve.
     let dentro = app(r#""include":["src"]"#);
@@ -1190,7 +1190,7 @@ fn apelido_de_tsconfig_referenciado_vale_so_para_o_arquivo_coberto() {
 
 #[test]
 fn apelido_de_um_tsconfig_so_tambem_pede_o_arquivo_coberto() {
-    for (tag, filtro) in [("so-include", r#""include":["src/a.ts"]"#), ("so-exclude", r#""exclude":["src/b.ts"]"#)] {
+    for (tag, filtro) in [("so-include", r#""include":["src/a-nota.ts"]"#), ("so-exclude", r#""exclude":["src/b-nota.ts"]"#)] {
         let tsconfig = format!(r#"{{"compilerOptions":{{"paths":{{"@app/*":["./src/*"]}}}},{filtro}}}"#);
         em_duvida(&ponte(tag, "@app/core/c", &[("tsconfig.json", &tsconfig)]), "casa com paths de tsconfig.json");
     }
@@ -1199,7 +1199,7 @@ fn apelido_de_um_tsconfig_so_tambem_pede_o_arquivo_coberto() {
 #[test]
 fn a_cobertura_vale_para_o_apelido_de_cerquilha_e_para_o_jsconfig() {
     // `#/x` é apelido comum de `paths`: a regra é a mesma dos outros.
-    for (tag, filtro, cobre) in [("cerquilha-dentro", r#"["src"]"#, true), ("cerquilha-fora", r#"["src/a.ts"]"#, false)] {
+    for (tag, filtro, cobre) in [("cerquilha-dentro", r#"["src"]"#, true), ("cerquilha-fora", r#"["src/a-nota.ts"]"#, false)] {
         let tsconfig = format!(r##"{{"compilerOptions":{{"paths":{{"#/*":["./src/*"]}}}},"include":{filtro}}}"##);
         let t = ponte(tag, "#/core/c", &[("tsconfig.json", &tsconfig)]);
         match cobre {
@@ -1263,12 +1263,12 @@ fn apelido_do_empacotador_para_pasta_funda_e_pacote_nao_declarado() {
         "pasta-funda",
         &[
             ("package.json", r#"{"name":"app"}"#),
-            ("src/a.ts", "import './b';\n"),
-            ("src/b.ts", "import 'core/c';\n"),
-            ("src/e.ts", "import './app/core/c';\n"),
+            ("src/a-nota.ts", "import './b-nota';\n"),
+            ("src/b-nota.ts", "import 'core/c';\n"),
+            ("src/e-frete.ts", "import './app/core/c';\n"),
             ("src/app/core/c.ts", ""),
-            ("src/g.ts", "import './a';\n"),
-            ("src/h.ts", "import './e';\n"),
+            ("src/g-nota.ts", "import './a-nota';\n"),
+            ("src/h-frete.ts", "import './e-frete';\n"),
         ],
     );
     em_duvida(&t, NAO_DECLARADO);
@@ -1373,7 +1373,7 @@ fn o_base_url_tambem_pede_o_arquivo_coberto() {
     let motivo = "resolve pelo baseUrl de tsconfig.json";
     let core = ("package.json", r#"{"dependencies":{"core":"1"}}"#);
     let base = |filtro: &str| format!(r#"{{"compilerOptions":{{"baseUrl":"src"}},{filtro}}}"#);
-    for (tag, filtro) in [("base-include", r#""include":["src/a.ts","src/core"]"#), ("base-exclude", r#""exclude":["src/b.ts"]"#)] {
+    for (tag, filtro) in [("base-include", r#""include":["src/a-nota.ts","src/core"]"#), ("base-exclude", r#""exclude":["src/b-nota.ts"]"#)] {
         let tsconfig = base(filtro);
         em_duvida(&ponte(tag, "core/c", &[("tsconfig.json", &tsconfig), core]), motivo);
         // Sem declaração, a mesma regra: o alvo não é certo.
@@ -1395,12 +1395,12 @@ fn declarado_que_termina_o_caminho_de_um_arquivo_fica_em_duvida() {
         "sufixo",
         &[
             ("package.json", r#"{"dependencies":{"core":"1"}}"#),
-            ("src/a.ts", "import './b';\n"),
-            ("src/b.ts", "import 'core/c';\n"),
-            ("src/e.ts", "import './app/core/c';\n"),
+            ("src/a-nota.ts", "import './b-nota';\n"),
+            ("src/b-nota.ts", "import 'core/c';\n"),
+            ("src/e-frete.ts", "import './app/core/c';\n"),
             ("src/app/core/c.ts", ""),
-            ("src/g.ts", "import './a';\n"),
-            ("src/h.ts", "import './e';\n"),
+            ("src/g-nota.ts", "import './a-nota';\n"),
+            ("src/h-frete.ts", "import './e-frete';\n"),
         ],
     );
     em_duvida(&t, COINCIDE);
@@ -1567,18 +1567,18 @@ fn o_pacote_sem_build_une_os_filhos_na_pasta_que_os_contem() {
     // verdade.
     let mut arquivos = SEM_BUILD.to_vec();
     arquivos.extend([
-        ("packages/x.ts", "import './app/src/main';\n"),
-        ("packages/y.ts", "import './lib/src/index';\n"),
-        ("packages/z.ts", "import './w';\n"),
-        ("packages/w.ts", ""),
+        ("packages/x-nota.ts", "import './app/src/main';\n"),
+        ("packages/y-nota.ts", "import './lib/src/index';\n"),
+        ("packages/z.ts", "import './w-frete';\n"),
+        ("packages/w-frete.ts", ""),
         ("packages/xa.ts", "import './app/src/main';\n"),
         ("packages/ya.ts", "import './lib/src/index';\n"),
-        ("packages/v.ts", "import './w';\n"),
+        ("packages/v-frete.ts", "import './w-frete';\n"),
     ]);
     let r = analisar(&projeto("sem-build-coesao", &arquivos).0, &Config::default());
     let grupos: Vec<Vec<String>> = modulo(&r, "packages").coesao.componentes.iter().map(|g| nomes(g)).collect();
-    let ligado = vec!["packages/lib/", "packages/app/", "packages/x.ts", "packages/xa.ts", "packages/y.ts", "packages/ya.ts"];
-    assert_eq!(grupos, [ligado, vec!["packages/w.ts", "packages/v.ts", "packages/z.ts"]]);
+    let ligado = vec!["packages/lib/", "packages/app/", "packages/x-nota.ts", "packages/xa.ts", "packages/y-nota.ts", "packages/ya.ts"];
+    assert_eq!(grupos, [ligado, vec!["packages/w-frete.ts", "packages/v-frete.ts", "packages/z.ts"]]);
 }
 
 #[test]
@@ -1664,8 +1664,8 @@ fn pacote_que_nao_se_sabe_qual_e_continua_em_duvida() {
 
 /// Uma pasta `lib` com dois grupos soltos: a violação que só a dúvida sobre ela própria pode calar.
 const SOLTOS: [(&str, &str); 6] = [
-    ("lib/x.ts", "import './y';\n"), ("lib/y.ts", ""), ("lib/v.ts", "import './y';\n"),
-    ("lib/z.ts", "import './w';\n"), ("lib/w.ts", ""), ("lib/u.ts", "import './w';\n"),
+    ("lib/x-nota.ts", "import './y-nota';\n"), ("lib/y-nota.ts", ""), ("lib/v-nota.ts", "import './y-nota';\n"),
+    ("lib/z-frete.ts", "import './w-frete';\n"), ("lib/w-frete.ts", ""), ("lib/u-frete.ts", "import './w-frete';\n"),
 ];
 
 const PAGINA: &str = "<script type=\"module\">import '../a'</script>\n";
@@ -1679,7 +1679,7 @@ fn arquivo_que_pode_citar_codigo_e_nao_e_lido_deixa_a_pasta_e_as_de_cima_sem_coe
         extras.extend([
             ("package.json", r#"{"dependencies":{"react":"19"}}"#),
             (pagina.as_str(), PAGINA),
-            ("src/web/fora.ts", "import '../../lib/w';\n"),
+            ("src/web/fora.ts", "import '../../lib/w-frete';\n"),
         ]);
         let t = ponte(&format!("nao-lido-{extensao}"), "react", &extras);
         let mut analisador = Analisador::novo(&t.0);
@@ -1706,12 +1706,12 @@ fn o_arquivo_nao_lido_so_conta_com_codigo_javascript_na_analise() {
         "nao-lido-go",
         &[
             ("go.mod", "module m\n"),
-            ("p/a/a.go", "package a\nimport _ \"m/p/b\"\n"),
-            ("p/b/b.go", "package b\n"),
-            ("p/c/c.go", "package c\nimport _ \"m/p/d\"\n"),
-            ("p/d/d.go", "package d\n"),
-            ("p/e/e.go", "package e\nimport _ \"m/p/b\"\n"),
-            ("p/f/f.go", "package f\nimport _ \"m/p/d\"\n"),
+            ("p/a_nota/a.go", "package a\nimport _ \"m/p/b_nota\"\n"),
+            ("p/b_nota/b.go", "package b\n"),
+            ("p/c_frete/c.go", "package c\nimport _ \"m/p/d_frete\"\n"),
+            ("p/d_frete/d.go", "package d\n"),
+            ("p/e_nota/e.go", "package e\nimport _ \"m/p/b_nota\"\n"),
+            ("p/f_frete/f.go", "package f\nimport _ \"m/p/d_frete\"\n"),
             ("p/pagina.vue", PAGINA),
         ],
     );
@@ -1769,12 +1769,12 @@ fn o_worker_de_um_new_url_une_o_que_ele_importa_e_tem_nome() {
         "worker",
         &[
             // Três itens de cada lado: sem o `new URL`, são dois grupos.
-            ("app/main.js", "import './a';\nimport './b';\nnew Worker(new URL('./worker.js', import.meta.url));\n"),
-            ("app/a.js", ""),
-            ("app/b.js", ""),
-            ("app/worker.js", "import './dep';\nimport './util';\n"),
-            ("app/dep.js", ""),
-            ("app/util.js", ""),
+            ("app/main.js", "import './a-nota';\nimport './b-nota';\nnew Worker(new URL('./worker.js', import.meta.url));\n"),
+            ("app/a-nota.js", ""),
+            ("app/b-nota.js", ""),
+            ("app/worker.js", "import './dep-frete';\nimport './util-frete';\n"),
+            ("app/dep-frete.js", ""),
+            ("app/util-frete.js", ""),
         ],
     );
     let r = analisar(&t.0, &Config::default());
@@ -1809,7 +1809,7 @@ fn glob_e_require_context_trazem_arquivos_por_um_padrao_que_nao_se_le() {
 
 /// De que módulos a pasta depende, em ordem alfabética.
 fn externos<'a>(r: &'a Resultado, caminho: &str) -> Vec<&'a str> {
-    let dela = r.violacoes.iter().filter(|m| m.caminho == caminho).flat_map(|m| &m.acoplamento.dependencias);
+    let dela = r.violacoes.iter().filter(|m| m.caminho == caminho).flat_map(|m| m.acoplamento.dependencias());
     let mut modulos: Vec<&str> = dela.map(|d| d.modulo.as_str()).collect();
     modulos.sort_unstable();
     modulos
@@ -1858,12 +1858,12 @@ fn o_pacote_da_raiz_do_projeto_envolve_tudo_e_nada_o_conta_como_de_fora() {
             ("src/index.ts", "export function f(a, b, c, d) {}\n"),
             ("src/x.ts", "import 'lib';\n"),
             ("examples/um/package.json", r#"{"name":"um","dependencies":{"lib":"workspace:*"}}"#),
-            ("examples/um/main.ts", "import { f } from 'lib';\nimport './a';\nf(1, 2, 3, 4);\n"),
-            ("examples/um/a.ts", ""),
-            ("examples/um/c.ts", "import './d';\n"),
-            ("examples/um/d.ts", ""),
-            ("examples/um/b.ts", "import './a';\n"),
-            ("examples/um/e.ts", "import './d';\n"),
+            ("examples/um/main.ts", "import { f } from 'lib';\nimport './a-nota';\nf(1, 2, 3, 4);\n"),
+            ("examples/um/a-nota.ts", ""),
+            ("examples/um/c-frete.ts", "import './d-frete';\n"),
+            ("examples/um/d-frete.ts", ""),
+            ("examples/um/b-nota.ts", "import './a-nota';\n"),
+            ("examples/um/e-frete.ts", "import './d-frete';\n"),
         ],
     );
     let r = tudo(&t);
@@ -1882,21 +1882,21 @@ fn package_json_sem_name_nao_e_fronteira_de_pacote() {
             ("package.json", r#"{"workspaces":["packages/*"]}"#),
             ("packages/lib/package.json", r#"{"name":"lib","exports":"./dist/index.js"}"#),
             ("packages/lib/src/package.json", r#"{"type":"module"}"#),
-            ("packages/lib/src/a.js", "import './c.js';\n"),
-            ("packages/lib/src/c.js", "import 'lib';\n"),
-            ("packages/lib/src/index.js", "import './d.js';\n"),
-            ("packages/lib/src/d.js", ""),
-            ("packages/lib/src/e/package.json", r#"{"private":true}"#),
-            ("packages/lib/src/e/x.js", "import '../d.js';\n"),
-            ("packages/lib/src/g.js", "import './a.js';\n"),
+            ("packages/lib/src/a-nota.js", "import './c-nota.js';\n"),
+            ("packages/lib/src/c-nota.js", "import 'lib';\n"),
+            ("packages/lib/src/index.js", "import './d-frete.js';\n"),
+            ("packages/lib/src/d-frete.js", ""),
+            ("packages/lib/src/e-frete/package.json", r#"{"private":true}"#),
+            ("packages/lib/src/e-frete/x.js", "import '../d-frete.js';\n"),
+            ("packages/lib/src/g-nota.js", "import './a-nota.js';\n"),
         ],
     );
     let r = tudo(&t);
     // `c.js` é da `lib`: o arquivo que ele importa pode ser qualquer um dela, o `index.js` inclusive.
-    assert!(!modulo(&r, "packages/lib/src/e").coesao.viola);
+    assert!(!modulo(&r, "packages/lib/src/e-frete").coesao.viola);
     assert!(r.violacoes.iter().all(|m| !m.coesao.viola), "{:?}", r.violacoes);
     assert_eq!(r.diagnostico.coesao_nao_avaliada, ["packages/lib", "packages/lib/src"]);
-    assert_eq!(dependencia(&r, "packages/lib/src/e", "packages/lib/src").localidade, Localidade::MesmoPacote);
+    assert_eq!(dependencia(&r, "packages/lib/src/e-frete", "packages/lib/src").localidade, Localidade::MesmoPacote);
 
     // A pasta de um `link:` pode não ter `name`: de dentro dela a dúvida continua a valer.
     let t = projeto(
@@ -1904,13 +1904,13 @@ fn package_json_sem_name_nao_e_fronteira_de_pacote() {
         &[
             ("package.json", r#"{"name":"raiz","dependencies":{"dep":"link:./dep"}}"#),
             ("dep/package.json", r#"{"main":"dist/x.js"}"#),
-            ("dep/a.js", "import './b';\n"),
-            ("dep/b.js", ""),
+            ("dep/a-nota.js", "import './b-nota';\n"),
+            ("dep/b-nota.js", ""),
             ("dep/c.js", "import 'dep';\n"),
-            ("dep/d.js", "import './e';\n"),
-            ("dep/e.js", ""),
-            ("dep/f.js", "import './b';\n"),
-            ("dep/g.js", "import './e';\n"),
+            ("dep/d-frete.js", "import './e-frete';\n"),
+            ("dep/e-frete.js", ""),
+            ("dep/f-nota.js", "import './b-nota';\n"),
+            ("dep/g-frete.js", "import './e-frete';\n"),
         ],
     );
     let r = analisar(&t.0, &Config::default());
@@ -2051,22 +2051,22 @@ fn a_pasta_citada_de_dentro_dela_fica_sem_coesao_avaliada() {
         "de-dentro",
         &[
             // O terceiro item de cada grupo.
-            ("m/quatro.js", "require('./um');\n"),
-            ("m/cinco.js", "require('./tres');\n"),
-            ("m/pacote/c.js", "require('./b');\n"),
-            ("m/pacote/e.js", "require('./d');\n"),
-            ("m/pacote/meio/quatro.js", "require('./um');\n"),
-            ("m/pacote/meio/cinco.js", "require('./tres');\n"),
-            ("m/um.js", "require('./pacote/a');\n"),
-            ("m/dois.js", "require('./tres');\n"),
-            ("m/tres.js", ""),
-            ("m/pacote/a.js", "require('./b');\n"),
-            ("m/pacote/b.js", ""),
-            ("m/pacote/d.js", ""),
-            ("m/pacote/meio/um.js", "require('./sub/y');\n"),
-            ("m/pacote/meio/dois.js", "require('./tres');\n"),
-            ("m/pacote/meio/tres.js", ""),
-            ("m/pacote/meio/sub/x.js", "const path = require('path');\nrequire('./y');\nrequire('../../d');\npath.join(__dirname, '../..');\n"),
+            ("m/quatro-nota.js", "require('./um-nota');\n"),
+            ("m/cinco-frete.js", "require('./tres-frete');\n"),
+            ("m/pacote/c-nota.js", "require('./b-nota');\n"),
+            ("m/pacote/e-frete.js", "require('./d-frete');\n"),
+            ("m/pacote/meio/quatro-nota.js", "require('./um-nota');\n"),
+            ("m/pacote/meio/cinco-frete.js", "require('./tres-frete');\n"),
+            ("m/um-nota.js", "require('./pacote/a-nota');\n"),
+            ("m/dois-frete.js", "require('./tres-frete');\n"),
+            ("m/tres-frete.js", ""),
+            ("m/pacote/a-nota.js", "require('./b-nota');\n"),
+            ("m/pacote/b-nota.js", ""),
+            ("m/pacote/d-frete.js", ""),
+            ("m/pacote/meio/um-nota.js", "require('./sub/y');\n"),
+            ("m/pacote/meio/dois-frete.js", "require('./tres-frete');\n"),
+            ("m/pacote/meio/tres-frete.js", ""),
+            ("m/pacote/meio/sub/x.js", "const path = require('path');\nrequire('./y');\nrequire('../../d-frete');\npath.join(__dirname, '../..');\n"),
             ("m/pacote/meio/sub/y.js", ""),
         ],
     );
@@ -2268,24 +2268,24 @@ fn o_caminho_sabido_em_parte_so_deixa_a_menor_pasta_sem_coesao() {
         "em-parte",
         &[
             // O terceiro item de cada grupo.
-            ("m/quatro.js", "require('./um');\n"),
-            ("m/cinco.js", "require('./tres');\n"),
-            ("m/pacote/c.js", "require('./b');\n"),
-            ("m/pacote/e.js", "require('./d');\n"),
-            ("m/pacote/meio/quatro.js", "require('./um');\n"),
-            ("m/pacote/meio/cinco.js", "require('./tres');\n"),
-            ("m/um.js", "require('./pacote/a');\n"),
-            ("m/dois.js", "require('./tres');\n"),
-            ("m/tres.js", ""),
-            ("m/pacote/a.js", "require('./b');\n"),
-            ("m/pacote/b.js", ""),
-            ("m/pacote/d.js", ""),
-            ("m/pacote/meio/um.js", "require('./sub/y');\n"),
-            ("m/pacote/meio/dois.js", "require('./tres');\n"),
-            ("m/pacote/meio/tres.js", ""),
+            ("m/quatro-nota.js", "require('./um-nota');\n"),
+            ("m/cinco-frete.js", "require('./tres-frete');\n"),
+            ("m/pacote/c-nota.js", "require('./b-nota');\n"),
+            ("m/pacote/e-frete.js", "require('./d-frete');\n"),
+            ("m/pacote/meio/quatro-nota.js", "require('./um-nota');\n"),
+            ("m/pacote/meio/cinco-frete.js", "require('./tres-frete');\n"),
+            ("m/um-nota.js", "require('./pacote/a-nota');\n"),
+            ("m/dois-frete.js", "require('./tres-frete');\n"),
+            ("m/tres-frete.js", ""),
+            ("m/pacote/a-nota.js", "require('./b-nota');\n"),
+            ("m/pacote/b-nota.js", ""),
+            ("m/pacote/d-frete.js", ""),
+            ("m/pacote/meio/um-nota.js", "require('./sub/y');\n"),
+            ("m/pacote/meio/dois-frete.js", "require('./tres-frete');\n"),
+            ("m/pacote/meio/tres-frete.js", ""),
             (
                 "m/pacote/meio/sub/x.js",
-                "const path = require('path');\nrequire('./y');\nrequire('../../d');\nconst aqui = __dirname;\npath.join(aqui, '../..', 'dados', nome);\n",
+                "const path = require('path');\nrequire('./y');\nrequire('../../d-frete');\nconst aqui = __dirname;\npath.join(aqui, '../..', 'dados', nome);\n",
             ),
             ("m/pacote/meio/sub/y.js", ""),
             ("m/pacote/dados/f.js", ""),
@@ -2321,12 +2321,12 @@ fn o_caminho_literal_para_uma_pasta_em_volta_cita_de_dentro() {
     let t = projeto(
         "url-acima",
         &[
-            ("app/a.js", "require('./b');\n"),
-            ("app/b.js", ""),
-            ("app/d.js", ""),
-            ("app/sub/x.mjs", "import '../d.js';\nnew URL('..', import.meta.url);\n"),
-            ("app/c.js", "require('./a');\n"),
-            ("app/e.js", "require('./d');\n"),
+            ("app/a-nota.js", "require('./b-nota');\n"),
+            ("app/b-nota.js", ""),
+            ("app/d-frete.js", ""),
+            ("app/sub/x.mjs", "import '../d-frete.js';\nnew URL('..', import.meta.url);\n"),
+            ("app/c-nota.js", "require('./a-nota');\n"),
+            ("app/e-frete.js", "require('./d-frete');\n"),
         ],
     );
     let r = analisar(&t.0, &Config::default());

@@ -31,6 +31,10 @@ pub struct Diagnostico {
     /// Das pastas sem coesão avaliada, as que um arquivo de dentro delas cita por um caminho (algo delas é usado e não se
     /// sabe o quê), cada uma com a primeira citação. Não é um import não resolvido.
     pub citadas_de_dentro: BTreeMap<String, Citacao>,
+    /// Pastas com dois ou mais grupos pelos imports que o nome em comum junta num só, e por isso não se acusam.
+    pub caladas_pelo_nome: Vec<String>,
+    /// As que não se acusam porque menos de dois grupos delas têm nome em comum entre os próprios arquivos (`assunto`).
+    pub caladas_sem_marca: Vec<String>,
     /// Quantos HTML (`Leitor::paginas`) foram lidos.
     pub paginas_lidas: usize,
     /// Por que cada HTML em dúvida deixa a pasta dele e as de cima sem coesão avaliada: um por citação que não se
@@ -45,6 +49,9 @@ pub struct Diagnostico {
     pub pulados: Vec<Skipped>,
     /// Arquivos que a gramática não entendeu por inteiro: as chamadas que neles não se reconhecem não foram avaliadas.
     pub com_erro_de_sintaxe: Vec<String>,
+    /// As áreas comuns ao projeto que ficaram fora da conta de acoplamento de alguma pasta, da mais usada à menos, cada uma
+    /// com a porcentagem das pastas com dependência de fora que a usam.
+    pub areas_comuns: Vec<(String, usize)>,
     /// Trios (pasta de origem, módulo de destino, nome) que cruzam fronteira, no projeto inteiro.
     pub conascencia_de_nome: Contagem,
     /// Chamadas com muitos argumentos posicionais que cruzam fronteira, no projeto inteiro.
@@ -83,6 +90,13 @@ impl Diagnostico {
             });
             let _ = writeln!(t, "  {nome}{motivo}");
         }
+        let caladas = [("por nome em comum", &self.caladas_pelo_nome), ("por grupo sem marca", &self.caladas_sem_marca)];
+        for (porque, pastas) in caladas {
+            let _ = writeln!(t, "Pastas não acusadas de coesão {porque}: {}", pastas.len());
+            for pasta in pastas {
+                let _ = writeln!(t, "  {}", if pasta.is_empty() { "(raiz)" } else { pasta });
+            }
+        }
         let _ = writeln!(t, "HTML lidos: {}", self.paginas_lidas);
         let em_duvida: BTreeSet<&str> = self.paginas_em_duvida.iter().map(|n| n.citacao.arquivo.as_str()).collect();
         let _ = writeln!(t, "HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão): {}", em_duvida.len());
@@ -111,6 +125,10 @@ impl Diagnostico {
         let _ = writeln!(t, "Arquivos que a gramática não reconheceu por inteiro: {}", self.com_erro_de_sintaxe.len());
         for arquivo in &self.com_erro_de_sintaxe {
             let _ = writeln!(t, "  {arquivo}");
+        }
+        let _ = writeln!(t, "Áreas comuns ao projeto, fora da conta do acoplamento: {}", self.areas_comuns.len());
+        for (area, porcentagem) in &self.areas_comuns {
+            let _ = writeln!(t, "  {area}  (usada por {porcentagem}% das pastas)");
         }
         let nome = self.conascencia_de_nome;
         let _ = writeln!(t, "Conascência de nome: {} ({} fora das violações)", nome.total, nome.fora_das_violacoes);

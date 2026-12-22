@@ -1,6 +1,6 @@
 //! Regras da tela sem interface: a ordem e os textos da lista, os estados, o que cada seção do detalhe lista e a
 //! preferência por projeto. A tela é para leigos: cada problema é uma frase fixa, sem o termo técnico nem a medida.
-use orquestrador_core::ide::saude::{Config, Modulo, Resultado};
+use orquestrador_core::ide::saude::{Citacao, Config, Modulo, Resultado};
 use orquestrador_ui::caminhos::nome_arquivo;
 use orquestrador_ui::colagem;
 use orquestrador_ui::estado::Secao;
@@ -113,27 +113,29 @@ pub struct Citante {
     pub trecho: String,
 }
 
-/// Uma pasta de que se depende.
+/// Uma área de que se depende.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Destino {
     pub titulo: String,
     pub arquivos: Vec<Citante>,
 }
 
-/// As dependências na ordem do motor, cada arquivo uma vez.
+/// As áreas na ordem do motor, cada arquivo uma vez, na primeira citação dele para dentro da área. As comuns ao projeto
+/// não aparecem.
 pub fn destinos(m: &Modulo, projeto: &str) -> Vec<Destino> {
     m.acoplamento
-        .dependencias
+        .areas
         .iter()
-        .map(|d| {
-            let mut vistos = HashSet::new();
-            let arquivos = d
-                .citacoes
-                .iter()
-                .filter(|c| vistos.insert(c.arquivo.as_str()))
+        .map(|area| {
+            // O arquivo pode citar várias pastas da área: vale a citação mais alta nele.
+            let mut citacoes: Vec<&Citacao> = area.dependencias.iter().flat_map(|d| &d.citacoes).collect();
+            citacoes.sort_by(|a, b| (&a.arquivo, a.linha, a.coluna).cmp(&(&b.arquivo, b.linha, b.coluna)));
+            citacoes.dedup_by(|a, b| a.arquivo == b.arquivo);
+            let arquivos = citacoes
+                .into_iter()
                 .map(|c| Citante { arquivo: c.arquivo.clone(), linha: c.linha, coluna: c.coluna, trecho: c.trecho.clone() })
                 .collect();
-            Destino { titulo: titulo(&d.modulo, projeto), arquivos }
+            Destino { titulo: titulo(&area.caminho, projeto), arquivos }
         })
         .collect()
 }
@@ -226,13 +228,13 @@ impl Secao for PreferenciaSaude {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use orquestrador_core::ide::saude::{Acoplamento, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade};
+    use orquestrador_core::ide::saude::{Acoplamento, Area, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade};
 
     fn modulo(caminho: &str, acoplamento: bool, coesao: bool) -> Modulo {
         Modulo {
             caminho: caminho.into(),
-            acoplamento: Acoplamento { valor: 0, limite: 10, viola: acoplamento, dependencias: Vec::new() },
-            coesao: Coesao { avaliada: true, valor: 0, viola: coesao, componentes: Vec::new(), isolados: Vec::new() },
+            acoplamento: Acoplamento { valor: 0, limite: 10, viola: acoplamento, areas: Vec::new(), comuns: Vec::new() },
+            coesao: Coesao { avaliada: true, valor: 0, viola: coesao, componentes: Vec::new(), marcas: Vec::new(), isolados: Vec::new() },
         }
     }
 
@@ -297,15 +299,29 @@ mod testes {
             posicoes: Vec::new(),
             nomes: Vec::new(),
         };
+        let area = |caminho: &str, dependencias| Area { caminho: caminho.into(), dependencias };
         let mut m = modulo("src/pedidos", true, false);
-        m.acoplamento.dependencias = vec![
-            dependencia("src/estoque", vec![citacao("src/pedidos/a.ts", 1), citacao("src/pedidos/a.ts", 4), citacao("src/pedidos/b.ts", 2)]),
-            dependencia("", vec![citacao("src/pedidos/a.ts", 3)]),
+        m.acoplamento.areas = vec![
+            area(
+                "src/estoque",
+                vec![dependencia("src/estoque", vec![citacao("src/pedidos/a.ts", 1), citacao("src/pedidos/a.ts", 4), citacao("src/pedidos/b.ts", 2)])],
+            ),
+            area("", vec![dependencia("", vec![citacao("src/pedidos/a.ts", 3)])]),
+            // Duas pastas numa área: uma linha só, e de cada arquivo a citação mais alta, venha de qual das duas vier.
+            area(
+                "src/ui",
+                vec![
+                    dependencia("src/ui/botoes", vec![citacao("src/pedidos/b.ts", 7), citacao("src/pedidos/c.ts", 5)]),
+                    dependencia("src/ui/icones", vec![citacao("src/pedidos/a.ts", 9), citacao("src/pedidos/b.ts", 6)]),
+                ],
+            ),
         ];
         let d = destinos(&m, "loja");
-        assert_eq!(d.iter().map(|d| d.titulo.as_str()).collect::<Vec<_>>(), ["src/estoque", "loja"]);
-        let arquivos: Vec<(&str, u32)> = d[0].arquivos.iter().map(|c| (c.arquivo.as_str(), c.linha)).collect();
-        assert_eq!(arquivos, [("src/pedidos/a.ts", 1), ("src/pedidos/b.ts", 2)], "a primeira citação de cada arquivo");
+        assert_eq!(d.iter().map(|d| d.titulo.as_str()).collect::<Vec<_>>(), ["src/estoque", "loja", "src/ui"]);
+        let arquivos = |d: &Destino| d.arquivos.iter().map(|c| (c.arquivo.clone(), c.linha)).collect::<Vec<_>>();
+        let esperado = |linhas: &[(&str, u32)]| linhas.iter().map(|&(a, l)| (format!("src/pedidos/{a}"), l)).collect::<Vec<_>>();
+        assert_eq!(arquivos(&d[0]), esperado(&[("a.ts", 1), ("b.ts", 2)]), "a primeira citação de cada arquivo");
+        assert_eq!(arquivos(&d[2]), esperado(&[("a.ts", 9), ("b.ts", 6), ("c.ts", 5)]));
     }
 
     #[test]

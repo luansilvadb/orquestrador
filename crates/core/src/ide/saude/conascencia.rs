@@ -4,6 +4,7 @@
 //! próprio, e não um enfeite da aresta de import.
 use super::caminho::{alfabetica, ate_a_raiz};
 use super::{Dependencia, Modulo};
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -121,7 +122,8 @@ impl Registro {
     }
 }
 
-/// Leva a cada violação de acoplamento a conascência dos arquivos sob ela com cada módulo de fora, e ordena esses módulos.
+/// Leva a cada violação de acoplamento a conascência dos arquivos sob ela com cada módulo de fora, e ordena as áreas e esses
+/// módulos.
 /// `localidade(arquivo, modulo)` diz de que lado da fronteira de pacote o módulo está para o arquivo. Devolve as contagens
 /// de Nome e de Posição, em que o exibido é o que de fato chegou a alguma violação.
 pub(super) fn anexar(modulos: &mut [Modulo], registro: &Registro, localidade: impl Fn(&str, &str) -> Localidade) -> (Contagem, Contagem) {
@@ -137,41 +139,44 @@ pub(super) fn anexar(modulos: &mut [Modulo], registro: &Registro, localidade: im
     let mut exibidos = HashSet::new();
     for modulo in modulos {
         let violado = modulo.acoplamento.viola;
-        for dependencia in &mut modulo.acoplamento.dependencias {
-            // Os arquivos sob a violação podem ser de pacotes diferentes: basta um ser de outro.
-            if dependencia.citacoes.iter().any(|c| localidade(&c.arquivo, &dependencia.modulo) == Localidade::OutroPacote) {
-                dependencia.localidade = Localidade::OutroPacote;
-            }
-            if !violado {
-                continue;
-            }
-            let mut nomes: BTreeMap<&str, usize> = BTreeMap::new();
-            for &(i, origem, forma) in por_destino.get(dependencia.modulo.as_str()).into_iter().flatten() {
-                if !ate_a_raiz(origem).any(|p| p == modulo.caminho) {
+        for area in &mut modulo.acoplamento.areas {
+            for dependencia in &mut area.dependencias {
+                // Os arquivos sob a violação podem ser de pacotes diferentes: basta um ser de outro.
+                if dependencia.citacoes.iter().any(|c| localidade(&c.arquivo, &dependencia.modulo) == Localidade::OutroPacote) {
+                    dependencia.localidade = Localidade::OutroPacote;
+                }
+                if !violado {
                     continue;
                 }
-                exibidos.insert(i);
-                match forma {
-                    Forma::Nome(n) => *nomes.entry(&n.nome).or_default() += n.usos,
-                    Forma::Posicao(p) => dependencia.posicoes.push(p.clone()),
+                let mut nomes: BTreeMap<&str, usize> = BTreeMap::new();
+                for &(i, origem, forma) in por_destino.get(dependencia.modulo.as_str()).into_iter().flatten() {
+                    if !ate_a_raiz(origem).any(|p| p == modulo.caminho) {
+                        continue;
+                    }
+                    exibidos.insert(i);
+                    match forma {
+                        Forma::Nome(n) => *nomes.entry(&n.nome).or_default() += n.usos,
+                        Forma::Posicao(p) => dependencia.posicoes.push(p.clone()),
+                    }
                 }
+                dependencia.nomes = nomes.into_iter().map(|(nome, usos)| Nome { nome: nome.to_string(), usos }).collect();
+                dependencia.nomes.sort_by(|a, b| b.usos.cmp(&a.usos).then_with(|| alfabetica(&a.nome, &b.nome)));
+                dependencia.posicoes.sort_by(|a, b| {
+                    (b.argumentos.cmp(&a.argumentos).then_with(|| alfabetica(&a.funcao, &b.funcao)))
+                        .then_with(|| alfabetica(&a.arquivo, &b.arquivo))
+                        .then_with(|| (a.linha, a.coluna).cmp(&(b.linha, b.coluna)))
+                });
             }
-            dependencia.nomes = nomes.into_iter().map(|(nome, usos)| Nome { nome: nome.to_string(), usos }).collect();
-            dependencia.nomes.sort_by(|a, b| b.usos.cmp(&a.usos).then_with(|| alfabetica(&a.nome, &b.nome)));
-            dependencia.posicoes.sort_by(|a, b| {
-                (b.argumentos.cmp(&a.argumentos).then_with(|| alfabetica(&a.funcao, &b.funcao)))
-                    .then_with(|| alfabetica(&a.arquivo, &b.arquivo))
-                    .then_with(|| (a.linha, a.coluna).cmp(&(b.linha, b.coluna)))
-            });
+            if violado {
+                area.dependencias.sort_by(|a, b| {
+                    let de_uma = |d: &Dependencia| ordem(std::slice::from_ref(d));
+                    de_uma(a).cmp(&de_uma(b)).then_with(|| alfabetica(&a.modulo, &b.modulo))
+                });
+            }
         }
         if violado {
-            // Outro pacote antes; em cada grupo, quem tem Posição, depois o maior grau de Nome, depois o caminho.
-            modulo.acoplamento.dependencias.sort_by(|a, b| {
-                let perto = |d: &Dependencia| d.localidade == Localidade::MesmoPacote;
-                (perto(a).cmp(&perto(b)))
-                    .then_with(|| a.posicoes.is_empty().cmp(&b.posicoes.is_empty()))
-                    .then_with(|| b.nomes.len().cmp(&a.nomes.len()))
-                    .then_with(|| alfabetica(&a.modulo, &b.modulo))
+            modulo.acoplamento.areas.sort_by(|a, b| {
+                ordem(&a.dependencias).cmp(&ordem(&b.dependencias)).then_with(|| alfabetica(&a.caminho, &b.caminho))
             });
         }
     }
@@ -185,4 +190,14 @@ pub(super) fn anexar(modulos: &mut [Modulo], registro: &Registro, localidade: im
         contagem.fora_das_violacoes += usize::from(!exibidos.contains(&i));
     }
     (nome, posicao)
+}
+
+/// Por onde se ordenam, numa violação, as áreas e as pastas de cada uma, antes do caminho: outro pacote antes do mesmo;
+/// em cada grupo, quem tem Posição, depois o maior grau de Nome. Uma área vale pelo que têm as pastas dela.
+fn ordem(dependencias: &[Dependencia]) -> (bool, bool, Reverse<usize>) {
+    (
+        dependencias.iter().all(|d| d.localidade == Localidade::MesmoPacote),
+        dependencias.iter().all(|d| d.posicoes.is_empty()),
+        Reverse(dependencias.iter().map(|d| d.nomes.len()).sum()),
+    )
 }

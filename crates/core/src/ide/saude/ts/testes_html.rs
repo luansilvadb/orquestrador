@@ -257,24 +257,24 @@ fn grupos(r: &Resultado, caminho: &str) -> Vec<Vec<String>> {
 
 /// Dois grupos soltos em `app`, cada um com três scripts e um estilo, que não conta.
 const DOIS_GRUPOS: [(&str, &str); 8] = [
-    ("app/a.js", "import './a.css';\nimport './c.js';\nimport './i.js';\n"),
-    ("app/a.css", ""),
-    ("app/c.js", ""),
-    ("app/i.js", ""),
-    ("app/b.js", "import './b.css';\nimport './d.js';\nimport './j.js';\n"),
-    ("app/b.css", ""),
-    ("app/d.js", ""),
-    ("app/j.js", ""),
+    ("app/a-nota.js", "import './a-nota.css';\nimport './c-nota.js';\nimport './i-nota.js';\n"),
+    ("app/a-nota.css", ""),
+    ("app/c-nota.js", ""),
+    ("app/i-nota.js", ""),
+    ("app/b-frete.js", "import './b-frete.css';\nimport './d-frete.js';\nimport './j-frete.js';\n"),
+    ("app/b-frete.css", ""),
+    ("app/d-frete.js", ""),
+    ("app/j-frete.js", ""),
 ];
 
 #[test]
 fn dois_grupos_ligados_so_pelo_html_viram_um_e_o_html_nao_entra_nas_contas() {
     let t = projeto("une", &DOIS_GRUPOS);
     let antes = tudo(&t);
-    let dos_dois = [["app/c.js", "app/a.css", "app/a.js", "app/i.js"], ["app/d.js", "app/b.css", "app/b.js", "app/j.js"]];
+    let dos_dois = [["app/c-nota.js", "app/a-nota.css", "app/a-nota.js", "app/i-nota.js"], ["app/d-frete.js", "app/b-frete.css", "app/b-frete.js", "app/j-frete.js"]];
     assert_eq!(grupos(&antes, "app"), dos_dois);
     // Numa pasta de fora, citando pelo caminho absoluto: nada se conta nela.
-    write(&t.0, "web/index.html", "<script src=\"/app/a.js\"></script>\n<script type=\"module\">\n  import '../app/b.js';\n</script>\n");
+    write(&t.0, "web/index.html", "<script src=\"/app/a-nota.js\"></script>\n<script type=\"module\">\n  import '../app/b-frete.js';\n</script>\n");
     let mut analisador = Analisador::novo(&t.0);
     let r = analisador.analisar(&Config { limite: 0, ..Config::default() }, |_, _| {}).unwrap();
     assert_eq!(r.violacoes, Vec::new());
@@ -294,27 +294,27 @@ fn o_html_que_cita_um_arquivo_so_nao_cria_grupo() {
     // Um grupo (`c`, `d`, `f`) e um par (`e`, que usa algo de fora, e `g`). Um HTML que contasse como o terceiro do par
     // faria um segundo grupo.
     let arquivos = [
-        ("app/c.js", "import './d.js';\n"), ("app/d.js", ""), ("app/f.js", "import './d.js';\n"),
-        ("app/e.js", "import '../base/x.js';\n"), ("app/g.js", "import './e.js';\n"), ("base/x.js", ""),
+        ("app/c-nota.js", "import './d-nota.js';\n"), ("app/d-nota.js", ""), ("app/f-nota.js", "import './d-nota.js';\n"),
+        ("app/e-frete.js", "import '../base/x.js';\n"), ("app/g-frete.js", "import './e-frete.js';\n"), ("base/x.js", ""),
     ];
     let t = projeto("um-so", &arquivos);
-    write(&t.0, "app/index.html", "<script src=\"e.js\"></script>\n");
+    write(&t.0, "app/index.html", "<script src=\"e-frete.js\"></script>\n");
     let r = tudo(&t);
     assert_eq!(grupos(&r, "app"), Vec::<Vec<String>>::new());
     let app = modulo(&r, "app");
-    assert_eq!((app.coesao.valor, nomes(&app.coesao.isolados)), (1, vec!["app/e.js".to_string(), "app/g.js".to_string()]));
+    assert_eq!((app.coesao.valor, nomes(&app.coesao.isolados)), (1, vec!["app/e-frete.js".to_string(), "app/g-frete.js".to_string()]));
 }
 
 #[test]
 fn o_html_so_une_e_nunca_cria_uma_acusacao() {
     // Um grupo e três soltos que o HTML cita juntos: se formassem um grupo, a pasta passaria a ser acusada.
     let arquivos = [
-        ("app/c.js", "import './d.js';\n"),
-        ("app/d.js", ""),
+        ("app/c-nota.js", "import './d-nota.js';\n"),
+        ("app/d-nota.js", ""),
         ("app/e.js", "import '../base/x.js';\n"),
         ("app/f.js", "import '../base/x.js';\n"),
         ("app/i.js", "import '../base/x.js';\n"),
-        ("app/j.js", "import './d.js';\n"),
+        ("app/j-nota.js", "import './d-nota.js';\n"),
         ("app/estilo.css", ""),
         ("base/x.js", ""),
         ("app/index.html", "<script src=\"e.js\"></script><script src=\"f.js\"></script><script src=\"i.js\"></script><link href=\"estilo.css\">\n"),
@@ -323,17 +323,17 @@ fn o_html_so_une_e_nunca_cria_uma_acusacao() {
     let r = analisar(&t.0, &Config::default());
     assert_eq!((r.violacoes, r.diagnostico.coesao_nao_avaliada), (vec![], vec![]));
     // Com dois grupos de antes, os soltos continuam soltos e o que só o HTML cita não aparece.
-    write(&t.0, "app/g.js", "import './h.js';\n");
-    write(&t.0, "app/h.js", "");
-    write(&t.0, "app/k.js", "import './h.js';\n");
+    write(&t.0, "app/g-frete.js", "import './h-frete.js';\n");
+    write(&t.0, "app/h-frete.js", "");
+    write(&t.0, "app/k-frete.js", "import './h-frete.js';\n");
     let r = analisar(&t.0, &Config::default());
-    assert_eq!(grupos(&r, "app"), [["app/d.js", "app/c.js", "app/j.js"], ["app/h.js", "app/g.js", "app/k.js"]]);
+    assert_eq!(grupos(&r, "app"), [["app/d-nota.js", "app/c-nota.js", "app/j-nota.js"], ["app/h-frete.js", "app/g-frete.js", "app/k-frete.js"]]);
     assert_eq!(nomes(&modulo(&r, "app").coesao.isolados), ["app/e.js", "app/f.js", "app/i.js"]);
     // Citando um de um grupo, os soltos entram nele; o número de grupos não muda.
-    write(&t.0, "app/index.html", "<script src=\"e.js\"></script><script src=\"c.js\"></script><link href=\"estilo.css\">\n");
+    write(&t.0, "app/index.html", "<script src=\"e.js\"></script><script src=\"c-nota.js\"></script><link href=\"estilo.css\">\n");
     let r = analisar(&t.0, &Config::default());
-    let com_os_soltos = vec!["app/d.js", "app/c.js", "app/e.js", "app/estilo.css", "app/j.js"];
-    assert_eq!(grupos(&r, "app"), [com_os_soltos, vec!["app/h.js", "app/g.js", "app/k.js"]]);
+    let com_os_soltos = vec!["app/d-nota.js", "app/c-nota.js", "app/e.js", "app/estilo.css", "app/j-nota.js"];
+    assert_eq!(grupos(&r, "app"), [com_os_soltos, vec!["app/h-frete.js", "app/g-frete.js", "app/k-frete.js"]]);
     assert_eq!(nomes(&modulo(&r, "app").coesao.isolados), ["app/f.js", "app/i.js"]);
 }
 
@@ -341,8 +341,8 @@ fn o_html_so_une_e_nunca_cria_uma_acusacao() {
 fn o_que_so_o_html_cita_serve_de_ponte_entre_dois_grupos() {
     let t = projeto("ponte", &DOIS_GRUPOS);
     write(&t.0, "app/comum.css", "");
-    write(&t.0, "app/a.html", "<script src=\"a.js\"></script><link href=\"comum.css\">\n");
-    write(&t.0, "app/b.html", "<link href=\"comum.css\"><script src=\"b.js\"></script>\n");
+    write(&t.0, "app/a.html", "<script src=\"a-nota.js\"></script><link href=\"comum.css\">\n");
+    write(&t.0, "app/b.html", "<link href=\"comum.css\"><script src=\"b-frete.js\"></script>\n");
     assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
 }
 
@@ -350,20 +350,20 @@ fn o_que_so_o_html_cita_serve_de_ponte_entre_dois_grupos() {
 fn o_html_de_uma_subpasta_une_os_filhos_das_pastas_de_cima() {
     // O `playground/fs-serve` do vite: `root/src/index.html` importa o que está dois níveis acima.
     let arquivos = [
-        ("fs/entry.js", "import './nested/foo.js';\n"),
+        ("fs/entry-frete.js", "import './nested/foo.js';\n"),
         ("fs/nested/foo.js", ""),
-        ("fs/root/vite.config.js", "import '../safe.json';\nimport '../utils.js';\nimport '../via.js';\n"),
+        ("fs/root/vite.config.js", "import '../safe.json';\nimport '../utils-nota.js';\nimport '../via-nota.js';\n"),
         ("fs/safe.json", "{}"),
-        ("fs/utils.js", ""),
-        ("fs/via.js", ""),
-        ("fs/outro.js", "import './entry.js';\n"),
+        ("fs/utils-nota.js", ""),
+        ("fs/via-nota.js", ""),
+        ("fs/outro-frete.js", "import './entry-frete.js';\n"),
         ("fs/root/src/code.js", ""),
     ];
     let t = projeto("fs-serve", &arquivos);
     let sem = analisar(&t.0, &Config::default());
-    let da_raiz = vec!["fs/utils.js", "fs/root/", "fs/safe.json", "fs/via.js"];
-    assert_eq!(grupos(&sem, "fs"), [da_raiz, vec!["fs/entry.js", "fs/nested/", "fs/outro.js"]]);
-    let html = "<script type=\"module\">\n  import '../../entry'\n  import '../../safe.json'\n  import './code.js'\n  import 'virtual:foo.svg'\n</script>\n";
+    let da_raiz = vec!["fs/utils-nota.js", "fs/root/", "fs/safe.json", "fs/via-nota.js"];
+    assert_eq!(grupos(&sem, "fs"), [da_raiz, vec!["fs/entry-frete.js", "fs/nested/", "fs/outro-frete.js"]]);
+    let html = "<script type=\"module\">\n  import '../../entry-frete'\n  import '../../safe.json'\n  import './code.js'\n  import 'virtual:foo.svg'\n</script>\n";
     write(&t.0, "fs/root/src/index.html", html);
     let r = analisar(&t.0, &Config::default());
     assert_eq!((r.violacoes, r.diagnostico.coesao_nao_avaliada), (vec![], vec![]));
@@ -376,9 +376,9 @@ fn o_html_que_o_codigo_cita_leva_ao_que_carrega_e_nao_e_item_de_grupo() {
         export default { input: [resolve(import.meta.dirname, './index.html'), resolve(import.meta.dirname, './sub.html')] };\n";
     let arquivos = [
         ("app/vite.config.js", config),
-        ("app/index.js", "import './async.js';\n"),
-        ("app/async.js", ""),
-        ("app/util.js", "import './async.js';\n"),
+        ("app/index.js", "import './async-nota.js';\n"),
+        ("app/async-nota.js", ""),
+        ("app/util-nota.js", "import './async-nota.js';\n"),
         ("app/linked.css", ""),
         ("app/index.html", "<link href=\"./linked.css\"><script src=\"./index.js\"></script>\n"),
         ("app/sub.html", "<link href=\"./linked.css\">\n"),
@@ -387,10 +387,10 @@ fn o_html_que_o_codigo_cita_leva_ao_que_carrega_e_nao_e_item_de_grupo() {
     let r = tudo(&t);
     assert_eq!((grupos(&r, "app"), r.diagnostico.coesao_nao_avaliada), (vec![], vec![]));
     // Um grupo à parte continua à parte, e nele e no outro não há página.
-    write(&t.0, "app/x.js", "import './y.js';\n");
-    write(&t.0, "app/y.js", "");
-    write(&t.0, "app/w.js", "import './y.js';\n");
-    let principal = ["app/index.js", "app/async.js", "app/util.js", "app/linked.css", "app/vite.config.js"];
+    write(&t.0, "app/x-frete.js", "import './y-frete.js';\n");
+    write(&t.0, "app/y-frete.js", "");
+    write(&t.0, "app/w-frete.js", "import './y-frete.js';\n");
+    let principal = ["app/index.js", "app/async-nota.js", "app/util-nota.js", "app/linked.css", "app/vite.config.js"];
     let r = tudo(&t);
     assert_eq!(grupos(&r, "app").len(), 2);
     let mut primeiro = grupos(&r, "app").remove(0);
@@ -404,45 +404,45 @@ fn o_html_que_o_codigo_cita_leva_ao_que_carrega_e_nao_e_item_de_grupo() {
 #[test]
 fn a_pagina_citada_que_nao_carrega_nada_nao_faz_grupo_com_quem_a_cita() {
     let arquivos = [
-        ("app/a.js", "import './modelo.html?raw';\n"),
+        ("app/a-nota.js", "import './modelo.html?raw';\n"),
         ("app/modelo.html", "<p>{{ x }}</p>\n"),
-        ("app/c.js", "import './d.js';\nimport '../base/x.js';\n"),
-        ("app/d.js", ""),
-        ("app/e.js", "import './d.js';\n"),
+        ("app/c-frete.js", "import './d-frete.js';\nimport '../base/x.js';\n"),
+        ("app/d-frete.js", ""),
+        ("app/e-frete.js", "import './d-frete.js';\n"),
         ("base/x.js", ""),
     ];
     let t = projeto("sem-nada", &arquivos);
     let r = tudo(&t);
     assert_eq!(grupos(&r, "app"), Vec::<Vec<String>>::new());
     let app = modulo(&r, "app");
-    assert_eq!((app.coesao.valor, nomes(&app.coesao.isolados)), (1, vec!["app/a.js".to_string()]));
+    assert_eq!((app.coesao.valor, nomes(&app.coesao.isolados)), (1, vec!["app/a-nota.js".to_string()]));
     // Citada por três, é o que eles têm em comum.
-    write(&t.0, "app/b.js", "import './modelo.html?raw';\n");
-    write(&t.0, "app/f.js", "import './modelo.html?raw';\n");
-    assert_eq!(grupos(&tudo(&t), "app"), [["app/a.js", "app/b.js", "app/f.js"], ["app/d.js", "app/c.js", "app/e.js"]]);
+    write(&t.0, "app/b-nota.js", "import './modelo.html?raw';\n");
+    write(&t.0, "app/f-nota.js", "import './modelo.html?raw';\n");
+    assert_eq!(grupos(&tudo(&t), "app"), [["app/a-nota.js", "app/b-nota.js", "app/f-nota.js"], ["app/d-frete.js", "app/c-frete.js", "app/e-frete.js"]]);
 }
 
 #[test]
 fn a_subpasta_da_pagina_que_ja_e_item_entra_no_grupo_do_que_ela_carrega() {
     let arquivos = [
-        ("app/main.js", "import './x.js';\n"),
-        ("app/x.js", ""),
-        ("app/demo/a.js", "import '../helper.js';\n"),
+        ("app/main-nota.js", "import './x-nota.js';\n"),
+        ("app/x-nota.js", ""),
+        ("app/demo-frete/a.js", "import '../helper.js';\n"),
         ("app/helper.js", ""),
-        ("app/w.js", "import './x.js';\n"),
-        ("app/outro.js", "import './helper.js';\n"),
+        ("app/w-nota.js", "import './x-nota.js';\n"),
+        ("app/outro-frete.js", "import './helper.js';\n"),
     ];
     let t = projeto("subpasta", &arquivos);
     assert_eq!(grupos(&analisar(&t.0, &Config::default()), "app").len(), 2);
     // A `demo/` carrega o `main.js`: acusá-los de não se falarem seria falso.
-    write(&t.0, "app/demo/index.html", "<script src=\"../main.js\"></script>\n");
+    write(&t.0, "app/demo-frete/index.html", "<script src=\"../main-nota.js\"></script>\n");
     let r = analisar(&t.0, &Config::default());
     assert_eq!((r.violacoes, r.diagnostico.coesao_nao_avaliada), (vec![], vec![]));
     // A que só tem a página não é item, e não passa a ser.
-    write(&t.0, "app/vazia/index.html", "<script src=\"../main.js\"></script>\n");
-    write(&t.0, "app/y.js", "import './z.js';\n");
-    write(&t.0, "app/z.js", "");
-    write(&t.0, "app/v.js", "import './z.js';\n");
+    write(&t.0, "app/vazia/index.html", "<script src=\"../main-nota.js\"></script>\n");
+    write(&t.0, "app/y-cupom.js", "import './z-cupom.js';\n");
+    write(&t.0, "app/z-cupom.js", "");
+    write(&t.0, "app/v-cupom.js", "import './z-cupom.js';\n");
     let r = tudo(&t);
     let tudo_de_app = format!("{:?}", modulo(&r, "app").coesao);
     assert!(!tudo_de_app.contains("app/vazia"), "{tudo_de_app}");
@@ -451,8 +451,8 @@ fn a_subpasta_da_pagina_que_ja_e_item_entra_no_grupo_do_que_ela_carrega() {
 #[test]
 fn o_que_nao_se_sabe_do_html_tira_a_coesao_da_pasta_dele_e_das_de_cima() {
     let mut arquivos = DOIS_GRUPOS.to_vec();
-    arquivos.extend([("web/ui/x.js", "import './y.js';\n"), ("web/ui/y.js", ""), ("web/ui/z.js", "import './w.js';\n"), ("web/ui/w.js", "")]);
-    arquivos.extend([("web/ui/v.js", "import './y.js';\n"), ("web/ui/u.js", "import './w.js';\n")]);
+    arquivos.extend([("web/ui/x-nota.js", "import './y-nota.js';\n"), ("web/ui/y-nota.js", ""), ("web/ui/z-frete.js", "import './w-frete.js';\n"), ("web/ui/w-frete.js", "")]);
+    arquivos.extend([("web/ui/v-nota.js", "import './y-nota.js';\n"), ("web/ui/u-frete.js", "import './w-frete.js';\n")]);
     let t = projeto("duvida", &arquivos);
     assert_eq!(caminhos(&analisar(&t.0, &Config::default())), ["app", "web/ui"]);
     write(&t.0, "web/ui/index.html", "<p>x</p>\n<script src=\"falta.js\"></script>\n");
@@ -499,7 +499,7 @@ fn o_html_so_e_lido_com_codigo_javascript_e_dentro_da_analise() {
 fn o_que_o_html_cita_em_pasta_excluida_some_sem_virar_duvida() {
     let t = projeto("excluida", &DOIS_GRUPOS);
     write(&t.0, "gerado/x.js", "");
-    write(&t.0, "app/index.html", "<script src=\"../gerado/x.js\"></script><script src=\"a.js\"></script>\n");
+    write(&t.0, "app/index.html", "<script src=\"../gerado/x.js\"></script><script src=\"a-nota.js\"></script>\n");
     let excluida = Config { excluidas: vec!["gerado".into()], ..Config::default() };
     let r = analisar(&t.0, &excluida);
     assert_eq!((caminhos(&r), r.diagnostico.paginas_em_duvida.len()), (vec!["app"], 0));
@@ -507,7 +507,7 @@ fn o_que_o_html_cita_em_pasta_excluida_some_sem_virar_duvida() {
 
 /// Dois grupos soltos na raiz: a violação dela só aparece se a coesão dela for avaliada.
 const NA_RAIZ: [(&str, &str); 6] =
-    [("a.js", "import './b';\n"), ("b.js", ""), ("e.js", "import './b';\n"), ("c.js", "import './d';\n"), ("d.js", ""), ("f.js", "import './d';\n")];
+    [("a-nota.js", "import './b-nota';\n"), ("b-nota.js", ""), ("e-nota.js", "import './b-nota';\n"), ("c-frete.js", "import './d-frete';\n"), ("d-frete.js", ""), ("f-frete.js", "import './d-frete';\n")];
 
 /// As pastas sem coesão avaliada e os HTML em dúvida.
 fn duvidas(r: &Resultado) -> (Vec<&str>, usize) {
@@ -528,7 +528,7 @@ fn o_index_html_padrao_do_vite_nao_deixa_a_raiz_em_duvida() {
     assert_eq!((duvidas(&com), caminhos(&com)), ((vec![], 0), vec![""]));
     // O `/raw.js` é o `public/raw.js`: o HTML o une ao resto.
     write(&t.0, "public/raw.js", "");
-    write(&t.0, "index.html", "<script src=\"/raw.js\"></script>\n<script src=\"/a.js\"></script>\n");
+    write(&t.0, "index.html", "<script src=\"/raw.js\"></script>\n<script src=\"/a-nota.js\"></script>\n");
     assert_eq!(duvidas(&analisar(&t.0, &Config::default())), (vec![], 0));
 }
 
@@ -538,7 +538,7 @@ fn o_recurso_que_nao_se_acha_so_e_duvida_se_ha_um_arquivo_com_o_nome() {
     // Instalado, mesmo listado pelo Git (sem `.gitignore`), não é arquivo que o projeto sirva.
     git(&t.0, &["init", "-q"]);
     write(&t.0, "node_modules/x/falta.svg", "");
-    let citar = |resto: &str| write(&t.0, "app/index.html", format!("<script src=\"a.js\"></script>\n{resto}\n"));
+    let citar = |resto: &str| write(&t.0, "app/index.html", format!("<script src=\"a-nota.js\"></script>\n{resto}\n"));
     for resto in [
         "<link href=\"/favicon.ico\"><link href=\"/site.webmanifest\"><link href=\"/manifest.json\"><link href=\"falta.svg\">",
         "<link href=\"%PUBLIC_URL%/favicon.ico\"><link href=\"<%= BASE_URL %>favicon.ico\">",
@@ -550,9 +550,9 @@ fn o_recurso_que_nao_se_acha_so_e_duvida_se_ha_um_arquivo_com_o_nome() {
     }
     // O `b.css` existe: de outra raiz do servidor, ou por um apelido, o HTML pode estar juntando os grupos.
     for resto in [
-        "<link href=\"/tema/b.css\">",
-        "<link href=\"%PUBLIC_URL%/tema/b.css\">",
-        "<script type=\"module\">import '@/b.css';</script>",
+        "<link href=\"/tema/b-frete.css\">",
+        "<link href=\"%PUBLIC_URL%/tema/b-frete.css\">",
+        "<script type=\"module\">import '@/b-frete.css';</script>",
     ] {
         citar(resto);
         let r = analisar(&t.0, &Config::default());
@@ -589,14 +589,14 @@ fn o_endereco_que_e_uma_pasta_nao_e_duvida() {
 fn o_recurso_com_o_nome_em_outro_lugar_e_duvida_mesmo_sem_ninguem_o_importar() {
     // O servidor pode montar `/estilos` em `app/temas`: é o HTML que liga os dois grupos, e não se sabe.
     let arquivos = [
-        ("app/index.html", "<link href=\"/estilos/tema.css\"><script src=\"main.js\"></script>\n"),
+        ("app/index.html", "<link href=\"/estilos/tema.css\"><script src=\"main-nota.js\"></script>\n"),
         ("app/temas/tema.css", ""),
-        ("app/main.js", "import './util.js';\n"),
+        ("app/main-nota.js", "import './util.js';\n"),
         ("app/util.js", ""),
-        ("app/outro.js", "import './temas/cores.js';\n"),
+        ("app/outro-frete.js", "import './temas/cores.js';\n"),
         ("app/temas/cores.js", ""),
-        ("app/mais.js", "import './util.js';\n"),
-        ("app/menos.js", "import './temas/cores.js';\n"),
+        ("app/mais-nota.js", "import './util.js';\n"),
+        ("app/menos-frete.js", "import './temas/cores.js';\n"),
     ];
     let t = projeto("sem-importar", &arquivos);
     let r = analisar(&t.0, &Config::default());
@@ -611,8 +611,8 @@ fn o_recurso_com_o_nome_em_outro_lugar_e_duvida_mesmo_sem_ninguem_o_importar() {
 fn duas_paginas_que_citam_o_mesmo_nome_que_nao_ha_ficam_ligadas() {
     let t = projeto("duas", &DOIS_GRUPOS);
     let citar = |um: &str, dois: &str| {
-        write(&t.0, "app/um.html", format!("<script src=\"a.js\"></script>{um}\n"));
-        write(&t.0, "app/dois.html", format!("<script src=\"b.js\"></script>{dois}\n"));
+        write(&t.0, "app/um.html", format!("<script src=\"a-nota.js\"></script>{um}\n"));
+        write(&t.0, "app/dois.html", format!("<script src=\"b-frete.js\"></script>{dois}\n"));
         analisar(&t.0, &Config::default())
     };
     // Os dois caminhos podem levar ao mesmo arquivo, que o build escreve ou o servidor tem de fora do projeto.
@@ -640,9 +640,9 @@ fn o_src_de_uma_pasta_com_codigo_de_mesmo_nome_ao_lado_e_duvida() {
     arquivos.extend([("app/main.js", "import './x';\n"), ("app/x.js", ""), ("app/main/z.js", "")]);
     let t = projeto("irmao", &arquivos);
     for pagina in [
-        "<script src=\"./main\"></script><script src=\"b.js\"></script>",
-        "<script src=\"main/\"></script><script src=\"b.js\"></script>",
-        "<script type=\"module\">new URL('./main', import.meta.url); import './b.js';</script>",
+        "<script src=\"./main\"></script><script src=\"b-frete.js\"></script>",
+        "<script src=\"main/\"></script><script src=\"b-frete.js\"></script>",
+        "<script type=\"module\">new URL('./main', import.meta.url); import './b-frete.js';</script>",
     ] {
         write(&t.0, "app/index.html", pagina);
         let r = analisar(&t.0, &Config::default());
@@ -655,7 +655,7 @@ fn o_src_de_uma_pasta_com_codigo_de_mesmo_nome_ao_lado_e_duvida() {
     }
     // O `new URL` de um módulo vale o mesmo.
     std::fs::remove_file(t.0.join("app/index.html")).unwrap();
-    write(&t.0, "app/b.js", "import './b.css';\nimport './d.js';\nimport './j.js';\nnew Worker(new URL('./main', import.meta.url));\n");
+    write(&t.0, "app/b-frete.js", "import './b-frete.css';\nimport './d-frete.js';\nimport './j-frete.js';\nnew Worker(new URL('./main', import.meta.url));\n");
     let r = analisar(&t.0, &Config::default());
     assert_eq!((grupos(&r, "app"), r.diagnostico.nao_resolvidos.len()), (Vec::<Vec<String>>::new(), 1));
 }
@@ -663,7 +663,7 @@ fn o_src_de_uma_pasta_com_codigo_de_mesmo_nome_ao_lado_e_duvida() {
 /// As dependências do módulo, pelo nome do de fora; com limite 0 todas aparecem.
 fn de_que_depende<'a>(r: &'a Resultado, caminho: &str) -> Vec<&'a str> {
     let dele = r.violacoes.iter().find(|m| m.caminho == caminho);
-    dele.map_or(Vec::new(), |m| m.acoplamento.dependencias.iter().map(|d| d.modulo.as_str()).collect())
+    dele.map_or(Vec::new(), |m| m.acoplamento.dependencias().map(|d| d.modulo.as_str()).collect())
 }
 
 #[test]
@@ -717,11 +717,11 @@ fn no_modelo_antigo_do_create_vite_o_import_do_icone_se_acha_na_public() {
 fn o_import_absoluto_que_nao_se_acha_e_duvida_seja_qual_for_a_extensao() {
     // O `button.css.ts` do vanilla-extract é o `button.css` de quem o importa, e o `user.map.ts`, o `user.map`.
     for (tag, arquivo, escrito) in [("extract", "src/temas/button.css.ts", "temas/button.css"), ("map", "src/temas/user.map.ts", "temas/user.map")] {
-        let tela = format!("import * as t from '/src/{escrito}';\nimport './u';\n");
+        let tela = format!("import * as t from '/src/{escrito}';\nimport './u-nota';\n");
         let outro = format!("import './{escrito}';\n");
         let arquivos = [
-            ("src/tela.ts", tela.as_str()), ("src/u.ts", ""), ("src/v.ts", "import './u';\n"),
-            (arquivo, ""), ("src/outro.ts", outro.as_str()), ("src/w.ts", "import './outro';\n"),
+            ("src/tela.ts", tela.as_str()), ("src/u-nota.ts", ""), ("src/v-nota.ts", "import './u-nota';\n"),
+            (arquivo, ""), ("src/outro-frete.ts", outro.as_str()), ("src/w-frete.ts", "import './outro-frete';\n"),
         ];
         let t = projeto(tag, &arquivos);
         let r = analisar(&t.0, &Config::default());
@@ -753,7 +753,7 @@ fn o_nome_codificado_e_decodificado_antes_de_se_procurar() {
     let c = citado("app/index.html", html, &[]);
     assert_eq!(c.recursos.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["meu tema.css", "meu tema.css", "a#b.css", "meu tema.css"]);
     let mut arquivos = DOIS_GRUPOS.to_vec();
-    arquivos.extend([("app/temas/meu tema.css", ""), ("app/index.html", "<script src=\"a.js\"></script><link href=\"{{ cdn }}/meu%20tema.css\">\n")]);
+    arquivos.extend([("app/temas/meu tema.css", ""), ("app/index.html", "<script src=\"a-nota.js\"></script><link href=\"{{ cdn }}/meu%20tema.css\">\n")]);
     let r = analisar(&projeto("codificado", &arquivos).0, &Config::default());
     assert_eq!((caminhos(&r), duvidas(&r)), (vec![], (vec!["", "app"], 1)));
 }
@@ -807,12 +807,12 @@ fn o_marcador_de_porcento_tem_qualquer_nome_e_o_codigo_de_url_nao_e_um() {
     let t = projeto("porcento", &arquivos);
     // O que o Vite troca (`/%(\S+?)%/g`), seja o nome como for, até o que começa por dois hexadecimais (`%base%`).
     for caminho in ["temas/%VITE_THEME%.css", "temas/%VITE_theme%.css", "temas/%skin%.css", "%base%escuro.css", "temas/%sveltekit.theme%.css"] {
-        write(&t.0, "app/index.html", format!("<script src=\"a.js\"></script><link href=\"{caminho}\">\n"));
+        write(&t.0, "app/index.html", format!("<script src=\"a-nota.js\"></script><link href=\"{caminho}\">\n"));
         let r = analisar(&t.0, &Config::default());
         assert_eq!((duvidas(&r), caminhos(&r)), ((vec!["", "app"], 1), vec![]), "{caminho}");
     }
     // Os códigos de URL não formam marcador: o nome se procura inteiro, e sem arquivo com ele não há dúvida.
-    let vazio = vazios(&["app/a.css"]);
+    let vazio = vazios(&["app/a-nota.css"]);
     // Um `%` só, ou com espaço entre os dois, também não é marcador.
     for (caminho, nome) in [
         ("meu%20tema.css", "meu tema.css"),

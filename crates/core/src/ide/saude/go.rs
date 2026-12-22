@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(caminhos(&r), ["central"]);
         let a = &modulo(&r, "central").acoplamento;
         assert_eq!((a.valor, a.limite, a.viola), (11, 10, true));
-        let primeira = &a.dependencias[0];
+        let primeira = &a.areas[0].dependencias[0];
         assert_eq!(primeira.modulo, "p01");
         let c = &primeira.citacoes[0];
         assert_eq!((c.arquivo.as_str(), c.linha, c.coluna, c.trecho.as_str()), ("central/c.go", 4, 2, "\"ex.com/app/p01\""));
@@ -468,12 +468,12 @@ mod tests {
         let t = projeto(
             "grupos",
             &[
-                ("m/a/a.go", "package a\nimport \"ex.com/app/m/x\"\n"),
-                ("m/b/b.go", "package b\nimport \"ex.com/app/m/y\"\n"),
-                ("m/x/x.go", "package x\n"),
-                ("m/y/y.go", "package y\n"),
-                ("m/c/c.go", "package c\nimport \"ex.com/app/m/x\"\n"),
-                ("m/d/d.go", "package d\nimport \"ex.com/app/m/y\"\n"),
+                ("m/a_nota/a.go", "package a\nimport \"ex.com/app/m/x_nota\"\n"),
+                ("m/b_frete/b.go", "package b\nimport \"ex.com/app/m/y_frete\"\n"),
+                ("m/x_nota/x.go", "package x\n"),
+                ("m/y_frete/y.go", "package y\n"),
+                ("m/c_nota/c.go", "package c\nimport \"ex.com/app/m/x_nota\"\n"),
+                ("m/d_frete/d.go", "package d\nimport \"ex.com/app/m/y_frete\"\n"),
             ],
         );
         let r = analisar(&t.0, &Config::default());
@@ -481,7 +481,7 @@ mod tests {
         let c = &modulo(&r, "m").coesao;
         assert!(c.avaliada && c.viola);
         assert_eq!(c.valor, 2);
-        assert_eq!(c.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [["m/x/", "m/a/", "m/c/"], ["m/y/", "m/b/", "m/d/"]]);
+        assert_eq!(c.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [["m/x_nota/", "m/a_nota/", "m/c_nota/"], ["m/y_frete/", "m/b_frete/", "m/d_frete/"]]);
     }
 
     #[test]
@@ -584,7 +584,7 @@ mod tests {
             ],
         );
         let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
-        let alvos = |caminho: &str| modulo(&r, caminho).acoplamento.dependencias.iter().map(|d| d.modulo.clone()).collect::<Vec<_>>();
+        let alvos = |caminho: &str| modulo(&r, caminho).acoplamento.dependencias().map(|d| d.modulo.clone()).collect::<Vec<_>>();
         assert_eq!(alvos("cmd"), ["sub/p"]);
         assert_eq!(alvos("copia/cmd"), ["copia/util"]);
         assert_eq!(alvos("raiz"), ["util"]);
