@@ -795,11 +795,10 @@ pub fn move_items(project: &Path, rels: &[String], dest: &str) -> Batch<Moved> {
     executar(move_plan(project, rels, dest), feitos, |(it, to, to_rel)| move_no_replace(&it.path, &to).map(|()| Moved { from: it.rel, to: to_rel }))
 }
 
-/// Põe os itens `rels` no clipboard como copiados ou recortados, com a mesma checagem de `selection`. Nada é movido ou
-/// apagado aqui: o movimento do recorte acontece quando alguém cola.
-pub fn copy_items(project: &Path, rels: &[String], cut: bool) -> Result<(), String> {
-    let paths: Vec<PathBuf> = selection(project, rels)?.into_iter().map(|it| it.path).collect();
-    platform::set_files(&paths, cut)
+/// Os caminhos dos itens `rels` para copiar ou recortar, com a mesma checagem de `selection`. Toca o disco, então roda em
+/// segundo plano; quem chama entrega o resultado a `platform::set_files`, na thread da interface.
+pub fn clipboard_paths(project: &Path, rels: &[String]) -> Result<Vec<PathBuf>, String> {
+    Ok(selection(project, rels)?.into_iter().map(|it| it.path).collect())
 }
 
 /// Um item que não foi excluído e por quê.

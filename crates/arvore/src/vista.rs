@@ -732,13 +732,14 @@ impl Explorador {
 
     // ---------- menus ----------
 
-    fn tem_arquivos_no_clipboard() -> bool {
-        !platform::snapshot().paths.is_empty()
+    /// `Colar` no menu: há arquivo no clipboard ou ele está ocupado, e então quem decide é a hora de colar.
+    fn pode_colar() -> bool {
+        platform::snapshot().map_or(true, |s| !s.paths.is_empty())
     }
 
     /// Menu do item (ou da seleção): uma ação real por item; vários itens desabilitam as de um só, com o motivo.
     fn menu_item(&self, caminhos: &[String]) -> Vec<ItemMenu> {
-        let colar = Self::tem_arquivos_no_clipboard();
+        let colar = Self::pode_colar();
         let varios = caminhos.len() > 1;
         let um = caminhos[0].clone();
         let excluir = files::mais_externos(caminhos);
@@ -807,7 +808,7 @@ impl Explorador {
 
     /// Menu da raiz (área vazia do painel): sempre na raiz do projeto.
     fn menu_raiz(&self) -> Vec<ItemMenu> {
-        let colar = Self::tem_arquivos_no_clipboard();
+        let colar = Self::pode_colar();
         juntar_secoes(vec![
             vec![item("Novo Arquivo...", "", Acao::NovoArquivo(String::new())), item("Nova Pasta...", "", Acao::NovaPasta(String::new()))],
             vec![
@@ -883,10 +884,20 @@ impl Explorador {
         &self, cx: &mut Context<Self>, trabalho: impl FnOnce(PathBuf) -> R + Send + 'static,
         depois: impl FnOnce(&mut Self, R, &mut Context<Self>) + 'static,
     ) {
+        self.em_tres_passos(cx, trabalho, |r| r, depois);
+    }
+
+    /// `trabalho` roda em segundo plano; `na_interface`, na thread da interface assim que ele acaba, mesmo com a árvore já
+    /// fechada; `depois`, também na interface, só com a árvore viva. O clipboard fica em `na_interface` (ver `platform`).
+    fn em_tres_passos<R: Send + 'static, S: 'static>(
+        &self, cx: &mut Context<Self>, trabalho: impl FnOnce(PathBuf) -> R + Send + 'static,
+        na_interface: impl FnOnce(R) -> S + 'static,
+        depois: impl FnOnce(&mut Self, S, &mut Context<Self>) + 'static,
+    ) {
         let raiz = self.raiz.clone();
         let tarefa = cx.background_spawn(async move { trabalho(raiz) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let r = tarefa.await;
+            let r = na_interface(tarefa.await);
             let _ = this.update(cx, |this, cx| depois(this, r, cx));
         })
         .detach();
@@ -910,9 +921,10 @@ impl Explorador {
 
     fn copiar_itens(&mut self, caminhos: Vec<String>, recorte: bool, cx: &mut Context<Self>) {
         let n = caminhos.len();
-        self.em_segundo_plano(
+        self.em_tres_passos(
             cx,
-            move |raiz| files::copy_items(&raiz, &caminhos, recorte),
+            move |raiz| files::clipboard_paths(&raiz, &caminhos),
+            move |r| r.and_then(|caminhos| platform::set_files(&caminhos, recorte)),
             move |this, r, cx| match r {
                 Ok(()) => this.aviso(Aviso::sucesso(modelo::texto_copiados(n, recorte), 4000), cx),
                 Err(e) => this.relatar(e, cx),
@@ -941,11 +953,11 @@ impl Explorador {
 
     /// Cola o clipboard de arquivos em `dir`. Recorte tira os itens de onde estavam e emite [`EventoArvore::Movidos`].
     fn colar(&mut self, dir: String, cx: &mut Context<Self>) {
-        let snap = platform::snapshot();
-        if snap.paths.is_empty() {
-            self.relatar("Não há arquivo ou pasta copiado para colar.".into(), cx);
-            return;
-        }
+        let snap = match platform::snapshot() {
+            Ok(snap) if snap.paths.is_empty() => return self.relatar("Não há arquivo ou pasta copiado para colar.".into(), cx),
+            Ok(snap) => snap,
+            Err(e) => return self.relatar(e, cx),
+        };
         let projeto = self.raiz.to_string_lossy().to_string();
         if snap.cut {
             let origens: Vec<String> =
@@ -957,10 +969,10 @@ impl Explorador {
             }
         }
         let d = dir.clone();
-        self.em_segundo_plano(
+        self.em_tres_passos(
             cx,
-            move |raiz| {
-                let r = files::paste_detailed(&raiz, &d, &snap);
+            move |raiz| (files::paste_detailed(&raiz, &d, &snap), snap),
+            |(r, snap)| {
                 if snap.cut && !r.done.is_empty() {
                     platform::clear_if_same(&snap);
                 }

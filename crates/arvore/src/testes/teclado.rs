@@ -599,7 +599,7 @@ fn ctrl_v_cola_na_pasta_do_cursor_ou_na_raiz(cx: &mut TestAppContext) {
     m.expandir(&["a", "b"]);
     m.cursor_em("a/um.txt");
     m.tecla("ctrl-c");
-    assert_eq!(platform::snapshot().paths.len(), 1, "o clipboard tem o que o teste copiou");
+    assert_eq!(platform::snapshot().unwrap().paths.len(), 1, "o clipboard tem o que o teste copiou");
 
     m.sem_cursor();
     assert!(!s.segue(&mut m, "ctrl-v"));
@@ -615,6 +615,6 @@ fn ctrl_v_cola_na_pasta_do_cursor_ou_na_raiz(cx: &mut TestAppContext) {
     m.clicar_com("d.txt", mods(true, false));
     assert!(!s.segue(&mut m, "ctrl-x"));
     m.esperar();
-    let snap = platform::snapshot();
+    let snap = platform::snapshot().unwrap();
     assert!(snap.cut && snap.paths.len() == 2, "recorte de 2 itens; cut={} itens={}", snap.cut, snap.paths.len());
 }

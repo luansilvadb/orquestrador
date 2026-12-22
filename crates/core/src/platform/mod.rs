@@ -1,6 +1,11 @@
 //! Tudo o que é específico do Windows: processos e Job, consulta de processo, COM, Lixeira, Explorer, clipboard,
 //! memória, pastas do usuário e os nomes dos shells, implementados em `windows.rs`. Fora daqui nenhum módulo chama a
 //! API do sistema diretamente.
+//!
+//! O clipboard (`snapshot`, `set_files` e `clear_if_same`) só pode ser usado da thread da interface. O `OpenClipboard`
+//! sem janela não separa as threads do mesmo processo: duas "abrem" ao mesmo tempo, e o `CloseClipboard` de uma fecha o
+//! clipboard da outra no meio do uso. O clipboard de texto do GPUI já roda na interface; com tudo numa thread só, nada
+//! coincide.
 use std::path::PathBuf;
 
 mod windows;

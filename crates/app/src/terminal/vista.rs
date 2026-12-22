@@ -431,7 +431,8 @@ impl VistaTerminal {
             }
         }
         // O Explorer põe os arquivos no formato próprio do Windows: o core lê na hora, na ordem.
-        let snap = orquestrador_core::platform::snapshot();
+        // Com o clipboard ocupado por outro programa, fica o que o GPUI leu.
+        let snap = orquestrador_core::platform::snapshot().unwrap_or_default();
         if !snap.paths.is_empty() {
             arquivos = snap.paths.iter().map(|p| p.display().to_string()).collect();
         }

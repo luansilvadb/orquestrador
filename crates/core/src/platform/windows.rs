@@ -621,11 +621,14 @@ const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
 
-/// Os arquivos e o efeito (copiar ou recortar) do clipboard, lidos na mesma abertura. Vazio quando o clipboard
-/// não abre ou não tem arquivo.
-pub fn snapshot() -> Snapshot {
-    let Some(_clipboard) = open() else { return Snapshot::default() };
-    read_open()
+/// O aviso de quando o clipboard não abre: outro programa está com ele.
+const OCUPADO: &str = "A área de transferência está ocupada. Tente de novo.";
+
+/// Os arquivos e o efeito (copiar ou recortar) do clipboard, lidos na mesma abertura. Sem arquivo, `Ok` com `paths` vazio;
+/// `Err`, com o aviso para a tela, quando o clipboard não abre. Só na thread da interface (ver o topo de `platform`).
+pub fn snapshot() -> Result<Snapshot, String> {
+    let Some(_clipboard) = open() else { return Err(OCUPADO.into()) };
+    Ok(read_open())
 }
 
 /// Lê os arquivos e o efeito do clipboard já aberto por quem chama. Não fecha o clipboard.
@@ -648,7 +651,8 @@ fn read_open() -> Snapshot {
 }
 
 /// Esvazia o clipboard só se ele ainda tem exatamente `expected` (os mesmos arquivos, na ordem, com o mesmo efeito).
-/// Lê e esvazia na mesma abertura, então um clipboard trocado por outro programa ou pelo usuário fica como está.
+/// Lê e esvazia na mesma abertura, então um clipboard trocado por outro programa ou pelo usuário fica como está. Só na
+/// thread da interface (ver o topo de `platform`).
 pub fn clear_if_same(expected: &Snapshot) {
     let Some(_clipboard) = open() else { return };
     if read_open() == *expected {
@@ -740,12 +744,13 @@ fn payload(paths: &[PathBuf], cut: bool) -> (Vec<u8>, u32) {
 
 /// Põe os arquivos no clipboard como o Explorer faz ao copiar ou recortar. `cut` marca só o efeito de mover: nada é movido
 /// nem apagado aqui; o movimento acontece quando alguém cola no Explorer. Só dá `Ok` se os dois formatos entraram; se
-/// falhar no meio, o clipboard é esvaziado para não ficar um recorte pela metade.
+/// falhar no meio, o clipboard é esvaziado para não ficar um recorte pela metade. Só na thread da interface (ver o topo
+/// de `platform`).
 pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     let (bytes, effect) = payload(paths, cut);
 
     let Some(_clipboard) = open() else {
-        return Err("A área de transferência está ocupada. Tente de novo.".into());
+        return Err(OCUPADO.into());
     };
     let result = unsafe {
         if EmptyClipboard() == 0 {
@@ -805,8 +810,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("orq-clip-{}.txt", std::process::id()));
         std::fs::write(&path, "x").unwrap();
         set_files(std::slice::from_ref(&path), true).unwrap();
-        assert_eq!(snapshot().paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(), vec![path.to_string_lossy().into_owned()]);
-        assert_eq!(snapshot(), Snapshot { paths: vec![path.clone()], cut: true });
+        assert_eq!(snapshot().unwrap().paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(), vec![path.to_string_lossy().into_owned()]);
+        assert_eq!(snapshot(), Ok(Snapshot { paths: vec![path.clone()], cut: true }));
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -759,10 +759,13 @@ fn minimizada_para_a_atualizacao_e_restaurar_retoma(cx: &mut TestAppContext) {
 /// Guarda o clipboard do usuário (os formatos em memória global) e devolve tudo ao sair, mesmo com o teste falhando.
 mod clipboard {
     use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+    // A feature das janelas vem do `orquestrador-core`, que usa o mesmo `windows-sys`.
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
     /// O `OpenClipboard` sem janela não separa as threads do mesmo processo: duas "abrem" juntas, e o `CloseClipboard` de
     /// uma fecha o da outra no meio da leitura, que volta vazia ou com o caminho pela metade. Abrir um menu da árvore já
@@ -784,10 +787,10 @@ mod clipboard {
 
     pub struct Guarda(pub Vec<(u32, Vec<u8>)>);
 
-    fn abrir() {
+    fn abrir(janela: HWND) {
         for _ in 0..50 {
-            // SAFETY: chamada simples da API; `fechar` fecha.
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            // SAFETY: a janela é nula ou desta thread; `fechar` fecha.
+            if unsafe { OpenClipboard(janela) } != 0 {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -806,7 +809,7 @@ mod clipboard {
     }
 
     pub fn ler() -> Vec<(u32, Vec<u8>)> {
-        abrir();
+        abrir(std::ptr::null_mut());
         let mut v = Vec::new();
         let mut f = 0;
         // SAFETY: clipboard aberto; cada handle é travado e destravado na hora.
@@ -837,7 +840,7 @@ mod clipboard {
     }
 
     pub fn escrever(formatos: &[(u32, Vec<u8>)]) {
-        abrir();
+        abrir(std::ptr::null_mut());
         // SAFETY: clipboard aberto; o sistema fica dono de cada bloco entregue ao `SetClipboardData`.
         unsafe {
             EmptyClipboard();
@@ -850,6 +853,32 @@ mod clipboard {
             }
         }
         fechar();
+    }
+
+    /// O clipboard preso por uma janela do teste, como por um programa que não o solta: o app não o abre até o `drop`.
+    /// Outra thread com janela nula não serviria (ver [`VEZ`]). Nada é lido nem mudado.
+    pub struct Preso(HWND);
+
+    impl Preso {
+        pub fn new(_vez: &Sozinho) -> Preso {
+            let classe: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let nulo = std::ptr::null_mut();
+            // SAFETY: classe do sistema, terminada em zero; a janela é só de mensagens, e o `drop` a destrói nesta thread.
+            let janela = unsafe {
+                CreateWindowExW(0, classe.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, nulo, nulo, std::ptr::null())
+            };
+            assert!(!janela.is_null(), "sem janela para prender o clipboard");
+            abrir(janela);
+            Preso(janela)
+        }
+    }
+
+    impl Drop for Preso {
+        fn drop(&mut self) {
+            fechar();
+            // SAFETY: criada em `new`, nesta thread.
+            unsafe { DestroyWindow(self.0) };
+        }
     }
 
     impl Guarda {
@@ -877,7 +906,7 @@ fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
     let mut m = montar_sozinho(cx, &tmp.0, &vez);
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let raiz = canon(&tmp.0);
-    let no_clip = || platform::snapshot().paths.iter().map(|p| canon(p)).collect::<Vec<_>>();
+    let no_clip = || platform::snapshot().unwrap().paths.iter().map(|p| canon(p)).collect::<Vec<_>>();
     // Na falha, só a contagem: os caminhos no clipboard podem ser do usuário, se ele copiou algo no meio do teste.
     let so_tem = |rel: &str| {
         let itens = no_clip();
@@ -889,7 +918,7 @@ fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
     m.tecla("ctrl-c");
     m.esperar();
     so_tem("README.md");
-    assert!(!platform::snapshot().cut, "copiar: o clipboard ficou marcado como recorte");
+    assert!(!platform::snapshot().unwrap().cut, "copiar: o clipboard ficou marcado como recorte");
     m.clicar("dados");
     m.tecla("ctrl-v");
     m.esperar();
@@ -902,7 +931,7 @@ fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
     m.clicar("debug.log");
     m.tecla("ctrl-x");
     m.esperar();
-    assert!(platform::snapshot().cut, "recortar: o clipboard não ficou marcado como recorte");
+    assert!(platform::snapshot().unwrap().cut, "recortar: o clipboard não ficou marcado como recorte");
     m.clicar("tests");
     m.tecla("ctrl-v");
     m.esperar();
@@ -919,6 +948,92 @@ fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
     for (f, bytes) in &antes {
         assert!(depois.iter().any(|(g, b)| g == f && b == bytes), "formato {f} do usuário não voltou");
     }
+}
+
+impl Mesa {
+    /// O clique direito na área vazia do painel: abre o menu da raiz.
+    fn direito_no_vazio(&mut self) {
+        let opcoes = gpui_kit::test::ClickOptions::new()
+            .with_button(gpui_kit::MouseButton::Right)
+            .with_offset(gpui_kit::point(px(10.), px(520.)));
+        self.janela(|w, cx| w.click_with_options("arvore-painel", opcoes, cx));
+        self.esperar();
+    }
+
+    fn colar_habilitado(&mut self) -> bool {
+        self.ler(|a, _| a.habilitados_menu()).iter().any(|r| r == "Colar")
+    }
+
+    /// Os títulos dos avisos que a ação deixou: os anteriores vencem antes.
+    fn avisos_de(&mut self, acao: impl FnOnce(&mut Mesa)) -> Vec<String> {
+        self.cx.executor().advance_clock(Duration::from_secs(8));
+        self.cx.run_until_parked();
+        acao(self);
+        self.cx.update(|_, cx| orquestrador_ui::avisos::visiveis(cx)).iter().map(|a| a.titulo.to_string()).collect()
+    }
+}
+
+/// Ocupado por outro programa não é vazio: o menu mantém `Colar`, e quem diz o que houve é a hora de colar.
+#[gpui_kit::test]
+fn clipboard_ocupado_nao_se_confunde_com_sem_arquivo(cx: &mut TestAppContext) {
+    use orquestrador_core::platform;
+    const OCUPADO: &str = "A área de transferência está ocupada. Tente de novo.";
+    const SEM_ARQUIVO: &str = "Não há arquivo ou pasta copiado para colar.";
+    let vez = clipboard::sozinho();
+    let _guarda = clipboard::Guarda::new(&vez);
+    let tmp = Tmp::new("ocupado");
+    exemplo(&tmp.0);
+    let mut m = montar_sozinho(cx, &tmp.0, &vez);
+
+    let preso = clipboard::Preso::new(&vez);
+    assert!(platform::snapshot().is_err(), "a janela do teste não prendeu o clipboard");
+    m.direito("README.md");
+    assert!(m.colar_habilitado(), "ocupado: o menu do item desabilitou Colar");
+    assert_eq!(m.avisos_de(|m| m.menu("Colar")), [OCUPADO]);
+    m.direito_no_vazio();
+    assert!(m.colar_habilitado(), "ocupado: o menu da raiz desabilitou Colar");
+    m.tecla("escape");
+    assert_eq!(m.avisos_de(|m| m.tecla("ctrl-v")), [OCUPADO]);
+    drop(preso);
+
+    clipboard::escrever(&[]);
+    m.direito("README.md");
+    assert!(!m.colar_habilitado(), "sem arquivo: o menu do item habilitou Colar");
+    m.tecla("escape");
+    m.direito_no_vazio();
+    assert!(!m.colar_habilitado(), "sem arquivo: o menu da raiz habilitou Colar");
+    m.tecla("escape");
+    assert_eq!(m.avisos_de(|m| m.tecla("ctrl-v")), [SEM_ARQUIVO]);
+}
+
+/// A limpeza do recorte colado não depende de a árvore ainda existir quando a colagem acaba.
+#[gpui_kit::test]
+fn recorte_colado_sai_do_clipboard_mesmo_com_a_arvore_fechada(cx: &mut TestAppContext) {
+    use orquestrador_core::platform;
+    let vez = clipboard::sozinho();
+    let _guarda = clipboard::Guarda::new(&vez);
+    let tmp = Tmp::new("fechada");
+    exemplo(&tmp.0);
+    let mut m = montar_sozinho(cx, &tmp.0, &vez);
+    // Nas falhas, só a contagem: os caminhos no clipboard podem ser do usuário.
+    let no_clip = || platform::snapshot().unwrap().paths.len();
+    m.clicar("debug.log");
+    m.tecla("ctrl-x");
+    m.clicar("tests");
+    assert_eq!(no_clip(), 1, "o recorte não chegou ao clipboard");
+
+    // Sem `run_until_parked`, o segundo plano não anda: a árvore fecha com a colagem ainda por fazer.
+    m.janela(|w, cx| w.press("ctrl-v", cx));
+    let Mesa { janela, arvore, mut cx, .. } = m;
+    let fechada = arvore.downgrade();
+    drop(arvore);
+    cx.update_window(janela.into(), |_, window, _| window.remove_window()).unwrap();
+    assert!(fechada.upgrade().is_none(), "a árvore continua viva");
+    assert!(tmp.0.join("debug.log").is_file(), "a colagem rodou antes de a árvore fechar");
+
+    cx.run_until_parked();
+    assert!(tmp.0.join("tests/debug.log").is_file(), "a colagem não aconteceu");
+    assert_eq!(no_clip(), 0, "o recorte colado ficou no clipboard");
 }
 
 mod teclado;
