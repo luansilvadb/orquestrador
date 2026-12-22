@@ -137,6 +137,8 @@ pub fn camada(window: &mut Window, cx: &mut App) -> AnyElement {
         coluna = coluna.child(
             div()
                 .id(("aviso", id as usize))
+                // O clique é do aviso: sem isto o "Desfazer" acionava também o que está atrás (o "⋯" do editor).
+                .occlude()
                 .cursor_pointer()
                 .on_click(move |_, _, cx| fechar(id, cx))
                 .flex()
@@ -185,4 +187,41 @@ pub fn camada(window: &mut Window, cx: &mut App) -> AnyElement {
         .px(px(16.))
         .child(coluna)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Context, MouseButton, Render, TestAppContext};
+    use std::cell::Cell;
+
+    /// A janela inteira reage ao botão do mouse, como o que fica atrás do aviso no app.
+    struct Vista(Rc<Cell<usize>>);
+
+    impl Render for Vista {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let cliques = self.0.clone();
+            let atras = div().size_full().on_mouse_down(MouseButton::Left, move |_, _, _| cliques.set(cliques.get() + 1));
+            div().relative().size_full().child(atras).child(camada(window, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn clique_no_botao_nao_atravessa_o_aviso(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            tema::aplicar(cx);
+        });
+        let atras = Rc::new(Cell::new(0));
+        let contagem = atras.clone();
+        let (_, vcx) = cx.add_window_view(move |_, _| Vista(contagem));
+        let feito = Rc::new(Cell::new(false));
+        let marca = feito.clone();
+        vcx.update(|_, cx| mostrar(Aviso::sucesso("Pasta excluída.", 6000).com_acao("Desfazer", move |_| marca.set(true)), cx));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.click(("aviso-acao", 0_usize), cx));
+        assert!(feito.get(), "o botão roda a ação");
+        assert_eq!(atras.get(), 0, "o que está atrás não recebe o clique");
+    }
 }

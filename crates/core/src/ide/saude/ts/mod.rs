@@ -1,7 +1,8 @@
 //! O leitor de TypeScript e JavaScript. Depender é importar: `import`, `export … from`, `require()` e `import()`,
 //! resolvidos até um arquivo pelo `oxc_resolver` (ESM, CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto),
 //! e citar um arquivo com `new URL(…, import.meta.url)` ou com um `path.resolve`/`join` a partir da pasta do arquivo, só
-//! de literais. A leitura é do `tree-sitter`: comentário e string não são código.
+//! de literais. A leitura é do `tree-sitter`: comentário e string não são código. O caminho que leva a uma pasta em volta
+//! do próprio arquivo não é dependência, só deixa a coesão dela sem avaliar.
 //!
 //! **Até onde vai a garantia.** Não há o compilador nem a configuração do empacotador (`vite.config`, `webpack.config`): um
 //! apelido só dali vira import não resolvido, o que tira a coesão das pastas acima e não acusa nada. A exceção é o apelido
@@ -113,7 +114,7 @@ impl Leitor for Ts {
         let lugar = |i: usize| match resolvidos.get(i)? {
             Resolucao::Interna(alvo) => Some(alvo.clone()),
             Resolucao::Pacote(raiz) => Some(format!("{raiz}/")),
-            Resolucao::Externa | Resolucao::NaoResolvida(_) => None,
+            Resolucao::Externa | Resolucao::CitadaDeDentro(_) | Resolucao::NaoResolvida(_) => None,
         };
         // O alvo certo: de dentro da raiz de um pacote, importá-lo não diz se a ligação cruza a fronteira de uma pasta.
         let certo = |i: usize| match resolvidos.get(i)? {

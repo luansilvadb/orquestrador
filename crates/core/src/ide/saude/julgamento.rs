@@ -31,6 +31,8 @@ pub(super) struct Julgado {
     pub nao_resolvidos: Vec<NaoResolvido>,
     /// Quantos imports se resolveram só até o pacote.
     pub ate_o_pacote: usize,
+    /// As pastas que o arquivo cita de dentro delas, cada uma com a primeira citação.
+    pub citadas_de_dentro: Vec<(String, Citacao)>,
     pub arestas: Vec<Aresta>,
     /// Os de Nome e de Posição, na ordem em que o leitor os deu.
     pub achados: Vec<Conascencia>,
@@ -76,6 +78,11 @@ impl Cena<'_> {
             };
             match &resolucao {
                 Resolucao::Externa => {}
+                Resolucao::CitadaDeDentro(pasta) => {
+                    if julgado.citadas_de_dentro.iter().all(|(citada, _)| citada != pasta) {
+                        julgado.citadas_de_dentro.push((pasta.clone(), citacao()));
+                    }
+                }
                 Resolucao::NaoResolvida(motivo) => julgado.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo: motivo.clone() }),
                 Resolucao::Pacote(raiz) => {
                     julgado.ate_o_pacote += 1;

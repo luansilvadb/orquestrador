@@ -85,6 +85,9 @@ pub(crate) enum Resolucao {
     /// importa junto com a raiz, o destino é certo no nível do pacote; de dentro dela, o arquivo pode estar em qualquer
     /// lugar, até na pasta de quem importa, e nada se conta (`medidas`).
     Pacote(String),
+    /// Uma pasta citada de dentro dela (a de quem cita ou uma acima), como em `path.join(__dirname, '..')`: algo dela é
+    /// usado e não se sabe o quê. Só a coesão dela fica em dúvida; não é dependência nem import não resolvido.
+    CitadaDeDentro(String),
     /// Biblioteca ou stdlib: não conta.
     Externa,
     /// Pode ser do projeto e não se sabe o alvo: quem está acima do arquivo fica sem coesão avaliada. O texto é o motivo.

@@ -493,7 +493,7 @@ impl TelaSaude {
             corpo = corpo
                 .when(m.acoplamento.viola, |d| d.child(div().mt(px(10.)).h(px(1.)).bg(cor::hairline())))
                 .child(secao(logica::COESAO, frase, logica::PORQUE_COESAO, "Arquivos"))
-                .children(self.grupos(m, &titulo, cx));
+                .children(self.grupos(m, cx));
         }
         let modulo = m.caminho.clone();
         corpo.child(
@@ -548,17 +548,19 @@ impl TelaSaude {
         linhas
     }
 
-    /// Uma linha por grupo, com a pasta; expandida, os nomes dos arquivos dele.
-    fn grupos(&self, m: &Modulo, titulo: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Uma linha por grupo, com o caminho do item mais citado dele (a pasta analisada seria a mesma em todas);
+    /// expandida, os nomes de todos os itens do grupo.
+    fn grupos(&self, m: &Modulo, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut linhas = Vec::new();
         for (i, grupo) in logica::grupos(m).into_iter().enumerate() {
+            let Some(citado) = grupo.first() else { continue };
             let chave = format!("g{i}");
             let aberta = self.expandidos.contains(&chave);
             linhas.push(
                 linha(("saude-grupo", i))
                     .on_click(cx.listener(move |this, _, _, cx| this.alternar(chave.clone(), cx)))
-                    .child(img(icone_arquivo(titulo, true, false)).size(px(16.)).flex_none())
-                    .child(caminho_cortado(titulo.to_string()).flex_1())
+                    .child(img(icone_arquivo(&citado.caminho, citado.pasta, false)).size(px(16.)).flex_none())
+                    .child(caminho_cortado(citado.caminho.clone()).flex_1())
                     .test_support()
                     .into_any_element(),
             );

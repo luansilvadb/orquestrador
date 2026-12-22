@@ -15,11 +15,11 @@ pub(super) fn projeto(tag: &str, arquivos: &[(&str, &str)]) -> Tmp {
 pub(super) const CRATE: &str = "[package]\nname = \"p\"\n";
 pub(super) const GO_MOD: &str = "module ex.com/app\n";
 
-/// Com limite 0 todo módulo que depende de outro viola, e a conascência dele aparece.
 fn limite(limite: usize) -> Config {
     Config { limite, ..Config::default() }
 }
 
+/// Com limite 0 todo módulo que depende de outro viola, e a conascência dele aparece.
 pub(super) fn tudo(t: &Tmp) -> Resultado {
     analisar(&t.0, &Config { limite: 0, ..Config::default() })
 }

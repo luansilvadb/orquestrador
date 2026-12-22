@@ -552,15 +552,19 @@ impl Indice {
     /// O arquivo ou a pasta de um `path.resolve`/`join` a partir da pasta de quem o escreve. Só o que existe é
     /// dependência, sem busca de extensão nem de `index`: a pasta são os arquivos de código diretos dela, e a que não tem
     /// nenhum é um caminho sem código do outro lado, não uma dúvida. A pasta que contém quem a escreve (a própria ou uma
-    /// acima) é a base de outros caminhos (a raiz de um servidor, a do repositório) e não diz que arquivos dela se usam.
+    /// acima) é a base de outros caminhos (a raiz de um servidor, a do repositório) e não diz que arquivos dela se usam:
+    /// não é dependência, mas algum deles se usa, e por isso a coesão dela fica em dúvida.
     fn citado_por_caminho(&self, arquivo: &str, caminho: &str) -> Resolucao {
         let Some(alvo) = resolver_relativo(pasta_de(arquivo), caminho).filter(|alvo| !instalado(alvo)) else { return Resolucao::Externa };
         if self.sistema.arquivo(&alvo) {
             return Resolucao::Interna(alvo);
         }
+        if sob(arquivo, &alvo) {
+            return Resolucao::CitadaDeDentro(alvo);
+        }
         let de_codigo = |nome: &String| nome.rsplit_once('.').is_some_and(|(_, e)| EXTENSOES.contains(&e.to_ascii_lowercase().as_str()));
         let na_pasta = self.sistema.listagem.as_ref().and_then(|l| l.pastas.get(&alvo));
-        match !sob(arquivo, &alvo) && na_pasta.is_some_and(|arquivos| arquivos.iter().any(de_codigo)) {
+        match na_pasta.is_some_and(|arquivos| arquivos.iter().any(de_codigo)) {
             true => Resolucao::Interna(format!("{alvo}/")),
             false => Resolucao::Externa,
         }
@@ -657,9 +661,13 @@ impl Indice {
         self.raiz_de(arquivo).map(|pasta| &self.pacotes[pasta])
     }
 
+    /// Se a versão que vale para o arquivo é a do registro: a faixa que o `package.json` mais próximo a declarar o nome
+    /// escreve, se ele não é de um workspace. Um `package.json` no meio do caminho sem a dependência não muda nenhum dos
+    /// dois. O pacote que importa o próprio nome sem o declarar se auto-importa, declare o que declarar quem está acima.
     fn e_do_registro(&self, arquivo: &str, nome: &str) -> bool {
         let local = |v: &str| v.starts_with("workspace:") || caminho_da_versao(v).is_some();
-        self.pacote_de(arquivo).is_some_and(|p| !p.membro && p.dependencias.get(nome).is_some_and(|v| !local(v)))
+        let auto_import = self.pacote_de(arquivo).is_some_and(|p| p.nome.as_deref() == Some(nome) && !p.dependencias.contains_key(nome));
+        !auto_import && self.declaracao(arquivo, nome).is_some_and(|(pasta, versao)| !self.pacotes[pasta].membro && !local(versao))
     }
 
     /// Se o nome é de um pacote do projeto: de um workspace, ou o do próprio arquivo.

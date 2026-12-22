@@ -147,7 +147,8 @@ pub struct Membro {
     pub pasta: bool,
 }
 
-/// Os grupos sem relação entre si, cada um com o mais citado primeiro (a ordem do motor).
+/// Os grupos sem relação entre si, cada um com o mais citado primeiro (a ordem do motor): é o caminho dele que dá o
+/// rótulo da linha do grupo.
 pub fn grupos(m: &Modulo) -> Vec<Vec<Membro>> {
     let membro = |i: &orquestrador_core::ide::saude::Item| {
         let nome = nome_arquivo(&i.caminho).to_string() + if i.pasta { "/" } else { "" };
@@ -308,13 +309,18 @@ mod testes {
     }
 
     #[test]
-    fn grupos_com_os_nomes_e_a_barra_na_subpasta() {
+    fn grupos_com_o_mais_citado_na_frente_os_nomes_e_a_barra_na_subpasta() {
         let item = |caminho: &str, pasta| Filho { caminho: caminho.into(), pasta };
         let mut m = modulo("src", false, true);
-        m.coesao.componentes = vec![vec![item("src/total.ts", false), item("src/api", true)]];
+        m.coesao.componentes = vec![
+            vec![item("src/total.ts", false), item("src/api", true)],
+            vec![item("src/frete", true), item("src/cep.ts", false)],
+        ];
         let g = grupos(&m);
         assert_eq!(g[0].iter().map(|x| x.nome.as_str()).collect::<Vec<_>>(), ["total.ts", "api/"]);
-        assert_eq!(g[0][0].caminho, "src/total.ts");
+        // O rótulo da linha é o primeiro de cada grupo, com o caminho completo; a subpasta, sem a "/" do nome.
+        let rotulos: Vec<(&str, bool)> = g.iter().map(|g| (g[0].caminho.as_str(), g[0].pasta)).collect();
+        assert_eq!(rotulos, [("src/total.ts", false), ("src/frete", true)]);
     }
 
     #[test]

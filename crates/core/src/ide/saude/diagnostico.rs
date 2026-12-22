@@ -2,6 +2,7 @@
 use super::{Citacao, Contagem};
 use crate::ide::search::{reason_text, Skipped};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -27,6 +28,9 @@ pub struct Diagnostico {
     pub ate_o_pacote: usize,
     /// Pastas sem coesão avaliada ("" é a raiz).
     pub coesao_nao_avaliada: Vec<String>,
+    /// Das pastas sem coesão avaliada, as que um arquivo de dentro delas cita por um caminho (algo delas é usado e não se
+    /// sabe o quê), cada uma com a primeira citação. Não é um import não resolvido.
+    pub citadas_de_dentro: BTreeMap<String, Citacao>,
     /// Quantos arquivos há de cada extensão que pode citar código e não é lida, da mais numerosa à menos: a pasta de cada
     /// um e as de cima estão entre as sem coesão avaliada.
     pub citam_sem_ler: Vec<(String, usize)>,
@@ -68,7 +72,11 @@ impl Diagnostico {
         }
         let _ = writeln!(t, "Pastas com coesão não avaliada: {}", self.coesao_nao_avaliada.len());
         for pasta in &self.coesao_nao_avaliada {
-            let _ = writeln!(t, "  {}", if pasta.is_empty() { "(raiz)" } else { pasta });
+            let nome = if pasta.is_empty() { "(raiz)" } else { pasta };
+            let motivo = self.citadas_de_dentro.get(pasta).map_or(String::new(), |c| {
+                format!("  (um arquivo de dentro dela a cita por um caminho, e não se sabe o que usa: {}:{})", c.arquivo, c.linha)
+            });
+            let _ = writeln!(t, "  {nome}{motivo}");
         }
         let _ = writeln!(t, "Arquivos que deixam pastas sem coesão: {}", self.citam_sem_ler.iter().map(|(_, n)| n).sum::<usize>());
         for (extensao, n) in &self.citam_sem_ler {

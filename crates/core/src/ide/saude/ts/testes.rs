@@ -1999,3 +1999,83 @@ fn link_e_file_para_fora_do_projeto_nao_viram_pacote() {
         assert_eq!((r.diagnostico.dependencias_resolvidas, ate_o_pacote(&r)), (0, "0".to_string()), "{versao}");
     }
 }
+
+#[test]
+fn a_pasta_citada_de_dentro_dela_fica_sem_coesao_avaliada() {
+    // `pacote` tem dois grupos, `{a, b}` e `{d, meio}`, e um arquivo de `meio/sub` monta o caminho até ela: algo dela é
+    // usado, não se sabe o quê. `m`, acima, e `meio`, no caminho, também têm dois grupos e continuam avaliadas.
+    let t = projeto(
+        "de-dentro",
+        &[
+            ("m/um.js", "require('./pacote/a');\n"),
+            ("m/dois.js", "require('./tres');\n"),
+            ("m/tres.js", ""),
+            ("m/pacote/a.js", "require('./b');\n"),
+            ("m/pacote/b.js", ""),
+            ("m/pacote/d.js", ""),
+            ("m/pacote/meio/um.js", "require('./sub/y');\n"),
+            ("m/pacote/meio/dois.js", "require('./tres');\n"),
+            ("m/pacote/meio/tres.js", ""),
+            ("m/pacote/meio/sub/x.js", "const path = require('path');\nrequire('./y');\nrequire('../../d');\npath.join(__dirname, '../..');\n"),
+            ("m/pacote/meio/sub/y.js", ""),
+        ],
+    );
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!(caminhos(&r), ["m", "m/pacote/meio"]);
+    // Sem dependência, nome nem import não resolvido por causa da citação: são os sete `require`.
+    let d = &r.diagnostico;
+    assert_eq!((d.dependencias_resolvidas, d.nao_resolvidos.len()), (7, 0));
+    assert_eq!(d.coesao_nao_avaliada, ["m/pacote"]);
+    let r = tudo(&t);
+    assert_eq!(dependencia(&r, "m/pacote/meio/sub", "m/pacote").citacoes.len(), 1);
+    let texto = r.diagnostico.texto();
+    let motivo = "\n  m/pacote  (um arquivo de dentro dela a cita por um caminho, e não se sabe o que usa: m/pacote/meio/sub/x.js:4)\n";
+    assert!(texto.contains(motivo), "{texto}");
+}
+
+#[test]
+fn a_propria_pasta_e_a_raiz_citadas_de_dentro_tambem_ficam_em_duvida() {
+    // Pasta sem código direto também vale: o que se usa dela pode estar em qualquer filho.
+    let t = projeto(
+        "de-dentro-raiz",
+        &[
+            ("so/pastas/um/x.js", "const path = require('path');\npath.join(__dirname, '..');\n"),
+            ("app/x.js", "const path = require('path');\npath.join(__dirname, '.');\npath.resolve(__dirname, '..');\n"),
+        ],
+    );
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["", "app", "so/pastas"]);
+    assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (0, Vec::new()));
+}
+
+#[test]
+fn a_versao_do_registro_e_a_da_declaracao_que_vale_para_o_arquivo() {
+    // Um `package.json` que só configura o tipo dos arquivos, no meio do caminho, não muda o que o app declara.
+    let r = resolver(&[
+        ("package.json", r#"{"workspaces":["p/*"]}"#),
+        ("p/lib/package.json", r#"{"name":"lib","main":"index.js"}"#),
+        ("p/lib/index.js", ""),
+        // Fora dos workspaces, a faixa de versões é a do registro.
+        ("app/package.json", r#"{"name":"app","dependencies":{"lib":"^1.0.0"}}"#),
+        ("app/a.js", "import 'lib';\n"),
+        ("app/src/package.json", r#"{"type":"module"}"#),
+        ("app/src/b.js", "import 'lib';\n"),
+        // Num pacote do workspace, a mesma faixa é a do pacote daqui, com o `package.json` no meio também.
+        ("p/app/package.json", r#"{"name":"outro","dependencies":{"lib":"^1.0.0"}}"#),
+        ("p/app/src/package.json", r#"{"type":"module"}"#),
+        ("p/app/src/c.js", "import 'lib';\n"),
+    ]);
+    assert_eq!(r.externos(), ["lib", "lib"]);
+    assert_eq!(r.alvos("p/app/src/c.js"), ["p/lib/index.js"]);
+}
+
+#[test]
+fn o_auto_import_nao_vira_do_registro_por_causa_de_quem_esta_acima() {
+    let r = resolver(&[
+        ("package.json", r#"{"dependencies":{"lib":"^1.0.0"}}"#),
+        ("vendor/lib/package.json", r#"{"name":"lib","exports":"./index.js"}"#),
+        ("vendor/lib/index.js", ""),
+        ("vendor/lib/teste.js", "import 'lib';\n"),
+    ]);
+    assert_eq!(r.alvos("vendor/lib/teste.js"), ["vendor/lib/index.js"]);
+}

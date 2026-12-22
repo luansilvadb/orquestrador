@@ -139,8 +139,8 @@ impl Leitor for Go {
                     ligacoes.extend(longas(apelido.as_deref().unwrap_or(ultimo)));
                     continue;
                 }
-                // O de Go sempre sabe a pasta: não há pacote sem arquivo.
-                Resolucao::Pacote(_) | Resolucao::Externa => continue,
+                // O de Go sempre sabe a pasta: não há pacote sem arquivo, nem pasta citada de dentro.
+                Resolucao::Pacote(_) | Resolucao::CitadaDeDentro(_) | Resolucao::Externa => continue,
             };
             let destino = projeto.indice::<Pacotes>().and_then(|p| p.0.get(alvo.trim_end_matches('/')));
             let declarado = destino.and_then(|d| d.nome.clone());

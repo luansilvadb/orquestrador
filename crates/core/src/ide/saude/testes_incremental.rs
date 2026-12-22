@@ -536,3 +536,21 @@ fn em_ts_o_pacote_sem_build_passa_a_arquivo_quando_o_build_aparece_e_volta() {
     c.escrever("p/lib/package.json", r#"{"name":"lib","exports":"./dist/index.js"}"#);
     assert_eq!(c.rodar().resultado, sem_build.resultado);
 }
+
+#[test]
+fn em_ts_a_citacao_de_dentro_entra_e_sai_como_do_zero() {
+    let com = "const path = require('path');\npath.join(__dirname, '..');\n";
+    let mut c = Cenario::novo("ts-de-dentro", &[("app/a.js", "require('./b');\n"), ("app/b.js", ""), ("app/sub/x.js", com)]);
+    let sem_coesao = |r: &Rodada| r.resultado.diagnostico.coesao_nao_avaliada.clone();
+    assert_eq!(sem_coesao(&c.rodar()), ["app"]);
+    // Quem cita não é julgado de novo quando outro muda, e a dúvida dele continua; o limite só refaz as medidas.
+    c.escrever("app/b.js", "require('./a');\n");
+    let r = c.rodar();
+    assert_eq!((sem_coesao(&r), r.julgados), (vec!["app".to_string()], vec!["app/b.js".to_string()]));
+    c.config.limite = 1;
+    assert_eq!(sem_coesao(&c.rodar()), ["app"]);
+    c.escrever("app/sub/x.js", "const path = require('path');\n");
+    assert!(sem_coesao(&c.rodar()).is_empty());
+    c.escrever("app/sub/x.js", com);
+    assert_eq!(sem_coesao(&c.rodar()), ["app"]);
+}

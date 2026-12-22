@@ -121,6 +121,7 @@ fn um_projeto_real() {
             let (classe, detalhe) = match &resolucao {
                 Resolucao::Interna(alvo) => ("interna", alvo.as_str()),
                 Resolucao::Pacote(raiz) => ("pacote", raiz.as_str()),
+                Resolucao::CitadaDeDentro(pasta) => ("de-dentro", pasta.as_str()),
                 Resolucao::Externa => ("externa", ""),
                 Resolucao::NaoResolvida(motivo) => ("nao", motivo.as_ref()),
             };

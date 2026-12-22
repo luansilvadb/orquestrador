@@ -319,6 +319,11 @@ impl Analisador {
                 diagnostico.nao_resolvidos.extend_from_slice(&julgado.nao_resolvidos);
                 em_duvida.extend(ate_a_raiz(pasta_de(rel)));
             }
+            // Só a pasta citada: para as de cima e as do caminho até o arquivo, a ligação é interna a um filho delas.
+            for (pasta, citacao) in &julgado.citadas_de_dentro {
+                em_duvida.insert(pasta);
+                diagnostico.citadas_de_dentro.entry(pasta.clone()).or_insert_with(|| citacao.clone());
+            }
             arestas.extend(&julgado.arestas);
             let em_volta = julgado.arestas.iter().flat_map(Aresta::em_volta);
             // Uma raiz que não é fronteira de pacote (a pasta sem `name` de um `link:`) não tem código "dela" por essa
