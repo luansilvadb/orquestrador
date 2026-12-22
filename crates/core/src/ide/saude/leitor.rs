@@ -69,10 +69,8 @@ pub(crate) const MUITOS_ARGUMENTOS: usize = 4;
 /// dela, não vai como alvo certo: não se sabe se ele cruza.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ligacao {
-    /// O nome de um item do alvo, ou o do próprio módulo, e quantas vezes o arquivo o usa. `modulo` é o módulo escrito
-    /// dentro do alvo em que o nome está (o `a::b` de um `mod a { mod b { … } }`, em Rust): dois deles podem ter o mesmo
-    /// nome no mesmo arquivo. Vazio quando o alvo é o próprio módulo.
-    Nome { alvo: String, modulo: String, nome: String, usos: usize },
+    /// O nome de um item do alvo, ou o do próprio módulo, e quantas vezes o arquivo o usa.
+    Nome { alvo: String, nome: String, usos: usize },
     /// Uma chamada com `MUITOS_ARGUMENTOS` ou mais e destino certo.
     Chamada { alvo: String, funcao: String, argumentos: usize, linha: u32, coluna: u32 },
     /// Uma chamada dessas sem destino certo; `alvos` são os arquivos (ou pastas) por onde o nome pode passar, e `None`
@@ -80,6 +78,35 @@ pub(crate) enum Ligacao {
     ChamadaIncerta { alvos: Option<Vec<String>> },
     /// Um import curinga do alvo: os nomes que ele traz não se sabem.
     Curinga { alvo: String },
+    /// O mesmo que `Nome`, como a medida crua o segue até a definição (`cru`).
+    Usado(Ponto),
+    /// O que o arquivo oferece a quem o usa: é por onde a medida crua segue.
+    Oferta(Oferta),
+}
+
+/// O fim do caminho de um `use x::*`: tudo o que há ali, sem dizer nome nenhum.
+pub(crate) const TUDO: &str = "*";
+
+/// O que se escreve a partir de um lugar: `["m1", "carregar"]` no `m1::carregar()` de quem importou `m1` dali.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Ponto {
+    /// Onde se definem nomes: um arquivo, em Rust com o módulo escrito nele (`arquivo::a::b`, que dois podem ter o mesmo
+    /// nome no mesmo arquivo), ou um pacote, pela pasta com "/" no fim.
+    pub lugar: String,
+    /// Vazio é o próprio lugar.
+    pub caminho: Vec<String>,
+}
+
+/// Um nome que um lugar oferece.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Oferta {
+    pub lugar: String,
+    /// `None` é tudo o que há em `de`: `export * from`, `pub use x::*`.
+    pub nome: Option<String>,
+    /// O que ele repassa. `None` quando é definido ali, ou quando não se sabe de onde vem.
+    pub de: Option<Ponto>,
+    /// Se também passa a quem repassa por inteiro o lugar: não o `default` de um `export *`, nem o que não é `pub`.
+    pub aberta: bool,
 }
 
 /// Para onde um import aponta.

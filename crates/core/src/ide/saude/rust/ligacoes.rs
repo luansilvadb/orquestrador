@@ -5,34 +5,57 @@
 //! O nome é o item onde o caminho termina; o módulo citado sem item é o próprio nome, e o de um `include!` é o do arquivo.
 //! Um `use *` não dá nome nenhum: os nomes soltos que ele traz não se sabem, e ele é contado à parte. O de um enum só traz
 //! variantes, e o nome é o enum.
+//!
+//! À parte vai o que a medida crua segue até a definição (`cru`): cada caminho a partir do módulo em que ele chega, com o
+//! que vem depois, e o que cada módulo do arquivo oferece. O `pub use` aparece ali como repasse, e não se segue aqui.
 use super::super::caminho::pasta_de;
-use super::super::leitor::{ImportBruto, Ligacao, Resolucao};
+use super::super::leitor::{ImportBruto, Ligacao, Oferta, Ponto, Resolucao, TUDO};
 use super::arvore::Indice;
-use super::fonte::{Caminho, Chamada, Citado, Fim, Fonte, Uso, INCLUIDO};
+use super::fonte::{Caminho, Chamada, Citado, Fim, Fonte, Uso, Vis, INCLUIDO};
 use super::nomes::Alvo;
 use super::rastro;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// `use` que leva a `use` além disto não se segue: ciclo, ou coisa que ninguém escreve.
 pub(super) const SALTOS: usize = 8;
 
-/// Os nomes usados, como (arquivo alvo, módulo escrito nele, nome), e quantas vezes cada um.
-type Nomes = BTreeMap<(String, String, String), usize>;
+/// O que o arquivo usa de outros.
+#[derive(Default)]
+struct Usados {
+    /// Os nomes, como (arquivo alvo, nome), e quantas vezes cada um.
+    nomes: BTreeMap<(String, String), usize>,
+    /// Para a medida crua.
+    pontos: BTreeSet<Ponto>,
+}
+
+impl Usados {
+    /// Mais `vezes` usos do destino; com 0, só garante que ele esteja lá.
+    fn usar(&mut self, destino: &Destino, vezes: usize) {
+        let usos = self.nomes.entry((destino.arquivo.clone(), destino.nome.clone())).or_default();
+        *usos = (*usos + vezes).max(1);
+        self.pontos.insert(destino.ponto());
+    }
+}
 
 /// Onde um caminho termina.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Destino {
     arquivo: String,
-    /// O módulo escrito no arquivo em que o nome está (`Indice::escrito_em`).
-    dentro: String,
+    /// O arquivo e o módulo escrito nele em que o nome está (`Ponto`).
+    lugar: String,
     nome: String,
-    /// O caminho inteiro são módulos.
-    modulo: bool,
+    /// Do nome em diante, como está escrito: o `Tipo::novo` de um `modulo::Tipo::novo`. Vazio quando o caminho inteiro são
+    /// módulos, e o nome é o do último.
+    caminho: Vec<String>,
 }
 
 impl Destino {
-    fn chave(&self) -> (String, String, String) {
-        (self.arquivo.clone(), self.dentro.clone(), self.nome.clone())
+    fn e_modulo(&self) -> bool {
+        self.caminho.is_empty()
+    }
+
+    fn ponto(&self) -> Ponto {
+        Ponto { lugar: self.lugar.clone(), caminho: self.caminho.clone() }
     }
 }
 
@@ -63,19 +86,38 @@ pub(super) fn usos_de(fonte: &Fonte, mut bloco: usize, nome: &str) -> Vec<usize>
 /// Os nomes e as chamadas do arquivo `nome`. `resolvidos[i]` é para onde o motor levou `imports[i]`.
 pub(super) fn de(indice: &Indice, nome: &str, fonte: &Fonte, imports: &[ImportBruto], resolvidos: &[Resolucao]) -> Vec<Ligacao> {
     let arquivo = Arquivo { indice, nome, fonte };
-    let mut nomes = Nomes::new();
+    let mut usados = Usados::default();
     let mut ligacoes = Vec::new();
-    arquivo.caminhos(imports, resolvidos, &mut nomes);
-    arquivo.usos(&mut nomes);
+    // Aonde leva cada `use`, na ordem deles.
+    let fim = |uso: &Uso| if uso.nome.is_none() { Fim::Prefixo } else { Fim::Use };
+    let destinos: Vec<Option<Destino>> =
+        fonte.usos.iter().map(|u| if u.de_macro { None } else { arquivo.destino(u.escopo, &u.caminho, fim(u), true) }).collect();
+    let pontos: Vec<Option<Ponto>> = (0..destinos.len()).map(|i| arquivo.ponto(i, &destinos, SALTOS)).collect();
+    arquivo.caminhos(imports, resolvidos, &pontos, &mut usados);
+    arquivo.usos(&destinos, &mut usados);
     for uso in fonte.usos.iter().filter(|u| u.nome.is_none() && !u.de_macro) {
         match arquivo.glob(uso) {
-            Some(Ligacao::Nome { alvo, modulo, nome, .. }) => {
-                nomes.entry((alvo, modulo, nome)).or_insert(1);
+            Some(Ligacao::Nome { alvo, nome, .. }) => {
+                usados.nomes.entry((alvo, nome)).or_insert(1);
             }
             outro => ligacoes.extend(outro),
         }
     }
-    ligacoes.extend(nomes.into_iter().map(|((alvo, modulo, nome), usos)| Ligacao::Nome { alvo, modulo, nome, usos }));
+    // O que só um repasse liga ao módulo não chegou acima. Do módulo inteiro, `usos` já disse se conta.
+    for (uso, ponto) in fonte.usos.iter().zip(&pontos) {
+        let Some(mut ponto) = ponto.clone().filter(|p| !p.caminho.is_empty()) else { continue };
+        // Aberto por um `use *`, pode ser um enum, que é um nome, ou um módulo, que não dá nenhum: quem o segue diz.
+        if uso.nome.is_none() {
+            ponto.caminho.push(TUDO.to_string());
+        }
+        usados.pontos.insert(ponto);
+    }
+    for (bloco, caminho) in &fonte.anonimos {
+        usados.pontos.extend(arquivo.por_um_repasse(*bloco, caminho, |i| pontos[i].clone()));
+    }
+    ligacoes.extend(usados.nomes.into_iter().map(|((alvo, nome), usos)| Ligacao::Nome { alvo, nome, usos }));
+    ligacoes.extend(usados.pontos.into_iter().map(Ligacao::Usado));
+    ligacoes.extend(arquivo.ofertas(pontos).into_iter().map(Ligacao::Oferta));
     for chamada in &fonte.chamadas {
         let Chamada { argumentos, linha, coluna, .. } = *chamada;
         match arquivo.certeza(chamada) {
@@ -93,13 +135,19 @@ impl Arquivo<'_> {
         self.indice.nos_de(self.nome, self.fonte.escopos[bloco].modulo)
     }
 
-    /// Um uso por caminho escrito no código, do item em que ele termina; um `include!` usa o arquivo pelo nome.
-    fn caminhos(&self, imports: &[ImportBruto], resolvidos: &[Resolucao], nomes: &mut Nomes) {
+    /// Um uso por caminho escrito no código, do item em que ele termina; um `include!` usa o arquivo pelo nome. `pontos` são
+    /// os dos `use`.
+    fn caminhos(&self, imports: &[ImportBruto], resolvidos: &[Resolucao], pontos: &[Option<Ponto>], usados: &mut Usados) {
         for (import, resolucao) in imports.iter().zip(resolvidos) {
-            let Resolucao::Interna(alvo) = resolucao else { continue };
-            if import.especificador.starts_with(INCLUIDO) {
+            let alvo = match resolucao {
+                Resolucao::Interna(alvo) => Some(alvo),
+                Resolucao::Externa => None,
+                _ => continue,
+            };
+            if let (Some(alvo), true) = (alvo, import.especificador.starts_with(INCLUIDO)) {
                 let nome = alvo.rsplit('/').next().unwrap_or(alvo);
-                *nomes.entry((alvo.clone(), String::new(), nome.to_string())).or_default() += 1;
+                *usados.nomes.entry((alvo.clone(), nome.to_string())).or_default() += 1;
+                usados.pontos.insert(Ponto { lugar: alvo.clone(), caminho: Vec::new() });
                 continue;
             }
             let Some((bloco, resto)) = import.especificador.split_once(' ') else { continue };
@@ -109,46 +157,117 @@ impl Arquivo<'_> {
             if citado.de_use || resto.starts_with("mod ") {
                 continue;
             }
+            let Some(alvo) = alvo else {
+                // O de um `macro_rules!` parte de onde a macro for usada.
+                if !citado.solto {
+                    usados.pontos.extend(self.por_um_repasse(bloco, &citado.caminho, |i| pontos[i].clone()));
+                }
+                continue;
+            };
             if let Some(destino) = self.destino(bloco, &citado.caminho, citado.fim, false).filter(|d| d.arquivo == *alvo) {
-                *nomes.entry(destino.chave()).or_default() += 1;
+                usados.usar(&destino, 1);
             }
         }
     }
 
+    /// O que o `use` da posição `i` traz: o destino dele ou, sem um, o que outro `use` do arquivo diz do começo do caminho.
+    fn ponto(&self, i: usize, destinos: &[Option<Destino>], saltos: usize) -> Option<Ponto> {
+        if let Some(destino) = &destinos[i] {
+            return Some(destino.ponto());
+        }
+        let uso = &self.fonte.usos[i];
+        let outro = |j: usize| if j == i || saltos == 0 { None } else { self.ponto(j, destinos, saltos - 1) };
+        (!uso.de_macro).then(|| self.por_um_repasse(uso.escopo, &uso.caminho, outro)).flatten()
+    }
+
+    /// O `m1::carregar` de um `use fachada::m1;` em que a fachada só repassa o `m1`. Para a resolução, o que vem depois de um
+    /// item é dele, e o caminho é de fora: aqui ele parte do `use`, e quem o segue diz se `m1` é um módulo ou um tipo.
+    /// `ponto` diz o que o `use` de uma posição traz.
+    fn por_um_repasse(&self, bloco: usize, caminho: &Caminho, ponto: impl Fn(usize) -> Option<Ponto>) -> Option<Ponto> {
+        let (primeiro, dentro) = caminho.segmentos.split_first()?;
+        if caminho.global || dentro.is_empty() {
+            return None;
+        }
+        let mut achados = usos_de(self.fonte, bloco, primeiro).into_iter().map(ponto);
+        let mut achado = achados.next()??;
+        // De um módulo que se vê, a resolução já disse o que há.
+        if achado.caminho.is_empty() || !achados.all(|outro| outro.as_ref() == Some(&achado)) {
+            return None;
+        }
+        achado.caminho.extend_from_slice(dentro);
+        Some(achado)
+    }
+
     /// O que os `use` trazem: cada nome solto escrito é um uso; o que ninguém escreve (um `pub use`, um trait dos métodos,
-    /// um `as _`) é um uso só.
-    fn usos(&self, nomes: &mut Nomes) {
+    /// um `as _`) é um uso só. `destinos` são os deles.
+    fn usos(&self, destinos: &[Option<Destino>], usados: &mut Usados) {
         let fonte = self.fonte;
-        let destinos: Vec<Option<Destino>> = (fonte.usos.iter())
-            .map(|u| if u.nome.is_none() || u.de_macro { None } else { self.destino(u.escopo, &u.caminho, Fim::Use, true) })
-            .collect();
+        let com_nome = || fonte.usos.iter().zip(destinos).filter_map(|(uso, destino)| Some((uso.nome.as_ref()?, destino.as_ref()?)));
         for ((bloco, nome), vezes) in &fonte.referencias {
             let mut achados = usos_de(fonte, *bloco, nome).into_iter().map(|i| destinos[i].as_ref());
             let Some(Some(destino)) = achados.next() else { continue };
             // Mais de um `use` com o nome, com destinos diferentes (variantes de `cfg`): não se sabe qual é.
-            if !destino.modulo && achados.all(|d| d == Some(destino)) {
-                *nomes.entry(destino.chave()).or_default() += vezes;
+            if !destino.e_modulo() && achados.all(|d| d == Some(destino)) {
+                usados.usar(destino, *vezes);
             }
         }
-        for destino in destinos.iter().flatten().filter(|d| !d.modulo) {
-            nomes.entry(destino.chave()).or_insert(1);
+        for (_, destino) in com_nome().filter(|(_, d)| !d.e_modulo()) {
+            usados.usar(destino, 0);
         }
         for (bloco, caminho) in &fonte.anonimos {
             if let Some(destino) = self.destino(*bloco, caminho, Fim::Use, true) {
-                nomes.entry(destino.chave()).or_insert(1);
+                usados.usar(&destino, 0);
             }
         }
         // O módulo é o próprio nome só quando nada dele é citado: nem por `modulo::…` no código, nem aberto por um
         // `use modulo::*`, nem por outro nome no arquivo.
-        let com_item: HashSet<String> = nomes.keys().map(|(alvo, _, _)| alvo.clone()).collect();
-        for (uso, destino) in fonte.usos.iter().zip(destinos) {
-            let Some(destino) = destino.filter(|d| d.modulo) else { continue };
-            let Some(nome) = &uso.nome else { continue };
+        let com_item: HashSet<String> = usados.nomes.keys().map(|(alvo, _)| alvo.clone()).collect();
+        for (nome, destino) in com_nome().filter(|(_, d)| d.e_modulo()) {
             let como_caminho = fonte.caminhos.iter().any(|(_, primeiro)| primeiro == nome);
             let aberto = fonte.usos.iter().any(|u| u.nome.is_none() && u.caminho.segmentos.first() == Some(nome));
             if !como_caminho && !aberto && !com_item.contains(&destino.arquivo) {
-                nomes.entry(destino.chave()).or_insert(1);
+                usados.usar(destino, 0);
             }
+        }
+    }
+
+    /// O que os módulos do arquivo oferecem: os submódulos, os itens que se veem de fora e o que os `use` repassam. O `use` e o
+    /// submódulo privados também contam, que os módulos de dentro os alcançam. `pontos` são os dos `use`.
+    fn ofertas(&self, pontos: Vec<Option<Ponto>>) -> Vec<Oferta> {
+        let fonte = self.fonte;
+        let mut ofertas = Vec::new();
+        for bloco in (0..fonte.escopos.len()).filter(|&bloco| fonte.escopos[bloco].modulo == bloco) {
+            let Some(&no) = self.nos(bloco).first() else { continue };
+            let lugar = self.lugar(self.nome, no);
+            let mut oferecer = |nome: Option<&String>, de: Option<Ponto>, vis: &Vis| {
+                ofertas.push(Oferta { lugar: lugar.clone(), nome: nome.cloned(), de, aberta: *vis != Vis::Privada });
+            };
+            for (uso, ponto) in fonte.usos.iter().zip(&pontos).filter(|(u, _)| !u.de_macro && u.escopo == bloco) {
+                // Sem se saber aonde leva, o nome só serve para a busca não o procurar num `use *` ao lado.
+                if ponto.is_some() || uso.nome.is_some() && uso.vis != Vis::Privada {
+                    oferecer(uso.nome.as_ref(), ponto.clone(), &uso.vis);
+                }
+            }
+            for item in fonte.itens.iter().filter(|i| i.dono == bloco && i.vis != Vis::Privada) {
+                oferecer(Some(&item.nome), None, &item.vis);
+            }
+            for (nome, filhos) in &self.indice.nos[no].filhos {
+                let vis = filhos.iter().map(|&f| &self.indice.nos[f].vis).find(|vis| **vis != Vis::Privada);
+                // Direto da árvore: a resolução hesita entre um `mod` sob `cfg` e o que um `use *` ao lado poderia trazer.
+                if let Some(Ok(filho)) = self.indice.filho(no, nome) {
+                    let lugar = self.lugar(&self.indice.alvo_de(filho, no), filho);
+                    oferecer(Some(nome), Some(Ponto { lugar, caminho: Vec::new() }), vis.unwrap_or(&Vis::Privada));
+                }
+            }
+        }
+        ofertas
+    }
+
+    /// O módulo `no`, que se chega a ele por `arquivo`, como lugar de um `Ponto`.
+    fn lugar(&self, arquivo: &str, no: usize) -> String {
+        match self.indice.escrito_em(no) {
+            dentro if dentro.is_empty() => arquivo.to_string(),
+            dentro => format!("{arquivo}::{dentro}"),
         }
     }
 
@@ -156,7 +275,7 @@ impl Arquivo<'_> {
     fn glob(&self, uso: &Uso) -> Option<Ligacao> {
         let mut ligacoes = self.nos(uso.escopo).iter().map(|&no| match self.indice.seguir(no, uso.escopo, &uso.caminho, Fim::Prefixo, true) {
             Alvo::Item(modulo) => match uso.caminho.segmentos.last().filter(|nome| self.indice.e_enum(modulo, nome)) {
-                Some(nome) => Some(Ligacao::Nome { alvo: self.indice.alvo_de(modulo, no), modulo: self.indice.escrito_em(modulo), nome: nome.clone(), usos: 1 }),
+                Some(nome) => Some(Ligacao::Nome { alvo: self.indice.alvo_de(modulo, no), nome: nome.clone(), usos: 1 }),
                 None => Some(Ligacao::Curinga { alvo: self.indice.alvo_de(modulo, no) }),
             },
             Alvo::Modulo(modulo) | Alvo::Oculto(modulo) | Alvo::Incerto(modulo) => Some(Ligacao::Curinga { alvo: self.indice.alvo_de(modulo, no) }),
@@ -168,17 +287,17 @@ impl Arquivo<'_> {
 
     /// O destino do caminho, se é o mesmo em todas as árvores em que o arquivo está.
     fn destino(&self, bloco: usize, caminho: &Caminho, fim: Fim, de_use: bool) -> Option<Destino> {
-        let mut destinos = self.nos(bloco).iter().map(|&no| match self.indice.seguir(no, bloco, caminho, fim, de_use) {
-            Alvo::Modulo(modulo) => {
-                let nome = self.indice.nos[modulo].nome.clone();
-                Some(Destino { arquivo: self.indice.alvo_de(modulo, no), dentro: self.indice.escrito_em(modulo), nome, modulo: true })
-            }
-            Alvo::Item(modulo) => {
-                let (caminho, i) = self.item(no, bloco, caminho, de_use)?;
-                let nome = caminho.segmentos[i].clone();
-                Some(Destino { arquivo: self.indice.alvo_de(modulo, no), dentro: self.indice.escrito_em(modulo), nome, modulo: false })
-            }
-            _ => None,
+        let mut destinos = self.nos(bloco).iter().map(|&no| {
+            let (modulo, nome, caminho) = match self.indice.seguir(no, bloco, caminho, fim, de_use) {
+                Alvo::Modulo(modulo) => (modulo, self.indice.nos[modulo].nome.clone(), Vec::new()),
+                Alvo::Item(modulo) => {
+                    let (caminho, i) = self.item(no, bloco, caminho, de_use)?;
+                    (modulo, caminho.segmentos[i].clone(), caminho.segmentos[i..].to_vec())
+                }
+                _ => return None,
+            };
+            let arquivo = self.indice.alvo_de(modulo, no);
+            Some(Destino { lugar: self.lugar(&arquivo, modulo), arquivo, nome, caminho })
         });
         let primeiro = destinos.next()??;
         destinos.all(|d| d.as_ref() == Some(&primeiro)).then_some(primeiro)

@@ -2,7 +2,7 @@
 //! import do Go é o pacote, que é uma pasta, então todo alvo interno é uma pasta, e os arquivos de um pacote se usam sem
 //! import. Para a conascência, o que o arquivo escreve como `pacote.Nome`.
 use super::caminho::{nome_de, pasta_de, sob};
-use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Linhas, Preparado, Projeto, Resolucao, MUITOS_ARGUMENTOS};
+use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Linhas, Ponto, Preparado, Projeto, Resolucao, MUITOS_ARGUMENTOS};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -151,7 +151,7 @@ impl Leitor for Go {
             let destino = projeto.indice::<Pacotes>().and_then(|p| p.0.get(alvo.trim_end_matches('/')));
             let declarado = destino.and_then(|d| d.nome.clone());
             let pacote = declarado.clone().unwrap_or_else(|| ultimo.to_string());
-            let so_o_pacote = || Ligacao::Nome { alvo: alvo.clone(), modulo: String::new(), nome: pacote.clone(), usos: 1 };
+            let usado = |nome: Option<&String>| Ligacao::Usado(Ponto { lugar: alvo.clone(), caminho: nome.into_iter().cloned().collect() });
             match apelido.as_deref() {
                 Some(".") => {
                     ligacoes.push(Ligacao::Curinga { alvo: alvo.clone() });
@@ -186,7 +186,8 @@ impl Leitor for Go {
                             ligacoes.extend(longa.then(incerta));
                             continue;
                         }
-                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), modulo: String::new(), nome: uso.nome.clone(), usos: 1 });
+                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome: uso.nome.clone(), usos: 1 });
+                        ligacoes.push(usado(Some(&uso.nome)));
                         if longa {
                             let funcao = format!("{pacote}.{}", uso.nome);
                             let Uso { argumentos, linha, coluna, .. } = *uso;
@@ -194,7 +195,8 @@ impl Leitor for Go {
                         }
                     }
                     if so_citado {
-                        ligacoes.push(so_o_pacote());
+                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome: pacote.clone(), usos: 1 });
+                        ligacoes.push(usado(None));
                     }
                 }
             }

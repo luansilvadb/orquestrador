@@ -3,7 +3,7 @@
 use super::caminho::pasta_de;
 use super::conascencia::{Conascencia, Forma, Localidade, Nome, Par, Posicao};
 use super::diagnostico::NaoResolvido;
-use super::leitor::{Extraido, Leitor, Ligacao, Projeto, Resolucao};
+use super::leitor::{Extraido, Leitor, Ligacao, Oferta, Ponto, Projeto, Resolucao};
 use super::medidas::{Alvo, Aresta};
 use super::{existe, pacote_de, Citacao, Guardado};
 use crate::ide::search::SkipReason;
@@ -44,9 +44,10 @@ pub(super) struct Julgado {
     /// As pastas que o arquivo cita de dentro delas, cada uma com a primeira citação.
     pub citadas_de_dentro: Vec<(String, Citacao)>,
     pub arestas: Vec<Aresta>,
-    /// Os nomes que o arquivo usa de fora da pasta dele, como (lugar onde está definido, nome): o que a medida crua conta
-    /// (`cru`). O lugar é o arquivo, mais o módulo escrito nele em Rust, ou a pasta do pacote, com "/" no fim, em Go.
-    pub nomes: Vec<(String, String)>,
+    /// O que o arquivo usa de outros, em ordem e sem repetir, e o que ele oferece: é disso que sai a medida crua (`cru`). Os
+    /// da pasta dele também estão, porque podem ser só o repasse do que é de fora.
+    pub usados: Vec<Ponto>,
+    pub ofertas: Vec<Oferta>,
     /// Os de Nome e de Posição, na ordem em que o leitor os deu.
     pub achados: Vec<Conascencia>,
     pub chamadas_incertas: usize,
@@ -136,16 +137,13 @@ impl Cena<'_> {
             let destino = alvo.strip_suffix('/').unwrap_or_else(|| pasta_de(alvo));
             (existe(&self.projeto, alvo) && !self.excluido(alvo) && destino != origem).then(|| destino.to_string())
         };
+        let na_analise = |ponto: &Ponto| {
+            let alvo = ponto.lugar.split("::").next().unwrap_or(&ponto.lugar);
+            existe(&self.projeto, alvo) && !self.excluido(alvo)
+        };
         for ligacao in ledor.ligacoes(rel, extraido, resolucoes, &self.projeto) {
             let (destino, forma) = match ligacao {
-                Ligacao::Nome { alvo, modulo, nome, usos } => {
-                    let destino = cruza(&alvo);
-                    if destino.is_some() {
-                        let lugar = if modulo.is_empty() { alvo } else { format!("{alvo}::{modulo}") };
-                        julgado.nomes.push((lugar, nome.clone()));
-                    }
-                    (destino, Forma::Nome(Nome { nome, usos }))
-                }
+                Ligacao::Nome { alvo, nome, usos } => (cruza(&alvo), Forma::Nome(Nome { nome, usos })),
                 Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna } => {
                     (cruza(&alvo), Forma::Posicao(Posicao { funcao, argumentos, arquivo: rel.to_string(), linha, coluna }))
                 }
@@ -159,11 +157,25 @@ impl Cena<'_> {
                     julgado.curingas += usize::from(cruza(&alvo).is_some());
                     continue;
                 }
+                Ligacao::Usado(ponto) => {
+                    if na_analise(&ponto) {
+                        julgado.usados.push(ponto);
+                    }
+                    continue;
+                }
+                Ligacao::Oferta(oferta) => {
+                    julgado.ofertas.push(Oferta { de: oferta.de.filter(na_analise), ..oferta });
+                    continue;
+                }
             };
             let Some(destino) = destino else { continue };
             let localidade = localidade(self.leitores, self.com_pacote, rel, &destino);
             julgado.achados.push(Conascencia { par: Par::orientado(origem, destino), localidade, forma });
         }
+        julgado.usados.sort_unstable();
+        julgado.usados.dedup();
+        julgado.usados.shrink_to_fit();
+        julgado.ofertas.shrink_to_fit();
         julgado.consultas.extend(ledor.consultas());
         julgado.consultas.sort_unstable();
         julgado.consultas.dedup();

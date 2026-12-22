@@ -2,7 +2,7 @@
 //! pela árvore de módulos da crate e pelas dependências por caminho dos `Cargo.toml`; ou carregá-lo de onde se escreve,
 //! com `include!` ou `#[path] mod x;`. O `include_str!` e o `include_bytes!` leem dado: só ligam os dois arquivos na
 //! coesão. O `mod x;` sem `#[path]` não é dependência, só monta a árvore: contando, todo `mod.rs` ligaria os irmãos. Um
-//! `pub use` não é seguido: a dependência para no módulo que reexporta.
+//! `pub use` não é seguido: a dependência para no módulo que reexporta. Só a medida crua o segue, até a definição (`cru`).
 //!
 //! Um módulo com um arquivo por sistema (variantes de `cfg`) é a pasta deles, se é uma só; em pastas diferentes, é dúvida.
 //!

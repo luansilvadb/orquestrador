@@ -244,7 +244,7 @@ impl Indice {
 
     /// O submódulo `nome`; `Err` quando as variantes dele (as de um `cfg`) estão em pastas diferentes. Com um arquivo por
     /// sistema na mesma pasta, vale por todas a primeira (`Indice::alvo_de`), se o `mod` é do mesmo módulo.
-    fn filho(&self, no: usize, nome: &str) -> Option<Result<usize, &'static str>> {
+    pub(super) fn filho(&self, no: usize, nome: &str) -> Option<Result<usize, &'static str>> {
         let mut filhos = self.variantes(no).filter_map(|v| self.nos[v].filhos.get(nome)).flatten();
         let primeiro = *filhos.next()?;
         let No { arquivo, variantes, .. } = &self.nos[primeiro];

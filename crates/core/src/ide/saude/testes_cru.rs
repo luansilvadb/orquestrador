@@ -142,6 +142,228 @@ fn linha_5_cada_grupo_na_sua_subpasta_resolve() {
     );
 }
 
+// ---------------------------------------------------------------- passar por uma fachada
+
+/// Uma linha por módulo, dos 12.
+fn doze(linha: impl Fn(usize) -> String) -> String {
+    (1..=12).map(|i| format!("{}\n", linha(i))).collect()
+}
+
+#[test]
+fn em_ts_a_fachada_de_export_asterisco_as_nao_diminui_os_nomes() {
+    let t = doze_modulos("cru-fachada-ts");
+    t.escrever("src/libs/index.ts", &doze(|i| format!("export * as m{i} from '../m{i}';")));
+    t.escrever("src/app/a.ts", &doze(|i| format!("import {{ m{i} }} from '../libs';\nm{i}.formatar(m{i}.n{i});")));
+    assert_eq!(t.na_tela(), ["src/libs"], "a fachada fica com as 12 áreas de `src/app`");
+    let nova = "Pastas que passaram a aparecer: src/libs (acoplamento: pastas externas 0 → 12; nomes externos 0 → 0)\n";
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; arquivos 1 → 1\n{nova}"));
+}
+
+#[test]
+fn em_rust_a_fachada_de_pub_use_de_modulo_nao_diminui_os_nomes() {
+    let mods = doze(|i| format!("pub mod m{i};"));
+    let usa = || format!("pub fn f() {{\n{}}}\n", doze(|i| format!("    m{i}::formatar(m{i}::N{i});")));
+    let mut arquivos = vec![("Cargo.toml".to_string(), CRATE.to_string()), ("src/lib.rs".into(), format!("pub mod app;\n{mods}"))];
+    arquivos.push(("src/app/mod.rs".into(), format!("{}{}", doze(|i| format!("use crate::m{i};")), usa())));
+    arquivos.extend((1..=12).map(|i| (format!("src/m{i}/mod.rs"), format!("pub fn formatar(x: u8) {{}}\npub const N{i}: u8 = {i};\n"))));
+    let arquivos: Vec<(&str, &str)> = arquivos.iter().map(|(c, t)| (c.as_str(), t.as_str())).collect();
+    let t = Trabalho::novo("cru-fachada-rust", 10, &arquivos, &["src/app"]);
+    t.escrever("src/lib.rs", &format!("pub mod app;\npub mod libs;\n{mods}"));
+    t.escrever("src/libs/mod.rs", &doze(|i| format!("pub use crate::m{i};")));
+    t.escrever("src/app/mod.rs", &format!("{}{}", doze(|i| format!("use crate::libs::m{i};")), usa()));
+    assert_eq!(t.na_tela(), ["src/libs"], "a fachada fica com as 12 áreas de `src/app`");
+    let nova = "Pastas que passaram a aparecer: src/libs (acoplamento: pastas externas 0 → 12; nomes externos 0 → 12)\n";
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; arquivos 1 → 1\n{nova}"));
+}
+
+/// As medidas cruas de `pasta` num projeto com estes arquivos.
+fn crua(tag: &str, arquivos: &[(&str, &str)], pasta: &str) -> Crua {
+    let tmp = projeto(tag, arquivos);
+    Analisador::novo(&tmp.0).analisar_com_cruas(&Config::default()).unwrap().1[pasta]
+}
+
+/// Dois módulos de que `src/app` usa três nomes: `carregar` e `Item` de `m1`, e o `default` de `m2`. Seja qual for o jeito
+/// de os passar adiante, são três. `arquivos` são a fachada e quem a usa.
+#[track_caller]
+fn tres_nomes_em_ts(tag: &str, arquivos: &[(&str, &str)]) {
+    let mut todos = vec![
+        ("src/m1.ts", "export function carregar() {}\nexport interface Item {}\nconst privado = 1;\n"),
+        ("src/m2.ts", "export default function () {}\nexport const outro = 1;\n"),
+    ];
+    todos.extend(arquivos);
+    assert_eq!(crua(tag, &todos, "src/app").nomes, 3, "{arquivos:#?}");
+}
+
+#[test]
+fn em_ts_todo_jeito_de_reexportar_da_os_mesmos_nomes() {
+    let usa = "import { carregar, Item, m2 } from '../libs';\nm2(carregar() as Item);\n";
+    tres_nomes_em_ts("cru-ts-direto", &[("src/app/a.ts", "import { carregar, Item } from '../m1';\nimport m2 from '../m2';\nm2(carregar() as Item);\n")]);
+    tres_nomes_em_ts(
+        "cru-ts-por-nome",
+        &[("src/app/a.ts", usa), ("src/libs/index.ts", "export { carregar, type Item } from '../m1';\nexport { default as m2 } from '../m2';\n")],
+    );
+    // Trocar o nome no caminho não faz outro nome.
+    tres_nomes_em_ts(
+        "cru-ts-apelido",
+        &[
+            ("src/app/a.ts", "import { busca, Coisa, m2 } from '../libs';\nimport { carregar } from '../m1';\nm2(busca() as Coisa, carregar);\n"),
+            ("src/libs/index.ts", "export { carregar as busca, Item as Coisa } from '../m1';\nexport { default as m2 } from '../m2';\n"),
+        ],
+    );
+    tres_nomes_em_ts(
+        "cru-ts-importa-e-exporta",
+        &[("src/app/a.ts", usa), ("src/libs/index.ts", "import { carregar, Item } from '../m1';\nimport m2 from '../m2';\nexport { carregar, Item, m2 };\n")],
+    );
+    // `export *`, em dois andares, com o que a própria fachada define.
+    tres_nomes_em_ts(
+        "cru-ts-tudo",
+        &[
+            ("src/app/a.ts", usa),
+            ("src/libs/index.ts", "export * from './dentro';\nexport * from 'react';\nexport const daqui = 1;\n"),
+            ("src/libs/dentro.ts", "export * from '../m1';\nexport { default as m2 } from '../m2';\n"),
+        ],
+    );
+    // O módulo inteiro: pelo nome, por dentro de `import * as`, aberto num `const {}`, num tipo e em JSX.
+    let modulos = "import * as um from '../m1';\nexport { um };\nexport * as dois from '../m2';\n";
+    for (tag, texto) in [
+        ("cru-ts-modulo", "import { um, dois } from '../libs';\ndois.default(um.carregar() as um.Item);\n"),
+        ("cru-ts-asterisco", "import * as libs from '../libs';\nlibs.dois.default(libs.um.carregar() as libs.um.Item);\n"),
+        ("cru-ts-const", "import { um, dois } from '../libs';\nconst { carregar } = um;\nconst { default: d } = dois;\nd(carregar() as um.Item);\n"),
+        ("cru-ts-const-fundo", "import * as libs from '../libs';\nconst { um: { carregar }, dois } = libs;\nconst { Item } = libs.um;\ndois.default(carregar(Item));\n"),
+        ("cru-ts-jsx", "import { um, dois } from '../libs';\nexport const a = <um.carregar x={dois['default']} y={null as um.Item} />;\n"),
+    ] {
+        tres_nomes_em_ts(tag, &[("src/app/a.tsx", texto), ("src/libs/index.ts", modulos)]);
+    }
+    // A fachada dentro da própria pasta.
+    tres_nomes_em_ts(
+        "cru-ts-de-dentro",
+        &[
+            ("src/app/a.ts", "import { m1, m2 } from './fachada';\nm2.default(m1.carregar() as m1.Item);\n"),
+            ("src/app/fachada.ts", "export * as m1 from '../m1';\nexport * as m2 from '../m2';\n"),
+        ],
+    );
+}
+
+/// Dois módulos de que `src/app` usa três nomes: `carregar` e `Item` (por um método dele) de `m1`, e `outro` de `m2`.
+#[track_caller]
+fn tres_nomes_em_rust(tag: &str, libs: &str, app: &str) {
+    let arquivos = [
+        ("Cargo.toml", CRATE),
+        ("src/lib.rs", "pub mod app;\npub mod libs;\npub mod m1;\npub mod m2;\n"),
+        ("src/m1.rs", "pub fn carregar() {}\npub struct Item;\nimpl Item {\n    pub fn novo() {}\n    pub fn velho() {}\n}\nfn privada() {}\n"),
+        ("src/m2.rs", "pub fn outro() {}\npub enum Erro { A, B }\n"),
+        ("src/libs/mod.rs", libs),
+        ("src/app/mod.rs", app),
+        // Só vale com um `mod fachada;` em `app`.
+        ("src/app/fachada.rs", "pub use crate::m1;\npub use crate::m2::*;\n"),
+    ];
+    assert_eq!(crua(tag, &arquivos, "src/app").nomes, 3, "{libs}\n{app}");
+}
+
+#[test]
+fn em_rust_todo_jeito_de_reexportar_da_os_mesmos_nomes() {
+    let usa = |m1: &str, m2: &str| format!("pub fn f() {{\n    {m1}carregar();\n    {m1}Item::novo();\n    {m1}Item::velho();\n    {m2}outro();\n}}\n");
+    let com = |uses: &str, m1: &str, m2: &str| format!("{uses}\n{}", usa(m1, m2));
+    let modulos = "pub use crate::m1;\npub use crate::m2 as dois;\n";
+    tres_nomes_em_rust("cru-rs-direto", "", &usa("crate::m1::", "crate::m2::"));
+    tres_nomes_em_rust("cru-rs-modulo", modulos, &usa("crate::libs::m1::", "crate::libs::dois::"));
+    // O `use` do módulo não é um nome a mais: o que se usa é o que se cita dele.
+    tres_nomes_em_rust("cru-rs-use-do-modulo", modulos, &com("use crate::libs::{dois, m1};", "m1::", "dois::"));
+    tres_nomes_em_rust("cru-rs-use-do-nome", modulos, &com("use crate::libs::{dois::outro, m1::{carregar, Item}};", "", ""));
+    tres_nomes_em_rust("cru-rs-use-de-use", modulos, &com("use crate::libs::{dois, m1};\nuse dois::outro;\nuse m1::{carregar, Item};", "", ""));
+    tres_nomes_em_rust("cru-rs-por-nome", "pub use crate::m1::{carregar, Item};\npub use crate::m2::outro;\n", &usa("crate::libs::", "crate::libs::"));
+    // Trocar o nome no caminho não faz outro nome.
+    let apelidos = "pub use crate::m1::{carregar as busca, Item};\npub use crate::m2::outro;\n";
+    tres_nomes_em_rust("cru-rs-apelido", apelidos, &com("use crate::libs::busca as _;", "crate::m1::", "crate::libs::"));
+    // `use *`, em dois andares.
+    let andares = "pub use dentro::*;\nmod dentro {\n    pub use crate::m1::*;\n    pub use crate::m2::outro;\n}\n";
+    tres_nomes_em_rust("cru-rs-tudo", andares, &usa("crate::libs::", "crate::libs::"));
+    // De um enum, o nome é o enum, também pelo repasse.
+    let enum_ = "pub fn f() -> u8 {\n    crate::m1::carregar();\n    crate::m1::Item::novo();\n    match crate::m2::pega() { A => 1, B => 2 }\n}\n";
+    let enum_ = format!("use crate::libs::Erro::*;\n{}", enum_.replace("crate::m2::pega()", "x"));
+    tres_nomes_em_rust("cru-rs-enum", "pub use crate::m2::Erro;\n", &enum_);
+    // A fachada dentro da própria pasta, num módulo do mesmo arquivo e noutro arquivo.
+    let de_dentro = format!("mod fachada {{\n    pub use crate::m1;\n    pub use crate::m2::*;\n}}\n{}", usa("fachada::m1::", "fachada::"));
+    tres_nomes_em_rust("cru-rs-de-dentro", "", &de_dentro);
+    tres_nomes_em_rust("cru-rs-de-dentro-noutro", "", &com("mod fachada;\nuse fachada::m1;", "m1::", "fachada::"));
+}
+
+/// De um módulo que não se lê (código gerado, por um `include!` de fora), cada nome ainda é um, direto ou por uma fachada.
+#[test]
+fn em_rust_o_que_vem_de_codigo_gerado_nao_vira_um_nome_so() {
+    let usa = |base: &str| format!("pub fn f() {{\n    {base}carregar();\n    {base}Item::novo();\n    {base}Item::velho();\n    {base}dois::outro();\n}}\n");
+    for (tag, libs, app) in [
+        ("cru-gerado-direto", "", usa("crate::gerado::api::")),
+        ("cru-gerado-nome", "pub use crate::gerado::api::{carregar, dois, Item};\n", usa("crate::libs::")),
+        ("cru-gerado-modulo", "pub use crate::gerado::api;\n", usa("crate::libs::api::")),
+        ("cru-gerado-use", "pub use crate::gerado::api;\n", format!("use crate::libs::api;\n{}", usa("api::"))),
+    ] {
+        let arquivos = [
+            ("Cargo.toml", CRATE),
+            ("src/lib.rs", "pub mod app;\npub mod gerado;\npub mod libs;\n"),
+            ("src/gerado.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/api.rs\"));\n"),
+            ("src/libs/mod.rs", libs),
+            ("src/app/mod.rs", app.as_str()),
+        ];
+        assert_eq!(crua(tag, &arquivos, "src/app").nomes, 3, "{libs}\n{app}");
+    }
+}
+
+/// A resolução hesita num `mod` sob `cfg` com um `use *` ao lado, mas o que está nele continua a ser da pasta.
+#[test]
+fn em_rust_o_submodulo_sob_cfg_nao_poe_para_fora_o_que_e_da_pasta() {
+    let arquivos = [
+        ("Cargo.toml", CRATE),
+        ("src/lib.rs", "mod m1;\nmod rede;\n"),
+        ("src/m1.rs", "pub fn carregar() {}\n"),
+        ("src/rede/mod.rs", "#[cfg(feature = \"rede\")]\nmod http;\n#[cfg(feature = \"rede\")]\npub use self::http::*;\n"),
+        ("src/rede/http/mod.rs", "pub(super) mod cliente;\nmod pega;\npub use pega::Pega;\n"),
+        ("src/rede/http/cliente.rs", "pub struct Corpo;\npub fn pede() {}\n"),
+        (
+            "src/rede/http/pega.rs",
+            "use crate::m1::carregar;\nuse crate::rede::http::cliente::{pede, Corpo};\npub struct Pega;\npub fn f(_: Corpo) {\n    pede();\n    carregar();\n}\n",
+        ),
+    ];
+    assert_eq!(crua("cru-sob-cfg", &arquivos, "src/rede/http").nomes, 1, "só o `carregar` é de fora");
+}
+
+/// Onde não se sabe de onde o nome vem, ele fica com a fachada: conta, e uma vez só.
+#[test]
+fn o_repasse_que_nao_se_sabe_para_na_fachada() {
+    let usa = "import { a } from '../libs';\na();\n";
+    let nomes = |tag: &str, arquivos: &[(&str, &str)]| {
+        let mut todos = vec![("src/app/a.ts", usa), ("src/m1.ts", "export const a = 1;\n"), ("src/m2.ts", "export const a = 2;\n")];
+        todos.extend(arquivos);
+        crua(tag, &todos, "src/app").nomes
+    };
+    // Dois `export *` com o mesmo nome, um ciclo, e um objeto montado com o que se importou.
+    assert_eq!(nomes("cru-disputa", &[("src/libs/index.ts", "export * from '../m1';\nexport * from '../m2';\n")]), 1);
+    assert_eq!(
+        nomes("cru-ciclo", &[("src/libs/index.ts", "export { a } from './b';\n"), ("src/libs/b.ts", "export { a } from './index';\nexport * from './index';\n")]),
+        1
+    );
+    assert_eq!(nomes("cru-objeto", &[("src/libs/index.ts", "import * as m1 from '../m1';\nexport const a = { m1 };\n")]), 1);
+}
+
+/// A fachada passa a apontar para outro módulo e quem a usa não muda: a conta tem de mudar do mesmo jeito.
+#[test]
+fn incremental_segue_a_fachada_que_muda_sozinha() {
+    let t = projeto(
+        "cru-fachada-incremental",
+        &[
+            ("src/app/a.ts", "import { a } from '../libs';\nimport { b } from '../m2';\na(b);\n"),
+            ("src/libs.ts", "export { a } from './m1';\n"),
+            ("src/m1.ts", "export const a = 1;\n"),
+            ("src/m2.ts", "export const b = 2;\n"),
+        ],
+    );
+    let mut analisador = Analisador::novo(&t.0);
+    let mut nomes = || analisador.analisar_com_cruas(&Config::default()).unwrap().1["src/app"].nomes;
+    assert_eq!(nomes(), 2);
+    write(&t.0, "src/libs.ts", "export { b as a } from './m2';\n");
+    assert_eq!(nomes(), 1, "`a` e `b` são o mesmo nome");
+}
+
 // ---------------------------------------------------------------- o que mais ela promete
 
 /// O outro lado das linhas 1 e 2: largar metade dos módulos tira os nomes deles.

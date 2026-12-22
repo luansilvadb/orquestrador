@@ -35,9 +35,9 @@ mod testes_html;
 
 use super::caminho::{nome_de, pasta_de, sob};
 use super::extensao;
-use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao, TETO_DO_CODIGO};
+use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Oferta, Ponto, Preparado, Projeto, Resolucao, TETO_DO_CODIGO};
 use crate::ide::files;
-use fonte::{Destino, Fonte, Marca, Tipo};
+use fonte::{Destino, Exportado, Fonte, Marca, Tipo};
 use manifesto::Manifesto;
 use resolucao::{sem_consulta, Indice};
 use std::collections::HashSet;
@@ -202,8 +202,22 @@ impl Leitor for Ts {
         let mut ligacoes = Vec::new();
         for uso in &fonte.nomes {
             let Some(alvo) = certo(uso.import) else { continue };
+            let usado = |dentro: &[String]| Ponto { lugar: alvo.clone(), caminho: uso.nome.iter().chain(dentro).cloned().collect() };
+            match uso.dentro.as_slice() {
+                [] => ligacoes.push(Ligacao::Usado(usado(&[]))),
+                dentro => ligacoes.extend(dentro.iter().map(|d| Ligacao::Usado(usado(d)))),
+            }
             let nome = uso.nome.clone().unwrap_or_else(|| modulo(uso.import, &alvo));
-            ligacoes.push(Ligacao::Nome { alvo, modulo: String::new(), nome, usos: uso.vezes });
+            ligacoes.push(Ligacao::Nome { alvo, nome, usos: uso.vezes });
+        }
+        for Exportado { nome, de } in &fonte.exportados {
+            let de = de.as_ref().and_then(|(i, caminho)| Some(Ponto { lugar: certo(*i)?, caminho: caminho.clone() }));
+            // Um `export *` do que não é do projeto não dá nome nenhum que se conheça.
+            if nome.is_some() || de.is_some() {
+                // O `export *` não leva o `default`.
+                let aberta = nome.as_deref() != Some("default");
+                ligacoes.push(Ligacao::Oferta(Oferta { lugar: arquivo.to_string(), nome: nome.clone(), de, aberta }));
+            }
         }
         ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: certo(i)? })));
         for chamada in &fonte.chamadas {

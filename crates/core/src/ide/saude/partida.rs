@@ -1,8 +1,8 @@
 //! A partida de uma pasta enviada ao chat: os números de antes do trabalho, que o Orquestrador compara com os de depois.
-//! São os da medida crua (`cru`), para mover ou renomear não parecer trabalho feito. Mesmo ela não distingue desfazer uma
-//! dependência de escondê-la (fachada, função que só repassa, arquivo absorvido na pasta): a rota não julga isso, ela dá os
-//! números e ele julga. O `Acompanhamento` guarda a partida do que foi ao chat e mede de novo quando pedido, no fim de cada
-//! lote.
+//! São os da medida crua (`cru`), para mover, renomear ou passar por uma fachada não parecer trabalho feito. Mesmo ela não
+//! distingue desfazer uma dependência de escondê-la (função que só chama outra, objeto que junta os módulos, arquivo
+//! absorvido na pasta): a rota não julga isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi
+//! ao chat e mede de novo quando pedido, no fim de cada lote.
 use super::caminho::{ate_a_raiz, pasta_de, sob};
 use super::cru::{Crua, Cruas};
 use super::texto::{montar, nome_do_modulo};

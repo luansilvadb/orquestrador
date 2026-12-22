@@ -136,9 +136,10 @@ impl Cenario {
     /// Analisa incrementalmente e confere com uma análise do zero do mesmo projeto.
     fn rodar(&mut self) -> Rodada {
         self.anotados.lock().unwrap().clear();
-        let incremental = self.analisador.analisar(&self.config, |_, _| {}).unwrap();
+        let (incremental, cruas) = self.analisador.analisar_com_cruas(&self.config).unwrap();
         let julgados = self.anotados.lock().unwrap().iter().cloned().collect();
-        let do_zero = Analisador::novo(&self.tmp.0).analisar(&self.config, |_, _| {}).unwrap();
+        let (do_zero, cruas_do_zero) = Analisador::novo(&self.tmp.0).analisar_com_cruas(&self.config).unwrap();
+        assert_eq!(cruas, cruas_do_zero);
         let resultado = sem_a_rodada(incremental);
         assert_eq!(resultado, sem_a_rodada(do_zero));
         Rodada { resultado, julgados }
