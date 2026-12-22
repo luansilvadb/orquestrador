@@ -6,6 +6,7 @@
 mod acoplamento;
 mod assunto;
 mod caminho;
+mod coleta;
 mod conascencia;
 mod cru;
 mod decisoes;
@@ -18,6 +19,7 @@ mod leitor;
 mod leitura;
 mod medidas;
 mod partida;
+mod rodada;
 mod rust;
 #[cfg(test)]
 mod testes;
@@ -49,17 +51,15 @@ pub use texto::texto_para_chat;
 
 use crate::ide::files;
 use crate::ide::search::{self, reason_text, SkipReason};
-use caminho::{alfabetica, ate_a_raiz, nome_de, pasta_de};
-use conascencia::Registro;
+use caminho::{alfabetica, ate_a_raiz, excluido, nome_de, pasta_de};
+use coleta::Coleta;
 use cru::Cruas;
 use julgamento::{Cena, Julgado};
 use leitor::{Extraido, Leitor, Preparado, Projeto};
 use leitura::{carimbo, em_paralelo, ler, Carimbo};
-use medidas::Aresta;
-use std::borrow::Cow;
-use std::cell::OnceCell;
+use rodada::{ComLeitor, Escolhidos, Passo, Pedida};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -261,15 +261,44 @@ struct Anterior {
     limite: usize,
     /// Todos os arquivos que havia, em ordem. Iguais eles e as excluídas, os de código são os mesmos e na mesma ordem.
     presentes: Vec<String>,
-    /// O `indexar` de cada leitor.
-    indices: Vec<Option<Preparado>>,
-    /// Um por arquivo de código da análise, na ordem deles.
-    julgados: Vec<Julgado>,
-    /// Um por página (`Leitor::paginas`), na ordem delas.
-    paginas: Vec<Julgado>,
+    julgamentos: Julgamentos,
     resultado: Resultado,
     /// Só quando pedidas (`analisar_com_cruas`): a tela não as usa.
     cruas: Option<Arc<Cruas>>,
+}
+
+impl Anterior {
+    /// Se é dos mesmos arquivos, com as mesmas pastas excluídas: de outros, ela não serve.
+    fn e_de(&self, excluidas: &[String], presentes: &[(&str, Carimbo)]) -> bool {
+        self.excluidas == excluidas && self.presentes.iter().eq(presentes.iter().map(|p| p.0))
+    }
+}
+
+/// O que se julgou de cada arquivo.
+struct Julgamentos {
+    /// Um por arquivo de código da análise, na ordem deles.
+    codigo: Vec<Julgado>,
+    /// Um por página (`Leitor::paginas`), na ordem delas.
+    paginas: Vec<Julgado>,
+    /// O `indexar` de cada leitor.
+    indices: Vec<Option<Preparado>>,
+}
+
+/// O que falta julgar numa rodada.
+enum Trabalho {
+    Pronto(Julgamentos),
+    /// No projeto como está agora, a partir do que já se tinha julgado.
+    Falta(Projeto, Option<Julgamentos>),
+}
+
+/// Conta o tempo das fases, cada uma a partir do fim da anterior.
+struct Relogio(Instant);
+
+impl Relogio {
+    fn fase(&mut self, nome: &'static str) -> (&'static str, Duration) {
+        let inicio = std::mem::replace(&mut self.0, Instant::now());
+        (nome, self.0 - inicio)
+    }
 }
 
 /// O que a leitura de uma rodada trouxe.
@@ -320,152 +349,60 @@ impl Analisador {
     }
 
     fn rodar(&mut self, config: &Config, com_cruas: bool, mut progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
-        let mut relogio = Instant::now();
-        let mut fase = |nome: &'static str| -> (&'static str, Duration) {
-            let inicio = std::mem::replace(&mut relogio, Instant::now());
-            (nome, relogio - inicio)
-        };
+        let mut relogio = Relogio(Instant::now());
         let mut diagnostico = Diagnostico::default();
 
         let antes = self.anterior.as_ref().map_or(&[][..], |a| &a.presentes);
         let (listados, carimbos) = listar_e_carimbar(&self.dir, antes)?;
         let presentes: Vec<(&str, Carimbo)> = listados.iter().zip(carimbos).filter_map(|(rel, c)| Some((rel.as_str(), c?))).collect();
-        diagnostico.tempos.push(fase("listagem"));
+        diagnostico.tempos.push(relogio.fase("listagem"));
 
-        // A exclusão tira da análise (não é origem, alvo, item, módulo nem manifesto); para resolver, o arquivo continua
-        // existindo.
         let excluidas = prefixos(&config.excluidas);
-        let excluido = |caminho: &str| excluidas.iter().any(|p| caminho.starts_with(p.as_str()));
-        let ativos: Vec<(&str, Carimbo)> = presentes.iter().copied().filter(|(rel, _)| !excluido(rel)).collect();
-        let codigo: Vec<(&str, Carimbo, usize)> = (ativos.iter())
-            .filter_map(|&(rel, c)| Some((rel, c, self.leitor_de(rel)?)))
-            .filter(|&(rel, _, leitor)| !self.leitores[leitor].ignora(rel))
-            .collect();
-        let paginas = self.paginas_de(&ativos, &codigo);
-        // Os referidos já conhecidos entram desde o começo, para não serem relidos à toa; estes valem mesmo em pasta
-        // excluída, porque quem os estende pode não estar nela.
-        let mut manifestos: Vec<(&str, Carimbo)> = (presentes.iter().copied())
-            .filter(|&(rel, _)| self.referidos.contains_key(rel) || (!excluido(rel) && self.eh_manifesto(rel)))
-            .collect();
+        let Escolhidos { ativos, codigo, paginas, mut manifestos } = rodada::escolher(&self.leitores, &self.referidos, &presentes, &excluidas);
         let mut lido = self.atualizar(&codigo, &paginas, &manifestos, &mut progresso)?;
-        let (_, leitura) = fase("leitura");
+        let (_, leitura) = relogio.fase("leitura");
         let disco = leitura.mul_f64(lido.parte_do_disco);
         diagnostico.tempos.push(("leitura de disco", disco));
         diagnostico.tempos.push(("parsing", leitura.saturating_sub(disco)));
 
-        // Daqui em diante a análise anterior só volta se esta terminar: o cache de leitura já andou. Com outra lista de
-        // arquivos ou outras pastas excluídas, ela não serve.
-        let anterior = self.anterior.take().filter(|a| a.excluidas == excluidas && a.presentes.iter().eq(presentes.iter().map(|p| p.0)));
-        let nada_mudou = lido.mudados.is_empty() && lido.manifestos_mudados.is_empty();
-        diagnostico.arquivos_lidos = lido.lidos;
-        let responde = |a: &&Anterior| nada_mudou && a.limite == config.limite && (a.cruas.is_some() || !com_cruas);
-        if let Some(a) = anterior.as_ref().filter(responde) {
-            let mut resultado = a.resultado.clone();
-            diagnostico.tempos.extend(["resolução", "conascência", "medidas"].map(&mut fase));
-            resultado.diagnostico.arquivos_lidos = diagnostico.arquivos_lidos;
-            resultado.diagnostico.tempos = diagnostico.tempos;
-            self.anterior = anterior;
-            return Ok(resultado);
-        }
-
-        // Com os mesmos arquivos e manifestos, os pedidos são os de antes.
-        let projeto = match anterior {
-            Some(_) if lido.manifestos_mudados.is_empty() => None,
-            _ => Some(self.completar_manifestos(&presentes, &excluidas, &codigo, &paginas, &mut manifestos, &mut lido)?),
+        // Daqui em diante a análise anterior só volta se esta terminar: o cache de leitura já andou.
+        let anterior = self.anterior.take().filter(|a| a.e_de(&excluidas, &presentes)).map(|a| {
+            let pedida = Pedida { limite: a.limite, com_cruas: a.cruas.is_some() };
+            (a, pedida)
+        });
+        let trabalho = match rodada::decidir(anterior, Pedida { limite: config.limite, com_cruas }, &lido) {
+            Passo::Repetir(a) => return Ok(self.repetir(a, lido.lidos, diagnostico.tempos, relogio)),
+            Passo::Medir(a) => Trabalho::Pronto(a.julgamentos),
+            Passo::Julgar(a) => Trabalho::Falta(self.projeto(&presentes, &HashSet::new()), Some(a.julgamentos)),
+            Passo::Completar(a) => {
+                let projeto = self.completar_manifestos(&presentes, &excluidas, &codigo, &paginas, &mut manifestos, &mut lido)?;
+                Trabalho::Falta(projeto, a.map(|a| a.julgamentos))
+            }
         };
         diagnostico.arquivos_lidos = lido.lidos;
 
-        // Os arquivos de código da análise por pasta e leitor: é o que um alvo pasta (o pacote) abrange.
-        let mut pacotes: HashMap<(&str, usize), Vec<&str>> = HashMap::new();
-        for &(rel, _, leitor) in &codigo {
-            pacotes.entry((pasta_de(rel), leitor)).or_default().push(rel);
-        }
+        let pacotes = por_pasta(&codigo);
         let com_pacote = self.pastas_de_pacote();
         let mut resolucao = None;
-        let (julgados, das_paginas, indices) = match anterior {
-            // Só o limite mudou: os julgamentos são os mesmos.
-            Some(a) if nada_mudou => (a.julgados, a.paginas, a.indices),
-            anterior => {
-                let projeto = projeto.unwrap_or_else(|| self.projeto(&presentes, &HashSet::new()));
+        let julgamentos = match trabalho {
+            Trabalho::Pronto(julgamentos) => julgamentos,
+            Trabalho::Falta(projeto, antes) => {
                 let mut cena = Cena { leitores: &self.leitores, codigo: &self.codigo, projeto, excluidas: &excluidas, pacotes: &pacotes, com_pacote: &com_pacote };
-                let (julgados, indices) = julgar(&mut cena, anterior, &codigo, &lido, || resolucao = Some(fase("resolução")))?;
+                let (julgados, indices) = julgar(&mut cena, antes, &codigo, &lido, || resolucao = Some(relogio.fase("resolução")))?;
                 // As páginas, na mesma cena e já com os índices, sempre de novo: são poucas e não têm conascência.
                 cena.codigo = &self.paginas;
                 let das_paginas = em_paralelo(&paginas, |&(rel, _, leitor)| cena.resolver(rel, leitor).0, |_| {})?;
-                (julgados, das_paginas, indices)
+                Julgamentos { codigo: julgados, paginas: das_paginas, indices }
             }
         };
-        diagnostico.tempos.push(resolucao.unwrap_or_else(|| fase("resolução")));
+        diagnostico.tempos.push(resolucao.unwrap_or_else(|| relogio.fase("resolução")));
 
-        let mut arestas: Vec<&Aresta> = Vec::new();
-        let mut em_duvida: HashSet<&str> = HashSet::new();
-        let mut registro = Registro::default();
-        // Por leitor e pasta, os pacotes com código nela ou abaixo: só se monta se uma aresta perguntar.
-        let com_codigo = OnceCell::new();
-        let pacotes_com_codigo = || {
-            let de_cada = codigo.iter().flat_map(|&(rel, _, leitor)| {
-                let pacote = pacote_de(pasta_de(rel), &com_pacote[leitor]);
-                ate_a_raiz(pasta_de(rel)).map(move |pasta| (leitor, pasta, pacote))
-            });
-            de_cada.collect::<HashSet<_>>()
-        };
-        for (&(rel, _, leitor), julgado) in codigo.iter().zip(&julgados) {
-            if let Some(motivo) = julgado.pulado {
-                diagnostico.pulados.push(Pulado { arquivo: rel.to_string(), motivo: porque_nao_se_leu(motivo, self.leitores[leitor].teto_do_codigo(rel)) });
-                // Os imports dele são desconhecidos (um binário não tem nenhum).
-                if motivo != SkipReason::Binary {
-                    em_duvida.extend(ate_a_raiz(pasta_de(rel)));
-                }
-                continue;
-            }
-            if julgado.com_erro {
-                diagnostico.com_erro_de_sintaxe.push(rel.to_string());
-            }
-            if !julgado.nao_resolvidos.is_empty() {
-                diagnostico.nao_resolvidos.extend_from_slice(&julgado.nao_resolvidos);
-                em_duvida.extend(ate_a_raiz(pasta_de(rel)));
-            }
-            // Só a pasta citada: para as de cima e as do caminho até o arquivo, a ligação é interna a um filho delas.
-            for (pasta, citacao) in &julgado.citadas_de_dentro {
-                em_duvida.insert(pasta);
-                diagnostico.citadas_de_dentro.entry(pasta.clone()).or_insert_with(|| citacao.clone());
-            }
-            arestas.extend(&julgado.arestas);
-            let em_volta = julgado.arestas.iter().flat_map(Aresta::em_volta);
-            // Uma raiz que não é fronteira de pacote (a pasta sem `name` de um `link:`) não tem código "dela" por essa
-            // conta: a dúvida vale em todas as pastas.
-            let pode_ter_o_alvo = |&(pasta, raiz): &(&str, &str)| {
-                !com_pacote[leitor].contains(raiz) || com_codigo.get_or_init(pacotes_com_codigo).contains(&(leitor, pasta, raiz))
-            };
-            em_duvida.extend(em_volta.filter(pode_ter_o_alvo).map(|(pasta, _)| pasta));
-            diagnostico.ate_o_pacote += julgado.ate_o_pacote;
-            diagnostico.chamadas_incertas += julgado.chamadas_incertas;
-            diagnostico.curingas_sem_nomes += julgado.curingas;
-            for achado in &julgado.achados {
-                registro.anotar(achado.clone());
-            }
-        }
-        let mut citam_sem_ler = BTreeMap::new();
-        for (rel, extensao) in self.citam_sem_ler(&ativos, &codigo) {
-            em_duvida.extend(ate_a_raiz(pasta_de(rel)));
-            *citam_sem_ler.entry(extensao).or_default() += 1;
-        }
-        diagnostico.citam_sem_ler = da_mais_numerosa(citam_sem_ler);
-        // Uma página só une o que cita (`medidas`); o que dela não se sabe deixa em dúvida a pasta dela e as de cima.
-        let mut citados = Vec::with_capacity(paginas.len());
-        for (&(rel, _, _), julgada) in paginas.iter().zip(&das_paginas) {
-            match julgada.pulado {
-                Some(motivo) => diagnostico.paginas_em_duvida.push(pagina_nao_lida(rel, motivo)),
-                None => diagnostico.paginas_lidas += 1,
-            }
-            if julgada.pulado.is_some() || !julgada.nao_resolvidos.is_empty() {
-                em_duvida.extend(ate_a_raiz(pasta_de(rel)));
-            }
-            diagnostico.paginas_em_duvida.extend_from_slice(&julgada.nao_resolvidos);
-            let achados = julgada.arestas.iter().flat_map(Aresta::caminhos).map(String::as_str).collect();
-            citados.push(medidas::Pagina { caminho: rel, citados: achados, ausentes: &julgada.recursos_ausentes });
-        }
-        let (_, coleta) = fase("conascência");
+        let mut coleta = Coleta::nova(&self.leitores, &codigo, &com_pacote, diagnostico);
+        coleta.arquivos(&julgamentos.codigo);
+        coleta.sem_ler(self.citam_sem_ler(&ativos, &codigo));
+        coleta.paginas(&paginas, &julgamentos.paginas);
+        let Coleta { arestas, em_duvida, registro, citados, mut diagnostico, .. } = coleta;
+        let (_, somados) = relogio.fase("conascência");
 
         let arquivos: Vec<&str> = ativos.iter().map(|&(rel, _)| rel).collect();
         let de_codigo: Vec<&str> = codigo.iter().map(|&(rel, _, _)| rel).collect();
@@ -476,13 +413,13 @@ impl Analisador {
             .collect();
         let grafo = medidas::grafo(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida);
         let mut violacoes = medidas::violacoes(&grafo, config.limite, &mut diagnostico);
-        let cruas = com_cruas.then(|| Arc::new(cru::medir(&grafo, de_codigo.iter().copied().zip(&julgados))));
-        let medidas = fase("medidas");
+        let cruas = com_cruas.then(|| Arc::new(cru::medir(&grafo, de_codigo.iter().copied().zip(&julgamentos.codigo))));
+        let medidas = relogio.fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
         (diagnostico.conascencia_de_nome, diagnostico.conascencia_de_posicao) = conascencia::anexar(&mut violacoes, &registro, localidade);
         // Levar a conascência às violações ainda é dela, mas só se faz depois das medidas.
-        let (_, anexo) = fase("conascência");
-        diagnostico.tempos.push(("conascência", coleta + anexo));
+        let (_, anexo) = relogio.fase("conascência");
+        diagnostico.tempos.push(("conascência", somados + anexo));
         diagnostico.tempos.push(medidas);
 
         diagnostico.arquivos_analisados = codigo.len();
@@ -497,8 +434,18 @@ impl Analisador {
         let complexas = self.inventario().complexas();
         let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), complexas, diagnostico };
         let presentes = presentes.iter().map(|p| p.0.to_string()).collect();
-        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, paginas: das_paginas, resultado: resultado.clone(), cruas });
+        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, julgamentos, resultado: resultado.clone(), cruas });
         Ok(resultado)
+    }
+
+    /// A resposta de `anterior`, que continua a valer, com o que esta rodada leu e quanto ela levou.
+    fn repetir(&mut self, anterior: Anterior, lidos: usize, mut tempos: Vec<(&'static str, Duration)>, mut relogio: Relogio) -> Resultado {
+        let mut resultado = anterior.resultado.clone();
+        self.anterior = Some(anterior);
+        tempos.extend(["resolução", "conascência", "medidas"].map(|nome| relogio.fase(nome)));
+        resultado.diagnostico.arquivos_lidos = lidos;
+        resultado.diagnostico.tempos = tempos;
+        resultado
     }
 
     /// Lê os manifestos que os já lidos mandam ler (`Leitor::manifestos_referidos`), até não faltar nenhum, e devolve o
@@ -508,15 +455,14 @@ impl Analisador {
         &mut self,
         presentes: &[(&'a str, Carimbo)],
         excluidas: &[String],
-        codigo: &[(&str, Carimbo, usize)],
-        paginas: &[(&str, Carimbo, usize)],
+        codigo: &[ComLeitor],
+        paginas: &[ComLeitor],
         manifestos: &mut Vec<(&'a str, Carimbo)>,
         lido: &mut Atualizacao,
     ) -> Result<Projeto, String> {
-        let excluido = |caminho: &str| excluidas.iter().any(|p| caminho.starts_with(p.as_str()));
         // Os de pasta excluída que a rodada anterior pedia só voltam ao projeto se forem pedidos de novo: nele de saída,
         // um que já ninguém pede ainda pediria os seus, e dois que se referenciam se sustentariam.
-        let mut a_pedir: HashSet<&str> = manifestos.iter().map(|m| m.0).filter(|rel| excluido(rel)).collect();
+        let mut a_pedir: HashSet<&str> = manifestos.iter().map(|m| m.0).filter(|rel| excluido(excluidas, rel)).collect();
         loop {
             let projeto = self.projeto(presentes, &a_pedir);
             let (mut pedidos, mut faltam) = (HashMap::new(), false);
@@ -535,7 +481,7 @@ impl Analisador {
             self.referidos = pedidos;
             if !faltam {
                 let antes = manifestos.len();
-                manifestos.retain(|&(rel, _)| self.referidos.contains_key(rel) || (!excluido(rel) && self.eh_manifesto(rel)));
+                manifestos.retain(|&(rel, _)| rodada::entra_como_manifesto(&self.leitores, &self.referidos, excluidas, rel));
                 if manifestos.len() == antes {
                     return Ok(projeto);
                 }
@@ -564,8 +510,8 @@ impl Analisador {
     /// Acerta o cache com o que há agora: descarta o que sumiu e lê, em paralelo, o que é novo ou mudou.
     fn atualizar(
         &mut self,
-        codigo: &[(&str, Carimbo, usize)],
-        paginas: &[(&str, Carimbo, usize)],
+        codigo: &[ComLeitor],
+        paginas: &[ComLeitor],
         manifestos: &[(&str, Carimbo)],
         progresso: &mut impl FnMut(usize, usize),
     ) -> Result<Atualizacao, String> {
@@ -654,20 +600,6 @@ impl Analisador {
         Ok(Atualizacao { lidos: total, parte_do_disco, mudados, manifestos_mudados })
     }
 
-    /// As páginas (`Leitor::paginas`) dos leitores com código na análise, cada uma com o dela. As de uma pasta `testdata`
-    /// são dados de teste, que citam de propósito o que não há: não se leem.
-    fn paginas_de<'a>(&self, arquivos: &[(&'a str, Carimbo)], codigo: &[(&str, Carimbo, usize)]) -> Vec<(&'a str, Carimbo, usize)> {
-        let com_codigo: BTreeSet<usize> = codigo.iter().map(|c| c.2).collect();
-        let de = |rel: &str| {
-            if pasta_de(rel).split('/').any(|pasta| pasta == "testdata") {
-                return None;
-            }
-            let extensao = extensao(rel);
-            com_codigo.iter().copied().find(|&i| self.leitores[i].paginas().contains(&extensao.as_str()) && !self.leitores[i].ignora(rel))
-        };
-        arquivos.iter().filter_map(|&(rel, c)| Some((rel, c, de(rel)?))).collect()
-    }
-
     /// Qual leitor lê o arquivo, pela extensão.
     fn leitor_de(&self, caminho: &str) -> Option<usize> {
         leitor_de(&self.leitores, caminho)
@@ -699,7 +631,7 @@ impl Analisador {
 
     /// Os arquivos que podem citar código e não são lidos (`Leitor::citam_sem_ler`), cada um com a extensão: só os que
     /// interessam a um leitor com código na análise, e fora o que está instalado.
-    fn citam_sem_ler<'a>(&self, arquivos: &[(&'a str, Carimbo)], codigo: &[(&str, Carimbo, usize)]) -> Vec<(&'a str, String)> {
+    fn citam_sem_ler<'a>(&self, arquivos: &[(&'a str, Carimbo)], codigo: &[ComLeitor]) -> Vec<(&'a str, String)> {
         let com_codigo: HashSet<usize> = codigo.iter().map(|c| c.2).collect();
         let leitores: Vec<&dyn Leitor> = (self.leitores.iter().enumerate())
             .filter(|(i, leitor)| com_codigo.contains(i) && !leitor.citam_sem_ler().is_empty())
@@ -710,20 +642,6 @@ impl Analisador {
         }
         let cita = |rel: &str, extensao: &str| leitores.iter().any(|l| l.citam_sem_ler().contains(&extensao) && !l.ignora(rel));
         arquivos.iter().filter_map(|&(rel, _)| Some((rel, extensao(rel))).filter(|(_, e)| cita(rel, e))).collect()
-    }
-}
-
-/// A página que não se leu: o motivo vai com a linha 0.
-fn pagina_nao_lida(rel: &str, motivo: SkipReason) -> NaoResolvido {
-    let citacao = Citacao { arquivo: rel.to_string(), linha: 0, coluna: 0, trecho: String::new() };
-    NaoResolvido { citacao, motivo: format!("o HTML não se leu: {}", reason_text(motivo)).into() }
-}
-
-/// Por que um arquivo de código não se leu: o `teto` dele não é o da pesquisa, de quem é o texto dos outros motivos.
-fn porque_nao_se_leu(motivo: SkipReason, teto: u64) -> Cow<'static, str> {
-    match motivo {
-        SkipReason::TooLarge => format!("O arquivo passa de {} MiB.", teto >> 20).into(),
-        outro => reason_text(outro).into(),
     }
 }
 
@@ -760,12 +678,21 @@ fn listar_e_carimbar(dir: &Path, antes: &[String]) -> Result<(Vec<String>, Vec<O
     Ok((listados, carimbos))
 }
 
+/// Os arquivos de código da análise por pasta e leitor: é o que um alvo pasta (o pacote) abrange.
+fn por_pasta<'a>(codigo: &[ComLeitor<'a>]) -> HashMap<(&'a str, usize), Vec<&'a str>> {
+    let mut pacotes: HashMap<(&str, usize), Vec<&str>> = HashMap::new();
+    for &(rel, _, leitor) in codigo {
+        pacotes.entry((pasta_de(rel), leitor)).or_default().push(rel);
+    }
+    pacotes
+}
+
 /// Julga os arquivos que a análise anterior não responde mais, em paralelo; os outros vêm dela como estão. Devolve um
 /// julgamento por arquivo de `codigo` e os índices dos leitores. `resolvido` é chamado entre a resolução e a conascência.
 fn julgar(
     cena: &mut Cena,
-    anterior: Option<Anterior>,
-    codigo: &[(&str, Carimbo, usize)],
+    antes: Option<Julgamentos>,
+    codigo: &[ComLeitor],
     lido: &Atualizacao,
     resolvido: impl FnOnce(),
 ) -> Result<(Vec<Julgado>, Vec<Option<Preparado>>), String> {
@@ -782,7 +709,7 @@ fn julgar(
         }
         indices.push(indice);
     }
-    let (mut julgados, mut refazer): (Vec<Julgado>, Vec<usize>) = match anterior {
+    let (mut julgados, mut refazer): (Vec<Julgado>, Vec<usize>) = match antes {
         None => (codigo.iter().map(|_| Julgado::default()).collect(), (0..codigo.len()).collect()),
         Some(a) => {
             // Por leitor, as senhas vencidas; `None` refaz todos os dele.
@@ -797,10 +724,10 @@ fn julgar(
                 .collect();
             let venceu = |k: &usize| {
                 let (rel, _, leitor) = codigo[*k];
-                lido.mudados.contains(rel) || vencidas[leitor].as_ref().is_none_or(|v| a.julgados[*k].consultas.iter().any(|s| v.contains(s)))
+                lido.mudados.contains(rel) || vencidas[leitor].as_ref().is_none_or(|v| a.codigo[*k].consultas.iter().any(|s| v.contains(s)))
             };
             let refazer = (0..codigo.len()).filter(venceu).collect();
-            (a.julgados, refazer)
+            (a.codigo, refazer)
         }
     };
     // Os de mais imports primeiro, como na leitura.

@@ -79,7 +79,7 @@ fn um_projeto_real() {
     let membro = |arquivo: &str| indice.membro_de(arquivo);
     // Para cada par, um import que o mostra: um escrito pelo nome, se houver algum, que é o que o resolvedor decidiu.
     let mut achados: BTreeMap<(String, String), String> = BTreeMap::new();
-    for julgado in &anterior.julgados {
+    for julgado in &anterior.julgamentos.codigo {
         for aresta in &julgado.arestas {
             let alvo = match &aresta.alvo {
                 Alvo::Arquivos(arquivos) => arquivos[0].clone(),

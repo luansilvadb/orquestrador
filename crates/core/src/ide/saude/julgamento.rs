@@ -1,6 +1,6 @@
 //! O julgamento de um arquivo: para onde vão os imports dele e o que isso diz da conascência. Cada um sai sozinho, sem
 //! ver o que se concluiu dos outros: por isso rodam em paralelo, e o de quem não mudou vale de uma análise para a outra.
-use super::caminho::pasta_de;
+use super::caminho::{excluido, pasta_de};
 use super::conascencia::{Conascencia, Forma, Localidade, Nome, Par, Posicao};
 use super::diagnostico::NaoResolvido;
 use super::leitor::{Extraido, Leitor, Ligacao, Oferta, Ponto, Projeto, Resolucao};
@@ -61,7 +61,7 @@ pub(super) struct Julgado {
 
 impl Cena<'_> {
     fn excluido(&self, caminho: &str) -> bool {
-        self.excluidas.iter().any(|p| caminho.starts_with(p.as_str()))
+        excluido(self.excluidas, caminho)
     }
 
     /// A primeira metade: os imports. Devolve também para onde foi cada um, que é de onde a conascência parte.

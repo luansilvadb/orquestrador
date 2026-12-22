@@ -1442,7 +1442,7 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
     let da_crate = |caminho: &str| caminho.strip_prefix("crates/").map(|resto| resto.split('/').next().unwrap_or(resto).to_string());
     // Das arestas que a análise resolveu, e não do acoplamento: nele o que é comum ao projeto não aparece.
     let mut achados = BTreeMap::new();
-    let arestas = analisador.anterior.iter().flat_map(|a| &a.julgados).flat_map(|j| &j.arestas);
+    let arestas = analisador.anterior.iter().flat_map(|a| &a.julgamentos.codigo).flat_map(|j| &j.arestas);
     for aresta in arestas.filter(|a| a.e_dependencia()) {
         let c = &aresta.citacao;
         let Some(de) = da_crate(&c.arquivo) else { continue };

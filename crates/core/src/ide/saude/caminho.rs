@@ -60,3 +60,8 @@ pub(crate) fn filho<'a>(caminho: &'a str, pasta: &str) -> &'a str {
 pub(crate) fn alfabetica(a: &str, b: &str) -> Ordering {
     a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)).then_with(|| a.cmp(b))
 }
+
+/// Se `caminho` está numa das pastas `excluidas`, dadas como prefixos terminados em "/".
+pub(super) fn excluido(excluidas: &[String], caminho: &str) -> bool {
+    excluidas.iter().any(|pasta| caminho.starts_with(pasta.as_str()))
+}
