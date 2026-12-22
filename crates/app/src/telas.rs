@@ -3,6 +3,7 @@
 use crate::bancada::{Bancada, Rota};
 use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, Context, Entity, Subscription, WeakEntity, Window};
 use orquestrador_arvore::{EventoArvore, Explorador};
+use orquestrador_core::ide::saude::{Config, Modulo};
 use orquestrador_editor::modelo::Escopo;
 use orquestrador_editor::{Abertura, Alvo, AreaEditor, EventoEditor, FabricaConteudo, Lado};
 use orquestrador_git::fonte::Estado;
@@ -539,18 +540,49 @@ impl Bancada {
                 };
                 t.editor.update(cx, |ed, cx| ed.abrir_arquivo(caminho, op, window, cx));
             }
-            EventoSaude::AdicionarAoChat(texto) => {
-                let projeto = Some(p.to_string());
-                let colado = self
-                    .terminais
-                    .update(cx, |t, cx| t.colar_texto_no_orquestrador(projeto, texto.trim_end(), window, cx));
-                match colado {
-                    Ok(()) => avisos::mostrar(Aviso::sucesso("Adicionado ao rascunho do Orquestrador.", 3000), cx),
-                    Err(motivo) => avisos::mostrar(Aviso::erro(motivo, 7000), cx),
-                }
+            EventoSaude::AdicionarAoChat { config, violacoes } => {
+                self.enviar_saude_ao_chat(p, config.clone(), violacoes.clone(), window, cx)
             }
             EventoSaude::Violacoes => cx.notify(),
             EventoSaude::Aviso(texto) => avisos::mostrar(Aviso::sucesso(texto.clone(), 3000), cx),
+        }
+    }
+
+    /// "Adicionar ao Chat" da Saúde: o core registra a partida das pastas e devolve o texto do rascunho. Para isso
+    /// analisa o projeto, o que na primeira vez pode levar segundos: roda numa thread de fundo.
+    fn enviar_saude_ao_chat(
+        &mut self, p: &str, config: Config, violacoes: Vec<Modulo>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        // Sem onde colar, nada é registrado: a partida é só do que foi ao chat.
+        if let Some(motivo) = self.terminais.read(cx).impedimento_de_colar(&Some(p.to_string()), cx) {
+            return self.colar_saude(p, Err(motivo.to_string()), window, cx);
+        }
+        let (projetos, id) = (self.backend.projetos.clone(), p.to_string());
+        let tarefa = cx.background_spawn(async move { projetos.core(&id)?.registrar_saude(&config, &violacoes) });
+        let id = p.to_string();
+        cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
+            let texto = tarefa.await;
+            let _ = this.update_in(cx, |this, window, cx| this.colar_saude(&id, texto, window, cx));
+        })
+        .detach();
+    }
+
+    /// O fim do envio: cola o texto no rascunho do Orquestrador ou mostra o erro.
+    fn colar_saude(&mut self, p: &str, texto: Result<String, String>, window: &mut Window, cx: &mut Context<Self>) {
+        // Projeto fechado enquanto o core calculava: não há onde colar.
+        let Some(t) = self.telas.get(p) else { return };
+        t.saude.update(cx, |s, cx| s.envio_terminado(cx));
+        // Com outro projeto à vista, o teclado fica onde está.
+        let focar = self.ativa.as_deref() == Some(p);
+        let colado = texto.and_then(|texto| {
+            let projeto = Some(p.to_string());
+            self.terminais
+                .update(cx, |t, cx| t.colar_texto_no_orquestrador(projeto, texto.trim_end(), focar, window, cx))
+                .map_err(String::from)
+        });
+        match colado {
+            Ok(()) => avisos::mostrar(Aviso::sucesso("Adicionado ao rascunho do Orquestrador.", 3000), cx),
+            Err(e) => avisos::mostrar(Aviso::erro(e, 7000), cx),
         }
     }
 

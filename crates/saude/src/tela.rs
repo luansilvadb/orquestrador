@@ -7,7 +7,8 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Stateful, Task,
     TestSupportExt, WeakEntity, Window,
 };
-use orquestrador_core::ide::saude::{texto_para_chat, Analisador, Modulo, Resultado};
+use orquestrador_core::ide::saude::{Analisador, Config, Modulo, Resultado};
+use orquestrador_ui::avisos::{self, Aviso};
 use orquestrador_ui::estado;
 use orquestrador_ui::icones_arquivo::icone_arquivo;
 use orquestrador_ui::sondagem::{Sondagem, RITMO, SEM_FOCO};
@@ -34,8 +35,9 @@ mod icones {
 pub enum EventoSaude {
     /// Abre o arquivo na linha e na coluna (UTF-16, a partir de 1). Clique simples pede prévia; duplo, aba permanente.
     AbrirArquivo { caminho: String, linha: u32, coluna: u32, permanente: bool },
-    /// O texto das violações escolhidas, para o rascunho do Orquestrador.
-    AdicionarAoChat(String),
+    /// As violações escolhidas e a `config` da análise que está na tela, para a bancada registrá-las no core e pôr o
+    /// texto no rascunho do Orquestrador. Até [`TelaSaude::envio_terminado`], não sai outro.
+    AdicionarAoChat { config: Config, violacoes: Vec<Modulo> },
     /// O número de pastas com violação mudou: o badge da navegação.
     Violacoes,
     /// Mensagem curta para o usuário.
@@ -50,6 +52,10 @@ pub struct TelaSaude {
     /// Fica fora daqui enquanto uma rodada o usa; guarda o estado entre elas.
     analisador: Option<Analisador>,
     resultado: Option<Rc<Resultado>>,
+    /// A configuração com que `resultado` foi feito (os `ajustes` podem já ser outros).
+    config: Config,
+    /// Há um "Adicionar ao Chat" em andamento.
+    enviando: bool,
     erro: Option<String>,
     andamento: Option<(usize, usize)>,
     /// A pasta do detalhe aberto.
@@ -86,6 +92,8 @@ impl TelaSaude {
             ajustes: Ajustes::default(),
             analisador: None,
             resultado: None,
+            config: Config::default(),
+            enviando: false,
             erro: None,
             andamento: None,
             aberto: None,
@@ -140,6 +148,12 @@ impl TelaSaude {
         self.resultado.as_ref().map_or(0, |r| r.violacoes.len())
     }
 
+    /// O envio pedido por `AdicionarAoChat` acabou, colado ou com erro: o botão volta a valer.
+    pub fn envio_terminado(&mut self, cx: &mut Context<Self>) {
+        self.enviando = false;
+        cx.notify();
+    }
+
     // ---------- análise ----------
 
     fn descartar(&mut self, cx: &mut Context<Self>) {
@@ -162,6 +176,7 @@ impl TelaSaude {
     fn rodada(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let mut analisador = self.analisador.take().unwrap_or_else(|| Analisador::novo(self.raiz.clone()));
         let config = self.ajustes.config();
+        let usada = config.clone();
         let (envio, recebo) = async_channel::unbounded();
         let analise = cx.background_spawn(async move {
             let resultado = analisador.analisar(&config, |feitos, total| {
@@ -181,7 +196,7 @@ impl TelaSaude {
                 }
             }
             let (analisador, resultado) = analise.await;
-            let _ = this.update(cx, |this, cx| this.receber(analisador, resultado, cx));
+            let _ = this.update(cx, |this, cx| this.receber(analisador, usada, resultado, cx));
         })
     }
 
@@ -193,19 +208,22 @@ impl TelaSaude {
         }
     }
 
-    fn receber(&mut self, analisador: Analisador, resposta: Result<Resultado, String>, cx: &mut Context<Self>) {
+    fn receber(&mut self, analisador: Analisador, config: Config, resposta: Result<Resultado, String>, cx: &mut Context<Self>) {
         self.analisador = Some(analisador);
         self.andamento = None;
         match resposta {
             Ok(novo) => {
                 let antes = self.violacoes();
                 let igual = self.erro.is_none()
+                    // Muda a mensagem de quando não há código.
+                    && self.config.excluidas.is_empty() == config.excluidas.is_empty()
                     && self.resultado.as_ref().is_some_and(|a| {
                         a.violacoes == novo.violacoes && a.linguagem_suportada == novo.linguagem_suportada
                     });
                 self.erro = None;
                 // Sempre o mais novo, pelo diagnóstico; a tela só redesenha quando muda o que ela mostra.
                 self.resultado = Some(Rc::new(novo));
+                self.config = config;
                 if igual {
                     return;
                 }
@@ -275,13 +293,18 @@ impl TelaSaude {
 
     /// Todas as violações (`None`) ou a de uma pasta.
     fn adicionar_ao_chat(&mut self, modulo: Option<&str>, cx: &mut Context<Self>) {
+        if self.enviando {
+            return;
+        }
         let Some(r) = &self.resultado else { return };
-        let violacoes: Vec<&Modulo> = r.violacoes.iter().filter(|m| modulo.is_none_or(|c| m.caminho == c)).collect();
+        let escolhidas = r.violacoes.iter().filter(|m| modulo.is_none_or(|c| m.caminho == c));
+        let violacoes: Vec<Modulo> = escolhidas.cloned().collect();
         if violacoes.is_empty() {
             return;
         }
-        let texto = texto_para_chat(&self.raiz, violacoes);
-        cx.emit(EventoSaude::AdicionarAoChat(texto));
+        self.enviando = true;
+        cx.emit(EventoSaude::AdicionarAoChat { config: self.config.clone(), violacoes });
+        cx.notify();
     }
 
     fn copiar(&mut self, texto: String, aviso: &str, cx: &mut Context<Self>) {
@@ -290,8 +313,18 @@ impl TelaSaude {
     }
 
     fn excluir(&mut self, modulo: &str, cx: &mut Context<Self>) {
-        self.ajustar(|a| { logica::excluir(&mut a.excluidas, modulo); }, cx);
-        cx.emit(EventoSaude::Aviso(format!("{modulo}/ excluída da análise.")));
+        let mut entrou = None;
+        self.ajustar(|a| entrou = logica::excluir(&mut a.excluidas, modulo), cx);
+        let Some(pasta) = entrou else { return };
+        let eu = cx.weak_entity();
+        let aviso = Aviso::sucesso(format!("{pasta} excluída da análise."), 6000).com_acao("Desfazer", move |cx| {
+            let _ = eu.update(cx, |t, cx| t.incluir(&pasta, cx));
+        });
+        avisos::mostrar(aviso, cx);
+    }
+
+    fn incluir(&mut self, pasta: &str, cx: &mut Context<Self>) {
+        self.ajustar(|a| logica::incluir(&mut a.excluidas, pasta), cx);
     }
 
     fn copiar_diagnostico(&mut self, cx: &mut Context<Self>) {
@@ -365,7 +398,7 @@ impl TelaSaude {
         )
         .when(self.violacoes() > 0 && self.erro.is_none(), |d| {
             d.child(
-                acao("saude-tudo", icones::CHAT)
+                botao_icone("saude-tudo", icone(icones::CHAT, 15., cor::text_secondary()), Medida::Secao, !self.enviando)
                     .tooltip_texto("Adicionar tudo ao Chat")
                     .on_click(cx.listener(|this, _, _, cx| this.adicionar_ao_chat(None, cx)))
                     .test_support(),
@@ -466,6 +499,7 @@ impl TelaSaude {
         corpo.child(
             botao_largo("saude-chat", icones::CHAT, "Adicionar ao Chat")
                 .mt(px(20.))
+                .when(self.enviando, |d| d.opacity(0.35).cursor_default())
                 .on_click(cx.listener(move |this, _, _, cx| this.adicionar_ao_chat(Some(&modulo), cx)))
                 .test_support(),
         )
@@ -558,7 +592,8 @@ impl TelaSaude {
     }
 
     fn conteudo(&self, cx: &mut Context<Self>) -> Div {
-        match logica::estado(self.resultado.as_deref(), self.erro.as_deref(), self.andamento) {
+        let ha_excluidas = !self.config.excluidas.is_empty();
+        match logica::estado(self.resultado.as_deref(), self.erro.as_deref(), self.andamento, ha_excluidas) {
             Estado::Aguardando => div(),
             Estado::Analisando(feitos, total) => nota(logica::progresso(feitos, total)).child(
                 div()
@@ -569,6 +604,7 @@ impl TelaSaude {
             ),
             Estado::Erro(e) => nota(e.to_string()).text_color(cor::signal_error()),
             Estado::NaoSuportada => nota(logica::NAO_SUPORTADA),
+            Estado::SemArquivos => nota(logica::SEM_ARQUIVOS),
             Estado::SemProblemas => nota(logica::SEM_PROBLEMAS),
             Estado::Lista => self.lista(cx),
         }
@@ -631,9 +667,7 @@ impl TelaSaude {
                         botao_icone(("saude-incluir", i), icone(icones::FECHAR, 12., cor::text_secondary()), Medida::Secao, true)
                             .size(px(20.))
                             .tooltip_texto("Incluir de novo")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ajustar(|a| a.excluidas.retain(|p| *p != alvo), cx)
-                            })),
+                            .on_click(cx.listener(move |this, _, _, cx| this.incluir(&alvo, cx))),
                     ),
             );
         }
@@ -870,6 +904,16 @@ mod testes {
         desenhar(vcx);
     }
 
+    /// As pastas de cada `AdicionarAoChat` emitido.
+    fn enviadas(eventos: &Eventos) -> Vec<Vec<String>> {
+        let eventos = eventos.borrow();
+        let pastas = |e: &EventoSaude| match e {
+            EventoSaude::AdicionarAoChat { violacoes, .. } => Some(violacoes.iter().map(|m| m.caminho.clone()).collect()),
+            _ => None,
+        };
+        eventos.iter().filter_map(pastas).collect()
+    }
+
     fn titulos(tela: &Entity<TelaSaude>, vcx: &mut VisualTestContext) -> Vec<String> {
         vcx.update(|_, cx| {
             let t = tela.read(cx);
@@ -895,15 +939,17 @@ mod testes {
         );
 
         clicar(vcx, "saude-chat");
-        let ultimo = eventos.borrow().last().cloned();
-        let Some(EventoSaude::AdicionarAoChat(texto)) = ultimo else { panic!("{ultimo:?}") };
-        assert!(texto.contains("src/pedidos") && !texto.contains("src/soltos"), "só a pasta aberta:\n{texto}");
+        assert_eq!(enviadas(&eventos), [["src/pedidos"].to_vec()], "só a pasta aberta");
 
+        // Enquanto o envio não termina, nenhum dos botões dispara outro.
+        clicar(vcx, "saude-chat");
         clicar(vcx, "saude-voltar");
         clicar(vcx, "saude-tudo");
-        let ultimo = eventos.borrow().last().cloned();
-        let Some(EventoSaude::AdicionarAoChat(texto)) = ultimo else { panic!("{ultimo:?}") };
-        assert!(texto.contains("src/pedidos") && texto.contains("src/soltos"), "{texto}");
+        assert_eq!(enviadas(&eventos).len(), 1);
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.envio_terminado(cx)));
+        desenhar(vcx);
+        clicar(vcx, "saude-tudo");
+        assert_eq!(enviadas(&eventos).last(), Some(&vec!["src/pedidos".to_string(), "src/soltos".to_string()]));
 
         clicar(vcx, ("saude-item", 1_usize));
         clicar(vcx, ("saude-grupo", 0_usize));
@@ -913,6 +959,30 @@ mod testes {
             matches!(&ultimo, Some(EventoSaude::AbrirArquivo { caminho, linha: 1, .. }) if caminho.starts_with("src/soltos/")),
             "{ultimo:?}"
         );
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[gpui_kit::test]
+    fn desfazer_traz_de_volta_e_sem_codigo_a_mensagem_muda(cx: &mut TestAppContext) {
+        let raiz = projeto("desfazer");
+        let (tela, _, vcx) = montar(&raiz, cx);
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.excluir("src", cx)));
+        desenhar(vcx);
+        vcx.update(|_, cx| {
+            let t = tela.read(cx);
+            let r = t.resultado.as_deref().expect("resultado");
+            assert!(!r.linguagem_suportada);
+            assert_eq!(logica::estado(Some(r), None, None, !t.config.excluidas.is_empty()), Estado::SemArquivos);
+        });
+
+        let aviso = vcx.update(|_, cx| avisos::visiveis(cx)).pop().expect("aviso");
+        assert_eq!(aviso.titulo, "src/ excluída da análise.");
+        let desfazer = aviso.acao.expect("botão");
+        assert_eq!(desfazer.rotulo, "Desfazer");
+        vcx.update(|_, cx| desfazer.rodar(cx));
+        desenhar(vcx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        vcx.update(|_, cx| assert_eq!(tela.read(cx).ajustes, Ajustes::default()));
         let _ = std::fs::remove_dir_all(&raiz);
     }
 

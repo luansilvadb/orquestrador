@@ -631,18 +631,31 @@ impl Terminais {
         }
     }
 
-    /// Cola um texto de várias linhas no rascunho do orquestrador, sem Enter ("Adicionar ao Chat" da Saúde). O erro diz
-    /// ao usuário por que não colou.
-    pub fn colar_texto_no_orquestrador(
-        &mut self, projeto: Option<String>, texto: &str, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
+    /// Por que um texto de várias linhas não pode ir agora ao rascunho do orquestrador (`None`: pode). Quem demora a
+    /// preparar o texto confere antes de começar.
+    pub fn impedimento_de_colar(&self, projeto: &Option<String>, cx: &App) -> Option<&'static str> {
         let k = chave(projeto.as_deref(), ORCHESTRATOR);
-        let vista = self.vistas.get(&k).filter(|v| self.orquestrador_aberto(&projeto) && v.read(cx).vivo).cloned();
-        let Some(v) = vista else { return Err("O Orquestrador não está aberto.") };
-        if !v.update(cx, |v, cx| v.colar_texto(texto, cx)) {
-            return Err("O Orquestrador ainda não está pronto. Tente de novo em instantes.");
+        let vista = self.vistas.get(&k).map(|v| v.read(cx)).filter(|v| self.orquestrador_aberto(projeto) && v.vivo);
+        match vista {
+            None => Some("O Orquestrador não está aberto."),
+            Some(v) if !v.aceita_varias_linhas() => Some("O Orquestrador ainda não está pronto. Tente de novo em instantes."),
+            Some(_) => None,
         }
-        self.focar(&k, window, cx);
+    }
+
+    /// Cola um texto de várias linhas no rascunho do orquestrador, sem Enter ("Adicionar ao Chat" da Saúde). O erro diz
+    /// ao usuário por que não colou. `focar` leva o teclado ao orquestrador.
+    pub fn colar_texto_no_orquestrador(
+        &mut self, projeto: Option<String>, texto: &str, focar: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if let Some(motivo) = self.impedimento_de_colar(&projeto, cx) {
+            return Err(motivo);
+        }
+        let k = chave(projeto.as_deref(), ORCHESTRATOR);
+        self.vistas[&k].clone().update(cx, |v, cx| v.colar_texto(texto, cx));
+        if focar {
+            self.focar(&k, window, cx);
+        }
         Ok(())
     }
 

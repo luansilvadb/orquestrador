@@ -194,13 +194,15 @@ impl<E: StatefulInteractiveElement> TooltipTexto for E {
 /// `texto` quebrado com o `text-wrap: pretty` do Lobe na largura `largura`, medido na fonte do app: as linhas vão
 /// separadas por `\n` (os `\n` do texto ficam como parágrafos).
 pub fn linhas_pretty(texto: &str, largura: f32, tamanho: Pixels, peso: FontWeight, window: &Window) -> String {
-    let sistema = window.text_system().clone();
-    let fonte = gpui_kit::Font { weight: peso, ..gpui_kit::font(tema::FONTE) };
-    let medir = |t: &str| {
-        let run = gpui_kit::TextRun { len: t.len(), font: fonte.clone(), color: Default::default(), background_color: None, underline: None, strikethrough: None };
-        f32::from(sistema.shape_line(t.to_string().into(), tamanho, &[run], None).width)
-    };
+    let medir = |t: &str| largura_do_texto(t, tamanho, peso, window);
     texto.split('\n').map(|p| crate::quebra::linhas(p, largura, medir).join("\n")).collect::<Vec<_>>().join("\n")
+}
+
+/// A largura que uma linha de texto ocupa na fonte da interface.
+pub(crate) fn largura_do_texto(texto: &str, tamanho: Pixels, peso: FontWeight, window: &Window) -> f32 {
+    let fonte = gpui_kit::Font { weight: peso, ..gpui_kit::font(tema::FONTE) };
+    let run = gpui_kit::TextRun { len: texto.len(), font: fonte, color: Default::default(), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().shape_line(texto.to_string().into(), tamanho, &[run], None).width)
 }
 
 /// Bloco de texto corrido com o `text-wrap: pretty` do Lobe, na largura do próprio bloco (a do pai, medida no quadro

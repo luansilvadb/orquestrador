@@ -1089,3 +1089,18 @@ fn sincronizar_fica_no_projeto_de_origem(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| !bancada.read(cx).telas[&a].sincronizando), "terminou na origem");
     assert_eq!(cx.update(|cx| bancada.read(cx).ativa.clone()), Some(b));
 }
+
+#[gpui_kit::test]
+fn botao_do_aviso_roda_a_acao_e_fecha_o_aviso(cx: &mut TestAppContext) {
+    use orquestrador_ui::avisos::{self, Aviso};
+    let tmp = Tmp::new("gpui-teste", "aviso-acao");
+    let (janela, _b) = montar(cx, &tmp);
+    let feitos = std::rc::Rc::new(std::cell::Cell::new(0));
+    let f = feitos.clone();
+    cx.update(|cx| avisos::mostrar(Aviso::sucesso("src/ excluída da análise.", 6000).com_acao("Desfazer", move |_| f.set(f.get() + 1)), cx));
+    desenhar(cx, janela);
+    cx.update_window(janela.into(), |_, window, cx| window.click(("aviso-acao", 0_usize), cx)).expect("janela");
+    cx.run_until_parked();
+    assert_eq!(feitos.get(), 1);
+    assert!(cx.update(|cx| avisos::visiveis(cx)).is_empty(), "o aviso fecha");
+}

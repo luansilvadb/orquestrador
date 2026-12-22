@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 pub const SEM_PROBLEMAS: &str = "Nenhum problema encontrado.";
 pub const NAO_SUPORTADA: &str = "Linguagem ainda não suportada.";
+pub const SEM_ARQUIVOS: &str = "Nenhum arquivo para analisar.";
 pub const ACOPLAMENTO: &str = "Acoplamento alto";
 pub const COESAO: &str = "Coesão baixa";
 pub const PORQUE_ACOPLAMENTO: &str =
@@ -45,15 +46,20 @@ pub enum Estado<'a> {
     Analisando(usize, usize),
     Erro(&'a str),
     NaoSuportada,
+    /// Não há código a analisar e há pastas excluídas: a causa provável são elas, não a linguagem.
+    SemArquivos,
     SemProblemas,
     Lista,
 }
 
 /// O erro vence o resultado antigo: uma lista velha diria o que pode não ser mais verdade. O progresso só aparece antes do
-/// primeiro resultado, para as rodadas seguintes não piscarem a lista.
-pub fn estado<'a>(resultado: Option<&Resultado>, erro: Option<&'a str>, andamento: Option<(usize, usize)>) -> Estado<'a> {
+/// primeiro resultado, para as rodadas seguintes não piscarem a lista. `ha_excluidas` é da análise de `resultado`.
+pub fn estado<'a>(
+    resultado: Option<&Resultado>, erro: Option<&'a str>, andamento: Option<(usize, usize)>, ha_excluidas: bool,
+) -> Estado<'a> {
     match (erro, resultado) {
         (Some(e), _) => Estado::Erro(e),
+        (None, Some(r)) if !r.linguagem_suportada && ha_excluidas => Estado::SemArquivos,
         (None, Some(r)) if !r.linguagem_suportada => Estado::NaoSuportada,
         (None, Some(r)) if r.violacoes.is_empty() => Estado::SemProblemas,
         (None, Some(_)) => Estado::Lista,
@@ -150,14 +156,20 @@ pub fn grupos(m: &Modulo) -> Vec<Vec<Membro>> {
     m.coesao.componentes.iter().map(|g| g.iter().map(membro).collect()).collect()
 }
 
-/// Põe a pasta do módulo nas excluídas (com "/" no fim). A raiz não se exclui: seria o projeto inteiro.
-pub fn excluir(excluidas: &mut Vec<String>, modulo: &str) -> bool {
+/// Põe a pasta do módulo nas excluídas (com "/" no fim) e devolve o que entrou, para o "Desfazer". `None` quando nada
+/// muda: já estava, ou é a raiz, que não se exclui (seria o projeto inteiro).
+pub fn excluir(excluidas: &mut Vec<String>, modulo: &str) -> Option<String> {
     let pasta = format!("{}/", modulo.trim_end_matches('/'));
     if pasta == "/" || excluidas.contains(&pasta) {
-        return false;
+        return None;
     }
-    excluidas.push(pasta);
-    true
+    excluidas.push(pasta.clone());
+    Some(pasta)
+}
+
+/// Tira a pasta das excluídas: o "Desfazer" do aviso e o × do ⚙.
+pub fn incluir(excluidas: &mut Vec<String>, pasta: &str) {
+    excluidas.retain(|p| p != pasta);
 }
 
 /// O que o usuário ajusta num projeto.
@@ -258,13 +270,20 @@ mod testes {
     #[test]
     fn estado_da_tela() {
         let vazio = resultado(Vec::new(), true);
-        assert_eq!(estado(None, None, None), Estado::Aguardando);
-        assert_eq!(estado(None, None, Some((0, 0))), Estado::Aguardando, "sem arquivos a ler, sem contagem");
-        assert_eq!(estado(None, None, Some((3, 9))), Estado::Analisando(3, 9));
-        assert_eq!(estado(Some(&vazio), None, Some((3, 9))), Estado::SemProblemas, "rodadas seguintes não piscam");
-        assert_eq!(estado(Some(&resultado(Vec::new(), false)), None, None), Estado::NaoSuportada);
-        assert_eq!(estado(Some(&resultado(vec![modulo("a", true, false)], true)), None, None), Estado::Lista);
-        assert_eq!(estado(Some(&vazio), Some("falhou"), None), Estado::Erro("falhou"));
+        assert_eq!(estado(None, None, None, false), Estado::Aguardando);
+        assert_eq!(estado(None, None, Some((0, 0)), false), Estado::Aguardando, "sem arquivos a ler, sem contagem");
+        assert_eq!(estado(None, None, Some((3, 9)), false), Estado::Analisando(3, 9));
+        assert_eq!(estado(Some(&vazio), None, Some((3, 9)), false), Estado::SemProblemas, "rodadas seguintes não piscam");
+        assert_eq!(estado(Some(&resultado(vec![modulo("a", true, false)], true)), None, None, false), Estado::Lista);
+        assert_eq!(estado(Some(&vazio), Some("falhou"), None, false), Estado::Erro("falhou"));
+    }
+
+    #[test]
+    fn sem_codigo_a_mensagem_depende_de_haver_pastas_excluidas() {
+        let sem_codigo = resultado(Vec::new(), false);
+        assert_eq!(estado(Some(&sem_codigo), None, None, false), Estado::NaoSuportada);
+        assert_eq!(estado(Some(&sem_codigo), None, None, true), Estado::SemArquivos);
+        assert_eq!(estado(Some(&resultado(Vec::new(), true)), None, None, true), Estado::SemProblemas, "resta código");
     }
 
     #[test]
@@ -301,9 +320,14 @@ mod testes {
     #[test]
     fn excluir_e_preferencia_por_projeto() {
         let mut excluidas = Vec::new();
-        assert!(excluir(&mut excluidas, "src/gerado"));
-        assert!(!excluir(&mut excluidas, "src/gerado/"), "sem repetir");
-        assert!(!excluir(&mut excluidas, ""), "a raiz não sai");
+        assert_eq!(excluir(&mut excluidas, "src/gerado").as_deref(), Some("src/gerado/"));
+        assert_eq!(excluir(&mut excluidas, "src/gerado/"), None, "sem repetir");
+        assert_eq!(excluir(&mut excluidas, ""), None, "a raiz não sai");
+        assert_eq!(excluidas, ["src/gerado/"]);
+
+        // O "Desfazer" tira só a pasta que entrou.
+        let entrou = excluir(&mut excluidas, "src").expect("entrou");
+        incluir(&mut excluidas, &entrou);
         assert_eq!(excluidas, ["src/gerado/"]);
 
         let mut p = PreferenciaSaude::default();
