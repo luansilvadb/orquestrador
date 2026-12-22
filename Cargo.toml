@@ -4,7 +4,7 @@ members = ["crates/core", "crates/ui", "crates/app", "crates/editor", "crates/pe
 
 # Versão única do app: `agents/mcp.rs` anuncia a do pacote core.
 [workspace.package]
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 # Mínimo exigido pelo `ChildExt::main_thread_handle`, usado em `crates/core/src/platform/windows.rs`.
 rust-version = "1.100"
