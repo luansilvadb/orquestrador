@@ -6,22 +6,30 @@
 //! arquivos, e o que dele não se sabe deixa a pasta dele e as de cima sem coesão avaliada. Outro HTML não é item de
 //! grupo, e citá-lo daqui não une nada.
 //!
-//! Não se veem o `<a href>`, o `<img src>`, o `<base href>`, o `importmap` nem a pasta `public` de um empacotador: o
-//! caminho que só existe por ela não se acha, e é dúvida.
-use super::super::caminho::{ate_a_raiz, juntar, pasta_de, resolver_relativo, sob};
+//! A dúvida é só a do que pode esconder uma ligação. Um endereço que é uma pasta não cita arquivo, a não ser o que um
+//! empacotador carregaria por ele. O que começa com um marcador, ou é relativo e não se acha, é o arquivo que um
+//! empacotador serviria no lugar, se há um só (`servido`). Um recurso (imagem, estilo, JSON…) que não se acha conta se o
+//! projeto tem um arquivo com o nome dele; sem nenhum, só liga entre si as páginas que o citam
+//! (`Resolucao::RecursoAusente`).
+//!
+//! Não se veem o `<a href>`, o `<img src>`, o `<base href>`, o `importmap` nem a configuração do servidor ou do
+//! empacotador: o que só existe por ela (uma `publicDir` com outro nome, um prefixo de URL) não se acha.
+use super::super::caminho::{ate_a_raiz, juntar, nome_de, pasta_de, resolver_relativo, sob};
 use super::super::extensao;
 use super::super::leitor::{ImportBruto, Linhas, Projeto, Resolucao};
 use super::fonte::{self, Tipo};
-use super::instalado;
 use super::resolucao::Indice;
+use super::{codigo_ao_lado, e_recurso, instalado, EXTENSOES as DE_CODIGO};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use tree_sitter::{Node, Parser};
 
 pub(super) const EXTENSOES: [&str; 2] = ["html", "htm"];
 
-/// Como cada citação vai no `especificador`: o texto de um `src` ou `href`; um import do script embutido, como
-/// `fonte` o codifica; e um `<script>` ou `<link>` que a gramática não entendeu.
+/// Como cada citação vai no `especificador`: o texto de um `href`; o do `src` de um `<script>`; um import do script
+/// embutido, como `fonte` o codifica; e um `<script>` ou `<link>` que a gramática não entendeu.
 const ATRIBUTO: &str = "a ";
+const SCRIPT: &str = "s ";
 const IMPORT: &str = "m ";
 const PERDIDO: &str = "e ";
 
@@ -29,6 +37,7 @@ const MARCADOR: &str = "o caminho tem um marcador de template, que o servidor ou
 const NAO_EXISTE: &str = "o arquivo citado não existe";
 const NAO_ENTENDIDO: &str = "a gramática não entendeu um `<script>` ou `<link>`";
 const DO_PROPRIO_PACOTE: &str = "o pacote em que o HTML está não leva a um arquivo";
+const VARIOS: &str = "mais de um arquivo pode ser o citado";
 
 thread_local! {
     static HTML: RefCell<Parser> = RefCell::new({
@@ -91,13 +100,13 @@ fn atributo<'a>(texto: &'a str, tag: Node, nome: &str) -> Option<(usize, &'a str
 fn da_tag(texto: &str, linhas: &Linhas, tag: Node, achados: &mut Vec<ImportBruto>) {
     let Some(nome) = filho_de(tag, "tag_name") else { return };
     let nome = &texto[nome.byte_range()];
-    let citado = |(em, url): (usize, &str)| linhas.import(em, format!("{ATRIBUTO}{url}"));
+    let citado = |como: &str, (em, url): (usize, &str)| linhas.import(em, format!("{como}{url}"));
     if nome.eq_ignore_ascii_case("link") {
-        achados.extend(atributo(texto, tag, "href").map(citado));
+        achados.extend(atributo(texto, tag, "href").map(|href| citado(ATRIBUTO, href)));
     } else if nome.eq_ignore_ascii_case("script") {
         // Com `src`, o navegador não roda o que está dentro.
         if let Some(src) = atributo(texto, tag, "src") {
-            achados.push(citado(src));
+            achados.push(citado(SCRIPT, src));
         } else if let Some(codigo) = tag.parent().filter(|p| p.kind() == "script_element").and_then(|p| filho_de(p, "raw_text")) {
             embutido(texto, linhas, atributo(texto, tag, "type").map_or("", |t| t.1), codigo, achados);
         }
@@ -132,14 +141,34 @@ fn externo(url: &str) -> bool {
     url.starts_with("//") || url.split_once(':').is_some_and(|(antes, _)| esquema(antes))
 }
 
-/// `{{ x }}`, `{% x %}`, `<% x %>`, `${x}` e `%PUBLIC_URL%`. Os três caracteres no mínimo separam o último do `%C3%A9`
-/// de um caminho codificado.
+/// O nome entre os `%` de um `%PUBLIC_URL%`. Os três caracteres no mínimo o separam do `%C3%A9` de um caminho
+/// codificado.
+fn e_variavel(nome: &str) -> bool {
+    let do_nome = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    nome.len() >= 3 && nome.starts_with(|c: char| c.is_ascii_uppercase()) && nome.chars().all(do_nome)
+}
+
+/// Onde acaba o último `%PUBLIC_URL%` do texto.
+fn fim_da_variavel(texto: &str) -> Option<usize> {
+    let porcentos: Vec<usize> = texto.match_indices('%').map(|(i, _)| i).collect();
+    porcentos.windows(2).rev().find(|p| e_variavel(&texto[p[0] + 1..p[1]])).map(|p| p[1] + 1)
+}
+
+/// `{{ x }}`, `{% x %}`, `<% x %>`, `${x}` e `%PUBLIC_URL%`.
 fn com_marcador(url: &str) -> bool {
-    let variavel = |s: &&str| {
-        s.len() >= 3 && s.starts_with(|c: char| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-    };
-    let pedacos: Vec<&str> = url.split('%').collect();
-    ["{{", "{%", "<%", "${"].iter().any(|m| url.contains(m)) || (pedacos.len() > 2 && pedacos[1..pedacos.len() - 1].iter().any(variavel))
+    ["{{", "{%", "<%", "${"].iter().any(|m| url.contains(m)) || fim_da_variavel(url).is_some()
+}
+
+/// O caminho que vem depois de um marcador no começo do endereço (`%PUBLIC_URL%/x`, `<%= BASE_URL %>x`), já decodificado,
+/// quando é texto fixo: sem outro marcador no meio ou no fim. A consulta não é parte dele.
+fn parte_fixa(url: &str) -> Option<String> {
+    let com_chaves = [("{{", "}}"), ("{%", "%}"), ("<%", "%>"), ("${", "}")];
+    let chaves = com_chaves.iter().find_map(|&(abre, fecha)| url.strip_prefix(abre)?.split_once(fecha));
+    let variavel = || url.strip_prefix('%')?.split_once('%').filter(|(nome, _)| e_variavel(nome));
+    let (_, resto) = chaves.or_else(variavel)?;
+    let caminho = resto.split(['?', '#']).next()?.trim_start_matches(['/', '\\']);
+    let fixo = !caminho.is_empty() && !com_marcador(caminho) && !caminho.contains(['{', '}', '<', '>']);
+    fixo.then(|| decodificado(caminho))
 }
 
 /// `%20` e companhia; o que não é um código fica como está.
@@ -160,35 +189,117 @@ fn decodificado(caminho: &str) -> String {
     String::from_utf8(saida).unwrap_or_else(|_| caminho.to_string())
 }
 
-/// Onde um caminho local pode estar: a partir da pasta do HTML; o absoluto, também a partir das de cima, porque a raiz
-/// que o servidor usa não se sabe.
-fn candidatos<'a>(pagina: &'a str, caminho: &'a str) -> impl Iterator<Item = (&'a str, String)> {
+/// Onde um caminho local pode estar, com a pasta que se tomou por raiz: a do HTML; para o absoluto, também as de cima,
+/// porque a raiz que o servidor usa não se sabe, e depois a `public/` de cada uma delas, que o Vite, o Create React App
+/// e parecidos servem na raiz.
+fn candidatos<'a>(pagina: &'a str, caminho: &'a str) -> impl Iterator<Item = (String, String)> + 'a {
     let absoluto = caminho.starts_with(['/', '\\']);
     let relativo = caminho.trim_start_matches(['/', '\\']);
-    ate_a_raiz(pasta_de(pagina))
-        .take(if absoluto { usize::MAX } else { 1 })
-        .filter_map(move |pasta| Some((pasta, resolver_relativo(pasta, relativo)?)))
+    let pastas = move || ate_a_raiz(pasta_de(pagina)).take(if absoluto { usize::MAX } else { 1 });
+    let publicas = pastas().filter(move |_| absoluto).map(|pasta| juntar(pasta, "public"));
+    pastas().map(str::to_string).chain(publicas).filter_map(move |pasta| {
+        let alvo = resolver_relativo(&pasta, relativo)?;
+        Some((pasta, alvo))
+    })
+}
+
+/// O que um empacotador pode servir por um caminho que, como está escrito, não leva a nada: o arquivo na pasta do HTML,
+/// na `public/` dela ou na de uma pasta de cima (o `favicon.ico` do Angular, o `%PUBLIC_URL%/favicon.ico` do Create
+/// React App). Um só entre eles é o citado; com mais de um, não se sabe qual. `None` sem nenhum.
+fn servido(pagina: &str, caminho: &str, projeto: &Projeto) -> Option<Resolucao> {
+    // Com `..` não se sabe de onde se parte.
+    if caminho.split(['/', '\\']).any(|pedaco| pedaco == "..") {
+        return None;
+    }
+    let pasta = pasta_de(pagina);
+    let publicas = ate_a_raiz(pasta).map(|acima| juntar(acima, "public"));
+    let mut achados = std::iter::once(pasta.to_string())
+        .chain(publicas)
+        .filter_map(|onde| resolver_relativo(&onde, caminho))
+        // Outro HTML não é item.
+        .filter(|a| projeto.tem_arquivo(a) && !instalado(a) && !e_pagina(a));
+    let primeiro = achados.next()?;
+    // No Create React App a pasta do HTML é a `public/` da raiz: o mesmo arquivo duas vezes é um só.
+    Some(match achados.any(|outro| outro != primeiro) {
+        true => Resolucao::NaoResolvida(VARIOS.into()),
+        false => Resolucao::Interna(primeiro),
+    })
+}
+
+/// O que fica de uma citação que não se achou, dada como está escrita. Do que pode ser código, dúvida. De um recurso,
+/// dúvida se o projeto tem um arquivo com o nome, que o servidor pode servir de outra raiz; sem nenhum, só o que as
+/// páginas têm em comum.
+fn nao_achado(indice: &Indice, citado: &str, motivo: Cow<'static, str>) -> Resolucao {
+    let caminho = citado.split(['?', '#']).next().unwrap_or("").replace('\\', "/");
+    if e_pagina(&caminho) {
+        return Resolucao::Externa;
+    }
+    // Sem extensão, ou com um marcador onde ela estaria, pode ser código.
+    if !e_recurso(&caminho) {
+        return Resolucao::NaoResolvida(motivo);
+    }
+    let nome = nome_de(&caminho);
+    // Um marcador no nome (`<%= BASE_URL %>favicon.ico`) esconde o começo dele. O corte vem antes de decodificar: o `%` de
+    // um `%20` não é marcador, e o `%BA` de `%BASE_URL%` não é um código.
+    let corte = nome.rfind(['>', '}']).map(|i| i + 1).max(fim_da_variavel(nome));
+    let nome = decodificado(&nome[corte.unwrap_or(0)..]);
+    let ha = match corte {
+        Some(_) => indice.ha_arquivo_com(&nome),
+        None => indice.ha_arquivo_com(&format!("/{nome}")),
+    };
+    match ha {
+        true => Resolucao::NaoResolvida(motivo),
+        false => Resolucao::RecursoAusente(nome),
+    }
+}
+
+/// Se um empacotador carrega código quando o `src` de um `<script>` é a pasta: ela tem um `index` ou um `package.json`.
+fn tem_entrada(projeto: &Projeto, pasta: &str) -> bool {
+    let index = |nome: &str| nome.rsplit_once('.').is_some_and(|(antes, e)| antes == "index" && DE_CODIGO.contains(&e));
+    projeto.arquivos_de(pasta).iter().any(|nome| nome == "package.json" || index(nome))
+}
+
+/// Onde o endereço está, que diz o que se carrega quando ele é uma pasta.
+#[derive(Clone, Copy, PartialEq)]
+enum Onde {
+    /// O `href` de um `<link>`: não carrega código.
+    Link,
+    /// O `src` de um `<script>`.
+    Script,
+    /// Um `new URL(…, import.meta.url)` do script embutido.
+    Url,
 }
 
 /// O que um endereço escrito no HTML cita.
-fn citado(pagina: &str, url: &str, projeto: &Projeto) -> Resolucao {
+fn citado(indice: &Indice, pagina: &str, url: &str, onde: Onde, projeto: &Projeto) -> Resolucao {
     // O navegador tira os espaços das pontas e as quebras de linha do meio.
     let url = url.trim().replace(['\t', '\r', '\n'], "");
     if url.is_empty() || url.starts_with(['#', '?']) || externo(&url) {
         return Resolucao::Externa;
     }
     if com_marcador(&url) {
-        return Resolucao::NaoResolvida(MARCADOR.into());
+        let achado = parte_fixa(&url).and_then(|caminho| servido(pagina, &caminho, projeto));
+        return achado.unwrap_or_else(|| nao_achado(indice, &url, MARCADOR.into()));
     }
     let caminho = decodificado(url.split(['?', '#']).next().unwrap_or(""));
     if instalado(&caminho) {
         return Resolucao::Externa;
     }
-    let achado = candidatos(pagina, &caminho).map(|c| c.1).find(|alvo| projeto.tem_arquivo(alvo));
-    match achado {
-        Some(alvo) if e_pagina(&alvo) => Resolucao::Externa,
-        Some(alvo) => Resolucao::Interna(alvo),
-        None => Resolucao::NaoResolvida(NAO_EXISTE.into()),
+    if let Some((_, alvo)) = candidatos(pagina, &caminho).find(|(_, alvo)| projeto.tem_arquivo(alvo)) {
+        return if e_pagina(&alvo) { Resolucao::Externa } else { Resolucao::Interna(alvo) };
+    }
+    // Uma pasta (`href="/"`) não cita arquivo, a não ser que um empacotador carregue código por ela.
+    let pasta = candidatos(pagina, &caminho).find(|(_, alvo)| projeto.tem_pasta(alvo));
+    let ao_lado = || candidatos(pagina, &caminho).any(|(_, alvo)| codigo_ao_lado(&caminho, &alvo, |a| projeto.tem_arquivo(a)));
+    let falta = || nao_achado(indice, &url, NAO_EXISTE.into());
+    match pasta {
+        Some((_, pasta)) if onde == Onde::Link || !(ao_lado() || onde == Onde::Script && tem_entrada(projeto, &pasta)) => {
+            Resolucao::Externa
+        }
+        Some(_) => falta(),
+        // O absoluto já passou pelas `public/`.
+        None if caminho.starts_with(['/', '\\']) => falta(),
+        None => servido(pagina, &caminho, projeto).unwrap_or_else(falta),
     }
 }
 
@@ -199,9 +310,7 @@ fn importado(indice: &Indice, pagina: &str, import: &str, projeto: &Projeto) -> 
     let modulo_em = |pasta: &str| juntar(pasta, "_.js");
     match tipo {
         Tipo::Estatico | Tipo::Dinamico => {}
-        // `new URL('.', import.meta.url)` é a própria pasta, a base de outros caminhos.
-        Tipo::Url if candidatos(pagina, especificador).any(|c| projeto.tem_pasta(&c.1)) => return Resolucao::Externa,
-        Tipo::Url => return citado(pagina, especificador, projeto),
+        Tipo::Url => return citado(indice, pagina, especificador, Onde::Url, projeto),
         Tipo::NaoLiteral | Tipo::Padrao => return indice.resolver(&modulo_em(pasta_de(pagina)), tipo, especificador),
         // O navegador não os tem.
         Tipo::Require | Tipo::RequireDeFora | Tipo::Caminho | Tipo::CaminhoEmParte => return Resolucao::Externa,
@@ -210,7 +319,7 @@ fn importado(indice: &Indice, pagina: &str, import: &str, projeto: &Projeto) -> 
         return Resolucao::Externa;
     }
     if com_marcador(especificador) {
-        return Resolucao::NaoResolvida(MARCADOR.into());
+        return nao_achado(indice, especificador, MARCADOR.into());
     }
     let resolucao = if especificador.starts_with('/') {
         // Em cada pasta, o arquivo como está ou como um módulo o acharia (sem a extensão, por exemplo).
@@ -219,7 +328,7 @@ fn importado(indice: &Indice, pagina: &str, import: &str, projeto: &Projeto) -> 
                 return Some(Resolucao::Interna(alvo));
             }
             let relativo = format!(".{especificador}");
-            Some(indice.resolver(&modulo_em(pasta), tipo, &relativo)).filter(|r| matches!(r, Resolucao::Interna(_)))
+            Some(indice.resolver(&modulo_em(&pasta), tipo, &relativo)).filter(|r| matches!(r, Resolucao::Interna(_)))
         });
         achado.unwrap_or_else(|| Resolucao::NaoResolvida(NAO_EXISTE.into()))
     } else {
@@ -227,14 +336,17 @@ fn importado(indice: &Indice, pagina: &str, import: &str, projeto: &Projeto) -> 
     };
     match resolucao {
         Resolucao::Interna(alvo) if e_pagina(&alvo) => Resolucao::Externa,
-        Resolucao::Pacote(raiz) if sob(pagina, &raiz) => Resolucao::NaoResolvida(DO_PROPRIO_PACOTE.into()),
+        Resolucao::Pacote(raiz) if sob(pagina, &raiz) => nao_achado(indice, especificador, DO_PROPRIO_PACOTE.into()),
+        Resolucao::NaoResolvida(motivo) => nao_achado(indice, especificador, motivo),
         outra => outra,
     }
 }
 
 pub(super) fn resolver(indice: &Indice, pagina: &str, especificador: &str, projeto: &Projeto) -> Resolucao {
     if let Some(url) = especificador.strip_prefix(ATRIBUTO) {
-        citado(pagina, url, projeto)
+        citado(indice, pagina, url, Onde::Link, projeto)
+    } else if let Some(url) = especificador.strip_prefix(SCRIPT) {
+        citado(indice, pagina, url, Onde::Script, projeto)
     } else if let Some(import) = especificador.strip_prefix(IMPORT) {
         importado(indice, pagina, import, projeto)
     } else {

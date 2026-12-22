@@ -1,8 +1,9 @@
 //! O leitor de TypeScript e JavaScript. Depender é importar: `import`, `export … from`, `require()` e `import()`,
 //! resolvidos até um arquivo pelo `oxc_resolver` (ESM, CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto),
-//! e citar um arquivo com `new URL(…, import.meta.url)` ou com um `path.resolve`/`join` a partir da pasta do arquivo, só
-//! de literais. A leitura é do `tree-sitter`: comentário e string não são código. O caminho que leva a uma pasta em volta
-//! do próprio arquivo não é dependência, só deixa a coesão dela sem avaliar.
+//! e citar um arquivo com `new URL(…, import.meta.url)` ou com um `path.resolve`/`join` a partir da pasta do arquivo (ou
+//! de uma `const` que a guarda), com o resto em textos fixos, escritos no lugar ou guardados em `const`. A leitura é do
+//! `tree-sitter`: comentário e string não são código. O caminho que leva a uma pasta em volta do próprio arquivo, ou que
+//! só se sabe em parte (`path.join(__dirname, nome)`), não é dependência, só deixa a coesão de uma pasta sem avaliar.
 //!
 //! **Até onde vai a garantia.** Não há o compilador nem a configuração do empacotador (`vite.config`, `webpack.config`): um
 //! apelido só dali vira import não resolvido, o que tira a coesão das pastas acima e não acusa nada. A exceção é o apelido
@@ -11,9 +12,9 @@
 //! topo de `resolucao`). Um tsconfig referenciado que não se lê só põe em dúvida a pasta dele, mesmo que cobrisse outra.
 //! O `import.meta.glob`, o `require.context` e o caminho não literal são dúvida, e os componentes (`.vue`, `.svelte`…),
 //! que não se leem, tiram a coesão das pastas até a raiz. O HTML é lido e só une o que cita (`html`). Não se veem
-//! `jest.mock`, as `/// <reference>` nem o caminho montado a partir de um apelido da pasta (`const dirname =
-//! import.meta.dirname`): a dependência que só passa por eles se perde. Na conascência, um nome que vem por um valor
-//! (`const g = f`) não tem destino certo, e um método sobre um valor não conta.
+//! `jest.mock`, as `/// <reference>` nem o caminho montado fora daquelas formas (concatenação, `path.posix.join`, `let`,
+//! a constante de outro arquivo, um template solto que não sobe): a dependência que só passa por eles se perde. Na
+//! conascência, um nome que vem por um valor (`const g = f`) não tem destino certo, e um método sobre um valor não conta.
 mod fonte;
 mod html;
 mod manifesto;
@@ -26,6 +27,7 @@ mod testes;
 mod testes_html;
 
 use super::caminho::{nome_de, pasta_de, sob};
+use super::extensao;
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
 use fonte::{Destino, Fonte, Tipo};
 use manifesto::Manifesto;
@@ -40,6 +42,14 @@ const EXTENSOES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cj
 /// O que embute código ou um `<script src>` e não se lê. Os modelos de servidor (`ejs`, `pug`, `php`) ficam fora, porque o que citam
 /// são endereços, e o Markdown também, ou quase toda pasta com um README ficaria sem avaliação.
 const CITAM_SEM_LER: [&str; 8] = ["xhtml", "vue", "svelte", "astro", "mdx", "marko", "gjs", "gts"];
+
+/// Extensões do que não é código (`e_recurso`). A lista é fechada: em `./app.module`, o que vem depois do ponto não é
+/// extensão, e o arquivo é código.
+const RECURSOS: [&str; 33] = [
+    "css", "scss", "sass", "less", "styl", "pcss", "svg", "ico", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp",
+    "woff", "woff2", "ttf", "otf", "eot", "mp3", "mp4", "webm", "ogg", "wav", "pdf", "txt", "xml", "md", "json",
+    "webmanifest", "wasm", "map",
+];
 
 impl Leitor for Ts {
     fn extensoes(&self) -> &'static [&'static str] {
@@ -127,7 +137,7 @@ impl Leitor for Ts {
         let lugar = |i: usize| match resolvidos.get(i)? {
             Resolucao::Interna(alvo) => Some(alvo.clone()),
             Resolucao::Pacote(raiz) => Some(format!("{raiz}/")),
-            Resolucao::Externa | Resolucao::CitadaDeDentro(_) | Resolucao::NaoResolvida(_) => None,
+            Resolucao::Externa | Resolucao::CitadaDeDentro(_) | Resolucao::NaoResolvida(_) | Resolucao::RecursoAusente(_) => None,
         };
         // O alvo certo: de dentro da raiz de um pacote, importá-lo não diz se a ligação cruza a fronteira de uma pasta.
         let certo = |i: usize| match resolvidos.get(i)? {
@@ -182,6 +192,19 @@ impl Leitor for Ts {
 /// O que está num `node_modules` é biblioteca, mesmo quando o Git o lista (sem `.gitignore` para ele).
 fn instalado(caminho: &str) -> bool {
     caminho.split('/').any(|pasta| pasta == "node_modules")
+}
+
+/// Um estilo, uma imagem, uma fonte: o que se cita e não é código.
+fn e_recurso(caminho: &str) -> bool {
+    RECURSOS.contains(&extensao(caminho).as_str())
+}
+
+/// Se o endereço `escrito`, que leva à pasta `alvo`, também pode ser um código escrito sem a extensão: ao lado da pasta há
+/// um arquivo com o nome dela, que é o que um empacotador carrega. `.`, `..` e a raiz são só pasta.
+fn codigo_ao_lado(escrito: &str, alvo: &str, tem_arquivo: impl Fn(&str) -> bool) -> bool {
+    let escrito = escrito.replace('\\', "/");
+    let nome = nome_de(escrito.trim_end_matches('/'));
+    !matches!(nome, "" | "." | "..") && EXTENSOES.iter().any(|e| tem_arquivo(&format!("{alvo}.{e}")))
 }
 
 /// Como um arquivo se chama enquanto módulo: o nome sem a extensão de código. Um `index` é a pasta dele, e uma pasta só

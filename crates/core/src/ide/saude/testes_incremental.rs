@@ -616,3 +616,96 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     c.escrever("app/a.js", "");
     assert_eq!(c.rodar().resultado.diagnostico.paginas_lidas, 1);
 }
+
+#[test]
+fn em_ts_a_public_e_o_recurso_que_so_e_duvida_com_um_arquivo_do_nome_saem_como_do_zero() {
+    let pagina = "<link href=\"/tema.css\"><script src=\"/app/a.js\"></script>\n<script src=\"/raw.js\"></script>\n";
+    let arquivos = [("app/a.js", "import './x';\n"), ("app/x.js", ""), ("app/b.js", "import './y';\n"), ("app/y.js", ""), ("index.html", pagina)];
+    let mut c = Cenario::novo("public", &arquivos);
+    let vistos = |r: &Rodada| {
+        let d = &r.resultado.diagnostico;
+        let motivos: Vec<u32> = d.paginas_em_duvida.iter().map(|n| n.citacao.linha).collect();
+        (d.coesao_nao_avaliada.len(), motivos)
+    };
+    // Sem o `raw.js`, dúvida; o `tema.css`, de que não há arquivo, não.
+    assert_eq!(vistos(&c.rodar()), (1, vec![2]));
+    c.escrever("public/raw.js", "");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    // Criado noutra pasta, o `tema.css` passa a poder ser o que a página cita, e o HTML, que é o mesmo, fica em dúvida.
+    c.escrever("app/tema.css", "");
+    assert_eq!(vistos(&c.rodar()), (1, vec![1]));
+    // Na `public/`, o `/tema.css` se acha.
+    c.escrever("public/tema.css", "");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    c.apagar("public/tema.css");
+    assert_eq!(vistos(&c.rodar()), (1, vec![1]));
+    c.apagar("app/tema.css");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    c.apagar("public/raw.js");
+    assert_eq!(vistos(&c.rodar()), (1, vec![2]));
+}
+
+#[test]
+fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer_pasta_sai_como_do_zero() {
+    let arquivos = [
+        ("app/a.js", "import './x';\n"),
+        ("app/x.js", ""),
+        ("app/b.js", "import './y';\n"),
+        ("app/y.js", ""),
+        ("app/um.html", "<script src=\"a.js\"></script><link href=\"tema.css\">\n"),
+        ("app/package.json", r#"{"name":"app"}"#),
+    ];
+    let mut c = Cenario::novo("recurso", &arquivos);
+    let vistos = |r: &Rodada| {
+        let app = r.resultado.violacoes.iter().find(|m| m.caminho == "app" && m.coesao.viola);
+        let d = &r.resultado.diagnostico;
+        (app.is_some(), d.coesao_nao_avaliada.len(), d.nao_resolvidos.len(), d.paginas_em_duvida.len())
+    };
+    // Não há o `tema.css`: nada em dúvida, e os dois grupos se acusam.
+    assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
+    c.escrever("fundo/do/poco/tema.css", "");
+    assert_eq!(vistos(&c.rodar()), (false, 2, 0, 1));
+    c.apagar("fundo/do/poco/tema.css");
+    assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
+    // O absoluto do código que não se acha é dúvida, até estar na `public/` do pacote.
+    c.escrever("app/b.js", "import './y';\nimport logo from '/logo.svg';\n");
+    assert_eq!(vistos(&c.rodar()), (false, 2, 1, 0));
+    c.escrever("app/public/logo.svg", "");
+    assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
+    // A segunda página que cita o mesmo nome que não há liga o que as duas carregam; sem ela, volta.
+    c.escrever("app/dois.html", "<script src=\"b.js\"></script><link href=\"/tema.css\">\n");
+    assert_eq!(vistos(&c.rodar()), (false, 0, 0, 0));
+    c.apagar("app/dois.html");
+    assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
+    // Sem o `name`, o pacote do arquivo passa a ser a raiz do projeto, e a `public/` do app deixa de valer.
+    c.escrever("app/package.json", "{}");
+    assert_eq!(vistos(&c.rodar()), (false, 2, 1, 0));
+}
+
+#[test]
+fn em_ts_o_que_se_acha_na_public_pelo_relativo_ou_depois_do_marcador_sai_como_do_zero() {
+    let pagina = "<link href=\"favicon.ico\">\n<script src=\"{{ base }}/env.js\"></script>\n";
+    let mut c = Cenario::novo("servidos", &[("app/a.js", "import './x';\n"), ("app/x.js", ""), ("src/index.html", pagina)]);
+    let vistos = |r: &Rodada| {
+        let d = &r.resultado.diagnostico;
+        let linhas: Vec<u32> = d.paginas_em_duvida.iter().map(|n| n.citacao.linha).collect();
+        (d.coesao_nao_avaliada.len(), linhas)
+    };
+    assert_eq!(vistos(&c.rodar()), (2, vec![2]));
+    c.escrever("public/env.js", "");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    c.escrever("public/favicon.ico", "");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    // Com o segundo candidato não se sabe qual é.
+    c.escrever("src/public/favicon.ico", "");
+    assert_eq!(vistos(&c.rodar()), (2, vec![1]));
+    c.apagar("public/favicon.ico");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    c.apagar("src/public/favicon.ico");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+    // Fora dos lugares em que se procura, o arquivo com o nome é dúvida.
+    c.escrever("outro/favicon.ico", "");
+    assert_eq!(vistos(&c.rodar()), (2, vec![1]));
+    c.escrever("public/favicon.ico", "");
+    assert_eq!(vistos(&c.rodar()), (0, vec![]));
+}

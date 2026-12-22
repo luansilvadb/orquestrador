@@ -124,6 +124,7 @@ fn um_projeto_real() {
                 Resolucao::CitadaDeDentro(pasta) => ("de-dentro", pasta.as_str()),
                 Resolucao::Externa => ("externa", ""),
                 Resolucao::NaoResolvida(motivo) => ("nao", motivo.as_ref()),
+                Resolucao::RecursoAusente(nome) => ("recurso", nome.as_str()),
             };
             tudo_resolvido.push_str(&format!("{rel}\t{}\t{tipo:?}\t{especificador}\t{classe}\t{detalhe}\n", import.linha));
             let Some(nome) = resolucao::nome_de_pacote(especificador).filter(|_| tipo != Tipo::NaoLiteral) else { continue };

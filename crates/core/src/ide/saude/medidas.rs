@@ -45,18 +45,26 @@ impl Aresta {
     }
 }
 
+/// Uma página (`Leitor::paginas`) e o que ela cita.
+pub(super) struct Pagina<'a> {
+    pub caminho: &'a str,
+    /// Os caminhos do que cita e se achou.
+    pub citados: Vec<&'a str>,
+    /// Os nomes do que cita e o projeto não tem (`Resolucao::RecursoAusente`).
+    pub ausentes: &'a [String],
+}
+
 /// Os filhos diretos de uma pasta (caminho e se é pasta).
 type Filhos<'a> = BTreeMap<&'a str, bool>;
 
 /// Os módulos com violação, do que tem mais violações ao que tem menos, empate pelo caminho. `arquivos` são os da análise,
 /// toda ponta de aresta está neles, `implicitos` são os pacotes implícitos (cada um, os arquivos de uma pasta),
-/// `paginas` é cada página (`Leitor::paginas`) com o que ela cita e `em_duvida` são as pastas que ficam sem coesão
-/// avaliada.
+/// `paginas` são as páginas e `em_duvida`, as pastas que ficam sem coesão avaliada.
 pub(super) fn violacoes(
     arquivos: &[&str],
     arestas: &[&Aresta],
     implicitos: &[&[&str]],
-    paginas: &[(&str, Vec<&str>)],
+    paginas: &[Pagina],
     em_duvida: &HashSet<&str>,
     limite: usize,
 ) -> Vec<Modulo> {
@@ -105,16 +113,33 @@ pub(super) fn violacoes(
         }
     }
 
+    // As que citam um mesmo nome que o projeto não tem podem ter em comum o que ele é (o build o escreve, o servidor o
+    // tem de fora): contam como uma página só. O limite: isso só une enquanto o código não cita uma delas. Citando, o que
+    // só as outras carregam passa a formar grupo com quem a citou, e esse grupo a mais pode acusar a pasta sem razão.
+    let mut acima: Vec<usize> = (0..paginas.len()).collect();
+    let mut primeira_de: HashMap<&str, usize> = HashMap::new();
+    for (i, pagina) in paginas.iter().enumerate() {
+        for nome in pagina.ausentes {
+            let primeira = *primeira_de.entry(nome).or_insert(i);
+            unir(&mut acima, i, primeira);
+        }
+    }
+    let mut ligadas: BTreeMap<usize, Vec<&Pagina>> = BTreeMap::new();
+    for (i, pagina) in paginas.iter().enumerate() {
+        ligadas.entry(representante(&mut acima, i)).or_default().push(pagina);
+    }
     // O que uma página cita fica junto em cada pasta que o contém: um par do primeiro filho citado a cada outro. O filho em
     // que a própria página está entra também, se já é item ali (nela mesma, quando o código a cita): o que ele é depende do
     // que ela carrega.
     let mut das_paginas: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-    for &(pagina, ref citados) in paginas {
+    for juntas in ligadas.values() {
         let mut primeiro: HashMap<&str, &str> = HashMap::new();
-        for citado in std::iter::once(pagina).chain(citados.iter().copied()) {
+        let proprias = juntas.iter().map(|p| (p.caminho, true));
+        let citados = juntas.iter().flat_map(|p| p.citados.iter().map(|&c| (c, false)));
+        for (citado, e_a_pagina) in proprias.chain(citados) {
             for pasta in ate_a_raiz(citado).skip(1) {
                 let este = filho(citado, pasta);
-                if citado == pagina && !participa.contains(este) {
+                if e_a_pagina && !participa.contains(este) {
                     continue;
                 }
                 let de = *primeiro.entry(pasta).or_insert(este);
@@ -125,7 +150,7 @@ pub(super) fn violacoes(
         }
     }
 
-    let de_pagina: HashSet<&str> = paginas.iter().map(|p| p.0).collect();
+    let de_pagina: HashSet<&str> = paginas.iter().map(|p| p.caminho).collect();
     let mut modulos = Vec::new();
     for (&caminho, filhos) in &pastas {
         let externos = externos.remove(caminho).unwrap_or_default();

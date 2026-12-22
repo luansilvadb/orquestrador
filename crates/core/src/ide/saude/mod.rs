@@ -356,17 +356,18 @@ impl Analisador {
         }
         diagnostico.citam_sem_ler = da_mais_numerosa(citam_sem_ler);
         // Uma página só une o que cita (`medidas`); o que dela não se sabe deixa em dúvida a pasta dela e as de cima.
-        let mut citados: Vec<(&str, Vec<&str>)> = Vec::with_capacity(paginas.len());
+        let mut citados = Vec::with_capacity(paginas.len());
         for (&(rel, _, _), julgada) in paginas.iter().zip(&das_paginas) {
             match julgada.pulado {
                 Some(motivo) => diagnostico.paginas_em_duvida.push(pagina_nao_lida(rel, motivo)),
                 None => diagnostico.paginas_lidas += 1,
             }
-            diagnostico.paginas_em_duvida.extend_from_slice(&julgada.nao_resolvidos);
             if julgada.pulado.is_some() || !julgada.nao_resolvidos.is_empty() {
                 em_duvida.extend(ate_a_raiz(pasta_de(rel)));
             }
-            citados.push((rel, julgada.arestas.iter().flat_map(Aresta::caminhos).map(String::as_str).collect()));
+            diagnostico.paginas_em_duvida.extend_from_slice(&julgada.nao_resolvidos);
+            let achados = julgada.arestas.iter().flat_map(Aresta::caminhos).map(String::as_str).collect();
+            citados.push(medidas::Pagina { caminho: rel, citados: achados, ausentes: &julgada.recursos_ausentes });
         }
         let (_, coleta) = fase("conascência");
 

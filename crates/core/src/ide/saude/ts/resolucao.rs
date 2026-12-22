@@ -11,10 +11,13 @@
 //! **Só o pacote.** O pacote do projeto cujo manifesto aponta para o build que não se fez não leva a um arquivo, mas
 //! diz qual pacote é (`Resolucao::Pacote`). Não vale quando o `exports` não oferece o que se pede (quem entrega é um
 //! apelido ou um plugin) nem quando há dúvida sobre qual é o pacote (ver `raiz_do_pacote` e `paths_para_fora`).
+//!
+//! **A raiz do servidor.** O `/x` de um `import` que o `paths` não leva a um arquivo é procurado onde um empacotador o
+//! serviria (`da_raiz_do_servidor`), e não no disco.
 use super::super::caminho::{ate_a_raiz, juntar, nome_de, pasta_de, resolver_relativo, sob};
 use super::super::leitor::{Leitor, Listagem, Projeto, Resolucao};
 use super::fonte::Tipo;
-use super::{instalado, Ts, EXTENSOES};
+use super::{codigo_ao_lado, instalado, Ts, EXTENSOES};
 use super::manifesto::{Manifesto, Padroes};
 use oxc_resolver::{
     FileMetadata, FileSystem, ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery,
@@ -215,6 +218,8 @@ pub(super) struct Indice {
     configs: OnceLock<Configs>,
     /// Montados na primeira vez que se pergunta se um nome declarado é também um caminho.
     caminhos: OnceLock<Caminhos>,
+    /// Os nomes dos arquivos do projeto, fora os instalados: montados no primeiro recurso que falta.
+    nomes_de_arquivo: OnceLock<HashSet<String>>,
     /// Os nomes dos pacotes do projeto.
     nomes: HashSet<String>,
     ambiguos: HashSet<String>,
@@ -424,8 +429,8 @@ impl Indice {
         let (resolvedores, sem_tsconfig) = ([de_tipo("import"), de_tipo("require")], [sem("import"), sem("require")]);
         let estrito = ResolveOptions { tsconfig: Some(TsconfigDiscovery::AutoStrict), ..opcoes("import", PASSES[0].0, PASSES[0].1) };
         let estrito = Resolvedor::new_with_file_system(Sistema(sistema.clone()), estrito);
-        let (configs, caminhos) = (OnceLock::new(), OnceLock::new());
-        Indice { sistema, resolvedores, sem_tsconfig, estrito, configs, caminhos, nomes, ambiguos, pacotes }
+        let (configs, caminhos, nomes_de_arquivo) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+        Indice { sistema, resolvedores, sem_tsconfig, estrito, configs, caminhos, nomes_de_arquivo, nomes, ambiguos, pacotes }
     }
 
     /// Os arquivos que os tsconfig e jsconfig do projeto estendem ou referenciam, em cadeia, qualquer que seja o nome
@@ -521,7 +526,35 @@ impl Indice {
                 Err(_) => break,
             }
         }
-        self.falha(arquivo, especificador, oferecido)
+        let da_raiz = matches!(tipo, Tipo::Estatico | Tipo::Dinamico) && especificador.starts_with('/') && !especificador.starts_with("//");
+        match da_raiz.then(|| self.da_raiz_do_servidor(arquivo, sem_consulta(especificador))).flatten() {
+            Some(alvo) => Resolucao::Interna(alvo),
+            None => self.falha(arquivo, especificador, oferecido),
+        }
+    }
+
+    /// O `/x` de um import é a partir da raiz que o empacotador serve, que não se sabe: vale o arquivo, como está escrito,
+    /// na raiz do projeto, na pasta do pacote de quem importa ou na `public/` dela, que o Vite e parecidos servem na raiz.
+    /// Sem nenhum, é dúvida seja qual for a extensão: o `button.css` pode ser o `button.css.ts`.
+    fn da_raiz_do_servidor(&self, arquivo: &str, especificador: &str) -> Option<String> {
+        let caminho = especificador.trim_start_matches('/');
+        let pacote = self.pacote_com_nome(arquivo).unwrap_or("");
+        let publica = juntar(pacote, "public");
+        let pastas = ["", pacote, publica.as_str()];
+        pastas.iter().filter_map(|pasta| resolver_relativo(pasta, caminho)).find(|a| self.sistema.arquivo(a) && !instalado(a))
+    }
+
+    /// Se o projeto tem, em qualquer pasta, um arquivo com o nome de um recurso que não se achou, e que o servidor pode
+    /// servir de outra raiz. `fim` é "/nome", ou só o fim dele quando um marcador esconde o começo.
+    pub(super) fn ha_arquivo_com(&self, fim: &str) -> bool {
+        let nomes = self.nomes_de_arquivo.get_or_init(|| {
+            let arquivos = self.sistema.listagem.iter().flat_map(|l| l.arquivos.iter());
+            arquivos.filter(|a| !instalado(a)).map(|a| nome_de(a).to_string()).collect()
+        });
+        match fim.strip_prefix('/') {
+            Some(nome) => nomes.contains(nome),
+            None => nomes.iter().any(|nome| nome.ends_with(fim)),
+        }
     }
 
     /// O arquivo de um `new URL(x, import.meta.url)`. O caminho é de URL, relativo à pasta de quem o escreve (`x` é
@@ -547,9 +580,14 @@ impl Indice {
             };
             fontes.iter().map(|e| format!("{base}.{e}")).find(|c| self.sistema.arquivo(c))
         });
+        // Um empacotador dá ao worker sem a extensão o arquivo ao lado da pasta.
+        let sem_extensao = match self.sistema.pasta(&alvo) {
+            true => codigo_ao_lado(sem_consulta(caminho), &alvo, |a| self.sistema.arquivo(a)),
+            false => self.existe_como_modulo(&alvo),
+        };
         match fonte {
             Some(fonte) => Resolucao::Interna(fonte),
-            None if !self.sistema.pasta(&alvo) && self.existe_como_modulo(&alvo) => Resolucao::NaoResolvida(URL_SEM_EXTENSAO.into()),
+            None if sem_extensao => Resolucao::NaoResolvida(URL_SEM_EXTENSAO.into()),
             None => Resolucao::Externa,
         }
     }
@@ -673,6 +711,11 @@ impl Indice {
         ate_a_raiz(pasta_de(arquivo)).find(|pasta| self.pacotes.contains_key(*pasta))
     }
 
+    /// A pasta do `package.json` com `name` mais próximo acima do arquivo: o pacote dele, como em `define_pacote`.
+    fn pacote_com_nome<'a>(&self, arquivo: &'a str) -> Option<&'a str> {
+        ate_a_raiz(pasta_de(arquivo)).find(|p| self.pacotes.get(*p).is_some_and(|p| p.nome.is_some()))
+    }
+
     /// O `package.json` mais próximo acima do arquivo.
     fn pacote_de(&self, arquivo: &str) -> Option<&Declarado> {
         self.raiz_de(arquivo).map(|pasta| &self.pacotes[pasta])
@@ -733,8 +776,7 @@ impl Indice {
     fn raiz_do_pacote(&self, arquivo: &str, nome: &str) -> Option<&str> {
         let ligacao = |pasta: &str| self.sistema.ligacoes.get(&juntar(pasta, &format!("node_modules/{nome}")));
         let raiz = ate_a_raiz(pasta_de(arquivo)).find_map(ligacao)?;
-        // O pacote de quem importa: o `package.json` com `name` mais próximo acima (`define_pacote`).
-        let em_volta = ate_a_raiz(pasta_de(arquivo)).find(|p| self.pacotes.get(*p).is_some_and(|p| p.nome.is_some()));
+        let em_volta = self.pacote_com_nome(arquivo);
         let homonimo = em_volta.is_some_and(|p| p != raiz && self.pacotes[p].nome.as_deref() == Some(nome));
         let outra_versao = self.declaracao(arquivo, nome).is_some_and(|(pasta, versao)| !pode_ser_dele(pasta, versao, raiz));
         (!homonimo && !outra_versao && self.pacotes.contains_key(raiz)).then_some(raiz.as_str())

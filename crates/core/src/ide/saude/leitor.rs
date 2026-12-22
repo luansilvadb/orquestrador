@@ -92,6 +92,11 @@ pub(crate) enum Resolucao {
     Externa,
     /// Pode ser do projeto e não se sabe o alvo: quem está acima do arquivo fica sem coesão avaliada. O texto é o motivo.
     NaoResolvida(Cow<'static, str>),
+    /// Um recurso (um estilo, uma imagem) que uma página cita e de cujo nome o projeto não tem arquivo nenhum: não há
+    /// ligação com o código a esconder, mas outra página que cite o mesmo nome pode ter em comum com esta o que ele é, e
+    /// isso só o motor sabe, depois de resolver todas. O texto é o nome, ou o fim dele quando um marcador esconde o
+    /// começo. Só as páginas a devolvem.
+    RecursoAusente(String),
 }
 
 /// O que um leitor guardou para si: de um manifesto, de um arquivo ou do projeto. O tipo é só dele, e é por ele que volta.
@@ -195,8 +200,9 @@ pub(crate) trait Leitor: Send + Sync {
     /// Extensões (sem o ponto, em minúsculas) das páginas que citam código da linguagem, como o HTML. Havendo código do
     /// leitor na análise, cada uma passa por `extrair` e `resolver` como um arquivo dele, mas só une, nunca acusa: o que
     /// ela cita fica no mesmo grupo nas pastas que o contêm (e, com ele, a subpasta dela que já seja item ali), e um import
-    /// seu não resolvido tira a coesão da pasta dela e das de cima. Ela não é item de grupo nem conta em arquivos,
-    /// acoplamento ou conascência; a que o código cita leva quem a cita ao que ela carrega.
+    /// seu não resolvido tira a coesão da pasta dela e das de cima. As que citam um mesmo `RecursoAusente` contam como
+    /// uma só. Ela não é item de grupo nem conta em arquivos, acoplamento ou conascência; a que o código cita leva quem a
+    /// cita ao que ela carrega.
     fn paginas(&self) -> &'static [&'static str] {
         &[]
     }
