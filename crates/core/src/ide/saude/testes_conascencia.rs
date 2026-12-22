@@ -543,9 +543,11 @@ fn texto_para_o_chat_no_formato_exato() {
     let r = analisar(&t.0, &limite(1));
     let esperado = "Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n\
                     Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
+                    Decisões: os if, os laços, os braços e as condições, fora dos testes. Dividir uma função não muda a soma. Trocar um if por um método que faz o mesmo, como .then() ou .filter(), diminui a soma sem simplificar nada, e isso ela não mostra.\n\
                     \n\
                     crates/app/src/painel\n\
                     Partida: pastas externas 2; nomes externos 6; imports curinga 0; arquivos 10; grupos por import 2\n\
+                    Partida das funções: maior função 1 (e); decisões da pasta 0; decisões do projeto 0; decisões em macros 0\n\
                     Acoplamento eferente (Ce): 2 áreas.\n\
                     - crates/ui:\n\
                     \x20 - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
@@ -559,6 +561,7 @@ fn texto_para_o_chat_no_formato_exato() {
                     \n\
                     crates/app/src/loja\n\
                     Partida: pastas externas 0; nomes externos 0; imports curinga 0; arquivos 7; grupos por import 2\n\
+                    Partida das funções: maior função 1 (f); decisões da pasta 0; decisões do projeto 0; decisões em macros 0\n\
                     Coesão (LCOM4): 2 componentes.\n\
                     - nota: b_nota.rs, a_nota.rs, e_nota.rs\n\
                     - frete: d_frete.rs, c_frete.rs, f_frete.rs\n";

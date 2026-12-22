@@ -35,6 +35,7 @@ mod testes_html;
 
 use super::caminho::{nome_de, pasta_de, sob};
 use super::extensao;
+use super::funcoes::Gramatica;
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Oferta, Ponto, Preparado, Projeto, Resolucao, TETO_DO_CODIGO};
 use crate::ide::files;
 use fonte::{Destino, Exportado, Fonte, Marca, Tipo};
@@ -42,6 +43,7 @@ use manifesto::Manifesto;
 use resolucao::{sem_consulta, Indice};
 use std::collections::HashSet;
 use std::sync::Arc;
+use tree_sitter::Node;
 
 pub(super) struct Ts;
 
@@ -128,8 +130,19 @@ impl Leitor for Ts {
         if html::e_pagina(caminho) {
             return html::extrair(texto).into();
         }
-        let (imports, fonte, com_erro) = fonte::ler(caminho, texto);
-        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
+        let Some(arvore) = fonte::analisar(caminho, texto) else {
+            return Extraido { dados: Some(Arc::new(Fonte::default())), com_erro: true, ..Vec::new().into() };
+        };
+        let raiz = arvore.root_node();
+        let (imports, fonte) = fonte::ler(caminho, texto, raiz);
+        let funcoes = Arc::new(fonte::gramatica(caminho).funcoes(caminho, texto, raiz));
+        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro: raiz.has_error(), funcoes }
+    }
+
+    fn ver_arvore(&self, caminho: &str, texto: &str, f: &mut dyn FnMut(&Gramatica, Node)) {
+        if let Some(arvore) = fonte::analisar(caminho, texto) {
+            f(fonte::gramatica(caminho), arvore.root_node());
+        }
     }
 
     fn indexar(&self, _arquivos: &[(&str, &Preparado)], projeto: &Projeto) -> Option<Preparado> {

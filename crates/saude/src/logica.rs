@@ -1,6 +1,8 @@
 //! Regras da tela sem interface: a ordem e os textos da lista, os estados, o que cada seção do detalhe lista e a
 //! preferência por projeto. A tela mostra as medidas sem veredito: quem decide se há algo a mudar é a pessoa.
-use orquestrador_core::ide::saude::{Citacao, Config, Modulo, Resultado};
+use orquestrador_core::ide::saude::{
+    Citacao, Config, Modulo, Mudancas, Quente, Resultado, SemHistorico, COMPLEXIDADE_MINIMA, DIAS, MUDANCAS_MINIMAS,
+};
 use orquestrador_ui::caminhos::{mesmo_caminho, nome_arquivo, relativo_a, resto_sob};
 use orquestrador_ui::colagem;
 use orquestrador_ui::estado::Secao;
@@ -12,6 +14,7 @@ pub const NAO_SUPORTADA: &str = "Linguagem ainda não suportada.";
 pub const SEM_ARQUIVOS: &str = "Nenhum arquivo para analisar.";
 pub const ACOPLAMENTO: &str = "Acoplamento";
 pub const COESAO: &str = "Coesão";
+pub const FUNCOES: &str = "Complexidade × mudança";
 /// O que a medida conta, sem dizer se é muito.
 pub const PORQUE_ACOPLAMENTO: &str =
     "Uma área é uma pasta de fora, com as subpastas dela. As mais usadas no projeto não entram na conta.";
@@ -19,12 +22,20 @@ pub const PORQUE_COESAO: &str = "Nenhum arquivo de um grupo importa um arquivo d
 /// O rótulo do número no ⚙: o limite filtra o que se mostra, não julga. Em duas partes, para a quebra de linha não deixar
 /// uma palavra sozinha.
 pub const LIMITE: [&str; 2] = ["Mostrar pastas que dependem", "de mais de"];
+/// O rótulo do limite das funções (`Config::corte`).
+pub const CORTE: [&str; 2] = ["Mostrar funções com complexidade", "× mudança a partir de"];
+pub const SOBRE_OS_LIMITES: &str = "Os dois limites são uma escolha do projeto, não uma regra.";
 
 /// Quantas palavras em comum cabem no rótulo de um grupo, como no texto do chat.
 const PALAVRAS_DO_GRUPO: usize = 3;
 
 /// Teto do limite ajustável: acima disso o número não diz mais nada.
 pub const LIMITE_MAXIMO: usize = 999;
+
+/// O limite das funções anda de 10 em 10. O menor já mostra todas: a menor conta que há é a dos mínimos, 15 × 3.
+pub const CORTE_PASSO: usize = 10;
+pub const CORTE_MINIMO: usize = 40;
+pub const CORTE_MAXIMO: usize = 990;
 
 pub fn progresso(feitos: usize, total: usize) -> String {
     format!("Analisando {feitos} de {total} {}", if total == 1 { "arquivo" } else { "arquivos" })
@@ -55,9 +66,71 @@ pub fn frase_coesao(grupos: usize) -> String {
     format!("{} que não se importam.", grupos_de_arquivos(grupos))
 }
 
-/// A lista sem nenhuma pasta, com o limite da análise que está na tela.
-pub fn vazia(limite: usize) -> String {
-    format!("Nenhuma pasta passa do limite de {} nem tem grupos de arquivos que não se importam.", areas(limite))
+pub fn frase_funcoes(quantas: usize) -> String {
+    let (funcoes, mudaram) = if quantas == 1 { ("função", "mudou") } else { ("funções", "mudaram") };
+    format!("{quantas} {funcoes} de complexidade {COMPLEXIDADE_MINIMA} ou mais {mudaram} em {MUDANCAS_MINIMAS} commits ou mais, em {DIAS} dias.")
+}
+
+pub fn porque_funcoes(corte: usize) -> String {
+    format!("Conta os commits que mudaram a função. O limite de {corte} é uma escolha do projeto e se muda na Configuração.")
+}
+
+/// O que se sabe da complexidade × mudança: ela chega depois do resto, porque lê o histórico do Git.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Cruzamento {
+    #[default]
+    Lendo,
+    /// Com o limite (`Config::corte`) com que foi feito.
+    Feito(usize, Mudancas),
+    Sem(SemHistorico),
+}
+
+impl Cruzamento {
+    pub fn funcoes(&self) -> &[Quente] {
+        match self {
+            Cruzamento::Feito(_, mudancas) => &mudancas.funcoes,
+            _ => &[],
+        }
+    }
+
+    /// Por que a lista ainda não diz nada das funções; `None` quando ela já diz.
+    pub fn pendencia(&self) -> Option<String> {
+        match self {
+            Cruzamento::Lendo => Some(format!("{FUNCOES}: lendo o histórico do Git…")),
+            Cruzamento::Feito(..) => None,
+            Cruzamento::Sem(motivo) => {
+                Some(format!("{FUNCOES}: não verificada, porque {}.", motivo.texto().trim_end().trim_end_matches('.')))
+            }
+        }
+    }
+}
+
+/// A lista sem nenhuma pasta: o que se verificou, linha a linha, com os limites da análise que está na tela, e o que a rota
+/// não vê. Não achar nada nisto não é dizer que não há o que melhorar. `nao_avaliadas` são as pastas sem coesão avaliada.
+pub fn vazia(limite: usize, nao_avaliadas: usize, cruzamento: &Cruzamento) -> Vec<String> {
+    let grupos = match nao_avaliadas {
+        0 => "Grupos: nenhum encontrado.".to_string(),
+        1 => "Grupos: nenhum encontrado; 1 pasta não pôde ser avaliada.".to_string(),
+        n => format!("Grupos: nenhum encontrado; {n} pastas não puderam ser avaliadas."),
+    };
+    let funcoes = match cruzamento {
+        Cruzamento::Feito(corte, m) => {
+            let commits = match m.commits {
+                0 => "nenhum commit".to_string(),
+                1 => "1 commit".to_string(),
+                n => format!("{n} commits"),
+            };
+            format!("{FUNCOES}: nenhuma função passou do limite em {DIAS} dias ({commits}). O limite de {corte} é uma escolha do projeto.")
+        }
+        outro => outro.pendencia().unwrap_or_default(),
+    };
+    vec![
+        "Nada passou dos limites no que foi verificado.".into(),
+        format!("Dependências: nenhuma pasta usa mais de {}.", areas(limite)),
+        grupos,
+        funcoes,
+        "Não verifica testes, desempenho nem erros de lógica.".into(),
+    ]
 }
 
 /// O que a área abaixo do cabeçalho mostra quando não há detalhe aberto.
@@ -76,15 +149,16 @@ pub enum Estado<'a> {
 }
 
 /// O erro vence o resultado antigo: uma lista velha diria o que pode não ser mais verdade. O progresso só aparece antes do
-/// primeiro resultado, para as rodadas seguintes não piscarem a lista. `ha_excluidas` é da análise de `resultado`.
+/// primeiro resultado, para as rodadas seguintes não piscarem a lista. `modulos` são as pastas a mostrar, e `ha_excluidas` é
+/// da análise de `resultado`.
 pub fn estado<'a>(
-    resultado: Option<&Resultado>, erro: Option<&'a str>, andamento: Option<(usize, usize)>, ha_excluidas: bool,
+    resultado: Option<&Resultado>, modulos: &[Modulo], erro: Option<&'a str>, andamento: Option<(usize, usize)>, ha_excluidas: bool,
 ) -> Estado<'a> {
     match (erro, resultado) {
         (Some(e), _) => Estado::Erro(e),
         (None, Some(r)) if !r.linguagem_suportada && ha_excluidas => Estado::SemArquivos,
         (None, Some(r)) if !r.linguagem_suportada => Estado::NaoSuportada,
-        (None, Some(r)) if r.violacoes.is_empty() => Estado::Vazia,
+        (None, Some(_)) if modulos.is_empty() => Estado::Vazia,
         (None, Some(_)) => Estado::Lista,
         (None, None) => match andamento {
             Some((feitos, total)) if total > 0 => Estado::Analisando(feitos, total),
@@ -101,12 +175,17 @@ pub fn titulo(caminho: &str, projeto: &str) -> String {
 /// Entre os números da linha da lista. A tela separa por ele para quebrar a linha.
 pub const ENTRE_NUMEROS: &str = " · ";
 
-/// Os números da linha, só os que fizeram a pasta aparecer. Curtos, para caberem juntos em 280 px; os grupos só aparecem
+/// Os números da linha, só os que fizeram a pasta aparecer. Curtos, para caber mais de um em 280 px; os grupos só aparecem
 /// a partir de dois, e por isso não têm singular.
 pub fn subtitulo(m: &Modulo) -> String {
     let acoplamento = m.acoplamento.viola.then(|| format!("Depende de {}", areas(m.acoplamento.valor)));
     let coesao = m.coesao.viola.then(|| format!("{} grupos", m.coesao.valor));
-    acoplamento.into_iter().chain(coesao).collect::<Vec<_>>().join(ENTRE_NUMEROS)
+    let funcoes = match m.funcoes.len() {
+        0 => None,
+        1 => Some("1 função complexa que muda".to_string()),
+        n => Some(format!("{n} funções complexas que mudam")),
+    };
+    acoplamento.into_iter().chain(coesao).chain(funcoes).collect::<Vec<_>>().join(ENTRE_NUMEROS)
 }
 
 /// Uma linha da lista.
@@ -119,11 +198,13 @@ pub struct Item {
 }
 
 /// Um item por pasta: as que passam do limite, da que depende de mais áreas à de menos; depois as que só aparecem pelos
-/// grupos, da que tem mais à que tem menos; no empate, por caminho (como o `localeCompare`).
+/// grupos, da que tem mais à que tem menos; por fim as que só aparecem pelas funções, da que tem a maior conta à que tem a
+/// menor; no empate, por caminho (como o `localeCompare`).
 pub fn lista(violacoes: &[Modulo], projeto: &str) -> Vec<Item> {
     let ordem = |m: &Modulo| {
         let a = &m.acoplamento;
-        Reverse((a.viola, if a.viola { a.valor } else { m.coesao.valor }))
+        let maior_conta = m.funcoes.iter().map(Quente::conta).max().filter(|_| !a.viola && !m.coesao.viola);
+        Reverse((a.viola, m.coesao.viola && !a.viola, if a.viola { a.valor } else { m.coesao.valor }, maior_conta))
     };
     let mut ordenados: Vec<&Modulo> = violacoes.iter().collect();
     ordenados.sort_by(|a, b| ordem(a).cmp(&ordem(b)).then_with(|| colagem::comparar(&a.caminho, &b.caminho)));
@@ -202,6 +283,33 @@ pub fn grupos(m: &Modulo) -> Vec<Grupo> {
     m.coesao.componentes.iter().zip(&m.coesao.marcas).map(grupo).collect()
 }
 
+/// Uma função na seção delas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Linha {
+    pub nome: String,
+    /// "27 × 13 = 351".
+    pub conta: String,
+    /// "mod.rs:278 · nasceu em 21/12/2026".
+    pub origem: String,
+    pub arquivo: String,
+    pub linha: u32,
+    /// O que é cada número da conta.
+    pub dica: String,
+}
+
+/// As funções na ordem do motor, da maior conta à menor.
+pub fn funcoes(m: &Modulo) -> Vec<Linha> {
+    let linha = |f: &Quente| Linha {
+        nome: f.nome.clone(),
+        conta: format!("{} × {} = {}", f.complexidade, f.mudancas, f.conta()),
+        origem: format!("{}:{}{ENTRE_NUMEROS}{}", nome_arquivo(&f.arquivo), f.linha, f.nasceu.texto()),
+        arquivo: f.arquivo.clone(),
+        linha: f.linha,
+        dica: format!("Complexidade {}, mudou em {} commits nos últimos {DIAS} dias", f.complexidade, f.mudancas),
+    };
+    m.funcoes.iter().map(linha).collect()
+}
+
 /// Põe a pasta do módulo nas excluídas (com "/" no fim) e devolve o que entrou, para o "Desfazer". `None` quando nada
 /// muda: já estava, ou é a raiz, que não se exclui (seria o projeto inteiro).
 pub fn excluir(excluidas: &mut Vec<String>, modulo: &str) -> Option<String> {
@@ -256,19 +364,20 @@ pub fn escolhida(raiz: &str, pasta: &str, excluidas: &[String]) -> Result<String
 #[serde(default)]
 pub struct Ajustes {
     pub limite: usize,
+    pub corte: usize,
     pub excluidas: Vec<String>,
 }
 
 impl Default for Ajustes {
     fn default() -> Ajustes {
-        let Config { limite, excluidas } = Config::default();
-        Ajustes { limite, excluidas }
+        let Config { limite, corte, excluidas } = Config::default();
+        Ajustes { limite, corte, excluidas }
     }
 }
 
 impl Ajustes {
     pub fn config(&self) -> Config {
-        Config { limite: self.limite, excluidas: self.excluidas.clone() }
+        Config { limite: self.limite, corte: self.corte, excluidas: self.excluidas.clone() }
     }
 }
 
@@ -295,6 +404,7 @@ impl Secao for PreferenciaSaude {
     fn validar(&mut self) {
         for a in self.projetos.values_mut() {
             a.limite = a.limite.clamp(1, LIMITE_MAXIMO);
+            a.corte = a.corte.clamp(CORTE_MINIMO, CORTE_MAXIMO);
             let mut vistas = HashSet::new();
             a.excluidas.retain(|p| !p.trim_matches('/').is_empty() && vistas.insert(p.clone()));
         }
@@ -304,7 +414,9 @@ impl Secao for PreferenciaSaude {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use orquestrador_core::ide::saude::{Acoplamento, Area, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade};
+    use orquestrador_core::ide::saude::{
+        Acoplamento, Area, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade, Nascimento,
+    };
 
     /// Uma pasta que depende de `areas` (acima do limite de 10 quando passa dele) e tem `grupos` (dois já a mostram).
     fn modulo(caminho: &str, areas: usize, grupos: usize) -> Modulo {
@@ -319,11 +431,16 @@ mod testes {
                 marcas: Vec::new(),
                 isolados: Vec::new(),
             },
+            funcoes: Vec::new(),
         }
     }
 
+    fn quente(arquivo: &str, nome: &str, complexidade: u32, mudancas: usize) -> Quente {
+        Quente { arquivo: arquivo.into(), linha: 7, nome: nome.into(), complexidade, mudancas, nasceu: Nascimento::Em("21/12/2026".into()) }
+    }
+
     fn resultado(violacoes: Vec<Modulo>, linguagem_suportada: bool) -> Resultado {
-        Resultado { violacoes, linguagem_suportada, diagnostico: Diagnostico::default() }
+        Resultado { violacoes, linguagem_suportada, complexas: Vec::new(), diagnostico: Diagnostico::default() }
     }
 
     #[test]
@@ -355,6 +472,79 @@ mod testes {
     }
 
     #[test]
+    fn quem_so_aparece_pelas_funcoes_vem_no_fim_pela_maior_conta() {
+        let com = |caminho: &str, areas, grupos, contas: &[(u32, usize)]| {
+            let funcoes = contas.iter().map(|&(c, m)| quente(&format!("{caminho}/a.rs"), "f", c, m)).collect();
+            Modulo { funcoes, ..modulo(caminho, areas, grupos) }
+        };
+        let violacoes = [
+            com("a", 0, 0, &[(20, 5)]),
+            com("b", 0, 0, &[(27, 13), (15, 7)]),
+            com("c", 0, 2, &[(50, 9)]),
+            com("d", 12, 0, &[(16, 9)]),
+            com("e", 0, 3, &[]),
+        ];
+        let itens = lista(&violacoes, "loja");
+        let linhas: Vec<(&str, &str)> = itens.iter().map(|i| (i.titulo.as_str(), i.subtitulo.as_str())).collect();
+        assert_eq!(
+            linhas,
+            [
+                ("d", "Depende de 12 áreas · 1 função complexa que muda"),
+                ("e", "3 grupos"),
+                ("c", "2 grupos · 1 função complexa que muda"),
+                ("b", "2 funções complexas que mudam"),
+                ("a", "1 função complexa que muda"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_linha_de_uma_funcao_diz_a_conta_o_lugar_e_quando_nasceu() {
+        let mut m = modulo("src", 0, 0);
+        m.funcoes = vec![quente("src/saude/mod.rs", "Analisador::rodar", 27, 13)];
+        m.funcoes.push(Quente { nasceu: Nascimento::AntesDe("01/02/2026".into()), ..quente("src/b.rs", "g", 15, 7) });
+        let linhas = funcoes(&m);
+        assert_eq!((linhas[0].nome.as_str(), linhas[0].conta.as_str()), ("Analisador::rodar", "27 × 13 = 351"));
+        assert_eq!(linhas[0].origem, "mod.rs:7 · nasceu em 21/12/2026");
+        assert_eq!(linhas[0].dica, "Complexidade 27, mudou em 13 commits nos últimos 30 dias");
+        assert_eq!((linhas[0].arquivo.as_str(), linhas[0].linha), ("src/saude/mod.rs", 7), "o clique abre ali");
+        assert_eq!(linhas[1].origem, "b.rs:7 · já existia em 01/02/2026", "o histórico não chega ao nascimento");
+    }
+
+    #[test]
+    fn a_lista_vazia_diz_o_que_se_verificou_e_o_que_nao() {
+        let feito = Cruzamento::Feito(100, Mudancas { commits: 123, funcoes: Vec::new() });
+        assert_eq!(
+            vazia(10, 23, &feito),
+            [
+                "Nada passou dos limites no que foi verificado.",
+                "Dependências: nenhuma pasta usa mais de 10 áreas.",
+                "Grupos: nenhum encontrado; 23 pastas não puderam ser avaliadas.",
+                "Complexidade × mudança: nenhuma função passou do limite em 30 dias (123 commits). O limite de 100 é uma escolha do projeto.",
+                "Não verifica testes, desempenho nem erros de lógica.",
+            ]
+        );
+        let linhas = vazia(1, 1, &Cruzamento::Feito(50, Mudancas { commits: 1, funcoes: Vec::new() }));
+        assert_eq!(linhas[1], "Dependências: nenhuma pasta usa mais de 1 área.");
+        assert_eq!(linhas[2], "Grupos: nenhum encontrado; 1 pasta não pôde ser avaliada.");
+        assert!(linhas[3].contains("(1 commit). O limite de 50 "), "{}", linhas[3]);
+        assert_eq!(vazia(1, 0, &feito)[2], "Grupos: nenhum encontrado.");
+        assert!(vazia(1, 0, &Cruzamento::Feito(100, Mudancas::default()))[3].contains("(nenhum commit)"));
+    }
+
+    #[test]
+    fn sem_historico_a_tela_diz_por_que_no_lugar_do_nada_encontrado() {
+        assert_eq!(vazia(10, 0, &Cruzamento::Lendo)[3], "Complexidade × mudança: lendo o histórico do Git…");
+        let raso = Cruzamento::Sem(SemHistorico::Raso);
+        let frase = "Complexidade × mudança: não verificada, porque o clone é raso e não traz os últimos 30 dias de histórico.";
+        assert_eq!(vazia(10, 0, &raso)[3], frase);
+        assert_eq!(raso.pendencia().as_deref(), Some(frase), "com pastas na lista, a mesma frase vai abaixo dela");
+        let falha = Cruzamento::Sem(SemHistorico::Falha("fatal: algo.\n".into()));
+        assert_eq!(falha.pendencia().as_deref(), Some("Complexidade × mudança: não verificada, porque fatal: algo."));
+        assert_eq!(Cruzamento::Feito(100, Mudancas::default()).pendencia(), None);
+    }
+
+    #[test]
     fn textos_no_singular_e_no_plural() {
         assert_eq!(progresso(0, 1), "Analisando 0 de 1 arquivo");
         assert_eq!(progresso(12, 340), "Analisando 12 de 340 arquivos");
@@ -362,18 +552,20 @@ mod testes {
         assert_eq!(frase_acoplamento(18), "Depende de 18 áreas do projeto.");
         assert_eq!(frase_coesao(1), "1 grupo de arquivos que não se importam.");
         assert_eq!(frase_coesao(2), "2 grupos de arquivos que não se importam.");
-        assert_eq!(
-            vazia(10),
-            "Nenhuma pasta passa do limite de 10 áreas nem tem grupos de arquivos que não se importam."
-        );
-        assert_eq!(vazia(1), "Nenhuma pasta passa do limite de 1 área nem tem grupos de arquivos que não se importam.");
+        assert_eq!(frase_funcoes(1), "1 função de complexidade 15 ou mais mudou em 3 commits ou mais, em 30 dias.");
+        assert_eq!(frase_funcoes(4), "4 funções de complexidade 15 ou mais mudaram em 3 commits ou mais, em 30 dias.");
         assert_eq!(palavra_area(1), "área");
         assert_eq!(palavra_area(2), "áreas");
     }
 
     #[test]
     fn o_detalhe_diz_a_medida_sem_juizo() {
-        assert_eq!((ACOPLAMENTO, COESAO), ("Acoplamento", "Coesão"));
+        assert_eq!((ACOPLAMENTO, COESAO, FUNCOES), ("Acoplamento", "Coesão", "Complexidade × mudança"));
+        assert_eq!(
+            porque_funcoes(100),
+            "Conta os commits que mudaram a função. O limite de 100 é uma escolha do projeto e se muda na Configuração."
+        );
+        assert_eq!(CORTE.join(" "), "Mostrar funções com complexidade × mudança a partir de");
         assert_eq!(
             PORQUE_ACOPLAMENTO,
             "Uma área é uma pasta de fora, com as subpastas dela. As mais usadas no projeto não entram na conta."
@@ -385,20 +577,20 @@ mod testes {
     #[test]
     fn estado_da_tela() {
         let vazio = resultado(Vec::new(), true);
-        assert_eq!(estado(None, None, None, false), Estado::Aguardando);
-        assert_eq!(estado(None, None, Some((0, 0)), false), Estado::Aguardando, "sem arquivos a ler, sem contagem");
-        assert_eq!(estado(None, None, Some((3, 9)), false), Estado::Analisando(3, 9));
-        assert_eq!(estado(Some(&vazio), None, Some((3, 9)), false), Estado::Vazia, "rodadas seguintes não piscam");
-        assert_eq!(estado(Some(&resultado(vec![modulo("a", 11, 0)], true)), None, None, false), Estado::Lista);
-        assert_eq!(estado(Some(&vazio), Some("falhou"), None, false), Estado::Erro("falhou"));
+        assert_eq!(estado(None, &[], None, None, false), Estado::Aguardando);
+        assert_eq!(estado(None, &[], None, Some((0, 0)), false), Estado::Aguardando, "sem arquivos a ler, sem contagem");
+        assert_eq!(estado(None, &[], None, Some((3, 9)), false), Estado::Analisando(3, 9));
+        assert_eq!(estado(Some(&vazio), &[], None, Some((3, 9)), false), Estado::Vazia, "rodadas seguintes não piscam");
+        assert_eq!(estado(Some(&vazio), &[modulo("a", 0, 0)], None, None, false), Estado::Lista, "a pasta pode vir só do histórico");
+        assert_eq!(estado(Some(&vazio), &[], Some("falhou"), None, false), Estado::Erro("falhou"));
     }
 
     #[test]
     fn sem_codigo_a_mensagem_depende_de_haver_pastas_excluidas() {
         let sem_codigo = resultado(Vec::new(), false);
-        assert_eq!(estado(Some(&sem_codigo), None, None, false), Estado::NaoSuportada);
-        assert_eq!(estado(Some(&sem_codigo), None, None, true), Estado::SemArquivos);
-        assert_eq!(estado(Some(&resultado(Vec::new(), true)), None, None, true), Estado::Vazia, "resta código");
+        assert_eq!(estado(Some(&sem_codigo), &[], None, None, false), Estado::NaoSuportada);
+        assert_eq!(estado(Some(&sem_codigo), &[], None, None, true), Estado::SemArquivos);
+        assert_eq!(estado(Some(&resultado(Vec::new(), true)), &[], None, None, true), Estado::Vazia, "resta código");
     }
 
     #[test]
@@ -468,14 +660,19 @@ mod testes {
         assert_eq!(excluidas, ["src/gerado/"]);
 
         let mut p = PreferenciaSaude::default();
-        p.definir("D:\\a", &Ajustes { limite: 0, excluidas: vec!["x/".into(), "x/".into(), "/".into()] });
-        p.definir("D:\\b", &Ajustes { limite: 5000, excluidas: Vec::new() });
+        p.definir("D:\\a", &Ajustes { limite: 0, corte: 0, excluidas: vec!["x/".into(), "x/".into(), "/".into()] });
+        p.definir("D:\\b", &Ajustes { limite: 5000, corte: 5000, excluidas: Vec::new() });
         p.validar();
-        assert_eq!(p.projetos["D:\\a"], Ajustes { limite: 1, excluidas: vec!["x/".into()] });
-        assert_eq!(p.projetos["D:\\b"].limite, LIMITE_MAXIMO);
+        assert_eq!(p.projetos["D:\\a"], Ajustes { limite: 1, corte: CORTE_MINIMO, excluidas: vec!["x/".into()] });
+        assert_eq!((p.projetos["D:\\b"].limite, p.projetos["D:\\b"].corte), (LIMITE_MAXIMO, CORTE_MAXIMO));
         p.definir("D:\\a", &Ajustes::default());
         assert!(!p.projetos.contains_key("D:\\a"), "padrão não ocupa lugar");
-        assert_eq!(Ajustes::default().limite, 10);
+        assert_eq!((Ajustes::default().limite, Ajustes::default().corte), (10, 100));
+        assert!(CORTE_MINIMO <= COMPLEXIDADE_MINIMA as usize * MUDANCAS_MINIMAS, "o menor limite mostra todas");
+        // O que foi gravado antes de haver o limite das funções fica com o padrão dele.
+        let gravado = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new([("limite", 7_usize)].into_iter());
+        let antigo = Ajustes::deserialize(gravado).unwrap();
+        assert_eq!((antigo.limite, antigo.corte), (7, 100));
     }
 
     #[test]

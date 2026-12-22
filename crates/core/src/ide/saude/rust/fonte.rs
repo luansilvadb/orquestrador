@@ -12,6 +12,7 @@ use super::super::leitor::{ImportBruto, Linhas};
 use super::{escritos, fichas, sintaxe};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use tree_sitter::Tree;
 
 /// Como começa o especificador de um `include!`, e o do que é lido como dado.
 pub(super) const INCLUIDO: &str = "include ";
@@ -435,11 +436,11 @@ impl<'a> Coletor<'a> {
 
 /// A árvore só vale para um arquivo que a gramática entende por inteiro: com um erro, ela pode tomar o conteúdo de um
 /// literal sem fim por código ou desmontar os blocos, e o arquivo todo é lido por fichas.
-pub(super) fn ler(texto: &str) -> (Vec<ImportBruto>, Fonte) {
+pub(super) fn ler(texto: &str, arvore: Option<Tree>) -> (Vec<ImportBruto>, Fonte) {
     let fonte = Fonte { escopos: vec![Escopo { pai: 0, modulo: 0, dono: Some(0) }], ..Fonte::default() };
     let linhas = Linhas::de(texto);
     let mut coletor = Coletor { texto, linhas, imports: Vec::new(), fonte, escopo: 0, pendente: Pendente::default(), blocos: HashMap::new() };
-    match sintaxe::analisar(texto) {
+    match arvore {
         Some(arvore) if !arvore.root_node().has_error() => {
             sintaxe::percorrer(&mut coletor, arvore.root_node());
             escritos::coletar(&mut coletor, arvore.root_node());

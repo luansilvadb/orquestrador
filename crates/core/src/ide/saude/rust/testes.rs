@@ -816,7 +816,7 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     assert_eq!(caminhos(&r), ["app", "app/src", "app/src/m"]);
 
     // Com a base fora da análise, depender dela não conta nem vira dúvida.
-    let config = Config { limite: 0, excluidas: vec!["base/".into()] };
+    let config = Config { limite: 0, excluidas: vec!["base/".into()], ..Config::default() };
     let r = analisar(&t.0, &config);
     assert!(r.diagnostico.nao_resolvidos.is_empty());
     assert_eq!(modulo(&r, "app/src/m").acoplamento.valor, 0);
@@ -1427,7 +1427,7 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
     let raiz = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     // Os assets são bibliotecas de fora, e os testes do editor são amostras que importam arquivos que não existem.
     let fora = ["vendor/", "crates/ui/assets/", "crates/editor/assets/", "crates/editor/tests/"];
-    let config = |limite| Config { limite, excluidas: fora.map(String::from).to_vec() };
+    let config = |limite| Config { limite, excluidas: fora.map(String::from).to_vec(), ..Config::default() };
     let mut analisador = Analisador::novo(raiz);
     let mut rodada = |limite| {
         let inicio = Instant::now();

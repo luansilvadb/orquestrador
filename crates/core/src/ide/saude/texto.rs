@@ -1,8 +1,8 @@
 //! O texto de "Adicionar ao Chat": as medidas das pastas escolhidas, enxutas e com o lugar de cada coisa, para a tela e o
 //! `xtask`. A rota não julga nem diz o que fazer: dá os números e a partida de cada pasta (`partida.rs`).
-use super::caminho::sob;
+use super::caminho::{nome_de, sob};
 use super::partida::{Acompanhamento, Partida};
-use super::{Config, Dependencia, Localidade, Modulo, Posicao};
+use super::{Config, Dependencia, Localidade, Modulo, Posicao, DIAS};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -11,6 +11,11 @@ use std::path::Path;
 pub(super) const SOBRE_A_PARTIDA: &str = "Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, \
                                cada nome pelo lugar onde está definido e os grupos só pelos imports. \
                                O que vem por um import curinga não entra nos nomes.\n";
+
+/// O que a soma das funções mostra, e o jeito de a baixar que ela não denuncia.
+pub(super) const SOBRE_AS_FUNCOES: &str = "Decisões: os if, os laços, os braços e as condições, fora dos testes. Dividir uma função não muda a \
+                               soma. Trocar um if por um método que faz o mesmo, como .then() ou .filter(), diminui a soma sem simplificar \
+                               nada, e isso ela não mostra.\n";
 
 /// O texto das pastas de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz, e
 /// `config`, a da análise de onde elas vieram. As
@@ -33,6 +38,13 @@ pub(super) fn nome_do_modulo(projeto: &Path, caminho: &str) -> String {
     }
 }
 
+/// O que dizem as linhas de partida que o texto vai ter.
+fn ressalvas(partidas: &[Option<Partida>]) -> String {
+    let das_pastas = partidas.iter().any(Option::is_some).then_some(SOBRE_A_PARTIDA);
+    let das_funcoes = partidas.iter().flatten().any(|p| p.linha_das_funcoes().is_some()).then_some(SOBRE_AS_FUNCOES);
+    [das_pastas, das_funcoes].into_iter().flatten().collect()
+}
+
 /// O texto com a partida já medida de cada pasta (na mesma ordem delas; sem ela, a pasta fica sem a linha). Sem pasta,
 /// é só uma linha que diz isso: não há números a ressalvar.
 pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<Partida>]) -> String {
@@ -44,9 +56,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
     // `writeln!` numa `String` não falha.
     let modulos = quantos(violacoes.len(), "módulo", "módulos");
     let _ = writeln!(t, "Saúde do código: medidas de {modulos}. São números, não problemas apontados.");
-    if partidas.iter().any(Option::is_some) {
-        t.push_str(SOBRE_A_PARTIDA);
-    }
+    t.push_str(&ressalvas(partidas));
     for (&m, partida) in violacoes.iter().zip(partidas) {
         let relativo = |caminho: &str| {
             let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));
@@ -55,6 +65,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
         let _ = writeln!(t, "\n{}", nome(&m.caminho));
         if let Some(partida) = partida {
             let _ = writeln!(t, "Partida: {}", partida.linha());
+            t.extend(partida.linha_das_funcoes().map(|linha| format!("Partida das funções: {linha}\n")));
         }
         let a = &m.acoplamento;
         if a.viola {
@@ -106,10 +117,25 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
                 let _ = writeln!(t, "- {}: {}", marcas[..marcas.len().min(3)].join(", "), itens.join(", "));
             }
         }
+        t.push_str(&funcoes(m));
         if a.viola && !a.comuns.is_empty() {
             let comuns: Vec<String> = a.comuns.iter().map(|area| nome(area)).collect();
             let _ = writeln!(t, "Comuns ao projeto, fora da conta de áreas: {}", comuns.join(", "));
         }
+    }
+    t
+}
+
+/// As funções complexas que mudam, uma por linha; vazio quando a pasta não tem nenhuma.
+fn funcoes(m: &Modulo) -> String {
+    if m.funcoes.is_empty() {
+        return String::new();
+    }
+    let mut t = format!("Complexidade × mudança, em {DIAS} dias: {}.\n", quantos(m.funcoes.len(), "função", "funções"));
+    for f in &m.funcoes {
+        // Elas estão diretamente na pasta: o nome do arquivo basta.
+        let (nome, arquivo, linha) = (&f.nome, nome_de(&f.arquivo), f.linha);
+        let _ = writeln!(t, "- {nome} ({arquivo}:{linha}): {} × {} = {}; {}", f.complexidade, f.mudancas, f.conta(), f.nasceu.texto());
     }
     t
 }

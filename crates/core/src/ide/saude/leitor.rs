@@ -10,11 +10,13 @@
 //! `use *` de fora que traga um nome igual ao de uma crate do projeto), listados no topo de `rust::nomes`. O
 //! de TypeScript/JavaScript não tem o compilador nem a configuração do empacotador; os limites dele estão no topo de `ts`.
 use super::caminho::{ate_a_raiz, nome_de, pasta_de};
+use super::funcoes::{Funcoes, Gramatica};
 use crate::ide::files;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use tree_sitter::Node;
 
 /// Um import como está escrito no arquivo, antes de resolver.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,11 +156,13 @@ pub(crate) struct Extraido {
     pub dados: Option<Preparado>,
     /// A gramática não entendeu o arquivo por inteiro: pode haver chamada que não se leu.
     pub com_erro: bool,
+    /// As funções dele e quanto cada uma decide.
+    pub funcoes: Arc<Funcoes>,
 }
 
 impl From<Vec<ImportBruto>> for Extraido {
     fn from(imports: Vec<ImportBruto>) -> Extraido {
-        Extraido { imports, dados: None, com_erro: false }
+        Extraido { imports, dados: None, com_erro: false, funcoes: Arc::default() }
     }
 }
 
@@ -210,6 +214,10 @@ pub(crate) trait Leitor: Send + Sync {
 
     /// Os imports do arquivo e o que mais for preciso dele. O `caminho` diz a variante da linguagem (`.ts` e `.tsx`).
     fn extrair(&self, caminho: &str, texto: &str) -> Extraido;
+
+    /// Entrega a `f` a árvore de um arquivo de código, para a conta por função (`funcoes`): a de uma versão antiga, que só
+    /// está no Git, ou a de um arquivo que já se extraiu. Sem árvore, não chama `f`.
+    fn ver_arvore(&self, _caminho: &str, _texto: &str, _f: &mut dyn FnMut(&Gramatica, Node)) {}
 
     /// Monta, uma vez por análise e antes de resolver, o que depende de vários arquivos de uma vez; volta em
     /// `Projeto::indice`. `arquivos` são os deste leitor com `dados`: os da análise que puderam ser lidos.

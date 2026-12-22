@@ -3,8 +3,13 @@
 //! distingue desfazer uma dependência de escondê-la (função que só chama outra, objeto que junta os módulos, arquivo
 //! absorvido na pasta): a rota não julga isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi
 //! ao chat e mede de novo quando pedido, no fim de cada lote.
+//!
+//! Das funções vão a maior, as decisões da pasta, do projeto e das macros, e as novas com quantas são chamadas uma vez só: é
+//! onde se vê a função picotada, a que só mudou de pasta e a que foi para dentro de uma macro. Quanto cada uma muda fica de
+//! fora: o próprio trabalho é uma mudança, e o número subiria com ele.
 use super::caminho::{ate_a_raiz, pasta_de, sob};
 use super::cru::{Crua, Cruas};
+use super::decisoes::{Decisoes, Inventario};
 use super::texto::{montar, nome_do_modulo};
 use super::{prefixos, Analisador, Config, Modulo, Resultado};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Os números de uma pasta quando foi ao chat.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Partida {
     pub pastas_externas: usize,
     pub nomes_externos: usize,
@@ -24,6 +29,9 @@ pub(super) struct Partida {
     pub arquivos: usize,
     /// Os grupos só por import, quando a tela mostra a pasta pelos grupos dela: são outra conta, e o número pode diferir.
     pub grupos: Option<usize>,
+    pub decisoes: Decisoes,
+    /// A soma do projeto inteiro: se a da pasta cai e esta não, as decisões só foram para outra.
+    pub decisoes_do_projeto: u32,
 }
 
 impl Partida {
@@ -32,6 +40,19 @@ impl Partida {
         let (pastas, nomes, curingas, arquivos) = (self.pastas_externas, self.nomes_externos, self.curingas, self.arquivos);
         format!("pastas externas {pastas}; nomes externos {nomes}; imports curinga {curingas}; arquivos {arquivos}{grupos}")
     }
+
+    /// `None` na pasta sem função nenhuma.
+    pub(super) fn linha_das_funcoes(&self) -> Option<String> {
+        self.decisoes.maior.as_ref()?;
+        let Decisoes { soma, em_macros, .. } = self.decisoes;
+        let (maior, projeto) = (maior_funcao(&self.decisoes), self.decisoes_do_projeto);
+        Some(format!("maior função {maior}; decisões da pasta {soma}; decisões do projeto {projeto}; decisões em macros {em_macros}"))
+    }
+}
+
+/// A complexidade e o nome dela; 0 quando não há mais função na pasta, ou ainda não havia.
+fn maior_funcao(decisoes: &Decisoes) -> String {
+    decisoes.maior.as_ref().map_or("0".into(), |(complexidade, nome)| format!("{complexidade} ({nome})"))
 }
 
 /// Os arquivos de código da análise e o tamanho de cada um.
@@ -44,6 +65,7 @@ struct Foto {
     mostradas: BTreeSet<(String, &'static str)>,
     cruas: Arc<Cruas>,
     arquivos: Arc<Arquivos>,
+    inventario: Inventario,
 }
 
 /// O que o "Adicionar ao Chat" registrou de um projeto, para comparar com o estado de depois.
@@ -64,6 +86,8 @@ struct Enviada {
     partida: Partida,
     /// Os do projeto naquela medida, para achar a pasta se ela mudar de lugar.
     arquivos: Arc<Arquivos>,
+    /// As funções do projeto naquela medida, para saber quais são novas.
+    inventario: Inventario,
 }
 
 /// O que já chegou ao chat.
@@ -94,7 +118,7 @@ impl Acompanhamento {
         let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
         let foto = self.medir(&mut travar(&self.analisador), config)?;
         let partidas: Vec<Partida> = violacoes.iter().map(|m| foto.partida(&m.caminho)).collect();
-        let texto = montar(&self.projeto, &violacoes, &partidas.iter().copied().map(Some).collect::<Vec<_>>());
+        let texto = montar(&self.projeto, &violacoes, &partidas.iter().cloned().map(Some).collect::<Vec<_>>());
         let enviadas: Vec<(String, Partida)> = violacoes.iter().map(|m| m.caminho.clone()).zip(partidas).collect();
         let config = config.clone();
         Ok((texto, Box::new(move |registro: &Acompanhamento| registro.registrar(config, foto, enviadas))))
@@ -106,7 +130,7 @@ impl Acompanhamento {
         // A pasta que passou a ser excluída sairia da comparação como se o trabalho a tivesse zerado.
         let excluidas: BTreeSet<String> = prefixos(&config.excluidas).into_iter().collect();
         enviado.pastas.retain(|pasta, _| !excluidas.iter().any(|e| format!("{pasta}/").starts_with(e.as_str())));
-        let com = |partida| Enviada { partida, arquivos: foto.arquivos.clone() };
+        let com = |partida| Enviada { partida, arquivos: foto.arquivos.clone(), inventario: foto.inventario.clone() };
         // Contra o que se mediu com outras pastas excluídas, a comparação mostraria uma queda que ninguém fez: as que já
         // estavam são medidas de novo. O limite só escolhe o que a tela mostra, e a medida crua não olha para ele.
         if excluidas != prefixos(&enviado.config.excluidas).into_iter().collect() {
@@ -134,7 +158,7 @@ impl Acompanhamento {
         // As enviadas que mudaram de lugar, do novo para o antigo.
         let mut mudadas: HashMap<&str, &str> = HashMap::new();
         // `writeln!` numa `String` não falha.
-        for (pasta, Enviada { partida: antes, arquivos }) in &enviado.pastas {
+        for (pasta, Enviada { partida: antes, arquivos, inventario }) in &enviado.pastas {
             let _ = write!(t, "{}: ", nome_do_modulo(&self.projeto, pasta));
             // Sem código nela, o que ela tinha pode só ter mudado de lugar.
             let mudou = if agora.crua(pasta).arquivos == 0 { para_onde(pasta, arquivos, &agora.arquivos) } else { None };
@@ -146,7 +170,8 @@ impl Acompanhamento {
                 t.push_str("não existe mais\n");
                 continue;
             }
-            let depois = agora.crua(mudou.map_or(pasta, |m| m.para));
+            let onde = mudou.map_or(pasta.as_str(), |m| m.para);
+            let depois = agora.crua(onde);
             let _ = write!(t, "pastas externas {} → {}", antes.pastas_externas, depois.pastas);
             let _ = write!(t, "; nomes externos {} → {}", antes.nomes_externos, depois.nomes);
             let _ = write!(t, "; imports curinga {} → {}", antes.curingas, depois.curingas);
@@ -155,6 +180,9 @@ impl Acompanhamento {
                 let _ = write!(t, "; grupos por import {grupos} → {}", quantos_grupos(&depois));
             }
             t.push('\n');
+            if let Some(funcoes) = funcoes_antes_e_depois(antes, inventario, &agora.inventario, onde, &analisador) {
+                let _ = writeln!(t, "  {funcoes}");
+            }
         }
         let novas = self.passaram_a_aparecer(&enviado.foto, &agora, &mudadas);
         let novas = if novas.is_empty() { "nenhuma".to_string() } else { novas.join(", ") };
@@ -199,7 +227,7 @@ impl Acompanhamento {
         });
         let (resultado, cruas) = medido?;
         let tamanhos = analisador.codigo.iter().map(|(rel, g)| (rel.clone(), g.carimbo.map_or(0, |c| c.tamanho())));
-        Ok(Foto { mostradas: mostradas(&resultado), cruas, arquivos: Arc::new(tamanhos.collect()) })
+        Ok(Foto { mostradas: mostradas(&resultado), cruas, arquivos: Arc::new(tamanhos.collect()), inventario: analisador.inventario() })
     }
 }
 
@@ -217,14 +245,43 @@ impl Foto {
     fn partida(&self, pasta: &str) -> Partida {
         let Crua { pastas, nomes, curingas, arquivos, grupos } = self.crua(pasta);
         let pelos_grupos = self.mostradas.contains(&(pasta.to_string(), COESAO));
-        Partida { pastas_externas: pastas, nomes_externos: nomes, curingas, arquivos, grupos: grupos.filter(|_| pelos_grupos) }
+        Partida {
+            pastas_externas: pastas,
+            nomes_externos: nomes,
+            curingas,
+            arquivos,
+            grupos: grupos.filter(|_| pelos_grupos),
+            decisoes: self.inventario.decisoes(pasta),
+            decisoes_do_projeto: self.inventario.decisoes("").soma,
+        }
     }
+}
+
+/// As funções da pasta que está em `onde`, contra a partida dela e o inventário daquele dia; `None` se ela não tem nenhuma nem
+/// tinha.
+fn funcoes_antes_e_depois(antes: &Partida, inventario: &Inventario, agora: &Inventario, onde: &str, analisador: &Analisador) -> Option<String> {
+    let depois = agora.decisoes(onde);
+    antes.decisoes.maior.as_ref().or(depois.maior.as_ref())?;
+    let mut t = format!("maior função {} → {}", maior_funcao(&antes.decisoes), maior_funcao(&depois));
+    // `write!` numa `String` não falha.
+    let _ = write!(t, "; decisões da pasta {} → {}", antes.decisoes.soma, depois.soma);
+    let _ = write!(t, "; decisões do projeto {} → {}", antes.decisoes_do_projeto, agora.decisoes("").soma);
+    let _ = write!(t, "; decisões em macros {} → {}", antes.decisoes.em_macros, depois.em_macros);
+    let novas = agora.novas(inventario, onde);
+    let _ = write!(t, "; funções novas {}", novas.len());
+    if !novas.is_empty() {
+        let _ = match analisador.chamadas_uma_vez(agora, &novas) {
+            Ok(uma_vez) => write!(t, ", chamadas uma vez só {uma_vez}"),
+            Err(e) => write!(t, ", e não foi possível contar as chamadas: {e}"),
+        };
+    }
+    Some(t)
 }
 
 const ACOPLAMENTO: &str = "acoplamento";
 const COESAO: &str = "coesão";
 
-/// O que a tela mostra, como (pasta, medida).
+/// O que a tela mostra, como (pasta, medida). As funções ficam de fora: os commits do próprio trabalho as fariam aparecer.
 fn mostradas(r: &Resultado) -> BTreeSet<(String, &'static str)> {
     let de = |m: &Modulo| {
         let tipos = [m.acoplamento.viola.then_some(ACOPLAMENTO), m.coesao.viola.then_some(COESAO)];
@@ -278,7 +335,7 @@ mod tests {
     use super::*;
     use crate::testutil::{write, Tmp};
 
-    const LIMITE_1: Config = Config { limite: 1, excluidas: Vec::new() };
+    const LIMITE_1: Config = Config { limite: 1, corte: 100, excluidas: Vec::new() };
 
     /// `app` depende de `x` (dois nomes) e de `y` (um), e passa do limite 1. `loja` depende só de `y` e tem dois grupos.
     fn pequeno(tag: &str) -> Tmp {
@@ -315,7 +372,7 @@ mod tests {
     }
 
     fn partidas(a: &Acompanhamento) -> BTreeMap<String, Partida> {
-        travar(&a.enviado).pastas.iter().map(|(pasta, e)| (pasta.clone(), e.partida)).collect()
+        travar(&a.enviado).pastas.iter().map(|(pasta, e)| (pasta.clone(), e.partida.clone())).collect()
     }
 
     #[test]
@@ -339,9 +396,12 @@ mod tests {
     fn os_numeros_de_cada_pasta_enviada() {
         let t = pequeno("partida");
         let (a, texto) = registrado(&t, &LIMITE_1);
-        let app = Partida { pastas_externas: 2, nomes_externos: 3, curingas: 0, arquivos: 2, grupos: None };
+        let decisoes = |primeira: &str| Decisoes { maior: Some((1, primeira.to_string())), soma: 0, em_macros: 0 };
+        let app = Partida {
+            pastas_externas: 2, nomes_externos: 3, curingas: 0, arquivos: 2, grupos: None, decisoes: decisoes("A"), decisoes_do_projeto: 0,
+        };
         // Sem passar do limite, as pastas e os nomes também são medidos.
-        let loja = Partida { pastas_externas: 1, nomes_externos: 1, curingas: 0, arquivos: 6, grupos: Some(2) };
+        let loja = Partida { pastas_externas: 1, nomes_externos: 1, arquivos: 6, grupos: Some(2), ..app.clone() };
         assert_eq!(partidas(&a), BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
         assert!(texto.contains("\napp\nPartida: pastas externas 2; nomes externos 3; imports curinga 0; arquivos 2\n"), "{texto}");
         assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; imports curinga 0; arquivos 6; grupos por import 2\n"), "{texto}");
@@ -362,10 +422,42 @@ mod tests {
         write(&t.0, "z/z.go", "package z\nfunc Z() {}\n");
         assert_eq!(
             a.comparar().unwrap(),
-            "app: pastas externas 2 → 1; nomes externos 3 → 1; imports curinga 0 → 0; arquivos 2 → 3\n\
+            "app: pastas externas 2 → 1; nomes externos 3 → 1; imports curinga 0 → 0; arquivos 2 → 3\n  \
+             maior função 1 (A) → 1 (A); decisões da pasta 0 → 0; decisões do projeto 0 → 0; decisões em macros 0 → 0; \
+             funções novas 1, chamadas uma vez só 0\n\
              loja: não existe mais\n\
              Pastas que passaram a aparecer: x (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2; imports curinga 0 → 0)\n"
         );
+    }
+
+    /// Os jeitos de baixar o número sem simplificar, um depois do outro, e por fim o que simplifica.
+    #[test]
+    fn picotar_e_levar_para_fora_aparecem_no_antes_e_depois() {
+        let t = pequeno("partida-funcoes");
+        let ses = |n: usize| "\tif x.F() {\n\t}\n".repeat(n);
+        let app = |resto: &str| format!("package app\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\n{resto}");
+        write(&t.0, "app/a.go", app(&format!("func A() {{\n\ty.H()\n{}}}\n", ses(20))));
+        let (a, texto) = registrado(&t, &LIMITE_1);
+        assert!(texto.contains("\nPartida das funções: maior função 21 (A); decisões da pasta 20; decisões do projeto 20; decisões em macros 0\n"), "{texto}");
+        let funcoes = |a: &Acompanhamento| {
+            let texto = a.comparar().unwrap();
+            texto.lines().find_map(|linha| linha.strip_prefix("  ")).unwrap_or_else(|| panic!("{texto}")).to_string()
+        };
+        // Em pedaços usados uma vez só: a maior cai, e a soma não.
+        let partes = format!("func A() {{\n\ty.H()\n\tparteUm()\n\tparteDois()\n}}\nfunc parteUm() {{\n{}}}\nfunc parteDois() {{\n{}}}\n", ses(12), ses(8));
+        write(&t.0, "app/a.go", app(&partes));
+        assert_eq!(
+            funcoes(&a),
+            "maior função 21 (A) → 13 (parteUm); decisões da pasta 20 → 20; decisões do projeto 20 → 20; decisões em macros 0 → 0; \
+             funções novas 2, chamadas uma vez só 2"
+        );
+        // Noutra pasta: a soma desta cai, e a do projeto não.
+        write(&t.0, "app/a.go", app("func A() { y.H() }\n"));
+        write(&t.0, "y/fuga.go", format!("package y\nfunc Fuga() {{\n{}}}\n", ses(20)));
+        assert!(funcoes(&a).starts_with("maior função 21 (A) → 1 (A); decisões da pasta 20 → 0; decisões do projeto 20 → 20;"), "{}", funcoes(&a));
+        // Simplificar baixa as duas.
+        write(&t.0, "y/fuga.go", "package y\n");
+        assert!(funcoes(&a).contains("decisões da pasta 20 → 0; decisões do projeto 20 → 0;"), "{}", funcoes(&a));
     }
 
     #[test]
@@ -389,7 +481,7 @@ mod tests {
     fn o_texto_do_chat_mede_como_o_registro() {
         let t = pequeno("partida-texto");
         write(&t.0, "loja/gerado/g.go", "package gerado\n");
-        let config = Config { limite: 1, excluidas: vec!["loja/gerado".into()] };
+        let config = Config { excluidas: vec!["loja/gerado".into()], ..LIMITE_1 };
         let (_, registro) = registrado(&t, &config);
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         let texto = super::super::texto_para_chat(&t.0, &config, &r.violacoes);
@@ -404,7 +496,7 @@ mod tests {
         let t = pequeno("partida-config");
         let (a, _) = registrado(&t, &LIMITE_1);
         // Com `y` excluída, `app` depende de menos uma pasta sem que ninguém tenha mexido em nada.
-        let config = Config { limite: 1, excluidas: vec!["y".into()] };
+        let config = Config { excluidas: vec!["y".into()], ..LIMITE_1 };
         enviar(&a, &t, &config, |pasta| pasta == "loja");
         let texto = a.comparar().unwrap();
         assert!(texto.starts_with("app: pastas externas 1 → 1; nomes externos 2 → 2; imports curinga 0 → 0; arquivos 2 → 2\n"), "{texto}");
@@ -416,7 +508,7 @@ mod tests {
         let t = pequeno("partida-limite");
         let (a, _) = registrado(&t, &LIMITE_1);
         write(&t.0, "app/a.go", "package app\nimport \"ex.com/app/x\"\nfunc A() { x.F() }\n");
-        enviar(&a, &t, &Config { limite: 0, excluidas: Vec::new() }, |pasta| pasta == "loja");
+        enviar(&a, &t, &Config { limite: 0, ..LIMITE_1 }, |pasta| pasta == "loja");
         let texto = a.comparar().unwrap();
         assert!(texto.starts_with("app: pastas externas 2 → 1; nomes externos 3 → 1; imports curinga 0 → 0; arquivos 2 → 2\n"), "{texto}");
     }
@@ -449,7 +541,7 @@ mod tests {
         let antes = (partidas(&a), a.comparar().unwrap());
         // Um segundo envio, com outra configuração e o projeto já mexido, que não chega ao chat.
         write(&t.0, "app/c.go", "package app\n");
-        let config = Config { limite: 2, excluidas: vec!["loja".into()] };
+        let config = Config { limite: 2, excluidas: vec!["loja".into()], ..LIMITE_1 };
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         drop(a.preparar(&config, &r.violacoes).unwrap());
         assert_eq!(partidas(&a), antes.0);

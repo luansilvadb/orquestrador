@@ -228,8 +228,7 @@ pub(super) fn violacoes(grafo: &Grafo, limite: usize, diagnostico: &mut Diagnost
     for &caminho in grafo.pastas.keys() {
         let externos = grafo.externos.get(caminho).unwrap_or(&nenhum);
         let (coesao, calada) = if grafo.em_duvida.contains(caminho) {
-            let vazia = Coesao { avaliada: false, valor: 0, viola: false, componentes: Vec::new(), marcas: Vec::new(), isolados: Vec::new() };
-            (vazia, None)
+            (Coesao::nao_avaliada(), None)
         } else {
             grafo.coesao(caminho)
         };
@@ -246,7 +245,7 @@ pub(super) fn violacoes(grafo: &Grafo, limite: usize, diagnostico: &mut Diagnost
         if !acoplamento.viola && !coesao.viola {
             continue;
         }
-        modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao });
+        modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao, funcoes: Vec::new() });
     }
     let ordem = |m: &Modulo| {
         let a = &m.acoplamento;

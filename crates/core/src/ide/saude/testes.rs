@@ -274,7 +274,7 @@ fn go_mod_de_pasta_excluida_nao_e_lido() {
     assert_eq!(r.diagnostico.nao_resolvidos[0].motivo, "pacote não encontrado");
 
     // Excluída a pasta, o que já estava guardado do manifesto dela também deixa de valer.
-    let config = Config { limite: 0, excluidas: vec!["exemplos/".into()] };
+    let config = Config { limite: 0, excluidas: vec!["exemplos/".into()], ..Config::default() };
     let r = analisador.analisar(&config, |_, _| {}).unwrap();
     assert!(r.diagnostico.nao_resolvidos.is_empty());
     assert_eq!(dependencias(modulo(&r, "cmd")), [("lib", 1)]);
@@ -369,7 +369,7 @@ fn pasta_excluida_sai_da_analise_sem_virar_duvida() {
     );
     // Sem a barra no fim, `gen` continua sem levar `gerado`.
     for excluida in ["gen/", "gen"] {
-        let config = Config { limite: 0, excluidas: vec![excluida.into()] };
+        let config = Config { limite: 0, excluidas: vec![excluida.into()], ..Config::default() };
         let r = falso(&t.0).analisar(&config, |_, _| {}).unwrap();
         assert_eq!(caminhos(&r), ["m"]);
         assert_eq!(dependencias(modulo(&r, "m")), [("gerado", 1)]);

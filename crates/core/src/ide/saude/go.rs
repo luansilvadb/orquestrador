@@ -2,6 +2,7 @@
 //! import do Go é o pacote, que é uma pasta, então todo alvo interno é uma pasta, e os arquivos de um pacote se usam sem
 //! import. Para a conascência, o que o arquivo escreve como `pacote.Nome`.
 use super::caminho::{nome_de, pasta_de, sob};
+use super::funcoes::{Gramatica, GO};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Linhas, Ponto, Preparado, Projeto, Resolucao, MUITOS_ARGUMENTOS};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -82,8 +83,8 @@ impl Leitor for Go {
         caminho_do_modulo(texto).map(|modulo| Arc::new(GoMod { modulo }) as Preparado)
     }
 
-    fn extrair(&self, _caminho: &str, texto: &str) -> Extraido {
-        let Some(arvore) = analisar(texto) else { return Extraido { imports: Vec::new(), dados: None, com_erro: true } };
+    fn extrair(&self, caminho: &str, texto: &str) -> Extraido {
+        let Some(arvore) = analisar(texto) else { return Extraido { com_erro: true, ..Vec::new().into() } };
         let linhas = Linhas::de(texto);
         let (imports, apelidos) = imports(texto, &arvore, &linhas);
         let raiz = arvore.root_node();
@@ -91,7 +92,13 @@ impl Leitor for Go {
         fonte.por_inteiro = !raiz.has_error();
         usos(texto, raiz, &linhas, &mut fonte);
         let com_erro = !fonte.por_inteiro;
-        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
+        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro, funcoes: Arc::new(GO.funcoes(caminho, texto, raiz)) }
+    }
+
+    fn ver_arvore(&self, _caminho: &str, texto: &str, f: &mut dyn FnMut(&Gramatica, Node)) {
+        if let Some(arvore) = analisar(texto) {
+            f(&GO, arvore.root_node());
+        }
     }
 
     fn indexar(&self, arquivos: &[(&str, &Preparado)], _projeto: &Projeto) -> Option<Preparado> {

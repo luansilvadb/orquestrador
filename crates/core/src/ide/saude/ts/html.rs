@@ -134,7 +134,9 @@ fn embutido(texto: &str, linhas: &Linhas, tipo: &str, codigo: Node, achados: &mu
         return;
     }
     let modulo = if tipo == "text/typescript" { "x.ts" } else { "x.js" };
-    let (imports, _, _) = fonte::ler(modulo, &texto[codigo.byte_range()]);
+    let trecho = &texto[codigo.byte_range()];
+    let Some(arvore) = fonte::analisar(modulo, trecho) else { return };
+    let (imports, _) = fonte::ler(modulo, trecho, arvore.root_node());
     let (primeira, coluna) = linhas.posicao(codigo.start_byte());
     achados.extend(imports.into_iter().map(|import| {
         let linha = primeira + import.linha - 1;

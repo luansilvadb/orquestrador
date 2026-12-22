@@ -43,7 +43,8 @@ impl Trabalho {
     }
 
     fn secao(&self) -> String {
-        self.acompanhamento.comparar().unwrap()
+        // Aqui se prova a medida crua; a linha das funções tem os testes dela na partida.
+        self.acompanhamento.comparar().unwrap().split_inclusive('\n').filter(|linha| !linha.starts_with("  maior função")).collect()
     }
 }
 

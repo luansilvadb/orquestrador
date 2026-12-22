@@ -510,7 +510,7 @@ fn chamada_para_pasta_excluida_nao_conta() {
             ("src/gerado/mod.rs", "pub fn alca(a: u8, b: u8, c: u8, d: u8) {}\n"),
         ],
     );
-    let config = Config { limite: 0, excluidas: vec!["src/gerado/".into()] };
+    let config = Config { limite: 0, excluidas: vec!["src/gerado/".into()], ..Config::default() };
     assert_eq!(contagens(&analisar(&t.0, &config)), (0, 0));
 }
 

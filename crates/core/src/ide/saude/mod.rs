@@ -8,8 +8,11 @@ mod assunto;
 mod caminho;
 mod conascencia;
 mod cru;
+mod decisoes;
 mod diagnostico;
+mod funcoes;
 mod go;
+mod historico;
 mod julgamento;
 mod leitor;
 mod leitura;
@@ -36,7 +39,11 @@ mod texto;
 mod ts;
 
 pub use conascencia::{Conascencia, Contagem, Dupla, Forma, Localidade, Nome, Par, Posicao};
+pub use decisoes::COMPLEXIDADE_MINIMA;
 pub use diagnostico::{Diagnostico, NaoResolvido, Pulado};
+pub use historico::{
+    com_funcoes, diagnostico_das_funcoes, Historico, Mudancas, Nascimento, Quente, SemHistorico, DIAS, MUDANCAS_MINIMAS,
+};
 pub(crate) use partida::Acompanhamento;
 pub use texto::texto_para_chat;
 
@@ -63,13 +70,16 @@ use std::time::{Duration, Instant};
 pub struct Config {
     /// De quantas áreas de fora (`Area`) uma pasta pode depender sem violar o acoplamento.
     pub limite: usize,
+    /// A conta (complexidade × mudanças) a partir da qual uma função aparece (`Historico::cruzar`). Como o limite, é uma
+    /// escolha do projeto, e não uma medida do que é ruim.
+    pub corte: usize,
     /// Pastas fora da análise, como prefixos terminados em "/".
     pub excluidas: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { limite: 10, excluidas: Vec::new() }
+        Config { limite: 10, corte: 100, excluidas: Vec::new() }
     }
 }
 
@@ -80,7 +90,21 @@ pub struct Resultado {
     pub violacoes: Vec<Modulo>,
     /// Falso quando nenhum arquivo do projeto tem extensão de algum leitor: não há o que julgar.
     pub linguagem_suportada: bool,
+    /// As funções de `COMPLEXIDADE_MINIMA` ou mais, fora dos testes: só aparecem as que também mudam, e isso quem diz é o
+    /// `Historico`.
+    pub complexas: Vec<Complexa>,
     pub diagnostico: Diagnostico,
+}
+
+/// Uma função complexa.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Complexa {
+    pub arquivo: String,
+    /// A partir de 1.
+    pub linha: u32,
+    /// O nome dela no arquivo, com o tipo e o trait.
+    pub chave: String,
+    pub complexidade: u32,
 }
 
 /// Uma pasta do projeto com as suas medidas.
@@ -90,6 +114,20 @@ pub struct Modulo {
     pub caminho: String,
     pub acoplamento: Acoplamento,
     pub coesao: Coesao,
+    /// As funções complexas que mudam e estão diretamente nela. A análise a deixa vazia: quem a preenche é `com_funcoes`.
+    pub funcoes: Vec<Quente>,
+}
+
+impl Modulo {
+    /// Uma pasta que só aparece pelas funções: as outras medidas vêm zeradas, e não medidas.
+    fn so_com(pasta: &str, funcao: Quente) -> Modulo {
+        Modulo {
+            caminho: pasta.to_string(),
+            acoplamento: Acoplamento { valor: 0, limite: 0, viola: false, areas: Vec::new(), comuns: Vec::new() },
+            coesao: Coesao::nao_avaliada(),
+            funcoes: vec![funcao],
+        }
+    }
 }
 
 /// Acoplamento eferente: de quantas áreas de fora os arquivos da pasta (e das subpastas) dependem. O que é comum ao
@@ -169,6 +207,12 @@ pub struct Coesao {
     /// Itens que dependem de algo (ou de que algo depende), ou o arquivo único de um pacote implícito, e que não chegam a
     /// grupo (sozinhos, em par, com ou sem os acompanhantes) ou são de um grupo sem nome em comum. Não contam.
     pub isolados: Vec<Item>,
+}
+
+impl Coesao {
+    fn nao_avaliada() -> Coesao {
+        Coesao { avaliada: false, valor: 0, viola: false, componentes: Vec::new(), marcas: Vec::new(), isolados: Vec::new() }
+    }
 }
 
 /// Um filho direto de um módulo.
@@ -255,7 +299,7 @@ pub struct Analisador {
 
 impl Analisador {
     pub fn novo(dir: impl Into<PathBuf>) -> Analisador {
-        Analisador::com_leitores(dir, vec![Box::new(go::Go), Box::new(rust::Rust), Box::new(ts::Ts)])
+        Analisador::com_leitores(dir, leitores())
     }
 
     fn com_leitores(dir: impl Into<PathBuf>, leitores: Vec<Box<dyn Leitor>>) -> Analisador {
@@ -450,7 +494,8 @@ impl Analisador {
             Some(Pulado { arquivo: rel.to_string(), motivo: reason_text(motivo).into() })
         }));
         diagnostico.sem_leitor = self.sem_leitor(&arquivos);
-        let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), diagnostico };
+        let complexas = self.inventario().complexas();
+        let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), complexas, diagnostico };
         let presentes = presentes.iter().map(|p| p.0.to_string()).collect();
         self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, paginas: das_paginas, resultado: resultado.clone(), cruas });
         Ok(resultado)
@@ -776,6 +821,11 @@ fn julgar(
         julgados[k] = resolvido.into_inner().unwrap_or_else(PoisonError::into_inner).0;
     }
     Ok((julgados, indices))
+}
+
+/// Um leitor de cada linguagem suportada.
+fn leitores() -> Vec<Box<dyn Leitor>> {
+    vec![Box::new(go::Go), Box::new(rust::Rust), Box::new(ts::Ts)]
 }
 
 /// Qual dos leitores lê o arquivo, pela extensão.

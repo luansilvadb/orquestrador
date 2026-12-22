@@ -21,12 +21,14 @@ mod sintaxe;
 mod testes;
 
 use super::caminho::{pasta_de, resolver_relativo};
+use super::funcoes::{Gramatica, RUST};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
 use arvore::{um_alvo, Indice};
 use fonte::{Caminho, Citado, Fonte, DO_MANIFESTO, INCLUIDO, LIDO_COMO_TEXTO, MONTADO};
 use nomes::Alvo;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use tree_sitter::Node;
 
 const FORA_DA_ARVORE: &str = "o arquivo não está em nenhuma árvore de módulos";
 const INCLUI_O_QUE_NAO_SE_SABE: &str = "o caminho do `include!` só se sabe ao compilar";
@@ -46,10 +48,18 @@ impl Leitor for Rust {
         Some(Arc::new(manifesto::ler(texto)))
     }
 
-    fn extrair(&self, _caminho: &str, texto: &str) -> Extraido {
-        let (imports, fonte) = fonte::ler(texto);
+    fn extrair(&self, caminho: &str, texto: &str) -> Extraido {
+        let arvore = sintaxe::analisar(texto);
+        let funcoes = arvore.as_ref().map(|arvore| Arc::new(RUST.funcoes(caminho, texto, arvore.root_node())));
+        let (imports, fonte) = fonte::ler(texto, arvore);
         let com_erro = fonte.com_erro;
-        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
+        Extraido { imports, dados: Some(Arc::new(fonte)), com_erro, funcoes: funcoes.unwrap_or_default() }
+    }
+
+    fn ver_arvore(&self, _caminho: &str, texto: &str, f: &mut dyn FnMut(&Gramatica, Node)) {
+        if let Some(arvore) = sintaxe::analisar(texto) {
+            f(&RUST, arvore.root_node());
+        }
     }
 
     fn indexar(&self, arquivos: &[(&str, &Preparado)], projeto: &Projeto) -> Option<Preparado> {

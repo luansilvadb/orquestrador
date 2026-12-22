@@ -2351,7 +2351,7 @@ mod tests {
     /// A análise do projeto como a tela Saúde a faria, e o envio das pastas `enviadas` dela, ainda sem registrar.
     fn calcular_envio(core: &Core, enviadas: &[&str]) -> (String, PartidaPendente) {
         use crate::ide::saude::{Analisador, Config};
-        let config = Config { limite: 1, excluidas: Vec::new() };
+        let config = Config { limite: 1, ..Config::default() };
         let r = Analisador::novo(core.repo().unwrap()).analisar(&config, |_, _| {}).unwrap();
         core.preparar_saude(&config, r.violacoes.iter().filter(|m| enviadas.contains(&m.caminho.as_str()))).unwrap()
     }
@@ -2428,7 +2428,9 @@ mod tests {
         concluir(&core, "Mexa", "feito");
         assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
         let secao = "--- SAÚDE ---\n\
-            app: pastas externas 2 → 1; nomes externos 2 → 1; imports curinga 0 → 0; arquivos 1 → 2\n\
+            app: pastas externas 2 → 1; nomes externos 2 → 1; imports curinga 0 → 0; arquivos 1 → 2\n  \
+            maior função 1 (F) → 1 (F); decisões da pasta 0 → 0; decisões do projeto 0 → 0; decisões em macros 0 → 0; \
+            funções novas 1, chamadas uma vez só 0\n\
             velha: não existe mais\n\
             Pastas que passaram a aparecer: nova (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2; imports curinga 0 → 0)\n";
         let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();

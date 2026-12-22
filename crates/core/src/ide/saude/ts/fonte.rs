@@ -6,6 +6,7 @@
 //! Numa declaração de topo que a gramática não entendeu por inteiro, nada do que nela se usa dá nome nem destino certo.
 //! A travessia não é recursiva: código gerado aninha mais do que a pilha de uma thread aguenta.
 use super::super::caminho::{pasta_de, resolver_relativo, sob};
+use super::super::funcoes::{self, Gramatica};
 use super::super::leitor::{ImportBruto, Linhas, MUITOS_ARGUMENTOS};
 use regex::Regex;
 use std::cell::RefCell;
@@ -167,9 +168,18 @@ fn parser(gramatica: &tree_sitter::Language) -> Parser {
 }
 
 /// `.ts`, `.mts` e `.cts` têm `<T>x`, que a gramática com JSX não lê; o resto, JavaScript inclusive, é TSX.
-fn analisar(caminho: &str, texto: &str) -> Option<Tree> {
+fn sem_jsx(caminho: &str) -> bool {
     let extensao = caminho.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
-    if matches!(extensao.as_str(), "ts" | "mts" | "cts") {
+    matches!(extensao.as_str(), "ts" | "mts" | "cts")
+}
+
+/// A da árvore de `analisar`.
+pub(super) fn gramatica(caminho: &str) -> &'static Gramatica {
+    if sem_jsx(caminho) { &funcoes::TS } else { &funcoes::TSX }
+}
+
+pub(super) fn analisar(caminho: &str, texto: &str) -> Option<Tree> {
+    if sem_jsx(caminho) {
         return TS.with_borrow_mut(|parser| parser.parse(texto, None));
     }
     TSX.with_borrow_mut(|parser| {
@@ -205,10 +215,8 @@ fn sem_e_comercial(parser: &mut Parser, texto: &str) -> Option<Tree> {
 }
 
 /// Os imports do arquivo, o que ele usa deles e se a gramática o entendeu por inteiro.
-pub(super) fn ler(caminho: &str, texto: &str) -> (Vec<ImportBruto>, Fonte, bool) {
-    let Some(arvore) = analisar(caminho, texto) else { return (Vec::new(), Fonte::default(), true) };
+pub(super) fn ler(caminho: &str, texto: &str, raiz: Node) -> (Vec<ImportBruto>, Fonte) {
     let linhas = Linhas::de(texto);
-    let raiz = arvore.root_node();
     let mut declaracoes = Declaracoes::de(texto, raiz);
     declaracoes.classificar_requires();
     declaracoes.ler_caminhos(caminho);
@@ -225,7 +233,7 @@ pub(super) fn ler(caminho: &str, texto: &str) -> (Vec<ImportBruto>, Fonte, bool)
         imports.push(linhas.import(achado.em, achado.marca.marcar(achado.tipo.codificar(&achado.caminho))));
     }
     let fonte = Usos { texto, linhas: &linhas, d: declaracoes, indices, fonte: Fonte::default(), chamadas: Vec::new() }.colher(raiz);
-    (imports, fonte, raiz.has_error())
+    (imports, fonte)
 }
 
 /// O que um nome de um escopo é.

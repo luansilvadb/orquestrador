@@ -1,13 +1,14 @@
 # orquestrador-saude
 
-Tela Saúde: as medidas de acoplamento e coesão por pasta, achadas pelo motor de `orquestrador_core::ide::saude`. Só mostra, sem veredito: não diz que há problema, não corrige nem sugere correção. Quem decide é a pessoa. As regras sem interface (ordem, textos, preferência) ficam em `logica`.
+Tela Saúde: as medidas de acoplamento, coesão e complexidade × mudança por pasta, achadas pelo motor de `orquestrador_core::ide::saude`. Só mostra, sem veredito: não diz que há problema, não corrige nem sugere correção. Quem decide é a pessoa. As regras sem interface (ordem, textos, preferência) ficam em `logica`.
 
 ## O que se vê
 
-- Aparece a pasta que depende de mais áreas que o limite (padrão 10, editável por projeto) e a que tem dois ou mais grupos de arquivos que não se importam. O limite é só um filtro do que se mostra.
-- Ordem: pelo número de áreas, da maior à menor, e depois por caminho; a que só aparece pelos grupos vem depois das que passam do limite, pelo número de grupos.
-- Linha da lista: o caminho e os números do que a fez aparecer (`Depende de 18 áreas · 2 grupos`).
-- Detalhe: as seções Acoplamento e Coesão, cada uma com o número, o que ele conta e a lista. A linha de um grupo leva as palavras em comum (até três) e o caminho do item mais citado.
+- Aparece a pasta que depende de mais áreas que o limite (padrão 10), a que tem dois ou mais grupos de arquivos que não se importam e a que tem função complexa que muda muito. Os limites são só um filtro do que se mostra, e os dois se ajustam por projeto.
+- Ordem: pelo número de áreas, da maior à menor, e depois por caminho; a que só aparece pelos grupos vem depois das que passam do limite, pelo número de grupos; no fim, a que só aparece pelas funções, pela maior conta.
+- Linha da lista: o caminho e os números do que a fez aparecer (`Depende de 18 áreas · 2 grupos · 1 função`).
+- Detalhe: as seções Acoplamento, Coesão e Complexidade × mudança, cada uma com o número, o que ele conta e a lista. A linha de um grupo leva as palavras em comum (até três) e o caminho do item mais citado; a de uma função, a conta (`27 × 13 = 351`), o lugar e a data em que ela nasceu.
+- Lista vazia: diz o que foi verificado, medida por medida, com o que não pôde ser avaliado e o que a tela não verifica. Nunca diz que não há nada a melhorar.
 - Sem cor, ícone ou palavra de alerta.
 - A exclusão de uma pasta se faz pelo clique direito nela na lista ou pelo `Excluir pasta…` da Configuração, que vale para qualquer pasta do projeto, apareça ela na lista ou não.
 
@@ -22,6 +23,17 @@ Tela Saúde: as medidas de acoplamento e coesão por pasta, achadas pelo motor d
 
 A análise roda em tarefa de fundo; o `Analisador` guarda o estado entre as rodadas, e a tela só redesenha quando muda o que ela mostra. O `Adicionar ao Chat` e a seção `SAÚDE` do resultado do lote medem por conta própria no core, com a rota aberta ou não.
 
+## Complexidade × mudança
+
+Uma função aparece com as três coisas juntas: complexidade 15 ou mais, 3 ou mais commits que a mudaram nos últimos 30 dias, e complexidade × mudanças a partir do limite (padrão 100, uma escolha do projeto).
+
+- Complexidade: 1 mais as decisões (os `if`, os laços, os braços, as condições). A closure conta na função em volta; os testes ficam fora.
+- Mudança: o commit em que a função sai diferente. Formatar, comentar, mover ou mexer no resto do arquivo não conta, nem o merge. Trocar o nome ou o arquivo não zera a conta: ela é seguida pela semelhança do texto.
+- Roda depois e à parte, em tarefa de fundo: a lista aparece antes, com o aviso de que o histórico está sendo lido. O que já se leu vale por commit, e a rodada sem commit novo não relê nada.
+- Sem histórico (fora do Git, sem commits, clone raso que não cobre os 30 dias, clone parcial), a tela diz o motivo no lugar do resultado. No clone raso que cobre os 30 dias, a função mais antiga que ele sai como `já existia em …`.
+
+No texto do chat e na seção `SAÚDE` vão as decisões, sem a frequência, que não muda no meio de um lote: a maior função, a soma da pasta, a do projeto, as que estão em macros, as funções novas e quantas delas são chamadas uma vez só (fora as que dividem o nome com outra do projeto, porque não se sabe de qual é a chamada). A soma é de decisões, e não de complexidades, para que dividir uma função não a mude. O que ela não vê: trocar um `if` por um método que faz o mesmo (`.then()`, `.filter()`) a diminui sem simplificar nada.
+
 ## Duas medidas
 
 A área, a área comum e a palavra em comum escolhem o que a tela mostra. A linha `Partida` do texto do chat e a seção `SAÚDE` usam outra medida, a crua (`ide::saude::cru` no core), para que mover ou renomear um arquivo não pareça trabalho feito:
@@ -33,7 +45,7 @@ A área, a área comum e a palavra em comum escolhem o que a tela mostra. A linh
 
 A pasta enviada que mudou de lugar é procurada pelos arquivos dela, e as que passaram a aparecer na tela saem com os números crus. O que a medida crua não vê: o que alguém monta com o que importou (um objeto com os módulos dentro, como o de um `module.exports`, ou uma função que só chama outra) é um nome novo.
 
-Preferência (o limite de áreas e as pastas excluídas, por projeto) na seção `saude` do `estado` (`PreferenciaSaude`).
+Preferência (os dois limites e as pastas excluídas, por projeto) na seção `saude` do `estado` (`PreferenciaSaude`).
 
 ## Eventos (`EventoSaude`)
 

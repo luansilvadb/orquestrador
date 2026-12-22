@@ -1,7 +1,7 @@
 //! A tela Saúde: cabeçalho com "Adicionar tudo ao Chat" e a configuração, a lista das pastas com as medidas delas e o
 //! detalhe de uma. A análise roda no motor do core, fora da thread da interface, a cada rodada da sondagem, e só com a
-//! rota aberta.
-use crate::logica::{self, Ajustes, Estado, PreferenciaSaude, Recusa};
+//! rota aberta. A complexidade × mudança vem depois e à parte (`cruzar`): ela lê o histórico do Git, e o resto não espera.
+use crate::logica::{self, Ajustes, Cruzamento, Estado, PreferenciaSaude, Recusa};
 use gpui_kit::base::{ObservedTextElement, TestTextExt};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::{
@@ -9,7 +9,7 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
     Stateful, Task, TestSupportExt, WeakEntity, Window,
 };
-use orquestrador_core::ide::saude::{Analisador, Config, Modulo, Resultado};
+use orquestrador_core::ide::saude::{com_funcoes, diagnostico_das_funcoes, Analisador, Config, Historico, Modulo, Mudancas, Resultado, SemHistorico};
 use orquestrador_ui::avisos::{self, Aviso};
 use orquestrador_ui::estado;
 use orquestrador_ui::icones_arquivo::icone_arquivo;
@@ -54,6 +54,13 @@ pub struct TelaSaude {
     resultado: Option<Rc<Resultado>>,
     /// A configuração com que `resultado` foi feito (os `ajustes` podem já ser outros).
     config: Config,
+    /// Como o `analisador`: fica fora daqui enquanto uma leitura o usa.
+    historico: Option<Historico>,
+    /// A leitura do histórico em curso; uma por vez.
+    leitura: Option<Task<()>>,
+    cruzamento: Cruzamento,
+    /// As pastas à vista: as de `resultado` com as funções de `cruzamento`.
+    modulos: Vec<Modulo>,
     /// Há um "Adicionar ao Chat" em andamento.
     enviando: bool,
     erro: Option<String>,
@@ -94,6 +101,10 @@ impl TelaSaude {
             analisador: None,
             resultado: None,
             config: Config::default(),
+            historico: None,
+            leitura: None,
+            cruzamento: Cruzamento::default(),
+            modulos: Vec::new(),
             enviando: false,
             erro: None,
             andamento: None,
@@ -163,6 +174,10 @@ impl TelaSaude {
         }
         self.analisador = None;
         self.resultado = None;
+        self.historico = None;
+        self.leitura = None;
+        self.cruzamento = Cruzamento::default();
+        self.modulos.clear();
         self.erro = None;
         self.andamento = None;
         self.aberto = None;
@@ -218,21 +233,22 @@ impl TelaSaude {
         match resposta {
             Ok(novo) => {
                 let igual = self.erro.is_none()
-                    // Mudam a mensagem no lugar da lista: a vazia diz o limite, e sem código as excluídas dizem por quê.
+                    // Mudam a mensagem no lugar da lista: a vazia diz o limite e quantas pastas não se avaliaram, e sem código
+                    // as excluídas dizem por quê.
                     && self.config.limite == config.limite
                     && self.config.excluidas.is_empty() == config.excluidas.is_empty()
                     && self.resultado.as_ref().is_some_and(|a| {
-                        a.violacoes == novo.violacoes && a.linguagem_suportada == novo.linguagem_suportada
+                        let nao_avaliadas = |r: &Resultado| r.diagnostico.coesao_nao_avaliada.len();
+                        a.linguagem_suportada == novo.linguagem_suportada && nao_avaliadas(a) == nao_avaliadas(&novo)
                     });
                 self.erro = None;
                 // Sempre o mais novo, pelo diagnóstico; a tela só redesenha quando muda o que ela mostra.
                 self.resultado = Some(Rc::new(novo));
                 self.config = config;
-                if igual {
+                let mudaram = self.juntar(cx);
+                self.cruzar(cx);
+                if igual && !mudaram {
                     return;
-                }
-                if self.aberto.as_ref().is_some_and(|m| self.modulo(m).is_none()) {
-                    self.voltar(cx);
                 }
             }
             Err(e) => {
@@ -245,8 +261,52 @@ impl TelaSaude {
         cx.notify();
     }
 
+    /// Lê no Git quanto mudaram as funções complexas da última análise. Com uma leitura em curso não começa outra: a
+    /// rodada seguinte pede de novo. Sem commit nem mudança nelas, a resposta é a que já havia.
+    fn cruzar(&mut self, cx: &mut Context<Self>) {
+        let Some(resultado) = self.resultado.clone().filter(|_| self.leitura.is_none()) else { return };
+        let mut historico = self.historico.take().unwrap_or_else(|| Historico::novo(self.raiz.clone()));
+        let (complexas, corte) = (resultado.complexas.clone(), self.config.corte);
+        let leitura = cx.background_spawn(async move {
+            let resposta = historico.cruzar(&complexas, corte);
+            (historico, resposta)
+        });
+        self.leitura = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let (historico, resposta) = leitura.await;
+            let _ = this.update(cx, |this, cx| this.receber_mudancas(historico, corte, resposta, cx));
+        }));
+    }
+
+    fn receber_mudancas(&mut self, historico: Historico, corte: usize, resposta: Result<Mudancas, SemHistorico>, cx: &mut Context<Self>) {
+        self.historico = Some(historico);
+        self.leitura = None;
+        let novo = resposta.map_or_else(Cruzamento::Sem, |m| Cruzamento::Feito(corte, m));
+        if self.cruzamento != novo {
+            self.cruzamento = novo;
+            self.juntar(cx);
+            cx.notify();
+        }
+    }
+
+    /// Refaz as pastas à vista e diz se mudaram. Até a leitura seguinte, valem as funções da anterior, sem as dos arquivos que
+    /// não têm mais nenhuma complexa: foram simplificados, apagados ou excluídos da análise.
+    fn juntar(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(r) = &self.resultado else { return false };
+        let arquivos: HashSet<&str> = r.complexas.iter().map(|c| c.arquivo.as_str()).collect();
+        let funcoes: Vec<_> = self.cruzamento.funcoes().iter().filter(|f| arquivos.contains(f.arquivo.as_str())).cloned().collect();
+        let modulos = com_funcoes(&r.violacoes, &funcoes);
+        if modulos == self.modulos {
+            return false;
+        }
+        self.modulos = modulos;
+        if self.aberto.as_ref().is_some_and(|m| self.modulo(m).is_none()) {
+            self.voltar(cx);
+        }
+        true
+    }
+
     fn modulo(&self, caminho: &str) -> Option<&Modulo> {
-        self.resultado.as_ref()?.violacoes.iter().find(|m| m.caminho == caminho)
+        self.modulos.iter().find(|m| m.caminho == caminho)
     }
 
     // ---------- ações ----------
@@ -297,8 +357,7 @@ impl TelaSaude {
         if self.enviando {
             return;
         }
-        let Some(r) = &self.resultado else { return };
-        let escolhidas = r.violacoes.iter().filter(|m| modulo.is_none_or(|c| m.caminho == c));
+        let escolhidas = self.modulos.iter().filter(|m| modulo.is_none_or(|c| m.caminho == c));
         let violacoes: Vec<Modulo> = escolhidas.cloned().collect();
         if violacoes.is_empty() {
             return;
@@ -361,7 +420,12 @@ impl TelaSaude {
 
     fn copiar_diagnostico(&mut self, cx: &mut Context<Self>) {
         let Some(r) = &self.resultado else { return };
-        let texto = r.diagnostico.texto();
+        let mut texto = r.diagnostico.texto();
+        match &self.cruzamento {
+            Cruzamento::Lendo => {}
+            Cruzamento::Feito(_, mudancas) => texto.push_str(&diagnostico_das_funcoes(r.complexas.len(), Ok(mudancas))),
+            Cruzamento::Sem(motivo) => texto.push_str(&diagnostico_das_funcoes(r.complexas.len(), Err(motivo))),
+        }
         self.config_aberta = false;
         self.copiar(texto, "Diagnóstico copiado.", cx);
         cx.notify();
@@ -428,7 +492,7 @@ impl TelaSaude {
                 .text_color(cor::text_secondary())
                 .child("Saúde"),
         )
-        .when(self.resultado.as_ref().is_some_and(|r| !r.violacoes.is_empty()) && self.erro.is_none(), |d| {
+        .when(!self.modulos.is_empty() && self.erro.is_none(), |d| {
             d.child(
                 botao_icone("saude-tudo", icone(icones::CHAT, 15., cor::text_secondary()), Medida::Secao, !self.enviando)
                     .tooltip_texto("Adicionar tudo ao Chat")
@@ -450,10 +514,9 @@ impl TelaSaude {
     }
 
     fn lista(&self, cx: &mut Context<Self>) -> Div {
-        let violacoes = self.resultado.as_ref().map_or(&[][..], |r| &r.violacoes);
         let eu = cx.weak_entity();
         let mut lista = div().flex().flex_col();
-        for (i, item) in logica::lista(violacoes, &self.nome).into_iter().enumerate() {
+        for (i, item) in logica::lista(&self.modulos, &self.nome).into_iter().enumerate() {
             let marcada = self.marcada.as_ref() == Some(&item.modulo);
             let (modulo, titulo, eu) = (item.modulo.clone(), item.titulo.clone(), eu.clone());
             lista = lista.child(
@@ -493,7 +556,11 @@ impl TelaSaude {
                     .context_menu(move |m: PopupMenu, _, _| menu_do_item(m, &eu, &item.modulo, &titulo)),
             );
         }
-        lista
+        // Sem esta linha, uma lista sem funções pareceria dizer que não há nenhuma.
+        lista.children(self.cruzamento.pendencia().map(|texto| {
+            let texto = SharedString::from(texto);
+            nota(texto.clone()).test_text(texto)
+        }))
     }
 
     fn detalhe(&self, m: &Modulo, cx: &mut Context<Self>) -> Div {
@@ -524,6 +591,13 @@ impl TelaSaude {
                 .when(m.acoplamento.viola, |d| d.child(div().mt(px(10.)).h(px(1.)).bg(cor::hairline())))
                 .child(secao(logica::COESAO, frase, logica::PORQUE_COESAO, "Arquivos"))
                 .children(self.grupos(m, cx));
+        }
+        if !m.funcoes.is_empty() {
+            let frase = logica::frase_funcoes(m.funcoes.len());
+            corpo = corpo
+                .when(m.acoplamento.viola || m.coesao.viola, |d| d.child(div().mt(px(10.)).h(px(1.)).bg(cor::hairline())))
+                .child(secao(logica::FUNCOES, frase, logica::porque_funcoes(self.config.corte), "Funções"))
+                .children(self.funcoes(m, cx));
         }
         let modulo = m.caminho.clone();
         corpo.child(
@@ -624,9 +698,37 @@ impl TelaSaude {
         linhas
     }
 
+    /// Uma linha por função: o nome e a conta, e abaixo o lugar e quando ela nasceu. O clique abre o arquivo nela.
+    fn funcoes(&self, m: &Modulo, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let desenhar = |(i, f): (usize, logica::Linha)| {
+            let (conta, origem) = (SharedString::from(f.conta), SharedString::from(f.origem));
+            let nome = div().flex().items_baseline().gap(px(8.)).child(caminho_cortado(f.nome).flex_1()).child(
+                div().flex_none().text_color(cor::text_secondary()).child(conta.clone()).test_text(conta),
+            );
+            let origem = div().min_w_0().truncate().text_size(px(11.5)).text_color(cor::text_tertiary()).child(origem.clone()).test_text(origem);
+            let (caminho, linha_dela) = (f.arquivo, f.linha);
+            linha(("saude-funcao", i))
+                .h_auto()
+                .py(px(5.))
+                .tooltip_texto(f.dica)
+                .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
+                    cx.emit(EventoSaude::AbrirArquivo {
+                        caminho: caminho.clone(),
+                        linha: linha_dela,
+                        coluna: 1,
+                        permanente: ev.click_count() >= 2,
+                    })
+                }))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(nome).child(origem))
+                .test_support()
+                .into_any_element()
+        };
+        logica::funcoes(m).into_iter().enumerate().map(desenhar).collect()
+    }
+
     fn conteudo(&self, cx: &mut Context<Self>) -> Div {
         let ha_excluidas = !self.config.excluidas.is_empty();
-        match logica::estado(self.resultado.as_deref(), self.erro.as_deref(), self.andamento, ha_excluidas) {
+        match logica::estado(self.resultado.as_deref(), &self.modulos, self.erro.as_deref(), self.andamento, ha_excluidas) {
             Estado::Aguardando => div(),
             Estado::Analisando(feitos, total) => nota(logica::progresso(feitos, total)).child(
                 div()
@@ -639,55 +741,65 @@ impl TelaSaude {
             Estado::NaoSuportada => nota(logica::NAO_SUPORTADA),
             Estado::SemArquivos => nota(logica::SEM_ARQUIVOS),
             Estado::Vazia => {
-                let texto = SharedString::from(logica::vazia(self.config.limite));
-                div().child(nota(texto.clone()).test_text(texto))
+                let nao_avaliadas = self.resultado.as_ref().map_or(0, |r| r.diagnostico.coesao_nao_avaliada.len());
+                let linhas = logica::vazia(self.config.limite, nao_avaliadas, &self.cruzamento).into_iter().map(SharedString::from);
+                div().children(linhas.map(|texto| nota(texto.clone()).test_text(texto)))
             }
             Estado::Lista => self.lista(cx),
         }
     }
 
-    /// O popover do ⚙.
-    fn configuracao(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let limite = self.ajustes.limite;
-        let passo = |id: &'static str, caminho: &'static str, habilitado: bool| {
-            botao_icone(id, icone(caminho, 13., cor::text_secondary()), Medida::Pequena, habilitado)
+    /// Um limite do ⚙: o rótulo, o número entre os botões e o padrão dele.
+    fn limite(&self, cx: &mut Context<Self>, l: Limite) -> Div {
+        let Limite { botoes, rotulo, unidade, faixa: (menor, maior), passo, campo } = l;
+        let valor = *campo(&mut self.ajustes.clone());
+        let botao = |id: &'static str, caminho: &'static str, para: Option<usize>, cx: &mut Context<Self>| {
+            botao_icone(id, icone(caminho, 13., cor::text_secondary()), Medida::Pequena, para.is_some())
                 .border_1()
                 .border_color(cor::borda_botao())
+                .when_some(para, |d, para| d.on_click(cx.listener(move |this, _, _, cx| this.ajustar(|a| *campo(a) = para, cx))))
+                .test_support()
         };
-        let titulo = |t: &'static str| {
-            div().mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM).text_color(cor::text_secondary()).child(t)
-        };
-        let rotulo = em_partes(logica::LIMITE).mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM);
-        let limites = div().child(rotulo.text_color(cor::text_secondary())).child(
+        let menos = botao(botoes[0], icones::MENOS, (valor > menor).then(|| valor.saturating_sub(passo).max(menor)), cx);
+        let mais = botao(botoes[1], icones::MAIS, (valor < maior).then(|| (valor + passo).min(maior)), cx);
+        let numero = div().min_w(px(30.)).flex().justify_center().text_size(tema::TEXTO_BODY).text_color(cor::text_primary());
+        let padrao = format!("padrão {}", campo(&mut Ajustes::default()));
+        let rotulo = em_partes(rotulo).mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM);
+        div().child(rotulo.text_color(cor::text_secondary())).child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(passo("saude-menos", icones::MENOS, limite > 1).when(limite > 1, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| this.ajustar(|a| a.limite -= 1, cx)))
-                }))
-                .child(
-                    div()
-                        .min_w(px(30.))
-                        .flex()
-                        .justify_center()
-                        .text_size(tema::TEXTO_BODY)
-                        .text_color(cor::text_primary())
-                        .child(limite.to_string()),
-                )
-                .child(
-                    passo("saude-mais", icones::MAIS, limite < logica::LIMITE_MAXIMO)
-                        .when(limite < logica::LIMITE_MAXIMO, |d| {
-                            d.on_click(cx.listener(|this, _, _, cx| this.ajustar(|a| a.limite += 1, cx)))
-                        })
-                        .test_support(),
-                )
-                .child(div().ml(px(2.)).child(logica::palavra_area(limite)))
-                .child(div().ml_auto().text_size(px(11.5)).text_color(cor::text_tertiary()).child(format!(
-                    "padrão {}",
-                    Ajustes::default().limite
-                ))),
-        );
+                .child(menos)
+                .child(numero.child(valor.to_string()))
+                .child(mais)
+                .child(div().ml(px(2.)).child(unidade))
+                .child(div().ml_auto().text_size(px(11.5)).text_color(cor::text_tertiary()).child(padrao)),
+        )
+    }
+
+    /// O popover do ⚙.
+    fn configuracao(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let titulo = |t: &'static str| {
+            div().mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM).text_color(cor::text_secondary()).child(t)
+        };
+        let limite = self.limite(cx, Limite {
+            botoes: ["saude-menos", "saude-mais"],
+            rotulo: logica::LIMITE,
+            unidade: logica::palavra_area(self.ajustes.limite),
+            faixa: (1, logica::LIMITE_MAXIMO),
+            passo: 1,
+            campo: |a| &mut a.limite,
+        });
+        let corte = self.limite(cx, Limite {
+            botoes: ["saude-corte-menos", "saude-corte-mais"],
+            rotulo: logica::CORTE,
+            unidade: "",
+            faixa: (logica::CORTE_MINIMO, logica::CORTE_MAXIMO),
+            passo: logica::CORTE_PASSO,
+            campo: |a| &mut a.corte,
+        });
+        let escolha = div().text_size(px(11.5)).text_color(cor::text_tertiary()).child(logica::SOBRE_OS_LIMITES);
         let mut excluidas = div().id("saude-excluidas").flex().flex_col().max_h(px(192.)).overflow_y_scroll();
         for (i, pasta) in self.ajustes.excluidas.iter().enumerate() {
             let alvo = pasta.clone();
@@ -732,7 +844,8 @@ impl TelaSaude {
                     cx.notify();
                 }
             }))
-            .child(limites)
+            .child(limite)
+            .child(div().child(corte).child(escolha.mt(px(8.))))
             .child(
                 div().child(titulo("Pastas excluídas")).child(excluidas).child(
                     botao_largo("saude-excluir-pasta", icones::MAIS, "Excluir pasta…")
@@ -756,6 +869,17 @@ impl TelaSaude {
                     .child("Salvo no estado do app, por projeto."),
             )
     }
+}
+
+/// Um número do ⚙ (`TelaSaude::limite`).
+struct Limite {
+    /// O de menos e o de mais.
+    botoes: [&'static str; 2],
+    rotulo: [&'static str; 2],
+    unidade: &'static str,
+    faixa: (usize, usize),
+    passo: usize,
+    campo: fn(&mut Ajustes) -> &mut usize,
 }
 
 /// Item do menu de contexto que roda na tela.
@@ -842,14 +966,14 @@ fn linha(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 
 /// O começo de uma seção do detalhe: a medida, o número, o que ele conta e o título da lista.
-fn secao(medida: &'static str, frase: String, porque: &'static str, lista: &'static str) -> Div {
+fn secao(medida: &'static str, frase: String, porque: impl Into<SharedString>, lista: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
         .pt(px(14.))
         .child(div().text_size(tema::TEXTO_BODY).font_weight(FontWeight::SEMIBOLD).text_color(cor::ink_white()).child(medida))
         .child(div().mt(px(8.)).text_size(px(12.5)).line_height(px(19.)).text_color(cor::titlebar_text()).child(frase))
-        .child(div().mt(px(4.)).text_size(px(12.5)).line_height(px(19.)).text_color(cor::text_tertiary()).child(porque))
+        .child(div().mt(px(4.)).text_size(px(12.5)).line_height(px(19.)).text_color(cor::text_tertiary()).child(porque.into()))
         .child(
             div()
                 .mt(px(20.))
@@ -1029,8 +1153,7 @@ mod testes {
     fn titulos(tela: &Entity<TelaSaude>, vcx: &mut VisualTestContext) -> Vec<String> {
         vcx.update(|_, cx| {
             let t = tela.read(cx);
-            let violacoes = t.resultado.as_ref().map_or(&[][..], |r| &r.violacoes);
-            logica::lista(violacoes, &t.nome).into_iter().map(|i| i.titulo).collect()
+            logica::lista(&t.modulos, &t.nome).into_iter().map(|i| i.titulo).collect()
         })
     }
 
@@ -1159,7 +1282,13 @@ mod testes {
         desenhar(vcx);
         clicar(vcx, "saude-configurar");
         clicar(vcx, "saude-mais");
-        assert!(desenhado(vcx, &logica::vazia(11)));
+        // A pasta do teste não está num repositório: a tela diz que não leu o histórico, e não que nada passou.
+        let sem_git = Cruzamento::Sem(SemHistorico::ForaDeRepositorio);
+        let linhas = |limite| logica::vazia(limite, 0, &sem_git);
+        assert!(linhas(11)[3].ends_with("não verificada, porque a pasta não está num repositório Git."));
+        for linha in linhas(11) {
+            assert!(desenhado(vcx, &linha), "{linha}");
+        }
 
         // Vazia antes e depois: a tela tem de se redesenhar mesmo assim quando chega a análise com o limite novo.
         let vistos = Rc::new(RefCell::new(Vec::new()));
@@ -1167,8 +1296,103 @@ mod testes {
         vcx.update(|_, cx| cx.observe(&tela, move |t, cx| v.borrow_mut().push(t.read(cx).config.limite)).detach());
         clicar(vcx, "saude-mais");
         assert_eq!(vistos.borrow().last(), Some(&12));
-        assert!(desenhado(vcx, &logica::vazia(12)));
+        assert!(desenhado(vcx, &linhas(12)[1]));
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    fn git(raiz: &Path, args: &[&str]) {
+        let fixo = ["-c", "user.name=teste", "-c", "user.email=teste@teste", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"];
+        let saida = std::process::Command::new("git").current_dir(raiz).args(fixo).args(args).output().expect("git");
+        assert!(saida.status.success(), "{}", String::from_utf8_lossy(&saida.stderr));
+    }
+
+    /// `src/regras/decidir.ts` com uma função de complexidade 35, na linha 2.
+    fn decidir(raiz: &Path, versao: usize) {
+        let ramos: String = (0..34).map(|i| format!("  if (a === {i}) return {};\n", i + versao)).collect();
+        std::fs::create_dir_all(raiz.join("src/regras")).expect("criar");
+        std::fs::write(raiz.join("src/regras/decidir.ts"), format!("// regras\nexport function decidir(a: number) {{\n{ramos}}}\n")).expect("gravar");
+    }
+
+    /// O `projeto` num repositório em que `decidir` nasceu e depois mudou `mudancas` vezes, um commit cada.
+    fn projeto_com_historico(tag: &str, mudancas: usize) -> PathBuf {
+        let raiz = projeto(tag);
+        git(&raiz, &["init", "-q"]);
+        for versao in 0..=mudancas {
+            decidir(&raiz, versao);
+            git(&raiz, &["add", "-A"]);
+            git(&raiz, &["commit", "-q", "-m", "versão"]);
+        }
+        raiz
+    }
+
+    #[gpui_kit::test]
+    fn o_resto_aparece_antes_e_as_funcoes_chegam_do_historico(cx: &mut TestAppContext) {
+        let raiz = projeto_com_historico("funcoes", 3);
+        let (tela, vcx) = criar(&raiz, cx);
+        let eventos = Eventos::default();
+        let e = eventos.clone();
+        vcx.update(|_, cx| cx.subscribe(&tela, move |_, ev: &EventoSaude, _| e.borrow_mut().push(ev.clone())).detach());
+        vcx.update(|w, cx| tela.update(cx, |t, cx| t.definir_ativa(true, true, w, cx)));
+        while vcx.update(|_, cx| tela.read(cx).resultado.is_none()) {
+            assert!(vcx.executor().tick(), "a rodada não começou");
+        }
+        // A análise chegou e o histórico não: a lista já está à vista, e diz o que falta.
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        assert!(desenhado(vcx, "Complexidade × mudança: lendo o histórico do Git…"));
+
+        desenhar(vcx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos", "src/regras"]);
+        vcx.update(|_, cx| assert_eq!(tela.read(cx).cruzamento.pendencia(), None));
+        clicar(vcx, ("saude-item", 2_usize));
+        let textos = textos_em(vcx, ("saude-funcao", 0_usize));
+        assert!(textos.contains(&"decidir".into()) && textos.contains(&"35 × 3 = 105".into()), "{textos:?}");
+        assert!(textos.iter().any(|t| t.starts_with("decidir.ts:2 · nasceu em ")), "{textos:?}");
+        clicar(vcx, ("saude-funcao", 0_usize));
+        let aberto = eventos.borrow().last().cloned();
+        let esperado = EventoSaude::AbrirArquivo { caminho: "src/regras/decidir.ts".into(), linha: 2, coluna: 1, permanente: false };
+        assert_eq!(aberto, Some(esperado));
+        clicar(vcx, "saude-chat");
+        let com_funcoes = matches!(eventos.borrow().last(), Some(EventoSaude::AdicionarAoChat { violacoes, .. }) if violacoes[0].funcoes.len() == 1);
+        assert!(com_funcoes, "o chat recebe as funções");
+
+        // Simplificada no disco, ela sai antes de qualquer commit, e o detalhe dela fecha.
+        std::fs::write(raiz.join("src/regras/decidir.ts"), "export function decidir(a: number) { return a; }\n").expect("gravar");
+        passar_o_tempo(&tela, vcx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        vcx.update(|_, cx| assert_eq!(tela.read(cx).aberto, None));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[gpui_kit::test]
+    fn o_limite_das_funcoes_se_ajusta_no_projeto(cx: &mut TestAppContext) {
+        let raiz = projeto_com_historico("corte", 3);
+        let (tela, _, vcx) = montar(&raiz, cx);
+        assert_eq!(titulos(&tela, vcx).len(), 3);
+        clicar(vcx, "saude-configurar");
+        // 35 × 3 = 105: com o limite em 110 ela não aparece mais, e as outras medidas continuam.
+        clicar(vcx, "saude-corte-mais");
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        clicar(vcx, "saude-corte-menos");
+        assert_eq!(titulos(&tela, vcx).len(), 3);
+        vcx.update(|_, cx| assert_eq!(tela.read(cx).ajustes, Ajustes::default()));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[gpui_kit::test]
+    fn com_pastas_na_lista_o_clone_raso_tambem_e_dito(cx: &mut TestAppContext) {
+        let raiz = projeto_com_historico("raso-origem", 3);
+        let clone = raiz.with_extension("clone");
+        let _ = std::fs::remove_dir_all(&clone);
+        let origem = format!("file://{}", raiz.to_string_lossy().replace('\\', "/"));
+        git(&raiz, &["clone", "-q", "--depth", "2", &origem, &clone.to_string_lossy()]);
+        let (tela, _, vcx) = montar(&clone, cx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        let frase = "Complexidade × mudança: não verificada, porque o clone é raso e não traz os últimos 30 dias de histórico.";
+        assert!(desenhado(vcx, frase));
+        for pasta in [raiz, clone] {
+            let _ = std::fs::remove_dir_all(pasta);
+        }
     }
 
     #[gpui_kit::test]
@@ -1181,7 +1405,7 @@ mod testes {
             let t = tela.read(cx);
             let r = t.resultado.as_deref().expect("resultado");
             assert!(!r.linguagem_suportada);
-            assert_eq!(logica::estado(Some(r), None, None, !t.config.excluidas.is_empty()), Estado::SemArquivos);
+            assert_eq!(logica::estado(Some(r), &t.modulos, None, None, !t.config.excluidas.is_empty()), Estado::SemArquivos);
         });
 
         let aviso = vcx.update(|_, cx| avisos::visiveis(cx)).pop().expect("aviso");
@@ -1269,11 +1493,12 @@ mod testes {
         vcx.update(|_, cx| {
             let t = tela.read(cx);
             assert!(t.resultado.is_none() && t.analisador.is_none() && t.sondagem.is_none());
+            assert!(t.historico.is_none() && t.leitura.is_none() && t.modulos.is_empty() && t.cruzamento == Cruzamento::Lendo);
         });
         ativar(&tela, vcx, true, true);
         vcx.update(|_, cx| {
             let t = tela.read(cx);
-            assert_eq!(t.ajustes, Ajustes { limite: 11, excluidas: vec!["src/soltos/".into()] });
+            assert_eq!(t.ajustes, Ajustes { limite: 11, excluidas: vec!["src/soltos/".into()], ..Ajustes::default() });
             let r = t.resultado.as_deref().expect("analisado ao voltar");
             assert!(r.violacoes.is_empty());
         });
@@ -1307,7 +1532,7 @@ mod testes {
         vcx.update(|w, cx| tela.update(cx, |t, cx| t.definir_ativa(true, true, w, cx)));
         vcx.update(|_, cx| {
             let t = tela.read(cx);
-            let anterior = logica::estado(t.resultado.as_deref(), t.erro.as_deref(), t.andamento, false);
+            let anterior = logica::estado(t.resultado.as_deref(), &t.modulos, t.erro.as_deref(), t.andamento, false);
             assert_eq!(anterior, Estado::Lista);
         });
         assert_eq!(titulos(&tela, vcx), ["src/soltos"]);

@@ -2,13 +2,13 @@
 //! A medição recompila o `xtask` em release e roda num processo à parte: o `cargo xtask` é de debug, o que falsearia o
 //! tempo, e a memória tem de ser só a da análise.
 use crate::medir::{git, mediana, win};
-use orquestrador_core::ide::saude::{texto_para_chat, Analisador, Config, Resultado};
+use orquestrador_core::ide::saude::{com_funcoes, diagnostico_das_funcoes, texto_para_chat, Analisador, Config, Historico, Resultado};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const USO: &str = "uso: cargo xtask saude <pasta> [--limite N] [--excluir <pasta>]...";
-const USO_MEDIR: &str = "uso: cargo xtask medir saude <pasta> [--limite N] [--excluir <pasta>]... [--repeticoes N] [--alterar <arquivo>]";
+const USO: &str = "uso: cargo xtask saude <pasta> [--limite N] [--corte N] [--excluir <pasta>]...";
+const USO_MEDIR: &str = "uso: cargo xtask medir saude <pasta> [--limite N] [--corte N] [--excluir <pasta>]... [--repeticoes N] [--alterar <arquivo>]";
 const MB: f64 = 1024. * 1024.;
 /// Rodadas de cada tipo (sem mudança, com um arquivo alterado) para a mediana.
 const RODADAS: usize = 5;
@@ -40,6 +40,7 @@ fn opcoes(args: &[String], medicao: bool) -> Result<Opcoes, String> {
         let n = |s: String| s.parse::<usize>().map_err(|_| format!("{a}: número inválido\n{uso}"));
         match a.as_str() {
             "--limite" => o.config.limite = n(v()?)?,
+            "--corte" => o.config.corte = n(v()?)?,
             "--excluir" => o.config.excluidas.push(v()?),
             "--repeticoes" if medicao => o.repeticoes = n(v()?)?.max(1),
             "--alterar" if medicao => o.alterar = Some(dentro(v()?)?),
@@ -76,8 +77,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !r.linguagem_suportada {
         println!("Nenhum arquivo de linguagem suportada: não há o que medir.");
     }
-    print!("{}", texto_para_chat(&pasta, &o.config, &r.violacoes));
+    let mudancas = Historico::novo(&pasta).cruzar(&r.complexas, o.config.corte);
+    let funcoes = mudancas.as_ref().map_or(&[][..], |m| &m.funcoes);
+    print!("{}", texto_para_chat(&pasta, &o.config, &com_funcoes(&r.violacoes, funcoes)));
     print!("\nDiagnóstico\n{}", r.diagnostico.texto());
+    print!("{}", diagnostico_das_funcoes(r.complexas.len(), mudancas.as_ref()));
     Ok(())
 }
 
@@ -158,6 +162,19 @@ fn parada(pasta: &Path, config: &Config) -> Result<Parada, String> {
     Ok(Parada { analisador, primeira, sem_mudanca, relidos, resumo, fases_primeira, fases_sem_mudanca })
 }
 
+/// O tempo em ms da complexidade × mudança num histórico novo e na rodada seguinte, sem commit nem mudança.
+fn cruzar(pasta: &Path, o: &Opcoes) -> Result<(Vec<(f64, f64)>, Historico), String> {
+    let complexas = Analisador::novo(pasta).analisar(&o.config, |_, _| {})?.complexas;
+    let mut historico = Historico::novo(pasta);
+    let mut tempo = || {
+        let t = Instant::now();
+        historico.cruzar(&complexas, o.config.corte).map_err(|e| e.texto())?;
+        Ok::<f64, String>(t.elapsed().as_secs_f64() * 1000.)
+    };
+    let tempos = (tempo()?, tempo()?);
+    Ok((vec![tempos], historico))
+}
+
 fn medir_aqui(o: &Opcoes) -> Result<(), String> {
     let pasta = absoluta(&o.pasta)?;
     let pid = std::process::id();
@@ -173,6 +190,9 @@ fn medir_aqui(o: &Opcoes) -> Result<(), String> {
     drop(analisador);
     println!("pasta: {}\n{resumo}", pasta.display());
 
+    let (mut cruzamentos, historico) = cruzar(&pasta, o)?;
+    let com_historico = memoria()?.0;
+    drop(historico);
     let alterado = com_um_alterado(&pasta, o)?;
     let (pico_ws_fim, pico_privada_fim) = picos()?;
 
@@ -182,6 +202,7 @@ fn medir_aqui(o: &Opcoes) -> Result<(), String> {
         primeiras.push(p.primeira);
         sem_mudanca.extend(p.sem_mudanca);
         relidos = relidos.max(p.relidos);
+        cruzamentos.extend(cruzar(&pasta, o)?.0);
     }
 
     let meta = |valor: f64, meta: f64| format!("meta em 10 mil arquivos: até {meta:.0} ms, {}", if valor <= meta { "ok" } else { "FALHOU" });
@@ -203,6 +224,10 @@ fn medir_aqui(o: &Opcoes) -> Result<(), String> {
     );
     println!("  fases (ms): {fases}");
     println!("  arquivo alterado, numa cópia com {analisados} arquivos de código: {arquivo}");
+    let (primeiros, seguintes): (Vec<f64>, Vec<f64>) = cruzamentos.into_iter().unzip();
+    println!("complexidade × mudança, à parte e depois da análise: {:.0} ms (mediana de {primeiros:.0?})", mediana(&mut primeiros.clone()));
+    println!("  sem commit nem mudança: {:.0} ms", mediana(&mut seguintes.clone()));
+    println!("  retida com o histórico vivo: {:.0} MB privados a mais que no começo", com_historico.saturating_sub(privada_antes) as f64 / MB);
     println!("pico de memória (working set / privada): {:.0} / {:.0} MB", pico_ws as f64 / MB, pico_privada as f64 / MB);
     println!("  com as rodadas de 1 arquivo alterado: {:.0} / {:.0} MB", pico_ws_fim as f64 / MB, pico_privada_fim as f64 / MB);
     println!(
@@ -348,7 +373,7 @@ mod testes {
     fn pasta_limite_e_varias_exclusoes() {
         let o = opcoes(&args("proj --limite 3 --excluir vendor --excluir a/b/"), false).unwrap();
         assert_eq!(o.pasta, PathBuf::from("proj"));
-        assert_eq!(o.config, Config { limite: 3, excluidas: vec!["vendor".into(), "a/b/".into()] });
+        assert_eq!(o.config, Config { limite: 3, excluidas: vec!["vendor".into(), "a/b/".into()], ..Config::default() });
         assert_eq!(opcoes(&args("proj"), false).unwrap().config, Config::default());
     }
 

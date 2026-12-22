@@ -122,7 +122,7 @@ impl Cenario {
             vec![Box::new(Espiao(go::Go, anotados.clone())), Box::new(Espiao(rust::Rust, anotados.clone())), Box::new(Espiao(ts::Ts, anotados.clone()))];
         let analisador = Analisador::com_leitores(&tmp.0, leitores);
         // Com limite 0, todo módulo com dependência de fora aparece, e com ele a conascência.
-        Cenario { tmp, analisador, anotados, config: Config { limite: 0, excluidas: Vec::new() } }
+        Cenario { tmp, analisador, anotados, config: Config { limite: 0, ..Config::default() } }
     }
 
     fn escrever(&self, caminho: &str, texto: &str) {

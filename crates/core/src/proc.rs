@@ -175,7 +175,11 @@ fn run_as(dir: &Path, globais: &[&str], args: &[&str], entrada: Option<&[u8]>) -
 /// Roda o Git até o fim sem julgar o status: só falha, com `Ausente`, quando ele não pôde ser executado. `entrada` vai
 /// pela entrada padrão; sem ela, a entrada é nula.
 fn executar(dir: &Path, globais: &[&str], args: &[&str], entrada: Option<&[u8]>) -> Result<std::process::Output, Falha> {
-    let mut cmd = comando(dir, globais, args);
+    ate_o_fim(comando(dir, globais, args), entrada)
+}
+
+/// O `executar` de um comando já montado.
+fn ate_o_fim(mut cmd: Command, entrada: Option<&[u8]>) -> Result<std::process::Output, Falha> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     match entrada {
         None => cmd.stdin(Stdio::null()).output(),
@@ -284,6 +288,35 @@ pub fn git_entrada(dir: &Path, args: &[&str], entrada: &[u8]) -> Result<(), Stri
 /// O `git_entrada` que devolve a saída (stdout), como o hash do `git hash-object --stdin`. Na falha, o erro é o de `run`.
 pub fn git_entrada_saida(dir: &Path, args: &[&str], entrada: &[u8]) -> Result<String, String> {
     run(dir, args, Some(entrada)).map(|(out, _)| texto_de(out)).map_err(String::from)
+}
+
+/// O conteúdo de cada objeto do repositório, na ordem de `ids`; `None` é o que ele não tem. O que falta num clone parcial não
+/// é buscado: isso iria à rede, objeto por objeto.
+pub fn git_objetos(dir: &Path, ids: &[&str]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = comando(dir, &[], &["cat-file", "--batch"]);
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    let entrada: String = ids.iter().flat_map(|id| [id, "\n"]).collect();
+    let out = ate_o_fim(cmd, Some(entrada.as_bytes()))?;
+    if !out.status.success() {
+        return Err(motivo(out.status, &out.stderr, &[]));
+    }
+    // De cada um, `<id> <tipo> <tamanho>\n<conteúdo>\n`, ou só `<id> missing\n`.
+    let cortada = || "o Git entregou menos do que se pediu".to_string();
+    let mut resto = &out.stdout[..];
+    ids.iter()
+        .map(|_| {
+            let fim = resto.iter().position(|&b| b == b'\n').ok_or_else(cortada)?;
+            let cabecalho = String::from_utf8_lossy(&resto[..fim]).into_owned();
+            resto = &resto[fim + 1..];
+            let Some(tamanho) = cabecalho.split(' ').nth(2).and_then(|n| n.parse::<usize>().ok()) else { return Ok(None) };
+            let conteudo = resto.get(..tamanho).ok_or_else(cortada)?.to_vec();
+            resto = resto.get(tamanho + 1..).ok_or_else(cortada)?;
+            Ok(Some(conteudo))
+        })
+        .collect()
 }
 
 /// Os caminhos, cada um terminado por NUL, como a entrada padrão que o Git lê com `-z`.
@@ -451,6 +484,27 @@ mod tests {
         assert_eq!(git_bytes_ate(dir, &["cat-file", "blob", objeto], 100).unwrap(), vec![b'x'; 100]);
         assert_eq!(git_bytes_ate(dir, &["cat-file", "blob", objeto], 20_000).unwrap().len(), 10_000);
         assert!(git_bytes_ate(dir, &["cat-file", "blob", "nao-existe"], 100).unwrap_err().contains("nao-existe"));
+    }
+
+    #[test]
+    fn os_objetos_vem_na_ordem_pedida_e_o_que_falta_e_none() {
+        let dir = &Tmp::new("orq-proc", "objetos").0;
+        git(dir, &["init", "-q"]);
+        // Um conteúdo que parece cabeçalho, um vazio e um que não é texto.
+        let conteudos: [&[u8]; 3] = [b"abc blob 3\nxyz\n", b"", b"\x00\xff\n\n"];
+        let ids: Vec<String> = conteudos
+            .iter()
+            .map(|c| {
+                std::fs::write(dir.join("x"), c).unwrap();
+                git(dir, &["hash-object", "-w", "--no-filters", "x"]).trim().to_string()
+            })
+            .collect();
+        let falta = "1".repeat(40);
+        let pedidos = [ids[2].as_str(), &falta, &ids[0], &ids[1], &ids[0]];
+        let [a, b, c] = conteudos.map(|c| Some(c.to_vec()));
+        assert_eq!(git_objetos(dir, &pedidos).unwrap(), [c, None, a.clone(), b, a]);
+        assert_eq!(git_objetos(dir, &[]), Ok(Vec::new()));
+        assert!(git_objetos(&dir.join("nao-existe"), &pedidos).is_err());
     }
 
     #[test]
