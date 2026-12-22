@@ -1,13 +1,13 @@
 //! A tela Saúde: cabeçalho com "Adicionar tudo ao Chat" e a configuração, a lista das pastas com as medidas delas e o
 //! detalhe de uma. A análise roda no motor do core, fora da thread da interface, a cada rodada da sondagem, e só com a
 //! rota aberta.
-use crate::logica::{self, Ajustes, Estado, PreferenciaSaude};
+use crate::logica::{self, Ajustes, Estado, PreferenciaSaude, Recusa};
 use gpui_kit::base::{ObservedTextElement, TestTextExt};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::{
     div, img, prelude::*, px, relative, rgb, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId,
-    EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, ScrollHandle, SharedString, Stateful, Task,
-    TestSupportExt, WeakEntity, Window,
+    EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
+    Stateful, Task, TestSupportExt, WeakEntity, Window,
 };
 use orquestrador_core::ide::saude::{Analisador, Config, Modulo, Resultado};
 use orquestrador_ui::avisos::{self, Aviso};
@@ -18,7 +18,7 @@ use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{botao_icone, icone, Medida, TooltipTexto};
 use orquestrador_ui::{barra, Gatilho};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod icones {
@@ -326,6 +326,37 @@ impl TelaSaude {
 
     fn incluir(&mut self, pasta: &str, cx: &mut Context<Self>) {
         self.ajustar(|a| logica::incluir(&mut a.excluidas, pasta), cx);
+    }
+
+    /// O "Excluir pasta…" do ⚙: qualquer pasta do projeto, apareça ela na lista ou não. O ⚙ fica aberto, e a pasta
+    /// entra à vista nas excluídas.
+    fn escolher_excluida(&mut self, cx: &mut Context<Self>) {
+        let escolha = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Excluir da análise".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let Ok(resposta) = escolha.await else { return };
+            let _ = this.update(cx, |this, cx| match resposta {
+                Ok(caminhos) => {
+                    if let Some(pasta) = caminhos.and_then(|c| c.into_iter().next()) {
+                        this.excluir_escolhida(&pasta, cx);
+                    }
+                }
+                Err(e) => avisos::mostrar(Aviso::erro(format!("Não foi possível abrir o seletor de pastas: {e}"), 7000), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn excluir_escolhida(&mut self, pasta: &Path, cx: &mut Context<Self>) {
+        match logica::escolhida(&self.chave(), &pasta.to_string_lossy(), &self.ajustes.excluidas) {
+            Ok(modulo) => self.excluir(&modulo, cx),
+            Err(recusa @ Recusa::JaExcluida(_)) => avisos::mostrar(Aviso::info(recusa.texto(), 4000), cx),
+            Err(recusa) => avisos::mostrar(Aviso::alerta(recusa.texto(), 4000), cx),
+        }
     }
 
     fn copiar_diagnostico(&mut self, cx: &mut Context<Self>) {
@@ -702,7 +733,14 @@ impl TelaSaude {
                 }
             }))
             .child(limites)
-            .child(div().child(titulo("Pastas excluídas")).child(excluidas))
+            .child(
+                div().child(titulo("Pastas excluídas")).child(excluidas).child(
+                    botao_largo("saude-excluir-pasta", icones::MAIS, "Excluir pasta…")
+                        .when(!self.ajustes.excluidas.is_empty(), |d| d.mt(px(6.)))
+                        .on_click(cx.listener(|this, _, _, cx| this.escolher_excluida(cx)))
+                        .test_support(),
+                ),
+            )
             .child(
                 botao_largo("saude-diagnostico", icones::COPIAR, "Copiar diagnóstico")
                     .when(self.resultado.is_none(), |d| d.opacity(0.35))
@@ -823,7 +861,7 @@ fn secao(medida: &'static str, frase: String, porque: &'static str, lista: &'sta
         )
 }
 
-/// O botão de largura inteira ("Adicionar ao Chat", "Copiar diagnóstico").
+/// O botão de largura inteira ("Adicionar ao Chat", "Excluir pasta…", "Copiar diagnóstico").
 fn botao_largo(id: &'static str, caminho: &'static str, rotulo: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -1154,6 +1192,59 @@ mod testes {
         desenhar(vcx);
         assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
         vcx.update(|_, cx| assert_eq!(tela.read(cx).ajustes, Ajustes::default()));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Clica em "Excluir pasta…" e responde o seletor; `None` é cancelar.
+    fn escolher_no_seletor(vcx: &mut VisualTestContext, pasta: Option<PathBuf>) {
+        assert!(!vcx.did_prompt_for_paths());
+        clicar(vcx, "saude-excluir-pasta");
+        assert!(vcx.did_prompt_for_paths(), "o seletor não abriu");
+        vcx.simulate_path_prompt_response(|opcoes| {
+            assert!(opcoes.directories && !opcoes.files && !opcoes.multiple, "uma pasta só");
+            pasta.map(|p| vec![p])
+        });
+        desenhar(vcx);
+    }
+
+    fn titulos_dos_avisos(vcx: &mut VisualTestContext) -> Vec<String> {
+        vcx.update(|_, cx| avisos::visiveis(cx).iter().map(|a| a.titulo.to_string()).collect())
+    }
+
+    #[gpui_kit::test]
+    fn a_configuracao_exclui_uma_pasta_que_nao_esta_na_lista(cx: &mut TestAppContext) {
+        let raiz = projeto("seletor");
+        let (tela, _, vcx) = montar(&raiz, cx);
+        let ajustes = |vcx: &mut VisualTestContext| vcx.update(|_, cx| tela.read(cx).ajustes.clone());
+        clicar(vcx, "saude-configurar");
+
+        escolher_no_seletor(vcx, None);
+        assert_eq!(ajustes(vcx), Ajustes::default());
+        assert_eq!(titulos_dos_avisos(vcx), Vec::<String>::new(), "cancelar não diz nada");
+        escolher_no_seletor(vcx, Some(std::env::temp_dir()));
+        escolher_no_seletor(vcx, Some(raiz.clone()));
+        assert_eq!(ajustes(vcx), Ajustes::default());
+        assert_eq!(
+            titulos_dos_avisos(vcx),
+            ["Esta pasta está fora do projeto.", "A raiz do projeto não pode ser excluída."]
+        );
+
+        assert!(!titulos(&tela, vcx).contains(&"src/m0".to_string()), "não está na lista");
+        escolher_no_seletor(vcx, Some(raiz.join("src").join("m0")));
+        assert_eq!(ajustes(vcx).excluidas, ["src/m0/"]);
+        vcx.update(|_, cx| {
+            let t = tela.read(cx);
+            assert_eq!(t.config.excluidas, ["src/m0/"], "a análise seguinte já a usa");
+            assert!(t.config_aberta, "o ⚙ continua aberto");
+            let aviso = avisos::visiveis(cx).pop().expect("aviso");
+            assert_eq!(aviso.titulo, "src/m0/ excluída da análise.");
+            assert_eq!(aviso.acao.expect("botão").rotulo, "Desfazer");
+        });
+
+        // O botão continua lá com a lista das excluídas preenchida, e a mesma pasta não entra de novo.
+        escolher_no_seletor(vcx, Some(raiz.join("src").join("m0")));
+        assert_eq!(ajustes(vcx).excluidas, ["src/m0/"]);
+        assert_eq!(titulos_dos_avisos(vcx).last().map(String::as_str), Some("src/m0/ já está fora da análise."));
         let _ = std::fs::remove_dir_all(&raiz);
     }
 

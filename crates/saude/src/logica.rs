@@ -1,7 +1,7 @@
 //! Regras da tela sem interface: a ordem e os textos da lista, os estados, o que cada seção do detalhe lista e a
 //! preferência por projeto. A tela mostra as medidas sem veredito: quem decide se há algo a mudar é a pessoa.
 use orquestrador_core::ide::saude::{Citacao, Config, Modulo, Resultado};
-use orquestrador_ui::caminhos::nome_arquivo;
+use orquestrador_ui::caminhos::{mesmo_caminho, nome_arquivo, relativo_a, resto_sob};
 use orquestrador_ui::colagem;
 use orquestrador_ui::estado::Secao;
 use serde::{Deserialize, Serialize};
@@ -216,6 +216,39 @@ pub fn excluir(excluidas: &mut Vec<String>, modulo: &str) -> Option<String> {
 /// Tira a pasta das excluídas: o "Desfazer" do aviso e o × do ⚙.
 pub fn incluir(excluidas: &mut Vec<String>, pasta: &str) {
     excluidas.retain(|p| p != pasta);
+}
+
+/// Por que a pasta escolhida no seletor do ⚙ não vai para as excluídas.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Recusa {
+    Fora,
+    Raiz,
+    /// A pasta, relativa e com "/" no fim: ela, ou uma acima dela, já está nas excluídas.
+    JaExcluida(String),
+}
+
+impl Recusa {
+    pub fn texto(&self) -> String {
+        match self {
+            Recusa::Fora => "Esta pasta está fora do projeto.".into(),
+            Recusa::Raiz => "A raiz do projeto não pode ser excluída.".into(),
+            Recusa::JaExcluida(pasta) => format!("{pasta} já está fora da análise."),
+        }
+    }
+}
+
+/// A pasta escolhida no seletor, relativa à raiz do projeto, para [`excluir`]; ou por que nada muda.
+pub fn escolhida(raiz: &str, pasta: &str, excluidas: &[String]) -> Result<String, Recusa> {
+    let Some(relativa) = relativo_a(raiz, pasta) else {
+        // A barra do fim não faz da raiz outra pasta.
+        let barras = ['\\', '/'];
+        let e_a_raiz = mesmo_caminho(raiz.trim_end_matches(barras), pasta.trim_end_matches(barras));
+        return Err(if e_a_raiz { Recusa::Raiz } else { Recusa::Fora });
+    };
+    if excluidas.iter().any(|e| resto_sob(e.trim_end_matches('/'), &relativa).is_some()) {
+        return Err(Recusa::JaExcluida(format!("{relativa}/")));
+    }
+    Ok(relativa)
 }
 
 /// O que o usuário ajusta num projeto.
@@ -443,5 +476,28 @@ mod testes {
         p.definir("D:\\a", &Ajustes::default());
         assert!(!p.projetos.contains_key("D:\\a"), "padrão não ocupa lugar");
         assert_eq!(Ajustes::default().limite, 10);
+    }
+
+    #[test]
+    fn a_pasta_do_seletor_vira_relativa_ou_e_recusada() {
+        let excluidas = vec!["src/gerado/".to_string()];
+        let escolher = |pasta: &str| escolhida("D:/Proj/loja", pasta, &excluidas);
+        assert_eq!(escolher("D:\\Proj\\loja\\vendor"), Ok("vendor".into()));
+        assert_eq!(escolher("d:\\proj\\LOJA\\src\\Pedidos"), Ok("src/Pedidos".into()));
+        assert_eq!(escolher("D:\\Proj\\loja\\src\\gerado2"), Ok("src/gerado2".into()), "só o começo do nome é igual");
+
+        assert_eq!(escolher("D:\\Proj\\loja\\src\\gerado"), Err(Recusa::JaExcluida("src/gerado/".into())));
+        assert_eq!(escolher("D:\\Proj\\loja\\src\\Gerado\\api"), Err(Recusa::JaExcluida("src/Gerado/api/".into())));
+        for raiz in ["D:/Proj/loja", "d:\\proj\\LOJA", "D:\\Proj\\loja\\"] {
+            assert_eq!(escolher(raiz), Err(Recusa::Raiz), "{raiz}");
+        }
+        assert_eq!(escolhida("D:/", "D:\\", &[]), Err(Recusa::Raiz), "a raiz de uma unidade");
+        for fora in ["D:\\Proj", "D:\\Proj\\loja-antiga", "C:\\Proj\\loja\\src"] {
+            assert_eq!(escolher(fora), Err(Recusa::Fora), "{fora}");
+        }
+
+        assert_eq!(Recusa::Fora.texto(), "Esta pasta está fora do projeto.");
+        assert_eq!(Recusa::Raiz.texto(), "A raiz do projeto não pode ser excluída.");
+        assert_eq!(Recusa::JaExcluida("src/gerado/".into()).texto(), "src/gerado/ já está fora da análise.");
     }
 }

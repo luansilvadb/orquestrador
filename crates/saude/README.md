@@ -9,6 +9,7 @@ Tela Saúde: as medidas de acoplamento e coesão por pasta, achadas pelo motor d
 - Linha da lista: o caminho e os números do que a fez aparecer (`Depende de 18 áreas · 2 grupos`).
 - Detalhe: as seções Acoplamento e Coesão, cada uma com o número, o que ele conta e a lista. A linha de um grupo leva as palavras em comum (até três) e o caminho do item mais citado.
 - Sem cor, ícone ou palavra de alerta.
+- A exclusão de uma pasta se faz pelo clique direito nela na lista ou pelo `Excluir pasta…` da Configuração, que vale para qualquer pasta do projeto, apareça ela na lista ou não.
 
 ## View
 
