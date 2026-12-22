@@ -33,6 +33,14 @@ impl<L: Leitor> Leitor for Espiao<L> {
         self.0.manifestos_referidos(projeto)
     }
 
+    fn teto_do_manifesto(&self, caminho: &str) -> u64 {
+        self.0.teto_do_manifesto(caminho)
+    }
+
+    fn so_liga(&self, arquivo: &str, import: &ImportBruto, alvo: &str) -> bool {
+        self.0.so_liga(arquivo, import, alvo)
+    }
+
     fn ignora(&self, caminho: &str) -> bool {
         self.0.ignora(caminho)
     }
@@ -622,7 +630,7 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
 
 #[test]
 fn em_ts_a_public_e_o_recurso_que_so_e_duvida_com_um_arquivo_do_nome_saem_como_do_zero() {
-    let pagina = "<link href=\"/tema.css\"><script src=\"/app/a.js\"></script>\n<script src=\"/raw.js\"></script>\n";
+    let pagina = "<link rel=stylesheet href=\"/tema.css\"><script src=\"/app/a.js\"></script>\n<script src=\"/raw.js\"></script>\n";
     let arquivos = [("app/a.js", "import './x';\n"), ("app/x.js", ""), ("app/b.js", "import './y';\n"), ("app/y.js", ""), ("index.html", pagina)];
     let mut c = Cenario::novo("public", &arquivos);
     let vistos = |r: &Rodada| {
@@ -657,7 +665,7 @@ fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer
         ("app/y-frete.js", ""),
         ("app/c-nota.js", "import './x-nota';\n"),
         ("app/d-frete.js", "import './y-frete';\n"),
-        ("app/um.html", "<script src=\"a-nota.js\"></script><link href=\"tema.css\">\n"),
+        ("app/um.html", "<script src=\"a-nota.js\"></script><link rel=stylesheet href=\"tema.css\">\n"),
         ("app/package.json", r#"{"name":"app"}"#),
     ];
     let mut c = Cenario::novo("recurso", &arquivos);
@@ -678,7 +686,7 @@ fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer
     c.escrever("app/public/logo.svg", "");
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
     // A segunda página que cita o mesmo nome que não há liga o que as duas carregam; sem ela, volta.
-    c.escrever("app/dois.html", "<script src=\"b-frete.js\"></script><link href=\"/tema.css\">\n");
+    c.escrever("app/dois.html", "<script src=\"b-frete.js\"></script><link rel=stylesheet href=\"/tema.css\">\n");
     assert_eq!(vistos(&c.rodar()), (false, 0, 0, 0));
     c.apagar("app/dois.html");
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
@@ -689,7 +697,7 @@ fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer
 
 #[test]
 fn em_ts_o_que_se_acha_na_public_pelo_relativo_ou_depois_do_marcador_sai_como_do_zero() {
-    let pagina = "<link href=\"favicon.ico\">\n<script src=\"{{ base }}/env.js\"></script>\n";
+    let pagina = "<link rel=stylesheet href=\"favicon.ico\">\n<script src=\"{{ base }}/env.js\"></script>\n";
     let mut c = Cenario::novo("servidos", &[("app/a.js", "import './x';\n"), ("app/x.js", ""), ("src/index.html", pagina)]);
     let vistos = |r: &Rodada| {
         let d = &r.resultado.diagnostico;

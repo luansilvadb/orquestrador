@@ -22,6 +22,14 @@ pub(super) struct Cena<'a> {
     pub com_pacote: &'a [HashSet<&'a str>],
 }
 
+/// De que jeito um alvo foi citado: cada par (arquivo, alvo) vira uma aresta por jeito.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Citado {
+    Codigo,
+    SoLiga,
+    Pacote,
+}
+
 /// O que se guarda de um arquivo julgado.
 #[derive(Default)]
 pub(super) struct Julgado {
@@ -89,7 +97,7 @@ impl Cena<'_> {
                 Resolucao::RecursoAusente(nome) => julgado.recursos_ausentes.push(nome.clone()),
                 Resolucao::Pacote(raiz) => {
                     julgado.ate_o_pacote += 1;
-                    if citados.insert((true, raiz.clone())) {
+                    if citados.insert((Citado::Pacote, raiz.clone())) {
                         julgado.arestas.push(Aresta { alvo: Alvo::Pacote(raiz.clone()), citacao: citacao() });
                     }
                 }
@@ -100,9 +108,11 @@ impl Cena<'_> {
                     };
                     // Só a dependência de um arquivo para ele mesmo não conta.
                     let alvos = || arquivos.iter().filter(|a| **a != rel);
-                    if alvos().next().is_some() && citados.insert((false, alvo.clone())) {
+                    let como = if ledor.so_liga(rel, import, alvo) { Citado::SoLiga } else { Citado::Codigo };
+                    if alvos().next().is_some() && citados.insert((como, alvo.clone())) {
                         let arquivos = alvos().map(|a| a.to_string()).collect();
-                        julgado.arestas.push(Aresta { alvo: Alvo::Arquivos(arquivos), citacao: citacao() });
+                        let alvo = if como == Citado::SoLiga { Alvo::SoLiga(arquivos) } else { Alvo::Arquivos(arquivos) };
+                        julgado.arestas.push(Aresta { alvo, citacao: citacao() });
                     }
                 }
             }

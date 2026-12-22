@@ -1,15 +1,21 @@
-//! O leitor de TypeScript e JavaScript. Depender é importar: `import`, `export … from`, `require()` e `import()`,
-//! resolvidos até um arquivo pelo `oxc_resolver` (ESM, CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto),
-//! e citar um arquivo com `new URL(…, import.meta.url)` ou com um `path.resolve`/`join` a partir da pasta do arquivo (ou
-//! de uma `const` que a guarda), com o resto em textos fixos, escritos no lugar ou guardados em `const`. A leitura é do
-//! `tree-sitter`: comentário e string não são código. O caminho que leva a uma pasta em volta do próprio arquivo, ou que
-//! só se sabe em parte (`path.join(__dirname, nome)`), não é dependência, só deixa a coesão de uma pasta sem avaliar.
+//! O leitor de TypeScript e JavaScript. Depender é carregar como código: `import`, `export … from`, `require()`,
+//! `import()`, `require.resolve` e `new URL(…, import.meta.url)`, resolvidos até um arquivo pelo `oxc_resolver` (ESM,
+//! CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto). Os dois últimos só contam quando levam a código, e o
+//! mesmo vale para o `require` e o `import()` de um caminho montado (`require(path.resolve(__dirname, "./x.js"))`).
+//!
+//! O caminho escrito em texto não é dependência. São dele o `path.resolve`/`join` a partir da pasta do arquivo (ou de uma
+//! `const` que a guarda), com o resto em textos fixos, escritos no lugar ou guardados em `const`, e o `new URL` e o
+//! `require.resolve` que só se leem (`readFile`, `chdir`; o `new URL` também pela `const` que o guarda) ou levam a
+//! não-código: apenas ligam os arquivos na coesão, como o que uma página cita (`Leitor::so_liga`). O que leva a uma pasta em volta do próprio arquivo, ou que só se sabe em
+//! parte (`path.join(__dirname, nome)`), só deixa a coesão de uma pasta sem avaliar. A leitura é do `tree-sitter`:
+//! comentário e string não são código.
 //!
 //! **Até onde vai a garantia.** Não há o compilador nem a configuração do empacotador (`vite.config`, `webpack.config`): um
 //! apelido só dali vira import não resolvido, o que tira a coesão das pastas acima e não acusa nada. A exceção é o apelido
-//! que usa o nome de um pacote declarado para um caminho que não o repete (`tema/x` para `src/app/core/x`), ou o nome
-//! sozinho para um arquivo fora de onde se procura (`tema` para `src/app/tema.ts`): passa por biblioteca (a regra está no
-//! topo de `resolucao`). Um tsconfig referenciado que não se lê só põe em dúvida a pasta dele, mesmo que cobrisse outra.
+//! que usa o nome de um pacote declarado ou instalado para um caminho que não o repete (`tema/x` para `src/app/core/x`), o
+//! nome sozinho para um arquivo fora de onde se procura (`tema` para `src/app/tema.ts`) ou para uma pasta sem `index`:
+//! passa por biblioteca (a regra está no topo de `resolucao`). Um tsconfig referenciado que não se lê só põe em dúvida a
+//! pasta dele, mesmo que cobrisse outra.
 //! O `import.meta.glob`, o `require.context` e o caminho não literal são dúvida, e os componentes (`.vue`, `.svelte`…),
 //! que não se leem, tiram a coesão das pastas até a raiz. O HTML é lido e só une o que cita (`html`). Não se veem
 //! `jest.mock`, as `/// <reference>` nem o caminho montado fora daquelas formas (concatenação, `path.posix.join`, `let`,
@@ -17,6 +23,7 @@
 //! conascência, um nome que vem por um valor (`const g = f`) não tem destino certo, e um método sobre um valor não conta.
 mod fonte;
 mod html;
+mod lockfile;
 mod manifesto;
 #[cfg(test)]
 mod projeto_real;
@@ -29,7 +36,8 @@ mod testes_html;
 use super::caminho::{nome_de, pasta_de, sob};
 use super::extensao;
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
-use fonte::{Destino, Fonte, Tipo};
+use crate::ide::files;
+use fonte::{Destino, Fonte, Marca, Tipo};
 use manifesto::Manifesto;
 use resolucao::{sem_consulta, Indice};
 use std::collections::HashSet;
@@ -67,7 +75,7 @@ impl Leitor for Ts {
         if instalado(caminho) {
             return false;
         }
-        if self.manifestos().contains(&nome) {
+        if self.manifestos().contains(&nome) || lockfile::ARQUIVOS.contains(&nome) {
             return true;
         }
         let de_config = |s: &str| s.contains("tsconfig") || s.contains("typescript-config");
@@ -80,6 +88,13 @@ impl Leitor for Ts {
             return Vec::new();
         }
         Indice::montar(projeto).configs_alcancadas()
+    }
+
+    fn teto_do_manifesto(&self, caminho: &str) -> u64 {
+        match lockfile::ARQUIVOS.contains(&nome_de(caminho)) {
+            true => lockfile::TETO,
+            false => files::MAX_FILE,
+        }
     }
 
     fn ignora(&self, caminho: &str) -> bool {
@@ -128,14 +143,38 @@ impl Leitor for Ts {
             return html::resolver(indice, arquivo, &import.especificador, projeto);
         }
         let (tipo, especificador) = Tipo::decodificar(&import.especificador);
-        indice.resolver(arquivo, tipo, especificador)
+        let do_require_resolve = matches!(tipo, Tipo::Require | Tipo::RequireDeFora)
+            && matches!(Marca::de(&import.especificador), Marca::SoCaminho | Marca::Lido);
+        match indice.resolver(arquivo, tipo, especificador) {
+            // Do `require.resolve` só se usa o que se acha: o que ele não acha não é um módulo carregado daqui.
+            Resolucao::NaoResolvida(_) if do_require_resolve => Resolucao::Externa,
+            outra => outra,
+        }
+    }
+
+    fn so_liga(&self, arquivo: &str, import: &ImportBruto, alvo: &str) -> bool {
+        // O que uma página cita o motor já trata assim.
+        if html::e_pagina(arquivo) {
+            return false;
+        }
+        let e_codigo = || EXTENSOES.contains(&extensao(alvo).as_str());
+        let marca = Marca::de(&import.especificador);
+        match Tipo::decodificar(&import.especificador).0 {
+            Tipo::Caminho => true,
+            _ if marca == Marca::Lido => true,
+            Tipo::Url => !e_codigo(),
+            // `require(path.join(__dirname, "package.json"))` lê um dado, e o montado só carrega o que é código.
+            _ if marca == Marca::Montado => !e_codigo(),
+            Tipo::Require => marca == Marca::SoCaminho && !e_codigo(),
+            _ => false,
+        }
     }
 
     fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
         let Some(fonte) = lido.dados.as_ref().and_then(|d| d.downcast_ref::<Fonte>()) else { return Vec::new() };
         // Onde o alvo de um import está; o pacote, pela pasta dele.
         let lugar = |i: usize| match resolvidos.get(i)? {
-            Resolucao::Interna(alvo) => Some(alvo.clone()),
+            Resolucao::Interna(alvo) => (!self.so_liga(arquivo, lido.imports.get(i)?, alvo)).then(|| alvo.clone()),
             Resolucao::Pacote(raiz) => Some(format!("{raiz}/")),
             Resolucao::Externa | Resolucao::CitadaDeDentro(_) | Resolucao::NaoResolvida(_) | Resolucao::RecursoAusente(_) => None,
         };

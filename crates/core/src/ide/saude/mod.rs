@@ -1,6 +1,6 @@
 //! A saúde estrutural de um projeto: acoplamento e coesão de cada pasta, a partir dos imports que o leitor de cada
-//! linguagem acha, e a conascência que qualifica o acoplamento. A rota é um crivo: o que ela acusa tem de ser verdade; na
-//! dúvida, não acusa. Ela só relata: não sugere correção.
+//! linguagem acha, e a conascência que qualifica o acoplamento. A rota é um crivo: o que ela mostra tem de ser verdade; na
+//! dúvida, não mostra. Ela só relata: não julga nem sugere correção.
 //!
 //! O motor lê o disco e não tem interface: quem usa o chama de uma thread de fundo.
 mod acoplamento;
@@ -71,7 +71,7 @@ impl Default for Config {
 /// O resultado de uma análise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resultado {
-    /// Só os módulos com alguma violação, do que tem mais violações ao que tem menos, empate pelo caminho.
+    /// Só os módulos que a rota mostra, na ordem dela (`medidas::violacoes`).
     pub violacoes: Vec<Modulo>,
     /// Falso quando nenhum arquivo do projeto tem extensão de algum leitor: não há o que julgar.
     pub linguagem_suportada: bool,
@@ -422,7 +422,7 @@ impl Analisador {
         diagnostico.tempos.push(medidas);
 
         diagnostico.arquivos_analisados = codigo.len();
-        diagnostico.dependencias_resolvidas = arestas.len();
+        diagnostico.dependencias_resolvidas = arestas.iter().filter(|a| a.e_dependencia()).count();
         diagnostico.coesao_nao_avaliada = em_duvida.iter().map(|p| p.to_string()).collect();
         diagnostico.coesao_nao_avaliada.sort_by(|a, b| alfabetica(a, b));
         diagnostico.pulados.extend(manifestos.iter().filter_map(|&(rel, _)| {
@@ -538,15 +538,20 @@ impl Analisador {
             &pedidos,
             |pedido| {
                 let inicio = Instant::now();
-                let texto = ler(dir, &base, pedido.caminho);
+                // Os donos de um manifesto; o teto dele é o maior entre os deles.
+                let donos: Vec<_> = leitores
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, l)| pedido.leitor.is_none() && e_dele(i, l.as_ref(), pedido.caminho))
+                    .map(|(_, l)| l)
+                    .collect();
+                let teto = donos.iter().map(|l| l.teto_do_manifesto(pedido.caminho)).fold(files::MAX_FILE, u64::max);
+                let texto = ler(dir, &base, pedido.caminho, teto);
                 somar(&disco, inicio.elapsed());
                 let inicio = Instant::now();
                 let lido = match pedido.leitor {
                     Some(leitor) => Lido::Codigo(texto.map(|t| leitores[leitor].extrair(pedido.caminho, &t))),
-                    None => Lido::Manifesto(texto.map(|t| {
-                        let donos = leitores.iter().enumerate().filter(|&(i, l)| e_dele(i, l.as_ref(), pedido.caminho));
-                        donos.filter_map(|(_, l)| l.preparar(pedido.caminho, &t)).collect()
-                    })),
+                    None => Lido::Manifesto(texto.map(|t| donos.iter().filter_map(|l| l.preparar(pedido.caminho, &t)).collect())),
                 };
                 somar(&parsing, inicio.elapsed());
                 lido
@@ -581,10 +586,14 @@ impl Analisador {
         Ok(Atualizacao { lidos: total, parte_do_disco, mudados, manifestos_mudados })
     }
 
-    /// As páginas (`Leitor::paginas`) dos leitores com código na análise, cada uma com o dela.
+    /// As páginas (`Leitor::paginas`) dos leitores com código na análise, cada uma com o dela. As de uma pasta `testdata`
+    /// são dados de teste, que citam de propósito o que não há: não se leem.
     fn paginas_de<'a>(&self, arquivos: &[(&'a str, Carimbo)], codigo: &[(&str, Carimbo, usize)]) -> Vec<(&'a str, Carimbo, usize)> {
         let com_codigo: BTreeSet<usize> = codigo.iter().map(|c| c.2).collect();
         let de = |rel: &str| {
+            if pasta_de(rel).split('/').any(|pasta| pasta == "testdata") {
+                return None;
+            }
             let extensao = extensao(rel);
             com_codigo.iter().copied().find(|&i| self.leitores[i].paginas().contains(&extensao.as_str()) && !self.leitores[i].ignora(rel))
         };

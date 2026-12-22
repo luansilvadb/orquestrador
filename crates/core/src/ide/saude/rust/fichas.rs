@@ -2,7 +2,7 @@
 //! expande, e um arquivo que a gramática não entende por inteiro. As fichas são as folhas da árvore dele.
 use super::super::leitor::MUITOS_ARGUMENTOS;
 use super::chamado::{self, Peca};
-use super::fonte::{Bloco, Chamada, Coletor, Fim, Folha, Vis, GRUPOS_ANINHADOS};
+use super::fonte::{Bloco, Chamada, Coletor, Fim, Folha, Vis, GRUPOS_ANINHADOS, INCLUIDO, LIDO_COMO_TEXTO};
 use super::sintaxe;
 use tree_sitter::Node;
 
@@ -280,7 +280,7 @@ impl<'a> Leitura<'a, '_> {
                     if let Some(dono) = self.coletor.fonte.escopos[self.coletor.escopo].dono.filter(|_| de_item) {
                         self.coletor.fonte.inclusoes.push(dono);
                     }
-                    self.inclusao();
+                    self.inclusao(if nome == "include" { INCLUIDO } else { LIDO_COMO_TEXTO });
                 }
                 Ficha::Nome("struct" | "enum" | "trait") => self.item(true, Some(Bloco::DeTipo)),
                 Ficha::Nome("union") if self.segmento(self.pos).is_some() => self.item(true, Some(Bloco::DeTipo)),
@@ -490,13 +490,14 @@ impl<'a> Leitura<'a, '_> {
         }
     }
 
-    /// Guarda o `#[cfg(…)]` (só que há um), o `#[path = "…"]`, os `path` de um `#[cfg_attr(…)]` e o `#[macro_export]`; o
-    /// resto dos atributos é lido como código.
+    /// Guarda o `#[cfg(…)]` (só que há um), o `#[path = "…"]`, os `path` de um `#[cfg_attr(…)]` e o `#[macro_export]`, e
+    /// anota o nome `a::b` de um atributo; o resto é lido como código.
     fn atributo(&mut self) {
         let abre = self.pos + usize::from(self.e_sinal(self.pos, '!'));
         if self.chamadas && self.e_sinal(abre, '[') {
             self.fim_do_atributo = self.fim_do_grupo(abre);
         }
+        self.nome_de_atributo(abre);
         let p = self.pos;
         if !self.e_sinal(p, '[') {
             return;
@@ -528,6 +529,17 @@ impl<'a> Leitura<'a, '_> {
             }
             _ => {}
         }
+    }
+
+    /// O nome do atributo cujo `[` está em `abre`, se é um caminho `a::b` (o `::a::b` só pode ser de uma crate). Passa
+    /// dele, e o que vem depois são os argumentos.
+    fn nome_de_atributo(&mut self, abre: usize) {
+        let Some(primeiro) = self.segmento(abre + 1).filter(|_| self.e_sinal(abre, '[') && self.ficha(abre + 2) == Some(Ficha::Caminho)) else { return };
+        let em = self.fichas[abre + 1].0;
+        self.pos = abre + 2;
+        let segmentos = self.cadeia(primeiro);
+        let em_macro = self.em_macro();
+        self.coletor.citar_atributo(em, false, segmentos, em_macro);
     }
 
     /// `pub`, `pub(crate)`, `pub(in …)`: o que está nos parênteses é visibilidade, não dependência.
@@ -714,7 +726,7 @@ impl<'a> Leitura<'a, '_> {
     }
 
     /// `include!("…")` e as irmãs, com o caminho escrito por extenso: o montado (`concat!`, `env!`) não se sabe.
-    fn inclusao(&mut self) {
+    fn inclusao(&mut self, forma: &str) {
         let abre = self.pos + 1;
         if !matches!(self.ficha(abre), Some(Ficha::Sinal('(' | '[' | '{'))) {
             return;
@@ -729,7 +741,7 @@ impl<'a> Leitura<'a, '_> {
         }
         // Numa macro o caminho é relativo a quem a usa.
         if !self.em_macro() {
-            self.coletor.incluir(em, arquivo);
+            self.coletor.incluir(em, forma, arquivo);
         }
         self.pos = fecha + 1;
     }

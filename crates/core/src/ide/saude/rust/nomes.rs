@@ -16,7 +16,7 @@
 //! o motor deixa de avaliar a coesão das pastas acima.
 //!
 //! Não se enumera, e é dúvida:
-//! - um `use *` do projeto cujo caminho não chega com certeza a um módulo (por reexportação, em cadeia) ou que chega a um
+//! - um `use *` do pacote (ou de uma crate que o alcance, ver abaixo) cujo caminho não chega com certeza a um módulo (por reexportação, em cadeia) ou que chega a um
 //!   que varia com o `cfg`: repetido, com `cfg_attr(path)` ou com `#[path]` sob `cfg`;
 //! - o que um `use` escrito numa macro traria (na invocação ou num `macro_rules!` do projeto) e o que um `include!`
 //!   declararia;
@@ -29,6 +29,15 @@
 //!   crate ou módulo do projeto;
 //! - um nome que no projeto não é de módulo, de crate nem de apelido não leva a arquivo nenhum, venha de onde vier;
 //! - um `use *` de enum só traz variantes, que não são caminho para nada;
+//! - o nome de um atributo (`#[case::nome]`, do `rstest`) sem o primeiro pedaço à vista como módulo ou crate do projeto:
+//!   um `use *` que não se segue não o põe à vista, e o nome é de fora;
+//! - o que não se segue num `use *` de outra crate do projeto que não alcança o pacote de quem escreve o nome (pelas
+//!   dependências que não são de dev): como crates não formam ciclo, de lá não sai arquivo do pacote, e a dependência para
+//!   a crate o próprio `use` já prova. A que alcança o pacote (uma `dev-dependency` que depende dele, a lib vista pelos
+//!   testes) continua em dúvida. Se o que ela alcança tem um módulo ou apelido com o nome, ele também não cai na crate de
+//!   mesmo nome;
+//! - `std`, `core`, `alloc`, `proc_macro` e `test` por causa de um `use *`, sem módulo ou crate do projeto com o nome que
+//!   se veja dali;
 //! - `use pai::nome;` seguido de `nome::…` no código usa o submódulo, traga o que trouxer junto um `use *` de fora.
 //!
 //! ## Limites conhecidos
@@ -43,8 +52,10 @@
 //! - um parâmetro genérico com o nome de uma crate do projeto: `fn f<util: T>() { util::g() }`;
 //! - o que uma macro de fora do projeto, um atributo ou um `derive` geram sem estar escrito;
 //! - um `#![cfg(…)]` no topo do arquivo, que não é avaliado nem contado;
-//! - um `use *` de biblioteca de fora que traz um nome igual ao de uma crate ou módulo do projeto: com `use std::*;` e uma
-//!   crate `fmt`, o `fmt::format` é o do `std`, e o leitor aponta a crate.
+//! - um `use *` de biblioteca de fora, ou de outra crate que não alcança o pacote, que traz um nome igual ao de uma crate
+//!   ou módulo do projeto: com `use std::*;` e uma crate `fmt`, o `fmt::format` é o do `std`, e o leitor aponta a crate;
+//! - o que um `[patch]` ou um `#[path]` para dentro de outro pacote levam de um lado a outro;
+//! - um apelido (`use x as core;`) com o nome de uma das bibliotecas da linguagem, trazido por um `use *` que não se segue.
 //!
 //! Na contagem das chamadas com muitos argumentos (Posição e descartadas), em casos raros:
 //! - num arquivo que a gramática não reconhece por inteiro, podem não ser contadas as de guarda de `match`
@@ -59,6 +70,8 @@ use std::collections::HashSet;
 
 /// `use` que leva a `use` além disto é ciclo ou coisa que ninguém escreve.
 const SALTOS: usize = 32;
+/// As bibliotecas que vêm com a linguagem.
+const DA_LINGUAGEM: [&str; 5] = ["std", "core", "alloc", "proc_macro", "test"];
 const ACIMA_DA_RAIZ: &str = "`super` acima da raiz da crate";
 const MAIS_DE_UM_USE: &str = "mais de um `use` com este nome";
 const FUNDO_DEMAIS: &str = "`use` em cadeia longa demais";
@@ -94,11 +107,19 @@ struct Busca<'a> {
     /// Os módulos já olhados, cada um com o ancestral comum de quem olhava, que é o que decide o que se vê: só com o
     /// módulo, o resultado dependeria da ordem dos `use`.
     passados: HashSet<(usize, Option<usize>)>,
+    /// Já se está dentro de um `use *` de uma crate que não alcança o pacote de quem escreve o nome: os de dentro dele
+    /// também não alcançam.
+    alheia: bool,
 }
 
 impl<'a> Busca<'a> {
     fn de(nome: &'a str, fim: Fim) -> Busca<'a> {
-        Busca { nome, fim, passados: HashSet::new() }
+        Busca { nome, fim, passados: HashSet::new(), alheia: false }
+    }
+
+    /// Outra, do mesmo nome, sem o que esta já olhou.
+    fn de_novo(&self, alheia: bool) -> Busca<'a> {
+        Busca { alheia, ..Busca::de(self.nome, self.fim) }
     }
 }
 
@@ -112,12 +133,27 @@ struct Trazido {
     de_fora: bool,
     /// Há uma origem que não se enumera e que pode trazer algo do projeto: o motivo.
     opaco: Option<&'static str>,
+    /// Um `use *` de outra crate que não se segue pode ser quem dá o nome: sem outra origem, ele é de fora, e não cai na
+    /// crate de mesmo nome.
+    encoberto: bool,
 }
 
 impl Trazido {
+    /// Se há algo que não se conferiu: um glob que não se segue ou uma dúvida achada no caminho.
+    fn nao_se_sabe(&self) -> bool {
+        self.opaco.is_some() || matches!(self.alvo, Some(Alvo::Duvida(_)))
+    }
+
     /// Fica o menor dos motivos, para a resposta não depender da ordem dos `use`.
     fn duvidar(&mut self, motivo: &'static str) {
         self.opaco = Some(self.opaco.map_or(motivo, |outro| outro.min(motivo)));
+    }
+
+    /// O que vale do que veio de uma crate que não alcança o pacote de quem escreve o nome: o que se achou, e nenhuma
+    /// dúvida, porque nada de lá é arquivo do pacote. O que não se sabe fica como coisa de fora.
+    fn de_outra_crate(self) -> Trazido {
+        let de_fora = self.de_fora || self.nao_se_sabe();
+        Trazido { alvo: self.alvo.filter(|alvo| !matches!(alvo, Alvo::Duvida(_))), de_fora, opaco: None, encoberto: self.encoberto }
     }
 }
 
@@ -144,6 +180,17 @@ impl Indice {
     /// `de_use`, que está escrito num `use`.
     pub(super) fn seguir(&self, no: usize, bloco: usize, caminho: &Caminho, fim: Fim, de_use: bool) -> Alvo {
         self.seguir_com(no, bloco, caminho, fim, de_use, &mut Vec::new(), true)
+    }
+
+    /// Se o primeiro nome do caminho é, à vista do bloco, um módulo ou crate do projeto. O que só um `use *` que não se
+    /// segue, uma macro ou um `include!` poderiam trazer não está à vista.
+    pub(super) fn a_vista(&self, no: usize, bloco: usize, caminho: &Caminho) -> bool {
+        let primeiro = Caminho { global: caminho.global, segmentos: caminho.segmentos.iter().take(1).cloned().collect() };
+        match self.seguir(no, bloco, &primeiro, Fim::Prefixo, false) {
+            Alvo::Externo => false,
+            Alvo::Duvida(motivo) => !matches!(motivo, GLOB_OPACO | USE_DE_MACRO | INCLUSAO),
+            _ => true,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -237,6 +284,7 @@ impl Indice {
         let bloco = self.nos[no].escopo;
         let mut quem = de.to_vec();
         quem.push(no);
+        let origem = quem[0];
         let usado = !ate_modulo && de.first().is_some_and(|&de| self.usa_como_caminho(de, nome));
         for (i, uso) in fonte.usos.iter().enumerate() {
             if uso.nome.is_some() || fonte.escopos[uso.escopo].dono != Some(bloco) || !de.iter().all(|&de| self.alcanca(&uso.vis, no, de)) {
@@ -247,14 +295,19 @@ impl Indice {
                 return true;
             }
             vistos.push((no, i));
+            let alheio = !self.alcanca_o_pacote(self.de_onde(no, uso, vistos), origem);
             let pode = match self.destino(no, uso, vistos) {
                 Destino::Modulo(modulo) => {
                     let mut trazido = Trazido::default();
-                    self.membro(modulo, &mut Busca::de(nome, Fim::Use), &quem, vistos, &mut trazido);
+                    self.membro(modulo, &mut Busca::de(nome, Fim::Use).de_novo(alheio), &quem, vistos, &mut trazido);
+                    if alheio {
+                        trazido = trazido.de_outra_crate();
+                    }
                     let disputa = trazido.alvo.is_some_and(|alvo| ate_modulo || !matches!(alvo, Alvo::Modulo(_)));
                     trazido.de_fora && !usado || trazido.opaco.is_some() || disputa
                 }
                 Destino::DeFora => !usado,
+                Destino::Opaco if alheio => !usado,
                 Destino::Variantes | Destino::Opaco => true,
             };
             vistos.pop();
@@ -430,7 +483,8 @@ impl Indice {
     /// dentro daria erro de ambiguidade se algum o trouxesse.
     fn crate_provada(&self, no: usize, bloco: usize, nome: &str, de_use: bool, vistos: &mut Vistos) -> bool {
         let krate = self.nos[no].krate;
-        if !self.crates[krate].de_fora.contains(nome) && self.crate_de_nome(krate, nome, vistos).is_none() {
+        // `std` e `core` estão sempre à mão, como uma dependência.
+        if !matches!(nome, "std" | "core") && !self.crates[krate].de_fora.contains(nome) && self.crate_de_nome(krate, nome, vistos).is_none() {
             return false;
         }
         let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
@@ -446,11 +500,28 @@ impl Indice {
     fn pelos_globs(&self, no: usize, bloco: usize, nome: &str, fim: Fim, vistos: &mut Vistos) -> Option<Alvo> {
         let mut trazido = Trazido::default();
         self.por_glob(no, bloco, &mut Busca::de(nome, fim), &[no], vistos, &mut trazido);
-        // Sem módulo, crate ou apelido com o nome, nada do projeto pode ser ele.
-        match trazido.opaco.filter(|_| self.nomeaveis.contains(nome)) {
+        // Sem módulo, crate ou apelido com o nome, nada do projeto pode ser ele. O de uma biblioteca da linguagem só com um
+        // módulo ou crate que se veja daqui.
+        let nomeavel = trazido.opaco.filter(|_| self.nomeaveis.contains(nome));
+        match nomeavel.filter(|_| !DA_LINGUAGEM.contains(&nome) || self.tem_do_projeto(no, nome, vistos)) {
             Some(motivo) => Some(Alvo::Duvida(motivo)),
-            None => trazido.alvo,
+            None => trazido.alvo.or(trazido.encoberto.then_some(Alvo::Externo)),
         }
+    }
+
+    /// Se o módulo `no` pode ver um módulo ou crate do projeto chamado `nome`: uma dependência da crate dele, ou um `mod`
+    /// do pacote que se alcance dali (na mesma crate) ou que seja `pub` (noutra).
+    fn tem_do_projeto(&self, no: usize, nome: &str, vistos: &mut Vistos) -> bool {
+        let krate = self.nos[no].krate;
+        let pacote = self.crates[krate].pacote;
+        let se_ve = |pai: usize, filho: usize| match self.nos[pai].krate == krate {
+            true => self.alcanca(&self.nos[filho].vis, pai, no),
+            false => self.nos[filho].vis == Vis::Publica,
+        };
+        self.crate_do_projeto(krate, nome, vistos)
+            || (self.nos.iter().enumerate()).any(|(pai, acima)| {
+                self.crates[acima.krate].pacote == pacote && acima.filhos.get(nome).is_some_and(|filhos| filhos.iter().any(|&f| se_ve(pai, f)))
+            })
     }
 
     /// O que os `use` do bloco que trazem `nome` querem dizer. O que não se vê de onde o `use` está ele não traz.
@@ -500,32 +571,72 @@ impl Indice {
                 continue;
             }
             vistos.push((no, i));
-            match self.destino(no, uso, vistos) {
-                Destino::Variantes => {}
-                Destino::DeFora => trazido.de_fora = true,
-                Destino::Opaco => trazido.duvidar(if uso.de_macro { USE_DE_MACRO } else { GLOB_OPACO }),
-                Destino::Modulo(modulo) if !uso.de_macro && !uso.cfg => self.membro(modulo, busca, &adiante, vistos, trazido),
-                // O de macro ou sob `cfg` pode não valer.
-                Destino::Modulo(modulo) => {
-                    let mut talvez = Trazido::default();
-                    self.membro(modulo, &mut Busca::de(busca.nome, busca.fim), &adiante, vistos, &mut talvez);
-                    trazido.de_fora |= talvez.de_fora;
-                    if let Some(motivo) = talvez.opaco {
-                        trazido.duvidar(motivo);
-                    }
-                    if let Some(alvo) = talvez.alvo {
-                        // Sem ele o nome ainda seria a crate; o de macro nem escrito assim precisa estar.
-                        if uso.de_macro {
-                            trazido.duvidar(USE_DE_MACRO);
-                        } else if self.crate_do_projeto(self.nos[no].krate, busca.nome, vistos) {
-                            trazido.duvidar(SOB_CFG);
-                        }
-                        trazido.alvo = Some(self.um_so(trazido.alvo, alvo, busca.fim));
-                    }
+            let origem = self.de_onde(no, uso, vistos);
+            if !busca.alheia && !self.alcanca_o_pacote(origem, quem[0]) {
+                let mut veio = Trazido::default();
+                self.um_glob(no, uso, &mut busca.de_novo(true), &adiante, vistos, &mut veio);
+                trazido.encoberto |= veio.nao_se_sabe() && self.pode_dar(origem, busca.nome);
+                let veio = veio.de_outra_crate();
+                trazido.de_fora |= veio.de_fora;
+                trazido.encoberto |= veio.encoberto;
+                if let Some(alvo) = veio.alvo {
+                    trazido.alvo = Some(self.um_so(trazido.alvo, alvo, busca.fim));
                 }
+            } else {
+                self.um_glob(no, uso, busca, &adiante, vistos, trazido);
             }
             vistos.pop();
         }
+    }
+
+    /// Junta em `trazido` o que um `use *` de `no` pode dar pelo nome.
+    fn um_glob(&self, no: usize, uso: &Uso, busca: &mut Busca, quem: &[usize], vistos: &mut Vistos, trazido: &mut Trazido) {
+        match self.destino(no, uso, vistos) {
+            Destino::Variantes => {}
+            Destino::DeFora => trazido.de_fora = true,
+            Destino::Opaco => trazido.duvidar(if uso.de_macro { USE_DE_MACRO } else { GLOB_OPACO }),
+            Destino::Modulo(modulo) if !uso.de_macro && !uso.cfg => self.membro(modulo, busca, quem, vistos, trazido),
+            // O de macro ou sob `cfg` pode não valer.
+            Destino::Modulo(modulo) => {
+                let mut talvez = Trazido::default();
+                self.membro(modulo, &mut busca.de_novo(busca.alheia), quem, vistos, &mut talvez);
+                trazido.de_fora |= talvez.de_fora;
+                trazido.encoberto |= talvez.encoberto;
+                if let Some(motivo) = talvez.opaco {
+                    trazido.duvidar(motivo);
+                }
+                if let Some(alvo) = talvez.alvo {
+                    // Sem ele o nome ainda seria a crate; o de macro nem escrito assim precisa estar.
+                    if uso.de_macro {
+                        trazido.duvidar(USE_DE_MACRO);
+                    } else if self.crate_do_projeto(self.nos[no].krate, busca.nome, vistos) {
+                        trazido.duvidar(SOB_CFG);
+                    }
+                    trazido.alvo = Some(self.um_so(trazido.alvo, alvo, busca.fim));
+                }
+            }
+        }
+    }
+
+    /// A crate de que o `use *` de `no` parte: a que o primeiro nome do caminho alcança e, sem saber, a do próprio módulo.
+    fn de_onde(&self, no: usize, uso: &Uso, vistos: &mut Vistos) -> usize {
+        let propria = self.nos[no].krate;
+        let Some(primeiro) = uso.caminho.segmentos.first() else { return propria };
+        let primeiro = Caminho { global: uso.caminho.global, segmentos: vec![primeiro.clone()] };
+        match self.seguir_com(no, uso.escopo, &primeiro, Fim::Prefixo, true, vistos, false) {
+            Alvo::Modulo(alvo) | Alvo::Item(alvo) | Alvo::Oculto(alvo) | Alvo::Incerto(alvo) => self.nos[alvo].krate,
+            Alvo::Externo | Alvo::Duvida(_) => propria,
+        }
+    }
+
+    /// Se o que não se segue da crate `krate` pode ter `nome`: um pacote que ela alcança tem um módulo ou apelido assim.
+    fn pode_dar(&self, krate: usize, nome: &str) -> bool {
+        self.declarado_em.get(nome).is_some_and(|pacotes| !pacotes.is_disjoint(&self.crates[krate].alcance))
+    }
+
+    /// Se um nome saído da crate `krate` pode ser de um arquivo do pacote do módulo `no`.
+    fn alcanca_o_pacote(&self, krate: usize, no: usize) -> bool {
+        self.crates[krate].alcance.contains(&self.crates[self.nos[no].krate].pacote)
     }
 
     /// Aonde leva o caminho do `use *` de `no`. Ele não se procura em outros globs: em cadeia, a busca explodiria, e o que
@@ -549,7 +660,7 @@ impl Indice {
     /// Se o caminho, que não se achou sem os `use *`, só pode dar em coisa de fora: começa numa biblioteca de fora, ou num
     /// nome que não leva a módulo nenhum do projeto (o `Kind` de um `use Kind::*`, venha de onde vier).
     fn de_fora(&self, krate: usize, caminho: &Caminho) -> bool {
-        let biblioteca = |nome: &str| matches!(nome, "std" | "core" | "alloc") || self.crates[krate].de_fora.contains(nome);
+        let biblioteca = |nome: &str| DA_LINGUAGEM.contains(&nome) || self.crates[krate].de_fora.contains(nome);
         caminho.global || caminho.segmentos.first().is_some_and(|nome| !self.nomeaveis.contains(nome) || biblioteca(nome))
     }
 

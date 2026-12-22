@@ -63,7 +63,7 @@ fn o_nome_em_comum_junta_o_que_os_imports_separam() {
     assert!(r.violacoes.is_empty());
     assert_eq!(caladas(&r), (vec!["m"], vec![]));
     let texto = r.diagnostico.texto();
-    let linhas = "Pastas não acusadas de coesão por nome em comum: 1\n  m\nPastas não acusadas de coesão por grupo sem marca: 0\n";
+    let linhas = "Pastas com grupos não mostrados, por nome em comum: 1\n  m\nPastas com grupos não mostrados, por grupo sem marca: 0\n";
     assert!(texto.contains(linhas), "{texto}");
 }
 
@@ -73,7 +73,7 @@ fn o_grupo_sem_nome_em_comum_nao_conta_e_vai_para_os_isolados() {
     assert!(r.violacoes.is_empty());
     assert_eq!(caladas(&r), (vec![], vec!["m"]));
     let texto = r.diagnostico.texto();
-    let linhas = "Pastas não acusadas de coesão por nome em comum: 0\nPastas não acusadas de coesão por grupo sem marca: 1\n  m\n";
+    let linhas = "Pastas com grupos não mostrados, por nome em comum: 0\nPastas com grupos não mostrados, por grupo sem marca: 1\n  m\n";
     assert!(texto.contains(linhas), "{texto}");
 
     let tmp = projeto("dois-com-marca", &format!("{PEDIDOS}{AVULSOS}{USUARIOS}"));
@@ -84,10 +84,10 @@ fn o_grupo_sem_nome_em_comum_nao_conta_e_vai_para_os_isolados() {
     // O número, a partida e o texto falam dos mesmos dois grupos.
     let texto = texto_para_chat(&tmp.0, &Config::default(), &r.violacoes);
     assert!(texto.contains("; arquivos 9; grupos 2\n"), "{texto}");
-    let grupos = "Coesão (LCOM4): 2 componentes, limite 1.\n\
+    let grupos = "Coesão (LCOM4): 2 componentes.\n\
                   - pedido: pedidoItem.ts, pedido.ts, pedidoTotal.ts\n\
-                  - usuario: usuarioPerfil.ts, usuario.ts, usuarioSessao.ts\n\n";
-    assert!(texto.contains(grupos), "{texto}");
+                  - usuario: usuarioPerfil.ts, usuario.ts, usuarioSessao.ts\n";
+    assert!(texto.ends_with(grupos), "{texto}");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! O assunto de um grupo de coesão (`medidas`), pelo nome dos itens. Os imports sozinhos acusavam demais: a lista que abre
+//! O assunto de um grupo de coesão (`medidas`), pelo nome dos itens. Os imports sozinhos separavam demais: a lista que abre
 //! o formulário pelo nome do modal, ou pela rota, não o importa. Por isso, depois deles, os grupos de nome em comum são um
 //! só, e o grupo sem nome em comum não conta: a rota não sabe dizer o assunto dele. Isto só tira grupos.
 use super::caminho::nome_de;
@@ -15,7 +15,7 @@ const GENERICAS: [&str; 21] = [
 /// Até este tamanho a palavra não diz nada (`to`, `id`, `db`).
 const LETRAS_DEMAIS: usize = 2;
 
-/// Por que uma pasta com dois ou mais grupos pelos imports não é acusada.
+/// Por que os dois ou mais grupos que uma pasta tem pelos imports não aparecem.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Calada {
     /// O nome em comum juntou os grupos num só.
@@ -36,7 +36,6 @@ pub(super) struct Assuntos {
 /// As palavras de um grupo: em quantos dos seus itens cada uma está, e quais o marcam.
 #[derive(Default)]
 struct Nomes {
-    itens: usize,
     em: BTreeMap<String, usize>,
     marcas: BTreeSet<String>,
 }
@@ -74,7 +73,6 @@ pub(super) fn juntar<'a>(
             *em.entry(palavra).or_default() += 1;
         }
         let dele = &mut nomes[grupo];
-        dele.itens += itens.len();
         for (palavra, quantos) in em {
             *dele.em.entry(palavra.clone()).or_default() += quantos;
             // Marca: em dois ou mais itens e em pelo menos um terço deles.
@@ -284,7 +282,7 @@ mod testes {
         assert_eq!((grupos.len(), calada), (2, None));
         let (grupos, calada) = juntados(&[solto, &["cep", "frete", "prazo"]]);
         assert_eq!((grupos.len(), calada), (0, Some(Calada::SemMarca)));
-        // Um grupo só nunca é "calado": não havia o que acusar.
+        // Um grupo só nunca é "calado": não havia o que mostrar.
         assert_eq!(juntados(&[solto]).1, None);
     }
 

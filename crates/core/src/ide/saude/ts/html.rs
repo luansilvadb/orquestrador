@@ -1,6 +1,6 @@
-//! O que um HTML cita: o `src` de um `<script>`, o `href` de um `<link>` e os imports de um `<script>` embutido
-//! (`import`, `import()` e `new URL(…, import.meta.url)`), resolvidos como num módulo na pasta dele. A leitura é do
-//! `tree-sitter-html`: comentário não é elemento.
+//! O que um HTML cita: o `src` de um `<script>`, o `href` de um `<link>` que carrega o que aponta (`carrega`) e os
+//! imports de um `<script>` embutido (`import`, `import()` e `new URL(…, import.meta.url)`), resolvidos como num módulo
+//! na pasta dele. A leitura é do `tree-sitter-html`: comentário não é elemento.
 //!
 //! Um HTML só une, nunca acusa (`Leitor::paginas`): o que ele cita fica no mesmo grupo nas pastas que contêm esses
 //! arquivos, e o que dele não se sabe deixa a pasta dele e as de cima sem coesão avaliada. Outro HTML não é item de
@@ -97,12 +97,24 @@ fn atributo<'a>(texto: &'a str, tag: Node, nome: &str) -> Option<(usize, &'a str
     Some((valor.start_byte(), &texto[valor.byte_range()]))
 }
 
+/// Se o `rel` de um `<link>` carrega o que ele aponta. Os outros (`canonical`, `alternate`, `next`, `author`…) são
+/// endereços: não citam arquivo, e o que falta neles não esconde ligação.
+fn carrega(rel: &str) -> bool {
+    rel.split_ascii_whitespace().any(|tipo| {
+        let tipo = tipo.to_ascii_lowercase();
+        // O `icon` tem variantes: `apple-touch-icon`, `mask-icon`.
+        ["stylesheet", "modulepreload", "preload", "prefetch", "manifest"].contains(&tipo.as_str()) || tipo.split('-').any(|p| p == "icon")
+    })
+}
+
 fn da_tag(texto: &str, linhas: &Linhas, tag: Node, achados: &mut Vec<ImportBruto>) {
     let Some(nome) = filho_de(tag, "tag_name") else { return };
     let nome = &texto[nome.byte_range()];
     let citado = |como: &str, (em, url): (usize, &str)| linhas.import(em, format!("{como}{url}"));
     if nome.eq_ignore_ascii_case("link") {
-        achados.extend(atributo(texto, tag, "href").map(|href| citado(ATRIBUTO, href)));
+        if atributo(texto, tag, "rel").is_some_and(|(_, rel)| carrega(rel)) {
+            achados.extend(atributo(texto, tag, "href").map(|href| citado(ATRIBUTO, href)));
+        }
     } else if nome.eq_ignore_ascii_case("script") {
         // Com `src`, o navegador não roda o que está dentro.
         if let Some(src) = atributo(texto, tag, "src") {

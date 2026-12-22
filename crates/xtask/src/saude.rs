@@ -74,7 +74,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let pasta = absoluta(&o.pasta)?;
     let r = Analisador::novo(&pasta).analisar(&o.config, |_, _| {})?;
     if !r.linguagem_suportada {
-        println!("Nenhum arquivo de linguagem suportada: não há o que julgar.");
+        println!("Nenhum arquivo de linguagem suportada: não há o que medir.");
     }
     print!("{}", texto_para_chat(&pasta, &o.config, &r.violacoes));
     print!("\nDiagnóstico\n{}", r.diagnostico.texto());
@@ -143,7 +143,7 @@ fn parada(pasta: &Path, config: &Config) -> Result<Parada, String> {
     let (primeira, r) = cronometrar(&mut analisador, config)?;
     let d = &r.diagnostico;
     let resumo = format!(
-        "{} arquivos de código, {} lidos, {} dependências, {} módulos com violação",
+        "{} arquivos de código, {} lidos, {} dependências, {} módulos na lista",
         d.arquivos_analisados, d.arquivos_lidos, d.dependencias_resolvidas, r.violacoes.len()
     );
     let fases_primeira = fases(&r);

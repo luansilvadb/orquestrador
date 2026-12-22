@@ -4,7 +4,7 @@
 //!
 //! O que acompanha o código (teste, story, estilo, imagem e o que mais não se lê) liga os arquivos que usa e aparece no
 //! grupo, mas não o forma; e os itens de mesmo nome-base são um só. Sem isso a pasta de componentes, cada um com o teste
-//! e o estilo ao lado, seria acusada de ter um assunto por componente. Os grupos ainda passam pelo nome (`assunto`).
+//! e o estilo ao lado, teria um grupo por componente. Os grupos ainda passam pelo nome (`assunto`).
 use super::acoplamento::{self, Externos};
 use super::assunto::{self, Calada};
 use super::caminho::{alfabetica, ate_a_raiz, filho, nome_de, pasta_de, sob};
@@ -38,13 +38,21 @@ pub(super) enum Alvo {
     /// Um pacote do projeto de que não se sabe o arquivo (`Resolucao::Pacote`): a raiz dele. O alvo está em algum lugar
     /// sob ela.
     Pacote(String),
+    /// Os arquivos usados só como dado (`Leitor::so_liga`), como em `Arquivos`: não é dependência, e só une na coesão,
+    /// como o que uma página cita.
+    SoLiga(Vec<String>),
 }
 
 impl Aresta {
+    /// Se é uma dependência, e não um alvo usado só como dado.
+    pub(super) fn e_dependencia(&self) -> bool {
+        !matches!(self.alvo, Alvo::SoLiga(_))
+    }
+
     /// Os caminhos do alvo, de arquivo ou de pacote: o que a página que os cita une.
     pub(super) fn caminhos(&self) -> &[String] {
         match &self.alvo {
-            Alvo::Arquivos(arquivos) => arquivos,
+            Alvo::Arquivos(arquivos) | Alvo::SoLiga(arquivos) => arquivos,
             Alvo::Pacote(raiz) => std::slice::from_ref(raiz),
         }
     }
@@ -76,10 +84,11 @@ pub(super) struct Pagina<'a> {
 /// Os filhos diretos de uma pasta (caminho e se é pasta).
 type Filhos<'a> = BTreeMap<&'a str, bool>;
 
-/// Os módulos com violação, do que tem mais violações ao que tem menos, empate pelo caminho. `arquivos` são os da análise,
+/// Os módulos a mostrar: os que passam do limite, do que depende de mais áreas ao que depende de menos; depois os que só
+/// têm os grupos, pelo número deles; no empate, o caminho. `arquivos` são os da análise,
 /// toda ponta de aresta está neles, `codigo` são os deles que têm leitor, `implicitos` são os pacotes implícitos (cada um,
 /// os arquivos de uma pasta), `paginas` são as páginas e `em_duvida`, as pastas que ficam sem coesão avaliada. As que o
-/// nome dos itens deixa de acusar vão ao `diagnostico`.
+/// nome dos itens deixa de mostrar pelos grupos vão ao `diagnostico`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn violacoes(
     arquivos: &[&str],
@@ -97,21 +106,28 @@ pub(super) fn violacoes(
     // Por pasta, as citações que a ligam a cada módulo de fora, e os pares de filhos que uma aresta une.
     let mut externos = Externos::new();
     let mut unioes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    // Os pares (arquivo, o que ele usa só como dado).
+    let mut lidos: Vec<(&str, &str)> = Vec::new();
     for aresta in arestas {
         let origem = aresta.citacao.arquivo.as_str();
-        participa.extend(ate_a_raiz(origem));
         // O módulo de que se depende, o que diz se uma pasta contém o alvo e os caminhos dele.
         let (modulo, dentro, alvos): (&str, &str, &[String]) = match &aresta.alvo {
+            // O que se lê como dado não é dependência: vai com o que as páginas citam, mais abaixo.
+            Alvo::SoLiga(alvos) => {
+                lidos.extend(alvos.iter().map(|alvo| (origem, alvo.as_str())));
+                continue;
+            }
             // Os alvos estão todos na mesma pasta, então um responde por todos.
             Alvo::Arquivos(alvos) => (pasta_de(&alvos[0]), &alvos[0], alvos),
             // De dentro da raiz do pacote o alvo pode estar em qualquer lugar dela, até na pasta de quem importa: para as
             // pastas até ela não se sabe se é de fora nem qual filho (`em_volta`), e acima dela não sai de um filho.
             Alvo::Pacote(raiz) if sob(origem, raiz) => {
-                participa.extend(ate_a_raiz(raiz));
+                participa.extend(ate_a_raiz(origem).chain(ate_a_raiz(raiz)));
                 continue;
             }
             Alvo::Pacote(raiz) => (raiz, raiz, std::slice::from_ref(raiz)),
         };
+        participa.extend(ate_a_raiz(origem));
         participa.extend(alvos.iter().flat_map(|alvo| ate_a_raiz(alvo)));
         for pasta in ate_a_raiz(pasta_de(origem)) {
             // A primeira pasta que contém os dois é a única onde a aresta une dois filhos diferentes; dali para cima ela não
@@ -138,7 +154,7 @@ pub(super) fn violacoes(
 
     // As que citam um mesmo nome que o projeto não tem podem ter em comum o que ele é (o build o escreve, o servidor o
     // tem de fora): contam como uma página só. O limite: isso só une enquanto o código não cita uma delas. Citando, o que
-    // só as outras carregam passa a formar grupo com quem a citou, e esse grupo a mais pode acusar a pasta sem razão.
+    // só as outras carregam passa a formar grupo com quem a citou, e esse grupo a mais pode mostrar a pasta sem razão.
     let mut acima: Vec<usize> = (0..paginas.len()).collect();
     let mut primeira_de: HashMap<&str, usize> = HashMap::new();
     for (i, pagina) in paginas.iter().enumerate() {
@@ -173,9 +189,16 @@ pub(super) fn violacoes(
         }
     }
 
+    // O que um arquivo usa só como dado une os dois como uma página: na primeira pasta que contém ambos.
+    for (origem, alvo) in lidos {
+        if let Some(pasta) = ate_a_raiz(pasta_de(origem)).find(|pasta| sob(alvo, pasta)) {
+            das_paginas.entry(pasta).or_default().push((filho(origem, pasta), filho(alvo, pasta)));
+        }
+    }
+
     // O comum se sabe do projeto inteiro, antes de medir cada pasta.
     let comuns = acoplamento::comuns(&externos);
-    diagnostico.areas_comuns = comuns.iter().map(|(&area, &pct)| (area.to_string(), pct)).collect();
+    diagnostico.areas_comuns = comuns.iter().map(|(&area, comum)| (area.to_string(), comum.porcentagem)).collect();
     diagnostico.areas_comuns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| alfabetica(&a.0, &b.0)));
 
     let de_pagina: HashSet<&str> = paginas.iter().map(|p| p.caminho).collect();
@@ -205,8 +228,11 @@ pub(super) fn violacoes(
         }
         modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao });
     }
-    let quantas = |m: &Modulo| u8::from(m.acoplamento.viola) + u8::from(m.coesao.viola);
-    modulos.sort_by(|a, b| quantas(b).cmp(&quantas(a)).then_with(|| alfabetica(&a.caminho, &b.caminho)));
+    let ordem = |m: &Modulo| {
+        let a = &m.acoplamento;
+        std::cmp::Reverse((a.viola, if a.viola { a.valor } else { m.coesao.valor }))
+    };
+    modulos.sort_by(|a, b| ordem(a).cmp(&ordem(b)).then_with(|| alfabetica(&a.caminho, &b.caminho)));
     diagnostico.caladas_pelo_nome.sort_by(|a, b| alfabetica(a, b));
     diagnostico.caladas_sem_marca.sort_by(|a, b| alfabetica(a, b));
     modulos
@@ -261,7 +287,7 @@ pub(super) fn nome_base(caminho: &str) -> String {
 }
 
 /// `unioes` são os pares de filhos que um import une; `juntos`, os que ficam unidos sem import; `paginas`, os que uma
-/// página cita juntos. Uma página (`de_pagina`) que o código cita liga o que passa por ela, e não é item. `contam` são os
+/// página cita juntos ou um arquivo lê como dado. Uma página (`de_pagina`) que o código cita liga o que passa por ela, e não é item. `contam` são os
 /// que formam grupo.
 ///
 /// Os itens de mesmo nome-base ficam juntos, e um grupo precisa de `MINIMO_DE_ITENS` nomes-base entre os que contam. Ele
@@ -269,7 +295,7 @@ pub(super) fn nome_base(caminho: &str) -> String {
 /// junta e a conta só tira, então nunca há mais grupos do que os imports dão. As páginas só unem: é grupo só o que contém
 /// um já formado sem elas, por tudo isso, então com elas nunca há mais grupos do que sem elas.
 ///
-/// Depois vem o assunto (`assunto::juntar`), que também só tira. O segundo valor é por que ele deixou de acusar a pasta.
+/// Depois vem o assunto (`assunto::juntar`), que também só tira. O segundo valor é por que os grupos deixaram de aparecer.
 fn coesao(
     filhos: &Filhos,
     participa: &HashSet<&str>,

@@ -1,7 +1,7 @@
-//! A partida de uma pasta violada: os números de antes do trabalho, que o Orquestrador compara com os de depois. O Ce
-//! não distingue resolver de esconder (fachada, função que só repassa, arquivo absorvido na pasta): a rota não acusa
-//! isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi ao chat e mede de novo quando
-//! pedido, no fim de cada lote.
+//! A partida de uma pasta enviada ao chat: os números de antes do trabalho, que o Orquestrador compara com os de depois.
+//! O Ce não distingue desfazer uma dependência de escondê-la (fachada, função que só repassa, arquivo absorvido na
+//! pasta): a rota não julga isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi ao chat e
+//! mede de novo quando pedido, no fim de cada lote.
 use super::caminho::sob;
 use super::texto::{montar, nome_do_modulo};
 use super::{prefixos, Analisador, Config, Modulo, Resultado};
@@ -20,7 +20,7 @@ pub(super) struct Partida {
     pub nomes_externos: usize,
     /// Os arquivos de código sob a pasta que entram na análise: o mesmo escopo do Ce.
     pub arquivos: usize,
-    /// O LCOM4, só quando a pasta viola a coesão.
+    /// O LCOM4, só quando a pasta tem mais de um grupo.
     pub grupos: Option<usize>,
 }
 
@@ -55,7 +55,7 @@ struct Enviado {
     config: Config,
     /// Por pasta enviada; reenviada, é atualizada.
     partidas: BTreeMap<String, Partida>,
-    /// As violações do projeto inteiro no último envio, como (pasta, tipo).
+    /// O que a rota mostrava no projeto inteiro no último envio, como (pasta, medida).
     violacoes: BTreeSet<(String, &'static str)>,
 }
 
@@ -68,8 +68,8 @@ impl Acompanhamento {
         }
     }
 
-    /// Mede o projeto e devolve o texto para o chat e o registro pendente: a partida das pastas de `violacoes` e as
-    /// violações desta medida, a aplicar só depois que o texto chegar ao chat. Até lá, e numa falha da análise, o que
+    /// Mede o projeto e devolve o texto para o chat e o registro pendente: a partida das pastas de `violacoes` e o que
+    /// esta medida mostraria, a aplicar só depois que o texto chegar ao chat. Até lá, e numa falha da análise, o que
     /// está registrado não muda.
     pub(crate) fn preparar<'a>(
         &self, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>,
@@ -102,7 +102,7 @@ impl Acompanhamento {
         enviado.config = config;
     }
 
-    /// Cada pasta registrada, antes e depois, e as violações que surgiram; ou por que não deu para medir. `None` sem
+    /// Cada pasta registrada, antes e depois, e as que passaram a aparecer; ou por que não deu para medir. `None` sem
     /// pasta registrada.
     pub(crate) fn comparar(&self) -> Option<String> {
         // Uma cópia: um envio que chegue durante a medida não espera por ela.
@@ -138,12 +138,12 @@ impl Acompanhamento {
             .map(|(pasta, tipo)| format!("{} ({tipo})", nome_do_modulo(&self.projeto, pasta)))
             .collect();
         let novas = if novas.is_empty() { "nenhuma".to_string() } else { novas.join(", ") };
-        let _ = writeln!(t, "Violações novas: {novas}");
+        let _ = writeln!(t, "Pastas que passaram a aparecer: {novas}");
         Some(t)
     }
 
-    /// A análise com limite 0: assim toda pasta que depende de outra vem medida, com os nomes, viole ou não. O pânico
-    /// vira erro, para não derrubar o lote de quem pediu.
+    /// A análise com limite 0: assim toda pasta que depende de outra vem medida, com os nomes, passe ou não do limite. O
+    /// pânico vira erro, para não derrubar o lote de quem pediu.
     fn medir(&self, analisador: &mut Analisador, config: &Config) -> Result<Resultado, String> {
         let tudo = Config { limite: 0, excluidas: config.excluidas.clone() };
         catch_unwind(AssertUnwindSafe(|| analisador.analisar(&tudo, |_, _| {}))).unwrap_or_else(|_| {
@@ -180,8 +180,8 @@ fn existe(analisador: &Analisador, pasta: &str) -> bool {
     analisador.anterior.as_ref().is_some_and(|a| a.presentes.iter().any(|arquivo| sob(arquivo, pasta)))
 }
 
-/// O LCOM4 de agora, para uma pasta que violava a coesão. Fora de `agora` ela não viola nem depende de ninguém, e só se
-/// sabe que são no máximo 1.
+/// O LCOM4 de agora, para uma pasta que tinha mais de um grupo. Fora de `agora` ela não os tem nem depende de ninguém, e
+/// só se sabe que são no máximo 1.
 fn grupos_agora(agora: &Resultado, pasta: &str) -> String {
     if agora.diagnostico.coesao_nao_avaliada.iter().any(|p| p == pasta) {
         return "não avaliados".into();
@@ -189,7 +189,7 @@ fn grupos_agora(agora: &Resultado, pasta: &str) -> String {
     agora.violacoes.iter().find(|m| m.caminho == pasta).map_or("no máximo 1".into(), |m| m.coesao.valor.to_string())
 }
 
-/// As violações que uma análise com `limite` acusaria, tiradas de uma com limite 0.
+/// O que uma análise com `limite` mostraria, como (pasta, medida), tirado de uma com limite 0.
 fn violacoes_de(agora: &Resultado, limite: usize) -> BTreeSet<(String, &'static str)> {
     let de = |m: &Modulo| {
         let tipos = [(m.acoplamento.valor > limite).then_some("acoplamento"), m.coesao.viola.then_some("coesão")];
@@ -207,8 +207,7 @@ mod tests {
 
     const LIMITE_1: Config = Config { limite: 1, excluidas: Vec::new() };
 
-    /// `app` depende de `x` (dois nomes) e de `y` (um), e viola o acoplamento com limite 1. `loja` depende só de `y` e tem
-    /// dois grupos.
+    /// `app` depende de `x` (dois nomes) e de `y` (um), e passa do limite 1. `loja` depende só de `y` e tem dois grupos.
     fn pequeno(tag: &str) -> Tmp {
         projeto(
             tag,
@@ -247,6 +246,23 @@ mod tests {
     }
 
     #[test]
+    fn a_lista_vai_pelas_areas_e_depois_pelos_grupos() {
+        let t = pequeno("partida-ordem");
+        // `tres` depende de mais que `app`, e por isso vai à frente dela, mesmo depois no alfabeto. `loja` não passa do
+        // limite: com três grupos ou com dois, vem depois de todas as que passam.
+        write(
+            &t.0,
+            "tres/t.go",
+            "package tres\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n\t\"ex.com/app/z\"\n)\nfunc T() { x.F(); y.H(); z.Z() }\n",
+        );
+        write(&t.0, "z/z.go", "package z\nfunc Z() {}\n");
+        let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();
+        let ordem: Vec<(&str, usize, usize)> =
+            r.violacoes.iter().map(|m| (m.caminho.as_str(), m.acoplamento.valor, m.coesao.valor)).collect();
+        assert_eq!(ordem, [("tres", 3, 0), ("app", 2, 0), ("loja", 1, 2)]);
+    }
+
+    #[test]
     fn os_quatro_numeros_de_cada_pasta_enviada() {
         let t = pequeno("partida");
         let (a, texto) = registrado(&t, &LIMITE_1);
@@ -263,7 +279,7 @@ mod tests {
         let t = pequeno("partida-comparacao");
         let (a, _) = registrado(&t, &LIMITE_1);
         let igual = a.comparar().unwrap();
-        assert!(igual.ends_with("Violações novas: nenhuma\n"), "{igual}");
+        assert!(igual.ends_with("Pastas que passaram a aparecer: nenhuma\n"), "{igual}");
 
         // `app` absorve o `y`; `loja` é apagada; `x` passa a depender de dois módulos.
         write(&t.0, "app/a.go", "package app\nimport \"ex.com/app/x\"\nfunc A() { x.F() }\n");
@@ -275,7 +291,7 @@ mod tests {
             a.comparar().unwrap(),
             "app: módulos externos 2 → 1; nomes externos 3 → 1; arquivos 2 → 3\n\
              loja: não existe mais\n\
-             Violações novas: x (acoplamento)\n"
+             Pastas que passaram a aparecer: x (acoplamento)\n"
         );
     }
 
@@ -307,7 +323,7 @@ mod tests {
         // Sem a pasta excluída nos arquivos, e com os nomes da pasta que só viola a coesão.
         assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 6; grupos 2\n"), "{texto}");
         assert_eq!(texto, registro);
-        assert!(texto.ends_with("Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.\n"), "{texto}");
+        assert!(texto.ends_with("- frete: d_frete/, c_frete/, f_frete/\n"), "o texto acaba nos números e nos lugares: {texto}");
     }
 
     #[test]

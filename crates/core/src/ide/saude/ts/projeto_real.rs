@@ -84,6 +84,8 @@ fn um_projeto_real() {
             let alvo = match &aresta.alvo {
                 Alvo::Arquivos(arquivos) => arquivos[0].clone(),
                 Alvo::Pacote(raiz) => juntar(raiz, "package.json"),
+                // O que só liga não é dependência entre os pacotes.
+                Alvo::SoLiga(_) => continue,
             };
             let (de, para) = (membro(&aresta.citacao.arquivo), membro(&alvo));
             if let (Some(de), Some(para)) = (de, para) {

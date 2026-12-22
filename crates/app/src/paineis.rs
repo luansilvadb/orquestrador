@@ -5,6 +5,7 @@ use crate::recursos::icone as ic;
 use crate::tema::{self, cor};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Sizable;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::TestSupportExt;
 use gpui_kit::{div, prelude::*, px, Context, FontWeight, MouseButton, Window};
 
@@ -76,7 +77,6 @@ fn item_status(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
 impl Bancada {
     pub(crate) fn nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alterados = self.telas_ativas().and_then(|t| t.resumo()).map_or(0, |g| g.alterados);
-        let violacoes = self.telas_ativas().map_or(0, |t| t.saude.read(cx).violacoes());
         div()
             .id("nav")
             .flex()
@@ -92,7 +92,8 @@ impl Bancada {
             .child(self.botao_nav("nav-arquivos", Rota::Arquivos, ic::ARQUIVOS, 0, None, cx))
             .child(self.botao_nav("nav-pesquisa", Rota::Pesquisa, ic::PESQUISAR, 0, None, cx))
             .child(self.botao_nav("nav-git", Rota::Git, ic::GIT, alterados, None, cx))
-            .child(self.botao_nav("nav-saude", Rota::Saude, ic::SAUDE, violacoes, Some("Saúde do código"), cx))
+            // Sem número: a Saúde mostra medidas, e uma contagem na barra pareceria pendência.
+            .child(self.botao_nav("nav-saude", Rota::Saude, ic::SAUDE, 0, Some("Saúde do código"), cx))
             // Os anéis de uso, que se encostam embaixo.
             .child(self.uso.clone())
     }
@@ -127,6 +128,7 @@ impl Bancada {
                     .when_some(dica, |d, dica| d.tooltip_texto(dica))
                     .child(icone(caminho, 20., cor::text_tertiary()))
                     .when(badge > 0, |d| {
+                        let numero = gpui_kit::SharedString::from(badge.to_string());
                         d.child(
                             div()
                                 .absolute()
@@ -143,7 +145,7 @@ impl Bancada {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
                                 .justify_center()
-                                .child(badge.to_string()),
+                                .child(div().child(numero.clone()).test_text(numero)),
                         )
                     })
                     .test_support(),

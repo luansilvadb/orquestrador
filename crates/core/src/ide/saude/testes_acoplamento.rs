@@ -25,10 +25,11 @@ fn a_area_e_um_nivel_abaixo_do_que_as_duas_tem_em_comum() {
     }
 }
 
-/// As comuns de um grafo dado pasta a pasta. As citações não contam para isso.
-fn comuns<'a>(pastas: &[(&'a str, &[&'a str])]) -> BTreeMap<&'a str, usize> {
+/// As comuns de um grafo dado pasta a pasta, cada uma com a porcentagem e com o que diz se vale também para as pastas de
+/// fora dela. As citações não contam para isso.
+fn comuns<'a>(pastas: &[(&'a str, &[&'a str])]) -> BTreeMap<&'a str, (usize, bool)> {
     let externos: Externos = pastas.iter().map(|&(pasta, destinos)| (pasta, destinos.iter().map(|&d| (d, Vec::new())).collect())).collect();
-    acoplamento::comuns(&externos).into_iter().collect()
+    acoplamento::comuns(&externos).into_iter().map(|(area, c)| (area, (c.porcentagem, c.para_as_de_fora))).collect()
 }
 
 #[test]
@@ -43,7 +44,7 @@ fn comum_e_o_que_trinta_por_cento_das_pastas_e_no_minimo_cinco_usam() {
             .map(|(p, destinos)| (p, if destinos == [p] { vec!["so"] } else { destinos }))
             .collect();
         let pastas: Vec<(&str, &[&str])> = pastas.iter().map(|(p, d)| (*p, d.as_slice())).collect();
-        comuns(&pastas).get("lib").copied()
+        comuns(&pastas).get("lib").map(|&(porcentagem, _)| porcentagem)
     };
     assert_eq!(resultado(4, 4), None, "quatro pastas não bastam, nem sendo todas");
     assert_eq!(resultado(5, 5), Some(100));
@@ -53,11 +54,177 @@ fn comum_e_o_que_trinta_por_cento_das_pastas_e_no_minimo_cinco_usam() {
 }
 
 #[test]
-fn a_pasta_de_dentro_da_area_nao_e_usuaria_dela() {
-    let dentro: [(&str, &[&str]); 5] =
-        [("lib/a", &["lib/x"]), ("lib/b", &["lib/x"]), ("lib/c", &["lib/x"]), ("lib/d", &["lib/x"]), ("lib/e", &["lib/x"])];
-    // Entre si, `lib/x` é comum; `lib`, a área, não tem ninguém de fora usando.
-    assert_eq!(comuns(&dentro), BTreeMap::from([("lib/x", 100)]));
+fn a_pasta_de_dentro_so_e_usuaria_da_area_pelo_que_esta_direto_nela() {
+    let usam = |destino: &'static str| comuns(&["lib/a", "lib/b", "lib/c", "lib/d", "lib/e"].map(|p| (p, std::slice::from_ref(&destino))));
+    // Pela pasta irmã, `lib/x` é comum; `lib`, a área, não ganha usuária.
+    assert_eq!(usam("lib/x"), BTreeMap::from([("lib/x", (100, true))]));
+    // Pelo que está direto em `lib`, ganha, só para as de dentro; e a raiz, que não tem pasta de fora, também.
+    assert_eq!(usam("lib"), BTreeMap::from([("lib", (100, false))]));
+    assert_eq!(usam(""), BTreeMap::from([("", (100, false))]));
+
+    // Três de fora e duas de dentro: cada lado tem a sua conta.
+    let de_fora_e_de_dentro = |de_dentro: &'static str| {
+        let (fora, dentro) = (["lib/x"], [de_dentro]);
+        let pastas: [(&str, &[&str]); 5] = [("p1", &fora), ("p2", &fora), ("p3", &fora), ("lib/a", &dentro), ("lib/b", &dentro)];
+        comuns(&pastas).get("lib").copied()
+    };
+    assert_eq!(de_fora_e_de_dentro("lib"), Some((100, false)), "para as de dentro, as cinco; para as de fora, três");
+    assert_eq!(de_fora_e_de_dentro("lib/x"), None, "três de fora não bastam");
+}
+
+#[test]
+fn a_area_comum_so_contando_as_de_dentro_nao_sai_da_conta_das_de_fora() {
+    // `usam` pastas de fora dependem de `lib/x`, e cinco de dentro, do que está direto em `lib`.
+    let da_area = |usam: usize| {
+        let (fora, dentro, outra): ([&str; 1], [&str; 1], [&str; 1]) = (["lib/x"], ["lib"], ["so"]);
+        let nomes: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+        let mut pastas: Vec<(&str, &[&str])> =
+            nomes.iter().enumerate().map(|(i, p)| (p.as_str(), if i < usam { &fora[..] } else { &outra[..] })).collect();
+        pastas.extend(["lib/a", "lib/b", "lib/c", "lib/d", "lib/e"].map(|p| (p, &dentro[..])));
+        comuns(&pastas).get("lib").copied()
+    };
+    // Nenhuma de fora: cinco de quinze.
+    assert_eq!(da_area(0), Some((33, false)));
+    // Quatro de fora não bastam para as de fora: a porcentagem é a das nove.
+    assert_eq!(da_area(4), Some((60, false)));
+    // Cinco bastam: vale para os dois lados, e a porcentagem é a das de fora.
+    assert_eq!(da_area(5), Some((33, true)));
+}
+
+/// O `caddy` em miniatura: o pacote da raiz, que quase toda pasta importa, e um módulo que usa também o vizinho.
+#[test]
+fn em_go_o_pacote_da_raiz_que_as_pastas_importam_e_comum() {
+    let usa = "package p\nimport \"ex.com/app\"\n";
+    let t = projeto(
+        "raiz-comum",
+        &[
+            ("go.mod", GO_MOD),
+            ("app.go", "package app\n"),
+            ("modules/http/h.go", "package http\nimport (\n\t\"ex.com/app\"\n\t\"ex.com/app/modules/tls\"\n)\n"),
+            ("modules/tls/t.go", usa),
+            ("modules/log/l.go", usa),
+            ("modules/events/e.go", usa),
+            ("cmd/c.go", usa),
+        ],
+    );
+    let config = Config { limite: 0, ..Config::default() };
+    let r = analisar(&t.0, &config);
+    assert_eq!(r.diagnostico.areas_comuns, [(String::new(), 100)]);
+    assert_eq!(caminhos(&r), ["modules/http"]);
+    let a = &modulo(&r, "modules/http").acoplamento;
+    assert_eq!((a.valor, a.comuns.clone()), (1, vec![String::new()]));
+    // No texto, a raiz vai pelo nome da pasta do projeto.
+    let projeto = t.0.file_name().unwrap().to_string_lossy();
+    let texto = texto_para_chat(&t.0, &config, &r.violacoes);
+    assert!(texto.contains(&format!("\nComuns ao projeto, fora da conta: {projeto}\n")), "{texto}");
+}
+
+#[test]
+fn a_raiz_vira_comum_e_deixa_de_ser_e_o_incremental_da_o_mesmo_que_do_zero() {
+    let usa = "package p\nimport \"ex.com/app\"\n";
+    let t = projeto(
+        "raiz-incremental",
+        &[
+            ("go.mod", GO_MOD),
+            ("app.go", "package app\n"),
+            ("m/m.go", "package m\nimport (\n\t\"ex.com/app\"\n\t\"ex.com/app/x\"\n)\n"),
+            ("x/x.go", "package x\n"),
+            ("p1/p.go", usa),
+            ("p2/p.go", usa),
+            ("p3/p.go", usa),
+        ],
+    );
+    let config = Config { limite: 0, ..Config::default() };
+    let mut analisador = Analisador::novo(&t.0);
+    // A conta de `m`, que nenhuma das mudanças toca, e as áreas comuns.
+    let mut rodar = || {
+        let sem_a_rodada = |mut r: Resultado| {
+            r.diagnostico.arquivos_lidos = 0;
+            r.diagnostico.tempos.clear();
+            r
+        };
+        let incremental = sem_a_rodada(analisador.analisar(&config, |_, _| {}).unwrap());
+        assert_eq!(incremental, sem_a_rodada(analisar(&t.0, &config)));
+        (modulo(&incremental, "m").acoplamento.valor, incremental.diagnostico.areas_comuns)
+    };
+    let comum = vec![(String::new(), 100)];
+    assert_eq!(rodar(), (2, vec![]), "quatro pastas não bastam");
+    crate::testutil::write(&t.0, "p4/p.go", usa);
+    assert_eq!(rodar(), (1, comum.clone()));
+    // A quinta passa a usar uma subpasta: isso não é usar a raiz.
+    crate::testutil::write(&t.0, "p4/p.go", "package p\nimport \"ex.com/app/x\"\n");
+    assert_eq!(rodar(), (2, vec![]));
+    crate::testutil::write(&t.0, "p4/p.go", usa);
+    assert_eq!(rodar(), (1, comum));
+    std::fs::remove_file(t.0.join("p4/p.go")).unwrap();
+    assert_eq!(rodar(), (2, vec![]));
+}
+
+/// O `excalidraw` em miniatura: as pastas de dentro de `comp` dependem do que está direto nela, e `actions`, de fora, de
+/// uma subpasta. `comp` é o chão das de dentro, e continua dependência de `actions`.
+fn com_comum_de_dentro(tag: &str) -> crate::testutil::Tmp {
+    let usa = "package p\nimport (\n\t\"ex.com/app/comp\"\n\t\"ex.com/app/x\"\n)\n";
+    projeto(
+        tag,
+        &[
+            ("go.mod", GO_MOD),
+            ("comp/c.go", "package comp\n"),
+            ("comp/a/a.go", usa),
+            ("comp/b/b.go", usa),
+            ("comp/c/c.go", usa),
+            ("comp/d/d.go", usa),
+            ("comp/e/e.go", usa),
+            ("comp/sub/s.go", "package sub\n"),
+            ("actions/a.go", "package actions\nimport \"ex.com/app/comp/sub\"\n"),
+            ("x/x.go", "package x\n"),
+        ],
+    )
+}
+
+#[test]
+fn a_dependencia_verdadeira_de_quem_esta_fora_continua_na_conta() {
+    let t = com_comum_de_dentro("comum-de-dentro");
+    let config = Config { limite: 0, ..Config::default() };
+    let r = analisar(&t.0, &config);
+    // São sete pastas, contando a própria `comp`, pelo que as de dentro dela importam. `x`, de que seis de fora dele
+    // dependem, é comum para todo mundo; `comp`, só para as de dentro.
+    assert_eq!(r.diagnostico.areas_comuns, [("comp".to_string(), 85), ("x".to_string(), 85)]);
+    assert_eq!(caminhos(&r), ["actions"]);
+    let a = &modulo(&r, "actions").acoplamento;
+    assert_eq!((a.valor, a.areas[0].caminho.as_str(), a.comuns.len()), (1, "comp", 0));
+    assert!(r.diagnostico.texto().contains("\n  comp  (usada por 85% das pastas)\n"), "{}", r.diagnostico.texto());
+}
+
+#[test]
+fn a_area_comum_de_um_lado_passa_ao_outro_e_o_incremental_da_o_mesmo_que_do_zero() {
+    let t = com_comum_de_dentro("comum-de-dentro-incremental");
+    let config = Config { limite: 0, ..Config::default() };
+    let mut analisador = Analisador::novo(&t.0);
+    let mut rodar = || {
+        let sem_a_rodada = |mut r: Resultado| {
+            r.diagnostico.arquivos_lidos = 0;
+            r.diagnostico.tempos.clear();
+            r
+        };
+        let incremental = sem_a_rodada(analisador.analisar(&config, |_, _| {}).unwrap());
+        assert_eq!(incremental, sem_a_rodada(analisar(&t.0, &config)));
+        let de_actions = incremental.violacoes.iter().find(|m| m.caminho == "actions").map_or(0, |m| m.acoplamento.valor);
+        (de_actions, incremental.diagnostico.areas_comuns.iter().any(|(area, _)| area == "comp"))
+    };
+    let usa = "package p\nimport \"ex.com/app/comp/sub\"\n";
+    assert_eq!(rodar(), (1, true));
+    // Com `actions`, são cinco de fora.
+    for p in ["p1", "p2", "p3", "p4"] {
+        crate::testutil::write(&t.0, &format!("{p}/p.go"), usa);
+    }
+    assert_eq!(rodar(), (0, true));
+    std::fs::remove_file(t.0.join("p4/p.go")).unwrap();
+    assert_eq!(rodar(), (1, true));
+    // Sem o que está direto em `comp` entre as de dentro, ela deixa de ser comum para elas.
+    for p in ["a", "b", "c", "d", "e"] {
+        crate::testutil::write(&t.0, &format!("comp/{p}/{p}.go"), "package p\nimport \"ex.com/app/x\"\n");
+    }
+    assert_eq!(rodar(), (1, false));
 }
 
 /// Um sorteio de 64 bits (xorshift), com a semente fixa de cada teste.
@@ -77,8 +244,9 @@ const POOL: [&str; 20] = [
     "f/g/1.f", "f/h/1.f", "ui/1.f", "ui/i/1.f", "ui/j/1.f", "lib/1.f", "lib/k/1.f", "lib/k/l/1.f",
 ];
 
-/// Os que mais se importam: sem eles quase nada chega a comum.
-const POPULARES: [&str; 3] = ["ui/i/1.f", "ui/j/1.f", "lib/k/1.f"];
+/// Os que mais se importam: sem eles quase nada chega a comum. Os dois últimos estão direto numa pasta que tem outras
+/// dentro, a raiz e `a`: é neles que a de dentro conta como usuária.
+const POPULARES: [&str; 5] = ["ui/i/1.f", "ui/j/1.f", "lib/k/1.f", "r.f", "a/1.f"];
 
 /// A pasta da regra escrita de novo, por componentes do caminho.
 fn area_direta(pasta: &str, destino: &str) -> String {
@@ -89,13 +257,13 @@ fn area_direta(pasta: &str, destino: &str) -> String {
 }
 
 fn dentro(caminho: &str, pasta: &str) -> bool {
-    caminho == pasta || caminho.starts_with(&format!("{pasta}/"))
+    pasta.is_empty() || caminho == pasta || caminho.starts_with(&format!("{pasta}/"))
 }
 
 #[test]
 fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
     let mut s = Sorteio(0xa7ea);
-    let (mut com_comum, mut agrupou, mut diminuiu) = (0, 0, 0);
+    let (mut com_comum, mut agrupou, mut diminuiu, mut por_dentro, mut raiz_comum, mut so_de_dentro) = (0, 0, 0, 0, 0, 0);
     for caso in 0..3_000 {
         let pares: Vec<(&str, &str)> = (0..1 + s.ate(50))
             .map(|_| {
@@ -106,20 +274,26 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
             .filter(|(de, para)| de != para)
             .collect();
 
-        // Hoje, sem área nem comum: as pastas de fora de cada uma.
-        let mut hoje: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        // Sem área nem comum: as pastas de fora de cada uma.
+        let mut por_pasta: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for &(de, para) in &pares {
             let mut pasta = pasta_de(de);
             while !pasta.is_empty() && !dentro(para, pasta) {
-                hoje.entry(pasta).or_default().insert(pasta_de(para));
+                por_pasta.entry(pasta).or_default().insert(pasta_de(para));
                 pasta = pasta_de(pasta);
             }
         }
-        let usuarias = |area: &str| {
-            let de_fora = hoje.iter().filter(|(pasta, _)| !dentro(pasta, area));
-            de_fora.filter(|(_, destinos)| destinos.iter().any(|d| dentro(d, area))).count()
+        // As de fora da área usam qualquer coisa de dentro dela; as de dentro, o que está direto nela.
+        let de_fora = |area: &str| {
+            por_pasta.iter().filter(|(pasta, destinos)| !dentro(pasta, area) && destinos.iter().any(|d| dentro(d, area))).count()
         };
-        let comum = |area: &str| !area.is_empty() && usuarias(area) >= 5 && usuarias(area) * 10 >= hoje.len() * 3;
+        let de_dentro = |area: &str| por_pasta.iter().filter(|(pasta, destinos)| dentro(pasta, area) && destinos.contains(area)).count();
+        let basta = |n: usize| n >= 5 && n * 10 >= por_pasta.len() * 3;
+        // A regra anterior à raiz comum: só as de fora contam, para todo mundo.
+        let comum_so_pelas_de_fora = |area: &str| basta(de_fora(area));
+        let comum = |pasta: &str, area: &str| {
+            comum_so_pelas_de_fora(area) || (dentro(pasta, area) && basta(de_fora(area) + de_dentro(area)))
+        };
 
         let arestas: Vec<Aresta> = pares
             .iter()
@@ -133,17 +307,32 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
         let modulos = medidas::violacoes(&POOL, &POOL, &refs, &[], &[], &Default::default(), 0, &mut diagnostico);
 
         let mut todas_as_comuns = BTreeMap::new();
-        for (&pasta, destinos) in &hoje {
+        for (&pasta, destinos) in &por_pasta {
             let (mut contam, mut fora): (BTreeMap<String, BTreeSet<&str>>, BTreeSet<String>) = Default::default();
             for &destino in destinos {
                 let area = area_direta(pasta, destino);
-                if comum(&area) {
-                    todas_as_comuns.insert(area.clone(), usuarias(&area) * 100 / hoje.len());
+                if comum(pasta, &area) {
+                    let usuarias = if comum_so_pelas_de_fora(&area) { de_fora(&area) } else { de_fora(&area) + de_dentro(&area) };
+                    todas_as_comuns.insert(area.clone(), usuarias * 100 / por_pasta.len());
                     fora.insert(area);
                 } else {
                     contam.entry(area).or_default().insert(destino);
                 }
             }
+            // O número nunca passa do que seria sem nenhuma área comum.
+            let todas: BTreeSet<String> = destinos.iter().map(|d| area_direta(pasta, d)).collect();
+            assert!(contam.len() <= todas.len(), "caso {caso}, `{pasta}`: {contam:?} > {todas:?}");
+            // E, contra a regra anterior, só se perde uma área que contém a pasta: de quem está fora dela, a conta é a mesma.
+            let antes: BTreeSet<String> = todas.iter().filter(|area| !comum_so_pelas_de_fora(area)).cloned().collect();
+            let agora: BTreeSet<String> = contam.keys().cloned().collect();
+            assert!(agora.is_subset(&antes), "caso {caso}, `{pasta}`: {agora:?} fora de {antes:?}");
+            assert!(antes.difference(&agora).all(|area| dentro(pasta, area)), "caso {caso}, `{pasta}`: {antes:?} -> {agora:?}");
+            if !destinos.iter().any(|d| dentro(pasta, d)) {
+                assert_eq!(agora, antes, "caso {caso}, `{pasta}`");
+            }
+            por_dentro += usize::from(agora.len() < antes.len());
+            raiz_comum += usize::from(fora.contains(""));
+            so_de_dentro += usize::from(contam.keys().any(|area| !dentro(pasta, area) && basta(de_fora(area) + de_dentro(area))));
             let Some(m) = modulos.iter().find(|m| m.caminho == pasta) else {
                 assert!(contam.is_empty(), "caso {caso}: falta `{pasta}`, com {contam:?}");
                 continue;
@@ -163,8 +352,10 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
         let diagnosticadas: BTreeMap<String, usize> = diagnostico.areas_comuns.into_iter().collect();
         assert_eq!(diagnosticadas, todas_as_comuns, "caso {caso}: {pares:?}");
     }
-    // O sorteio passa pelos dois efeitos da regra, muitas vezes.
-    assert!(com_comum > 1000 && agrupou > 1000 && diminuiu > 1000, "{com_comum}, {agrupou}, {diminuiu}");
+    // O sorteio passa muitas vezes pelos efeitos da regra, inclusive o de uma área comum só de um lado: contada por quem
+    // está fora e fora da conta de quem está dentro.
+    let contagens = [com_comum, agrupou, diminuiu, por_dentro, raiz_comum, so_de_dentro];
+    assert!(contagens.iter().all(|&n| n > 1000), "{contagens:?}");
 }
 
 /// `m` usa duas pastas de `ui`, `x`, o `comum` que cinco outras usam e, por `m/sub`, `y` e duas pastas de `m/irmao`.
@@ -206,7 +397,7 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
 
     let de_m = "m\n\
                 Partida: módulos externos 3; nomes externos 4; arquivos 4\n\
-                Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
+                Acoplamento eferente (Ce): 3 módulos externos.\n\
                 - ui:\n\
                 \x20 - ui/a (mesmo pacote): m.go:3, sub/s.go:3\n\
                 \x20   Nome, grau 1: a\n\
@@ -220,7 +411,7 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
     // Em `m/sub`, o que `m` detalha só se cita; a área de dentro de `m` é só dela.
     let de_sub = "m/sub\n\
                   Partida: módulos externos 3; nomes externos 4; arquivos 1\n\
-                  Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
+                  Acoplamento eferente (Ce): 3 módulos externos.\n\
                   Ligações detalhadas em m: ui/a, y (2)\n\
                   - m/irmao:\n\
                   \x20 - m/irmao/i1 (mesmo pacote): s.go:6\n\
@@ -229,8 +420,8 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
                   \x20   Nome, grau 1: i2\n\
                   Comuns ao projeto, fora da conta: comum\n";
     let texto = texto_para_chat(&t.0, &config, &r.violacoes);
-    let esperado = format!("Saúde do código: 2 módulos com violação.\n\n{de_m}\n{de_sub}\nCritério");
-    assert!(texto.starts_with(&esperado), "{texto}");
+    let esperado = format!("Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n\n{de_m}\n{de_sub}");
+    assert_eq!(texto, esperado);
 
     // Sozinha, a área de uma pasta só, mais funda que ela, também diz as duas.
     let sozinha = texto_para_chat(&t.0, &config, [modulo(&r, "m/sub")]);
@@ -262,6 +453,6 @@ fn a_partida_conta_areas_e_o_numero_cai_quando_uma_vira_comum() {
     let texto = acompanhamento.comparar().unwrap();
     let esperado = "m: módulos externos 3 → 2; nomes externos 4 → 3; arquivos 4 → 4\n\
                     m/sub: módulos externos 3 → 2; nomes externos 4 → 3; arquivos 1 → 1\n\
-                    Violações novas: nenhuma\n";
+                    Pastas que passaram a aparecer: nenhuma\n";
     assert_eq!(texto, esperado);
 }

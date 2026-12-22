@@ -1,7 +1,7 @@
 //! O leitor de Go: as declarações `import`, resolvidas pelo caminho de módulo de cada `go.mod` do projeto. A unidade de
 //! import do Go é o pacote, que é uma pasta, então todo alvo interno é uma pasta, e os arquivos de um pacote se usam sem
 //! import. Para a conascência, o que o arquivo escreve como `pacote.Nome`.
-use super::caminho::{pasta_de, sob};
+use super::caminho::{nome_de, pasta_de, sob};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Linhas, Preparado, Projeto, Resolucao, MUITOS_ARGUMENTOS};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -70,6 +70,12 @@ impl Leitor for Go {
 
     fn manifestos(&self) -> &'static [&'static str] {
         &["go.mod"]
+    }
+
+    /// O que a ferramenta do Go não compila: o que está em `testdata` e o que começa por `_` ou `.`, pasta ou arquivo. São
+    /// dados de teste e rascunhos, cujos imports não são do projeto.
+    fn ignora(&self, caminho: &str) -> bool {
+        ignorada(pasta_de(caminho)) || nome_de(caminho).starts_with(['_', '.'])
     }
 
     fn preparar(&self, _caminho: &str, texto: &str) -> Option<Preparado> {
@@ -157,7 +163,8 @@ impl Leitor for Go {
                     let quantas = dele.count() + de_tipo.count();
                     ligacoes.extend(std::iter::repeat_n(Ligacao::ChamadaIncerta { alvos: Some(vec![alvo.clone()]) }, quantas));
                 }
-                Some("_") => ligacoes.push(so_o_pacote()),
+                // Não usa nome nenhum, só faz o pacote se registrar: a dependência conta, e renomeá-lo não mexe aqui.
+                Some("_") => {}
                 apelido => {
                     // Sem apelido, o nome no código é o do `package`, que nem sempre é o fim do caminho.
                     let Some(qualificador) = apelido.map(str::to_string).or_else(|| declarado.clone()) else {
@@ -215,7 +222,11 @@ impl Leitor for Go {
         };
         let Some(&(_, raiz, resto)) = escolhido else { return Resolucao::NaoResolvida("mais de um go.mod com este caminho de módulo".into()) };
         let pasta = [raiz, resto].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
-        if projeto.arquivos_de(&pasta).iter().any(|nome| nome.ends_with(".go")) {
+        // Importada por extenso, o Go compila a pasta que ignora, mas ela fica fora da análise, como a excluída: não conta e
+        // não é dúvida.
+        if ignorada(&pasta) {
+            Resolucao::Externa
+        } else if projeto.arquivos_de(&pasta).iter().any(|nome| nome.ends_with(".go") && !nome.starts_with(['_', '.'])) {
             Resolucao::Interna(format!("{pasta}/"))
         } else {
             Resolucao::NaoResolvida("pacote não encontrado".into())
@@ -225,6 +236,11 @@ impl Leitor for Go {
     fn pacote_implicito(&self) -> bool {
         true
     }
+}
+
+/// Se a ferramenta do Go ignora o que está em `pasta`.
+fn ignorada(pasta: &str) -> bool {
+    pasta.split('/').any(|parte| parte == "testdata" || parte.starts_with(['_', '.']))
 }
 
 /// O caminho de módulo de um `go.mod`: a diretiva `module`, com ou sem aspas ou parênteses.
@@ -555,6 +571,62 @@ mod tests {
         assert_eq!(achados.iter().map(|i| i.especificador.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d", "e", "f", "g"]);
         assert_eq!((achados[0].linha, achados[0].coluna, achados[0].trecho.as_str()), (4, 4, "n \"a\""));
         assert_eq!((achados[4].linha, achados[4].coluna, achados[4].trecho.as_str()), (7, 7, "`d`; \"e\""));
+    }
+
+    /// O `imports.go` do `caddy`: só registra os módulos.
+    #[test]
+    fn import_em_branco_conta_como_dependencia_e_nao_da_nome() {
+        let t = projeto(
+            "em-branco",
+            &[
+                ("padrao/imports.go", "package padrao\nimport (\n\t_ \"ex.com/app/a\"\n\t_ \"ex.com/app/b\"\n)\n"),
+                ("a/a.go", "package a\n"),
+                ("b/b.go", "package b\n"),
+                ("usa/u.go", "package usa\nimport \"ex.com/app/a\"\nfunc f() { a.F() }\n"),
+            ],
+        );
+        let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+        let a = &modulo(&r, "padrao").acoplamento;
+        assert_eq!(a.valor, 2);
+        assert!(a.dependencias().all(|d| d.nomes.is_empty() && d.citacoes.len() == 1));
+        // Só o par que usa o nome.
+        assert_eq!(r.diagnostico.conascencia_de_nome.total, 1);
+    }
+
+    #[test]
+    fn o_que_a_ferramenta_do_go_ignora_nao_se_le() {
+        for ignorado in ["testdata/a.go", "m/testdata/x/a.go", "_rascunho/a.go", "m/.oculta/a.go", "m/_a.go", "m/.a.go"] {
+            assert!(Go.ignora(ignorado), "{ignorado}");
+        }
+        // Só a pasta `testdata`, e o nome que só tem o `_` no meio.
+        for lido in ["testdata.go", "meutestdata/a.go", "testdata2/a.go", "m/a_test.go", "m_n/a.go"] {
+            assert!(!Go.ignora(lido), "{lido}");
+        }
+
+        let quebrado = "package x\nimport \"ex.com/app/nada\"\nimport \"ex.com/app/lib\"\nfunc f( {\n";
+        let t = projeto(
+            "ignorados",
+            &[
+                ("m/m.go", "package m\n"),
+                ("m/testdata/x.go", quebrado),
+                ("m/_antigo/y.go", quebrado),
+                ("m/_z.go", quebrado),
+                ("lib/lib.go", "package lib\n"),
+                // Importar por extenso o que se ignora não conta nem vira dúvida.
+                ("q/q.go", "package q\nimport \"ex.com/app/m/testdata\"\n"),
+                // A pasta que só tem arquivo ignorado não é um pacote.
+                ("so/_s.go", "package so\n"),
+                ("p/p.go", "package p\nimport \"ex.com/app/so\"\n"),
+            ],
+        );
+        let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+        assert!(r.violacoes.is_empty(), "{:?}", caminhos(&r));
+        let d = &r.diagnostico;
+        assert_eq!((d.arquivos_analisados, d.dependencias_resolvidas), (4, 0));
+        assert!(d.com_erro_de_sintaxe.is_empty(), "{:?}", d.com_erro_de_sintaxe);
+        let nao: Vec<(&str, &str)> = d.nao_resolvidos.iter().map(|n| (n.citacao.arquivo.as_str(), &*n.motivo)).collect();
+        assert_eq!(nao, [("p/p.go", "pacote não encontrado")]);
+        assert_eq!(d.coesao_nao_avaliada, ["", "p"]);
     }
 
     #[test]

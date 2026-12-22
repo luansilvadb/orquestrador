@@ -689,7 +689,7 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     assert_eq!(alvos, ["base/src", "base/src/ide"]);
     let citacao = &m.acoplamento.areas[0].dependencias[0].citacoes[0];
     assert_eq!((citacao.arquivo.as_str(), citacao.linha, citacao.coluna, citacao.trecho.as_str()), ("app/src/m/b_nota.rs", 2, 5, "nucleo::util::aviso();"));
-    assert_eq!(caminhos(&r), ["app/src/m", "app", "app/src"]);
+    assert_eq!(caminhos(&r), ["app", "app/src", "app/src/m"]);
 
     // Com a base fora da análise, depender dela não conta nem vira dúvida.
     let config = Config { limite: 0, excluidas: vec!["base/".into()] };
@@ -856,13 +856,14 @@ fn glob_por_reexportacao_ou_em_cadeia_nao_deixa_o_nome_cair_na_crate() {
         ("a/src/cadeia.rs", &cadeia),
     ]));
     assert_eq!(r.alvos("a/src/reexportado.rs"), ["a/src/a.rs"]);
+    // O da `outra` não alcança o pacote `a`: não há dúvida, e o `util` dela não vira a crate `util`.
     assert_eq!(r.alvos("a/src/de_outra.rs"), ["outra/src/lib.rs"]);
     // O caminho do segundo `use *` se resolve pelo primeiro; o que ele traz é que fica sem certeza.
     assert_eq!(r.alvos("a/src/cadeia.rs"), ["a/src/c/d/mod.rs", "a/src/c/mod.rs"]);
     assert_eq!(r.alvos("a/src/e/do_pai.rs"), ["a/src/e/dentro/mod.rs", "a/src/e/mod.rs"]);
     assert_eq!(
         r.duvidas(),
-        [("a/src/e/do_pai.rs", 4, OPACO), ("a/src/reexportado.rs", 3, OPACO), ("a/src/de_outra.rs", 3, OPACO), ("a/src/cadeia.rs", 4, OPACO)]
+        [("a/src/e/do_pai.rs", 4, OPACO), ("a/src/reexportado.rs", 3, OPACO), ("a/src/cadeia.rs", 4, OPACO)]
     );
 }
 
@@ -998,6 +999,243 @@ fn glob_de_fora_no_pai_so_nao_desvia_o_submodulo_que_se_usa_como_modulo() {
     assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
 }
 
+/// O `nushell` em miniatura: o `nu-protocol` reexporta um módulo privado por glob, o prelude do `nu-engine` faz glob por
+/// esse caminho, que o leitor não segue, e os comandos fazem glob do prelude. O `nu-test-support` depende dos comandos, e
+/// os comandos e o motor dependem dele só nos testes.
+fn nushell_pequeno<'a>(extras: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut arquivos = vec![
+        ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"protocolo\", \"motor\", \"comando\", \"apoio\", \"util\"]\n"),
+        ("protocolo/Cargo.toml", "[package]\nname = \"protocolo\"\n"),
+        ("protocolo/src/lib.rs", "mod errors;\npub use errors::*;\n"),
+        ("protocolo/src/errors/mod.rs", "pub mod shell_error;\n"),
+        ("protocolo/src/errors/shell_error/mod.rs", "pub mod io;\n"),
+        ("protocolo/src/errors/shell_error/io.rs", "pub struct IoError;\n"),
+        (
+            "motor/Cargo.toml",
+            "[package]\nname = \"motor\"\n[dependencies]\nprotocolo = { path = \"../protocolo\" }\n[dev-dependencies]\napoio = { path = \"../apoio\" }\n",
+        ),
+        ("motor/src/lib.rs", "pub mod command_prelude;\n"),
+        ("motor/src/command_prelude.rs", "pub use protocolo::{\n    shell_error::{io::*},\n};\n"),
+        ("util/Cargo.toml", "[package]\nname = \"util\"\n"),
+        ("util/src/lib.rs", "pub fn g() {}\n"),
+        (
+            "comando/Cargo.toml",
+            "[package]\nname = \"comando\"\n[dependencies]\nmotor = { path = \"../motor\" }\nutil = { path = \"../util\" }\n\
+             [dev-dependencies]\napoio = { path = \"../apoio\" }\n",
+        ),
+        ("apoio/Cargo.toml", "[package]\nname = \"apoio\"\n[dependencies]\ncomando = { path = \"../comando\" }\n"),
+        ("apoio/src/lib.rs", "pub mod tudo;\n"),
+        ("apoio/src/tudo.rs", ""),
+    ];
+    arquivos.extend_from_slice(extras);
+    arquivos
+}
+
+/// Usa o que o prelude não mostra: a crate `util`, um módulo que só existe noutra crate e o `std`.
+const USA_O_PRELUDE: &str = "use motor::command_prelude::*;\npub fn f() {\n    util::g();\n    shell_error::io::nada();\n    std::mem::drop(1);\n}\n";
+
+#[test]
+fn glob_de_outra_crate_que_nao_alcanca_o_pacote_nao_deixa_em_duvida() {
+    let r = resolver(&nushell_pequeno(&[
+        ("comando/src/lib.rs", "mod usa;\nmod meio;\nmod pelo_meio;\n"),
+        ("comando/src/usa.rs", USA_O_PRELUDE),
+        // O glob do próprio pacote leva ao de fora: o de fora continua sem pôr em dúvida.
+        ("comando/src/meio.rs", "pub use motor::command_prelude::*;\n"),
+        ("comando/src/pelo_meio.rs", "use crate::meio::*;\npub fn f() {\n    util::g();\n}\n"),
+    ]));
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+    assert_eq!(r.alvos("comando/src/usa.rs"), ["motor/src/command_prelude.rs", "util/src/lib.rs"]);
+    assert_eq!(r.alvos("comando/src/pelo_meio.rs"), ["comando/src/meio.rs", "util/src/lib.rs"]);
+}
+
+#[test]
+fn glob_que_alcanca_o_pacote_continua_em_duvida_quando_nao_se_segue() {
+    let mut arquivos = nushell_pequeno(&[
+        ("comando/src/lib.rs", "pub mod reexporta;\nmod w;\nmod proprio;\nmod do_apoio;\npub mod prelude;\n"),
+        ("comando/src/w.rs", "pub mod util {}\n"),
+        ("comando/src/reexporta.rs", "pub use crate::w as alvo;\n"),
+        ("comando/src/prelude.rs", "pub use crate::reexporta::alvo::*;\n"),
+        // Do próprio pacote.
+        ("comando/src/proprio.rs", "use crate::reexporta::alvo::*;\npub fn f() {\n    util::g();\n}\n"),
+        // De uma `dev-dependency` que depende deste pacote e pode trazer o que é dele.
+        ("comando/src/do_apoio.rs", "use apoio::tudo::*;\npub fn f() {\n    util::g();\n}\n"),
+        // O teste de integração vê a lib do pacote como outra crate, mas os arquivos são dele.
+        ("comando/tests/t.rs", "use comando::prelude::*;\nfn f() {\n    util::g();\n}\n"),
+    ]);
+    let tudo = arquivos.iter_mut().find(|(caminho, _)| *caminho == "apoio/src/tudo.rs").unwrap();
+    tudo.1 = "pub use comando::reexporta::alvo::*;\n";
+    let r = resolver(&arquivos);
+    assert_eq!(r.duvidas(), [("comando/src/proprio.rs", 3, OPACO), ("comando/src/do_apoio.rs", 3, OPACO), ("comando/tests/t.rs", 3, OPACO)]);
+}
+
+/// Como o `test_parser.rs` do `nushell`: o glob da própria lib passa por um de outra crate, que se segue e não tem `mock`.
+#[test]
+fn glob_de_outra_crate_que_se_segue_e_nao_tem_o_nome_nao_disputa_com_o_submodulo() {
+    let r = resolver(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"outra\"]\n"),
+        ("outra/Cargo.toml", "[package]\nname = \"outra\"\n"),
+        ("outra/src/lib.rs", "pub fn f() {}\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n[dependencies]\noutra = { path = \"../outra\" }\n"),
+        ("a/src/lib.rs", "pub use outra::*;\n"),
+        ("a/tests/t.rs", "use a::*;\nuse mock::X;\n#[cfg(test)]\nmod mock {\n    pub struct X;\n}\nfn g() {\n    mock::X;\n}\n"),
+    ]);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+}
+
+#[test]
+fn glob_nao_poe_em_duvida_as_bibliotecas_da_linguagem() {
+    let usa = "use crate::reexporta::alvo::*;\nuse std::path::Path;\nuse core::fmt;\npub fn f() {\n    std::mem::drop(1);\n    core::mem::drop(2);\n    \
+               alloc::vec::Vec::<u8>::new();\n    proc_macro::TokenStream::new();\n    test::black_box(3);\n}\n";
+    let projeto = |lib: &'static str, estat: &'static str, usa: &str| {
+        resolver(&[
+            ("Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("src/lib.rs", lib),
+            ("src/reexporta.rs", "pub use crate::w as alvo;\n"),
+            ("src/w.rs", ""),
+            // Como o `mod std;` e o `mod core;` do `nu_plugin_polars`, que fora de `estat` ninguém vê.
+            ("src/estat/mod.rs", estat),
+            ("src/estat/std.rs", ""),
+            ("src/estat/core.rs", ""),
+            ("src/usa.rs", usa),
+        ])
+    };
+    let privados = "mod std;\nmod core;\n#[cfg(test)]\nmod test {}\n";
+    let r = projeto("mod estat;\nmod reexporta;\nmod w;\nmod usa;\n", privados, usa);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+    // Um `core` do projeto que se vê dali pode ser o que o glob traz; já um `use core::…` escrito prova que é o da linguagem.
+    let visivel = "pub mod estat;\nmod reexporta;\nmod w;\nmod usa;\n";
+    let r = projeto(visivel, "mod std;\npub mod core;\n", usa);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+    let sem_use = "use crate::reexporta::alvo::*;\npub fn f() {\n    core::mem::drop(2);\n}\n";
+    let r = projeto(visivel, "mod std;\npub mod core;\n", sem_use);
+    assert_eq!(r.duvidas(), [("src/usa.rs", 3, OPACO)]);
+}
+
+#[test]
+fn include_str_so_liga_na_coesao_e_include_conta_no_acoplamento() {
+    let t = Tmp::new("orq-saude-rust", "lido");
+    let grupo = |a: &str, b: &str| format!("use super::{a};\nuse super::{b};\n");
+    for (caminho, texto) in [
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n".to_string()),
+        // O caso do `nu-command/src`: a documentação lida do README não é dependência da pasta da crate.
+        ("a/src/lib.rs", "#![doc = include_str!(\"../README.md\")]\nmod m;\n".to_string()),
+        ("a/README.md", "a\n".to_string()),
+        ("a/src/m/mod.rs", "mod a_nota;\nmod b_nota;\nmod c_nota;\nmod d_frete;\nmod e_frete;\nmod f_frete;\n".to_string()),
+        ("a/src/m/a_nota.rs", grupo("b_nota", "c_nota")),
+        ("a/src/m/b_nota.rs", String::new()),
+        ("a/src/m/c_nota.rs", String::new()),
+        ("a/src/m/d_frete.rs", grupo("e_frete", "f_frete")),
+        ("a/src/m/e_frete.rs", String::new()),
+        ("a/src/m/f_frete.rs", String::new()),
+    ] {
+        write(&t.0, caminho, texto);
+    }
+    let config = Config { limite: 0, ..Config::default() };
+    let mut analisador = Analisador::novo(&t.0);
+    let r = analisador.analisar(&config, |_, _| {}).unwrap();
+    assert_eq!(caminhos(&r), ["a/src/m"]);
+    assert_eq!((modulo(&r, "a/src/m").coesao.valor, r.diagnostico.dependencias_resolvidas), (2, 4));
+
+    // Ler o outro grupo como texto junta os dois, sem virar dependência.
+    write(&t.0, "a/src/m/a_nota.rs", grupo("b_nota", "c_nota") + "const D: &[u8] = include_bytes!(\"d_frete.rs\");\n");
+    let r = analisador.analisar(&config, |_, _| {}).unwrap();
+    assert!(caminhos(&r).is_empty(), "{:?}", caminhos(&r));
+    assert_eq!(r.diagnostico.dependencias_resolvidas, 4);
+    assert_eq!(analisar(&t.0, &config).violacoes, r.violacoes);
+
+    // O `include!` é código: a pasta passa a depender da de fora.
+    write(&t.0, "a/fora/tabela.rs", "const T: u8 = 0;\n");
+    write(&t.0, "a/src/lib.rs", "include!(\"../fora/tabela.rs\");\nmod m;\n");
+    let r = analisador.analisar(&config, |_, _| {}).unwrap();
+    assert_eq!(caminhos(&r), ["a/src"]);
+    assert_eq!(modulo(&r, "a/src").acoplamento.areas[0].caminho, "a/fora");
+    assert_eq!(analisar(&t.0, &config).violacoes, r.violacoes);
+}
+
+#[test]
+fn so_o_que_e_lido_como_texto_nao_forma_grupo() {
+    let t = Tmp::new("orq-saude-rust", "so-lido");
+    for (caminho, texto) in [
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("a/src/lib.rs", "mod m;\n"),
+        ("a/src/m/mod.rs", "mod a_nota;\nmod b_nota;\nmod c_nota;\nmod d_frete;\nmod e_frete;\nmod f_frete;\n"),
+        ("a/src/m/a_nota.rs", "use super::b_nota;\nuse super::c_nota;\n"),
+        ("a/src/m/b_nota.rs", ""),
+        ("a/src/m/c_nota.rs", ""),
+        ("a/src/m/d_frete.rs", "const E: &str = include_str!(\"e_frete.rs\");\nconst F: &str = include_str!(\"f_frete.rs\");\n"),
+        ("a/src/m/e_frete.rs", ""),
+        ("a/src/m/f_frete.rs", ""),
+    ] {
+        write(&t.0, caminho, texto);
+    }
+    let r = analisar(&t.0, &Config::default());
+    assert!(caminhos(&r).is_empty(), "{:?}", caminhos(&r));
+}
+
+#[test]
+fn a_analise_incremental_refaz_o_que_o_glob_de_outra_crate_decide() {
+    let t = Tmp::new("orq-saude-rust", "alheio");
+    let extras = [("comando/src/lib.rs", "mod usa;\nmod reexporta;\nmod w;\n"), ("comando/src/usa.rs", USA_O_PRELUDE), ("comando/src/reexporta.rs", ""), ("comando/src/w.rs", "")];
+    for (caminho, texto) in nushell_pequeno(&extras) {
+        write(&t.0, caminho, texto);
+    }
+    let mut analisador = Analisador::novo(&t.0);
+    let mut confere = |esperadas: usize| {
+        let r = analisador.analisar(&Config::default(), |_, _| {}).unwrap();
+        let zero = analisar(&t.0, &Config::default());
+        let de = |r: &crate::ide::saude::Resultado| (r.violacoes.clone(), r.diagnostico.nao_resolvidos.clone(), r.diagnostico.coesao_nao_avaliada.clone());
+        assert_eq!(de(&r), de(&zero));
+        assert_eq!(r.diagnostico.nao_resolvidos.len(), esperadas, "{:?}", r.diagnostico.nao_resolvidos);
+    };
+    confere(0);
+    // O motor passa a depender dos comandos: o glob do prelude parte do protocolo, que continua sem alcançá-los.
+    write(
+        &t.0,
+        "motor/Cargo.toml",
+        "[package]\nname = \"motor\"\n[dependencies]\nprotocolo = { path = \"../protocolo\" }\ncomando = { path = \"../comando\" }\n",
+    );
+    confere(0);
+    // Só o código muda: o glob passa a partir dos comandos, e pode trazer o que é deles.
+    write(&t.0, "motor/src/command_prelude.rs", "pub use comando::reexporta::alvo::*;\n");
+    write(&t.0, "comando/src/reexporta.rs", "pub use crate::w as alvo;\n");
+    confere(2);
+    // E com o prelude por um caminho que se segue, nada fica em dúvida.
+    write(&t.0, "motor/src/command_prelude.rs", "pub use protocolo::IoError;\n");
+    confere(0);
+}
+
+/// A miniatura do `nu-parser/tests/test_parser.rs` do nushell: o `#[case::nome]` do `rstest`, num arquivo com um `use *`
+/// que não se segue, era lido como caminho até o módulo `case` do projeto.
+#[test]
+fn o_nome_de_um_atributo_so_e_do_projeto_com_o_primeiro_pedaco_a_vista() {
+    let r = resolver(&[
+        ("parser/Cargo.toml", "[package]\nname = \"parser\"\n[dependencies]\nrstest = \"1\"\n"),
+        ("parser/src/lib.rs", "mod errors;\npub mod marcas;\npub use errors::*;\npub use shell::io::*;\n"),
+        // O `case` do nushell: um módulo fundo, que nenhum dos testes vê.
+        ("parser/src/errors.rs", "pub mod shell;\nmod case;\n"),
+        ("parser/src/errors/case.rs", ""),
+        ("parser/src/errors/shell.rs", "pub mod io;\n"),
+        ("parser/src/errors/shell/io.rs", ""),
+        ("parser/src/marcas.rs", ""),
+        (
+            "parser/tests/arvore.rs",
+            "use parser::*;\n#[rstest]\n#[case::no_backup(parser::marcas::VALOR)]\nfn a(#[case] v: u8) {}\n\
+             macro_de_fora! {\n    #[case::em_macro(1)]\n    fn b() {}\n}\n",
+        ),
+        // Sem a árvore, lido por fichas.
+        ("parser/tests/fichas.rs", "use parser::*;\n#[case::com_erro(1)]\nfn c() {}\n("),
+        ("parser/tests/a_vista.rs", "mod apoio;\n#[apoio::teste]\nfn d() {}\n"),
+        ("parser/tests/apoio.rs", ""),
+        ("parser/tests/de_crate.rs", "#[parser::marcas::teste]\nfn e() {}\n"),
+    ]);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+    // O argumento do atributo continua lido.
+    assert_eq!(r.alvos("parser/tests/arvore.rs"), ["parser/src/lib.rs", "parser/src/marcas.rs"]);
+    assert_eq!(r.alvos("parser/tests/fichas.rs"), ["parser/src/lib.rs"]);
+    assert_eq!(r.alvos("parser/tests/a_vista.rs"), ["parser/tests/apoio.rs"]);
+    assert_eq!(r.alvos("parser/tests/de_crate.rs"), ["parser/src/marcas.rs"]);
+}
+
 /// Só leitura, sobre este repositório:
 /// `cargo test --release -p orquestrador-core --lib o_proprio_repositorio -- --ignored --nocapture`.
 #[test]
@@ -1021,7 +1259,8 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
     let da_crate = |caminho: &str| caminho.strip_prefix("crates/").map(|resto| resto.split('/').next().unwrap_or(resto).to_string());
     // Das arestas que a análise resolveu, e não do acoplamento: nele o que é comum ao projeto não aparece.
     let mut achados = BTreeMap::new();
-    for aresta in analisador.anterior.iter().flat_map(|a| &a.julgados).flat_map(|j| &j.arestas) {
+    let arestas = analisador.anterior.iter().flat_map(|a| &a.julgados).flat_map(|j| &j.arestas);
+    for aresta in arestas.filter(|a| a.e_dependencia()) {
         let c = &aresta.citacao;
         let Some(de) = da_crate(&c.arquivo) else { continue };
         for para in aresta.caminhos().iter().filter_map(|alvo| da_crate(alvo)).filter(|para| *para != de) {

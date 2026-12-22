@@ -8,7 +8,7 @@
 use super::super::caminho::pasta_de;
 use super::super::leitor::{ImportBruto, Ligacao, Resolucao};
 use super::arvore::Indice;
-use super::fonte::{Caminho, Chamada, Citado, Fim, Fonte, Uso};
+use super::fonte::{Caminho, Chamada, Citado, Fim, Fonte, Uso, INCLUIDO};
 use super::nomes::Alvo;
 use super::rastro;
 use std::collections::{BTreeMap, HashSet};
@@ -93,7 +93,7 @@ impl Arquivo<'_> {
     fn caminhos(&self, imports: &[ImportBruto], resolvidos: &[Resolucao], nomes: &mut Nomes) {
         for (import, resolucao) in imports.iter().zip(resolvidos) {
             let Resolucao::Interna(alvo) = resolucao else { continue };
-            if import.especificador.starts_with("include ") {
+            if import.especificador.starts_with(INCLUIDO) {
                 let nome = alvo.rsplit('/').next().unwrap_or(alvo);
                 *nomes.entry((alvo.clone(), nome.to_string())).or_default() += 1;
                 continue;

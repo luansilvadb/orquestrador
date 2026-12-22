@@ -372,7 +372,7 @@ fn o_nome_em_comum_pode_completar_os_tres() {
 #[test]
 fn sem_violacao_o_texto_do_chat_e_so_a_primeira_linha() {
     let tmp = Tmp::new("orq-saude-coesao", "vazio");
-    assert_eq!(texto_para_chat(&tmp.0, &Config::default(), []), "Saúde do código: 0 módulos com violação.\n");
+    assert_eq!(texto_para_chat(&tmp.0, &Config::default(), []), "Saúde do código: nenhum módulo para mostrar.\n");
 }
 
 #[test]

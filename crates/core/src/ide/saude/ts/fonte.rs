@@ -66,6 +66,45 @@ impl Tipo {
     }
 }
 
+/// O que mais se sabe de um caminho além do tipo, para quem decide se ele é dependência. Vai no segundo byte do
+/// especificador, que sem isso é um espaço.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Marca {
+    Nenhuma,
+    /// `require.resolve`: pede o caminho do módulo, sem o carregar ali.
+    SoCaminho,
+    /// O caminho vai para quem lê o arquivo ou entra na pasta (`readFile`, `chdir`).
+    Lido,
+    /// O caminho de um `require` ou `import()` montado (`path.resolve(__dirname, "x")`): carrega o arquivo, mas, como
+    /// ninguém o escreveu como módulo, só conta se levar a código.
+    Montado,
+}
+
+impl Marca {
+    pub(super) fn de(especificador: &str) -> Marca {
+        match especificador.as_bytes().get(1) {
+            Some(b'!') => Marca::SoCaminho,
+            Some(b'?') => Marca::Lido,
+            Some(b'+') => Marca::Montado,
+            _ => Marca::Nenhuma,
+        }
+    }
+
+    fn marcar(self, mut codificado: String) -> String {
+        let letra = match self {
+            Marca::Nenhuma => return codificado,
+            Marca::SoCaminho => "!",
+            Marca::Lido => "?",
+            Marca::Montado => "+",
+        };
+        codificado.replace_range(1..2, letra);
+        codificado
+    }
+}
+
+/// As funções do `fs` e do `process` que leem um arquivo ou entram numa pasta: o que recebem não é carregado como código.
+const LEITURAS: [&str; 6] = ["readFile", "readFileSync", "createReadStream", "readdir", "readdirSync", "chdir"];
+
 /// Um nome que o arquivo usa de um import; `None` é o próprio módulo.
 pub(super) struct Uso {
     pub import: usize,
@@ -125,6 +164,7 @@ pub(super) fn ler(caminho: &str, texto: &str) -> (Vec<ImportBruto>, Fonte, bool)
     let mut declaracoes = Declaracoes::de(texto, raiz);
     declaracoes.classificar_requires();
     declaracoes.ler_caminhos(caminho);
+    declaracoes.julgar_guardados(raiz);
     // Só agora os imports têm índice: o `require` de um parâmetro não é o do módulo. Os caminhos se leram depois dos
     // outros, e a ordem é a do texto.
     let mut indices = vec![None; declaracoes.imports.len()];
@@ -134,7 +174,7 @@ pub(super) fn ler(caminho: &str, texto: &str) -> (Vec<ImportBruto>, Fonte, bool)
     for i in validos {
         let achado = &declaracoes.imports[i];
         indices[i] = Some(imports.len());
-        imports.push(linhas.import(achado.em, achado.tipo.codificar(&achado.caminho)));
+        imports.push(linhas.import(achado.em, achado.marca.marcar(achado.tipo.codificar(&achado.caminho))));
     }
     let fonte = Usos { texto, linhas: &linhas, d: declaracoes, indices, fonte: Fonte::default(), chamadas: Vec::new() }.colher(raiz);
     (imports, fonte, raiz.has_error())
@@ -197,8 +237,33 @@ struct ImportAchado {
     vale: bool,
     /// É uma chamada a `require`, que o arquivo pode ter trocado; `import` é palavra da linguagem.
     do_require: bool,
+    marca: Marca,
     /// O escopo em que está.
     escopo: usize,
+}
+
+/// Um `require`, `import()` ou `require.resolve` de um caminho que não é literal, guardado até todos os nomes estarem
+/// declarados, que é quando se sabe se ele é um caminho montado.
+struct Montado<'a> {
+    /// O import não literal que ele já é; o `require.resolve` não é nenhum até o caminho se saber.
+    import: Option<usize>,
+    tipo: Tipo,
+    /// O `require` chamado é o global, que o arquivo pode ter trocado.
+    do_require: bool,
+    chamada: Node<'a>,
+    /// Os nós de cima dela até onde se diz o que se faz com o que ela traz.
+    acima: Vec<Node<'a>>,
+    argumento: Node<'a>,
+    escopo: usize,
+}
+
+/// Para onde vai um valor, subindo pelo que não troca o arquivo de que ele fala.
+enum Vai<'a> {
+    /// Uma das `LEITURAS`.
+    Leitura,
+    /// O valor de um declarador: quem diz são os usos do nome.
+    Guardado(Node<'a>),
+    Outro,
 }
 
 /// Quantos valores se olham, ao todo, para saber um caminho: as constantes podem dar voltas, e o código gerado aninha
@@ -221,6 +286,9 @@ struct Declaracoes<'a> {
     constantes: HashMap<usize, Option<(Node<'a>, usize)>>,
     /// O que pode escrever um caminho, com o escopo, na ordem em que aparece.
     caminhos: Vec<(Node<'a>, usize)>,
+    montados: Vec<Montado<'a>>,
+    /// O import de cada `new URL` guardado numa variável, com o declarador dela e o escopo.
+    guardados: Vec<(usize, Node<'a>, usize)>,
     declaracoes: Vec<Declaracao>,
     imports: Vec<ImportAchado>,
     /// O escopo que cada nó abre.
@@ -288,6 +356,8 @@ impl<'a> Declaracoes<'a> {
             texto,
             constantes: HashMap::new(),
             caminhos: Vec::new(),
+            montados: Vec::new(),
+            guardados: Vec::new(),
             escopos: vec![Escopo { pai: None, funcao: 0, nomes: HashMap::new(), pai_de_classe: Vec::new(), require: None }],
             declaracoes: Vec::new(),
             imports: Vec::new(),
@@ -582,7 +652,7 @@ impl<'a> Declaracoes<'a> {
 
     fn achar(&mut self, origem: Node, tipo: Tipo, escopo: usize) -> Option<usize> {
         let caminho = self.literal(origem)?.to_string();
-        self.imports.push(ImportAchado { em: origem.start_byte(), tipo, caminho, vale: true, do_require: false, escopo });
+        self.imports.push(ImportAchado { em: origem.start_byte(), tipo, caminho, vale: true, do_require: false, marca: Marca::Nenhuma, escopo });
         Some(self.imports.len() - 1)
     }
 
@@ -662,13 +732,133 @@ impl<'a> Declaracoes<'a> {
         }
         match self.achar(caminho, Tipo::Url, escopo) {
             // Como num `import './x'`, o que se usa é o próprio módulo.
-            Some(i) => self.diretos.push((i, None)),
+            Some(i) => {
+                match self.vai(no) {
+                    Vai::Leitura => self.imports[i].marca = Marca::Lido,
+                    Vai::Guardado(declarador) => self.guardados.push((i, declarador, escopo)),
+                    Vai::Outro => {}
+                }
+                self.diretos.push((i, None))
+            }
             None => {
                 let escrito = self.de_texto(caminho).lines().next().unwrap_or("").to_string();
-                let achado = ImportAchado { em: caminho.start_byte(), tipo: Tipo::NaoLiteral, caminho: escrito, vale: true, do_require: false, escopo };
+                let achado = ImportAchado { em: caminho.start_byte(), tipo: Tipo::NaoLiteral, caminho: escrito, vale: true, do_require: false, marca: Marca::Nenhuma, escopo };
                 self.imports.push(achado);
             }
         }
+    }
+
+    /// Para onde vai o valor, direto ou por `fileURLToPath`, `.pathname` e `await`.
+    fn vai(&self, mut no: Node<'a>) -> Vai<'a> {
+        while let Some(pai) = no.parent() {
+            no = match pai.kind() {
+                "member_expression" | "await_expression" => pai,
+                tipo if casca(tipo) => pai,
+                "variable_declarator" if pai.child_by_field_name("value") == Some(no) => return Vai::Guardado(pai),
+                "arguments" => {
+                    let Some(chamada) = pai.parent() else { break };
+                    let Some(funcao) = chamada.child_by_field_name("function") else { break };
+                    match self.de_texto(funcao.child_by_field_name("property").unwrap_or(funcao)) {
+                        "fileURLToPath" => chamada,
+                        nome if LEITURAS.contains(&nome) => return Vai::Leitura,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+        }
+        Vai::Outro
+    }
+
+    /// O `new URL` guardado numa `const` que só se lê (`const u = new URL(…); readFileSync(u)`) é leitura, como o passado
+    /// direto. Basta um outro uso (`new Worker(u)`, `import(u)`, um `export`) para continuar contando.
+    fn julgar_guardados(&mut self, raiz: Node<'a>) {
+        if self.guardados.is_empty() {
+            return;
+        }
+        let usos = self.usos_das_constantes(raiz);
+        for (import, declarador, escopo) in std::mem::take(&mut self.guardados) {
+            if self.so_lida(declarador, escopo, &usos, &mut { PASSOS }) {
+                self.imports[import].marca = Marca::Lido;
+            }
+        }
+    }
+
+    /// Onde cada `const` do arquivo é usada, com o escopo de cada uso.
+    fn usos_das_constantes(&self, raiz: Node<'a>) -> HashMap<usize, Vec<(Node<'a>, usize)>> {
+        let mut usos: HashMap<usize, Vec<(Node<'a>, usize)>> = HashMap::new();
+        let mut pilha = vec![0usize];
+        percorrer(
+            raiz,
+            &mut (&mut usos, &mut pilha),
+            |(usos, pilha), no, _| {
+                if let Some(&escopo) = self.abre.get(&no.id()) {
+                    pilha.push(escopo);
+                }
+                if !matches!(no.kind(), "identifier" | "shorthand_property_identifier") || self.nomeiam.contains(&no.id()) {
+                    return;
+                }
+                let escopo = pilha[pilha.len() - 1];
+                if let Some(i) = self.procurar(escopo, self.de_texto(no)).filter(|i| self.constantes.contains_key(i)) {
+                    usos.entry(i).or_default().push((no, escopo));
+                }
+            },
+            |(_, pilha), no| {
+                if self.abre.contains_key(&no.id()) {
+                    pilha.pop();
+                }
+            },
+        );
+        usos
+    }
+
+    /// Se o nome que o declarador dá, uma `const` que não se exporta, tem usos e todos são leitura, direto ou por outra
+    /// `const` igual.
+    fn so_lida(&self, declarador: Node<'a>, escopo: usize, usos: &HashMap<usize, Vec<(Node<'a>, usize)>>, passos: &mut u32) -> bool {
+        let exportada = declarador.parent().and_then(|p| p.parent()).is_some_and(|p| p.kind() == "export_statement");
+        let nome = declarador.child_by_field_name("name").filter(|n| n.kind() == "identifier" && !exportada);
+        let Some(i) = nome.and_then(|n| self.procurar(escopo, self.de_texto(n))) else { return false };
+        if self.constantes.get(&i).copied().flatten().is_none() {
+            return false;
+        }
+        usos.get(&i).is_some_and(|destes| {
+            destes.iter().all(|&(uso, escopo)| {
+                let Some(resta) = passos.checked_sub(1) else { return false };
+                *passos = resta;
+                match self.vai(uso) {
+                    Vai::Leitura => true,
+                    Vai::Guardado(outro) => self.so_lida(outro, escopo, usos, passos),
+                    Vai::Outro => false,
+                }
+            })
+        })
+    }
+
+    /// `require.resolve("x")`, também o de um `createRequire`, com o caminho por extenso ou montado. Com as opções
+    /// (`paths`) ele procura em outro lugar, e não se lê.
+    fn require_resolve(&mut self, chamada: Node<'a>, escopo: usize) -> bool {
+        let Some(funcao) = chamada.child_by_field_name("function").filter(|f| f.kind() == "member_expression") else { return false };
+        let (Some(objeto), Some(metodo)) = (funcao.child_by_field_name("object"), funcao.child_by_field_name("property")) else { return false };
+        if self.de_texto(metodo) != "resolve" {
+            return false;
+        }
+        let do_require = objeto.kind() == "identifier" && self.de_texto(objeto) == "require";
+        if !do_require && !matches!(self.require_criado(escopo, objeto), Some(Tipo::Require)) {
+            return false;
+        }
+        let [argumento] = argumentos_de(chamada)[..] else { return true };
+        match self.achar(argumento, Tipo::Require, escopo) {
+            Some(i) => self.resolvido_so_o_caminho(i, chamada, do_require),
+            None => self.montados.push(Montado { import: None, tipo: Tipo::Require, do_require, chamada, acima: Vec::new(), argumento, escopo }),
+        }
+        true
+    }
+
+    /// O que o import de um `require.resolve` tem a mais: pede o caminho, e o que ele é se usa sem nome local.
+    fn resolvido_so_o_caminho(&mut self, i: usize, chamada: Node<'a>, do_require: bool) {
+        let marca = if matches!(self.vai(chamada), Vai::Leitura) { Marca::Lido } else { Marca::SoCaminho };
+        (self.imports[i].do_require, self.imports[i].marca) = (do_require, marca);
+        self.diretos.push((i, None));
     }
 
     /// O `x` de um `new URL(x, import.meta.url)`, também de `globalThis.URL` e `url.URL`.
@@ -691,7 +881,7 @@ impl<'a> Declaracoes<'a> {
         };
         let primeiro = chamada.child_by_field_name("arguments").and_then(|a| a.named_child(0)).unwrap_or(funcao);
         let escrito = self.de_texto(primeiro).lines().next().unwrap_or("").to_string();
-        self.imports.push(ImportAchado { em: primeiro.start_byte(), tipo: Tipo::Padrao, caminho: escrito, vale: true, do_require, escopo });
+        self.imports.push(ImportAchado { em: primeiro.start_byte(), tipo: Tipo::Padrao, caminho: escrito, vale: true, do_require, marca: Marca::Nenhuma, escopo });
         true
     }
 
@@ -712,11 +902,43 @@ impl<'a> Declaracoes<'a> {
         self.constantes.entry(i).and_modify(|c| *c = None).or_insert(Some((valor, escopo)));
     }
 
+    /// O `require`, o `import()` e o `require.resolve` de um caminho montado carregam o arquivo: o caminho que se sabe por
+    /// inteiro passa a ser o do import, resolvido como o Node resolve um caminho. `escritos` são os nós que o montam, que
+    /// não o citam de novo.
+    fn carregar_montados(&mut self, escritos: &mut HashSet<usize>) {
+        for montado in std::mem::take(&mut self.montados) {
+            let Montado { import, tipo, do_require, chamada, acima, argumento, escopo } = montado;
+            let e_o_do_node = !(do_require && matches!(self.require_do(escopo), Some(Require::Local)));
+            let mut nos = Vec::new();
+            let Some(Sabido::Todo(caminho)) = e_o_do_node.then(|| self.sabido(argumento, escopo, &mut { PASSOS }, &mut nos)).flatten() else {
+                continue;
+            };
+            escritos.extend(nos);
+            // O caminho montado é absoluto: tanto faz de onde o `require` resolveria um nome.
+            let tipo = if tipo == Tipo::RequireDeFora { Tipo::Require } else { tipo };
+            // Relativo como num `require('./x')`: sem o "./", um nome seria o de um pacote.
+            let caminho = limpo(&caminho);
+            let caminho = if caminho == "." || caminho == ".." || caminho.starts_with("../") { caminho } else { format!("./{caminho}") };
+            match import {
+                Some(i) => {
+                    (self.imports[i].tipo, self.imports[i].caminho, self.imports[i].marca) = (tipo, caminho, Marca::Montado);
+                    self.chamadas.insert(chamada.id(), i);
+                    self.destino_do_modulo(chamada, &acima, escopo, i);
+                }
+                None => {
+                    self.imports.push(ImportAchado { em: argumento.start_byte(), tipo, caminho, vale: true, do_require, marca: Marca::Nenhuma, escopo });
+                    self.resolvido_so_o_caminho(self.imports.len() - 1, chamada, do_require);
+                }
+            }
+        }
+    }
+
     /// Os caminhos de arquivo que o código escreve. Só agora, com todos os nomes declarados: uma constante pode vir depois
     /// de quem a usa, e o nome de dentro encobre o de fora.
     fn ler_caminhos(&mut self, arquivo: &str) {
         // O que está escrito como base de um caminho que se leu: quem cita é o caminho. O de fora vem antes do de dentro.
         let mut bases = HashSet::new();
+        self.carregar_montados(&mut bases);
         for (no, escopo) in std::mem::take(&mut self.caminhos) {
             if bases.contains(&no.id()) {
                 continue;
@@ -767,10 +989,8 @@ impl<'a> Declaracoes<'a> {
     }
 
     fn citar(&mut self, em: usize, tipo: Tipo, caminho: &str, escopo: usize) {
-        // Sem os "." e as barras que sobram da montagem.
-        let pedacos: Vec<&str> = caminho.split('/').filter(|p| !matches!(*p, "" | ".")).collect();
-        let caminho = if pedacos.is_empty() { ".".to_string() } else { pedacos.join("/") };
-        self.imports.push(ImportAchado { em, tipo, caminho, vale: true, do_require: false, escopo });
+        let caminho = limpo(caminho);
+        self.imports.push(ImportAchado { em, tipo, caminho, vale: true, do_require: false, marca: Marca::Nenhuma, escopo });
     }
 
     /// `resolve` ou `join`, quando a chamada é do `path` do Node.
@@ -941,7 +1161,10 @@ impl<'a> Declaracoes<'a> {
     }
 
     /// `require("x")` e `import("x")`, e o que o arquivo dá de nome ao que eles trazem.
-    fn chamada_de_import(&mut self, no: Node, acima: &[Node], escopo: usize) {
+    fn chamada_de_import(&mut self, no: Node<'a>, acima: &[Node<'a>], escopo: usize) {
+        if self.require_resolve(no, escopo) {
+            return;
+        }
         let Some(funcao) = no.child_by_field_name("function") else { return };
         // Só o `require` escrito assim pode ter sido trocado pelo arquivo.
         let do_require = funcao.kind() == "identifier" && self.de_texto(funcao) == "require";
@@ -960,10 +1183,14 @@ impl<'a> Declaracoes<'a> {
             Some(i) => i,
             None => {
                 let caminho = self.de_texto(primeiro).lines().next().unwrap_or("").to_string();
-                self.imports.push(ImportAchado { em: primeiro.start_byte(), tipo: Tipo::NaoLiteral, caminho, vale: true, do_require, escopo });
+                self.imports.push(ImportAchado { em: primeiro.start_byte(), tipo: Tipo::NaoLiteral, caminho, vale: true, do_require, marca: Marca::Nenhuma, escopo });
+                let i = self.imports.len() - 1;
                 if tipo != Tipo::Dinamico {
-                    self.chamadas.insert(no.id(), self.imports.len() - 1);
+                    self.chamadas.insert(no.id(), i);
                 }
+                // O que `destino_do_modulo` olha acima: o pai, o avô e quem os declara.
+                let acima = acima[sem_cascas_acima(no, acima).1.saturating_sub(3)..].to_vec();
+                self.montados.push(Montado { import: Some(i), tipo, do_require, chamada: no, acima, argumento: primeiro, escopo });
                 return;
             }
         };
@@ -974,14 +1201,8 @@ impl<'a> Declaracoes<'a> {
 
     /// O que se faz com o módulo que um `require` ou `import()` traz: o que o nomeia vira binding, o que o usa sem nome
     /// local já é uso, e o resto não diz que nomes são.
-    fn destino_do_modulo(&mut self, no: Node, acima: &[Node], escopo: usize, i: usize) {
-        // Sobe o que não muda o valor, até o nó que diz o que se faz com ele.
-        let (mut valor, mut k, mut esperado) = (no, acima.len(), false);
-        while k > 0 && (casca(acima[k - 1].kind()) || acima[k - 1].kind() == "await_expression") {
-            k -= 1;
-            valor = acima[k];
-            esperado |= valor.kind() == "await_expression";
-        }
+    fn destino_do_modulo(&mut self, no: Node<'a>, acima: &[Node<'a>], escopo: usize, i: usize) {
+        let (valor, k, esperado) = sem_cascas_acima(no, acima);
         // Sem `await`, o `import()` é uma Promise: o que se guarda dela ou se chama nela não é do módulo.
         let promessa = !esperado && self.imports[i].tipo == Tipo::Dinamico;
         let Some(&pai) = acima.get(k.wrapping_sub(1)) else { return };
@@ -1096,13 +1317,22 @@ impl<'a> Declaracoes<'a> {
         }
     }
 
+    /// O `require` que vale no escopo, quando o arquivo declara um.
+    fn require_do(&self, escopo: usize) -> Option<Require> {
+        std::iter::successors(Some(escopo), |&e| self.escopos[e].pai).find_map(|e| self.escopos[e].require)
+    }
+
     /// Um `require` que o arquivo declara (parâmetro, função, variável, import) não é o do Node: o que se ligou a ele é
     /// local. O de `createRequire` é, e resolve daqui quando é criado para o próprio arquivo.
     fn classificar_requires(&mut self) {
         let mut locais = HashSet::new();
-        for (i, achado) in self.imports.iter_mut().enumerate().filter(|(_, a)| a.do_require) {
-            let acima = std::iter::successors(Some(achado.escopo), |&e| self.escopos[e].pai);
-            match acima.filter_map(|e| self.escopos[e].require).next() {
+        for i in 0..self.imports.len() {
+            if !self.imports[i].do_require {
+                continue;
+            }
+            let require = self.require_do(self.imports[i].escopo);
+            let achado = &mut self.imports[i];
+            match require {
                 Some(Require::Local) => {
                     achado.vale = false;
                     locais.insert(i);
@@ -1126,6 +1356,24 @@ fn pode_juntar(texto: &str, chamada: Node) -> bool {
         "member_expression" => funcao.child_by_field_name("property").is_some_and(|p| matches!(&texto[p.byte_range()], "join" | "resolve")),
         _ => false,
     })
+}
+
+/// Um caminho montado sem os "." e as barras que sobram da montagem.
+fn limpo(caminho: &str) -> String {
+    let pedacos: Vec<&str> = caminho.split('/').filter(|p| !matches!(*p, "" | ".")).collect();
+    if pedacos.is_empty() { ".".to_string() } else { pedacos.join("/") }
+}
+
+/// Sobe o que não muda o valor de `no`, até o nó que diz o que se faz com ele: o valor que se vê ali, quantos de `acima`
+/// sobram e se houve um `await`.
+fn sem_cascas_acima<'t>(no: Node<'t>, acima: &[Node<'t>]) -> (Node<'t>, usize, bool) {
+    let (mut valor, mut k, mut esperado) = (no, acima.len(), false);
+    while k > 0 && (casca(acima[k - 1].kind()) || acima[k - 1].kind() == "await_expression") {
+        k -= 1;
+        valor = acima[k];
+        esperado |= valor.kind() == "await_expression";
+    }
+    (valor, k, esperado)
 }
 
 /// Os argumentos de uma chamada ou de um `new`, sem os comentários.

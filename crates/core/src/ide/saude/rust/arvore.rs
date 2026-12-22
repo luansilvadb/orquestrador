@@ -46,6 +46,9 @@ pub(super) struct Indice {
     pub nomeaveis: HashSet<String>,
     /// Os `macro_rules!` do projeto que deixam um `use` onde são invocados.
     pub macros_com_use: HashSet<String>,
+    /// Por nome, os pacotes com um módulo chamado assim ou um `use` que dá o nome a outra coisa: só de lá um `use *` que não
+    /// se segue pode trazer algo com o nome.
+    pub declarado_em: HashMap<String, HashSet<usize>>,
     /// Por (tipo, função), os módulos com um `impl` que a tem.
     impls: OnceLock<HashMap<(String, String), Vec<usize>>>,
     /// Por função, os módulos com um `trait` que a declara.
@@ -94,6 +97,10 @@ pub(super) struct Crate {
     pub exportadas: HashSet<String>,
     /// Os nomes das dependências sem `path`: bibliotecas de fora, com certeza.
     pub de_fora: HashSet<String>,
+    /// O número do pacote dela.
+    pub pacote: usize,
+    /// Os pacotes que um nome saído da lib deste pacote pode alcançar (`alcances`).
+    pub alcance: Arc<HashSet<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +130,7 @@ impl Indice {
             && self.crates == antes.crates
             && self.nomes_de_crate == antes.nomes_de_crate
             && self.nomeaveis == antes.nomeaveis
+            && self.declarado_em == antes.declarado_em
             && self.macros_com_use == antes.macros_com_use;
         if !mesma_arvore {
             return None;
@@ -223,7 +231,8 @@ impl Indice {
     fn plantar(&mut self, arquivo: String, projeto: &Projeto) -> usize {
         let krate = self.crates.len();
         let raiz = self.novo(None, krate, arquivo, 0, Vis::Publica);
-        self.crates.push(Crate { raiz, externas: HashMap::new(), exportadas: HashSet::new(), de_fora: HashSet::new() });
+        let (pacote, alcance) = (0, Arc::default());
+        self.crates.push(Crate { raiz, externas: HashMap::new(), exportadas: HashSet::new(), de_fora: HashSet::new(), pacote, alcance });
         self.descer(raiz, true, &mut Vec::new(), projeto);
         krate
     }
@@ -321,7 +330,12 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
         }
     }
     // Só agora todas as libs têm número.
+    let alcances = alcances(&manifestos);
     for (krate, (pasta, pacote, tipo)) in origens.into_iter().enumerate() {
+        if let Some((numero, alcance)) = alcances.get(pasta) {
+            indice.crates[krate].pacote = *numero;
+            indice.crates[krate].alcance = alcance.clone();
+        }
         let declaradas = if tipo == Tipo::Build { &pacote.dependencias_de_build } else { &pacote.dependencias };
         let mut externas = HashMap::new();
         let mut de_fora = HashSet::new();
@@ -344,8 +358,22 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
         indice.crates[krate].de_fora = de_fora;
     }
     indice.nomeaveis = nomeaveis(&indice);
+    indice.declarado_em = declarado_em(&indice);
     indice.macros_com_use = indice.fontes.values().flat_map(|(_, fonte)| &fonte.macros_com_use).cloned().collect();
     indice
+}
+
+/// O `Indice::declarado_em`.
+fn declarado_em(indice: &Indice) -> HashMap<String, HashSet<usize>> {
+    let mut nomes: HashMap<String, HashSet<usize>> = HashMap::new();
+    for no in &indice.nos {
+        let usos = indice.fontes.get(&no.arquivo).into_iter().flat_map(|(_, fonte)| &fonte.usos);
+        let apelidos = usos.filter_map(|u| u.nome.as_ref().filter(|&nome| u.caminho.segmentos.last() != Some(nome)));
+        for nome in no.filhos.keys().chain(apelidos) {
+            nomes.entry(nome.clone()).or_default().insert(indice.crates[no.krate].pacote);
+        }
+    }
+    nomes
 }
 
 /// Os nomes de `Indice::nomeaveis`. Um `use a::b as c` (ou `extern crate x as y`) só dá a `c` o que `b` alcança: é apelido
@@ -406,6 +434,44 @@ fn raizes(pasta: &str, pacote: &Pacote, arquivos: &[String], projeto: &Projeto) 
     raizes
 }
 
+/// Por pasta de pacote, o número dele e os pacotes que um nome saído da lib dele pode alcançar: ele e, em cadeia, os das
+/// dependências por caminho que não são de dev. Uma de dev pode fechar um ciclo, mas não chega à lib que os outros usam.
+fn alcances<'a>(manifestos: &BTreeMap<&'a str, &Manifesto>) -> HashMap<&'a str, (usize, Arc<HashSet<usize>>)> {
+    let pacotes: Vec<(&str, &Pacote)> = manifestos.iter().filter_map(|(&pasta, m)| Some((pasta, m.pacote.as_ref()?))).collect();
+    let numeros: HashMap<&str, usize> = pacotes.iter().enumerate().map(|(numero, &(pasta, _))| (pasta, numero)).collect();
+    let numero_de = |pasta: &str, chave: &str, dependencia: &Dependencia| {
+        let (base, dependencia) = herdada(pasta, chave, dependencia, manifestos)?;
+        numeros.get(resolver_relativo(base, dependencia.caminho.as_deref()?)?.as_str()).copied()
+    };
+    let diretas: Vec<Vec<usize>> = (pacotes.iter())
+        .map(|&(pasta, pacote)| pacote.dependencias_normais.iter().filter_map(|(chave, d)| numero_de(pasta, chave, d)).collect())
+        .collect();
+    let alcance = |de: usize| {
+        let (mut vistos, mut faltam) = (HashSet::from([de]), vec![de]);
+        while let Some(pacote) = faltam.pop() {
+            faltam.extend(diretas[pacote].iter().copied().filter(|&d| vistos.insert(d)));
+        }
+        Arc::new(vistos)
+    };
+    pacotes.iter().enumerate().map(|(numero, &(pasta, _))| (pasta, (numero, alcance(numero)))).collect()
+}
+
+/// A dependência como está declarada: a `workspace = true` de um pacote de `pasta` é a da raiz do workspace. Vem com a pasta
+/// de que o `path` dela parte.
+fn herdada<'a>(
+    pasta: &'a str,
+    chave: &str,
+    dependencia: &'a Dependencia,
+    manifestos: &BTreeMap<&str, &'a Manifesto>,
+) -> Option<(&'a str, &'a Dependencia)> {
+    if !dependencia.workspace {
+        return Some((pasta, dependencia));
+    }
+    // A raiz do workspace é o manifesto com `[workspace]` mais próximo acima.
+    let (raiz, declaradas) = ate_a_raiz(pasta).find_map(|p| Some((p, manifestos.get(p)?.workspace.as_ref()?)))?;
+    Some((raiz, declaradas.get(chave)?))
+}
+
 /// O nome que uma dependência tem no código do pacote de `pasta`, e a crate do projeto para onde ele leva: sem alvo, a
 /// biblioteca é de fora com certeza (não tem `path`). `None` quando não conta nem como uma coisa nem como outra: a que sai
 /// do projeto ou está fora da análise.
@@ -417,13 +483,7 @@ fn nome_de_crate(
     libs: &HashMap<&str, usize>,
     projeto: &Projeto,
 ) -> Option<(String, Option<Result<usize, &'static str>>)> {
-    let (base, dependencia) = if dependencia.workspace {
-        // A raiz do workspace é o manifesto com `[workspace]` mais próximo acima.
-        let (raiz, declaradas) = ate_a_raiz(pasta).find_map(|p| Some((p, manifestos.get(p)?.workspace.as_ref()?)))?;
-        (raiz, declaradas.get(chave)?)
-    } else {
-        (pasta, dependencia)
-    };
+    let (base, dependencia) = herdada(pasta, chave, dependencia, manifestos)?;
     let pela_chave = chave.replace('-', "_");
     let Some(caminho) = dependencia.caminho.as_deref() else { return Some((pela_chave, None)) };
     let alvo = resolver_relativo(base, caminho)?;

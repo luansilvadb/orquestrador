@@ -13,8 +13,8 @@ use std::sync::Arc;
 pub struct PartidaPendente(Box<dyn FnOnce() + Send>);
 
 impl PartidaPendente {
-    /// Guarda a partida das pastas enviadas; reenviada, a pasta fica com a nova, e a referência para "violações novas"
-    /// passa a ser o projeto como estava no cálculo. Só mexe na memória, sem esperar medida: chame da thread da
+    /// Guarda a partida das pastas enviadas; reenviada, a pasta fica com a nova, e a referência para as "pastas que
+    /// passaram a aparecer" passa a ser o projeto como estava no cálculo. Só mexe na memória, sem esperar medida: chame da thread da
     /// interface, logo após colar, que os envios ficam na ordem em que foram colados. Com o projeto já fechado, não tem
     /// efeito.
     pub fn registrar(self) {

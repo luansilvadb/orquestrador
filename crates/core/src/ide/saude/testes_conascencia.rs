@@ -110,7 +110,7 @@ fn modulo_citado_sem_item_e_o_proprio_nome() {
     // Em Go o nome é o do `package`, que não precisa ser o da pasta.
     let t = projeto(
         "so-pacote",
-        &[("go.mod", GO_MOD), ("base2/b.go", "package base\n"), ("ui/ui.go", "package ui\nimport _ \"ex.com/app/base2\"\n")],
+        &[("go.mod", GO_MOD), ("base2/b.go", "package base\n"), ("ui/ui.go", "package ui\nimport \"ex.com/app/base2\"\n")],
     );
     assert_eq!(usos(dependencia(&tudo(&t), "ui", "base2")), [("base", 1)]);
 }
@@ -537,42 +537,35 @@ pub(super) fn chat(tag: &str) -> Tmp {
     )
 }
 
-/// O fim de todo texto para o chat.
-const CRITERIO: &str = "\n\
-    Critério do acoplamento: resolvido quando caem os módulos externos e os nomes externos sem a pasta absorver os arquivos \
-    de que dependia. Se os números caíram e os arquivos aumentaram, confira se foi absorção.\n\
-    Critério da coesão: resolvida quando os assuntos ficam em pastas próprias. Um arquivo que só liga os grupos não conta.\n\
-    Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.\n";
-
 #[test]
 fn texto_para_o_chat_no_formato_exato() {
     let t = chat("chat");
     let r = analisar(&t.0, &limite(1));
-    let esperado = "Saúde do código: 2 módulos com violação.\n\
+    let esperado = "Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n\
                     \n\
                     crates/app/src/painel\n\
                     Partida: módulos externos 2; nomes externos 6; arquivos 10; grupos 2\n\
-                    Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
+                    Acoplamento eferente (Ce): 2 módulos externos.\n\
                     - crates/ui:\n\
                     \x20 - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
                     \x20   Posição: widgets::alca com 5 argumentos posicionais, em paineis.rs:9\n\
                     \x20   Nome, grau 4: tema, alca, cor, icone\n\
                     - crates/app/src/terminal (mesmo pacote): paineis.rs:1\n\
                     \x20 Nome, grau 2: abrir, fechar\n\
-                    Coesão (LCOM4): 2 componentes, limite 1.\n\
+                    Coesão (LCOM4): 2 componentes.\n\
                     - nota: exportar_nota.rs, imprimir_nota.rs, relatorio_nota.rs\n\
                     - pedido: total_pedido.rs, itens_pedido.rs, pedido.rs\n\
                     \n\
                     crates/app/src/loja\n\
                     Partida: módulos externos 0; nomes externos 0; arquivos 7; grupos 2\n\
-                    Coesão (LCOM4): 2 componentes, limite 1.\n\
+                    Coesão (LCOM4): 2 componentes.\n\
                     - nota: b_nota.rs, a_nota.rs, e_nota.rs\n\
                     - frete: d_frete.rs, c_frete.rs, f_frete.rs\n";
-    assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{esperado}{CRITERIO}"));
+    assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), esperado);
 
     // Uma violação escolhida sozinha.
     let uma = texto_para_chat(&t.0, &limite(1), [modulo(&r, "crates/app/src/loja")]);
-    assert!(uma.starts_with("Saúde do código: 1 módulo com violação.\n\ncrates/app/src/loja\n"), "{uma}");
+    assert!(uma.starts_with("Saúde do código: medidas de 1 módulo. São números, não problemas apontados.\n\ncrates/app/src/loja\n"), "{uma}");
 }
 
 /// `m` com dois níveis de pastas violadas dentro dela. `fora` e `longe` são de fora das três; `m/irmao`, só das duas de
@@ -601,51 +594,52 @@ fn aninhadas(tag: &str) -> Tmp {
 fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
     let t = aninhadas("aninhadas");
     let r = analisar(&t.0, &Config { limite: 1, ..Config::default() });
-    assert_eq!(caminhos(&r), ["m", "m/sub", "m/sub/fundo"]);
+    // As de 3 áreas antes de `m`, que tem 2.
+    assert_eq!(caminhos(&r), ["m/sub", "m/sub/fundo", "m"]);
     let de_m = "m\n\
                 Partida: módulos externos 2; nomes externos 2; arquivos 9; grupos 2\n\
-                Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
+                Acoplamento eferente (Ce): 2 módulos externos.\n\
                 - fora (mesmo pacote): m.go:2, sub/fundo/f.go:3, sub/s.go:3\n\
                 \x20 Nome, grau 1: fora\n\
                 - longe (mesmo pacote): sub/s.go:4\n\
                 \x20 Nome, grau 1: longe\n\
-                Coesão (LCOM4): 2 componentes, limite 1.\n\
+                Coesão (LCOM4): 2 componentes.\n\
                 - nota: g2/, g1_nota/, g3_nota/\n\
                 - irmao: irmao/, irmao_vizinho/, sub/\n";
     // O Ce continua o da própria pasta; `m/irmao`, que `m` não detalha por ser de dentro dela, sai por extenso.
     let de_sub = "m/sub\n\
                   Partida: módulos externos 3; nomes externos 3; arquivos 3\n\
-                  Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
+                  Acoplamento eferente (Ce): 3 módulos externos.\n\
                   Ligações detalhadas em m: fora, longe (2)\n\
                   - m/irmao (mesmo pacote): fundo/f.go:4, s.go:5\n\
                   \x20 Nome, grau 1: irmao\n";
     // Dois níveis: o que `m/sub` detalha se cita nela, a mais próxima; `fora`, que ela só cita, continua sendo de `m`.
     let de_fundo = "m/sub/fundo\n\
                     Partida: módulos externos 3; nomes externos 3; arquivos 1\n\
-                    Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
+                    Acoplamento eferente (Ce): 3 módulos externos.\n\
                     Ligações detalhadas em m/sub: m/irmao (1)\n\
                     Ligações detalhadas em m: fora (1)\n\
                     - m/sub/perto (mesmo pacote): f.go:5\n\
                     \x20 Nome, grau 1: perto\n";
-    let cabecalho = "Saúde do código: 3 módulos com violação.\n";
-    assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{cabecalho}\n{de_m}\n{de_sub}\n{de_fundo}{CRITERIO}"));
+    let cabecalho = "Saúde do código: medidas de 3 módulos. São números, não problemas apontados.\n";
+    assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{cabecalho}\n{de_sub}\n{de_fundo}\n{de_m}"));
     // A ordem das violações no texto não muda o que cada uma diz.
     let invertidas = texto_para_chat(&t.0, &limite(1), r.violacoes.iter().rev());
-    assert_eq!(invertidas, format!("{cabecalho}\n{de_fundo}\n{de_sub}\n{de_m}{CRITERIO}"));
+    assert_eq!(invertidas, format!("{cabecalho}\n{de_m}\n{de_fundo}\n{de_sub}"));
 
     // Sozinha, a aninhada sai completa.
-    let sozinha = "Saúde do código: 1 módulo com violação.\n\
+    let sozinha = "Saúde do código: medidas de 1 módulo. São números, não problemas apontados.\n\
                    \n\
                    m/sub\n\
                    Partida: módulos externos 3; nomes externos 3; arquivos 3\n\
-                   Acoplamento eferente (Ce): 3 módulos externos, limite 1.\n\
+                   Acoplamento eferente (Ce): 3 módulos externos.\n\
                    - fora (mesmo pacote): fundo/f.go:3, s.go:3\n\
                    \x20 Nome, grau 1: fora\n\
                    - longe (mesmo pacote): s.go:4\n\
                    \x20 Nome, grau 1: longe\n\
                    - m/irmao (mesmo pacote): fundo/f.go:4, s.go:5\n\
                    \x20 Nome, grau 1: irmao\n";
-    assert_eq!(texto_para_chat(&t.0, &limite(1), [modulo(&r, "m/sub")]), format!("{sozinha}{CRITERIO}"));
+    assert_eq!(texto_para_chat(&t.0, &limite(1), [modulo(&r, "m/sub")]), sozinha);
 }
 
 #[test]
@@ -655,8 +649,8 @@ fn pasta_de_cima_que_so_viola_a_coesao_nao_e_citada() {
     assert!(!modulo(&r, "m").acoplamento.viola);
     let texto = texto_para_chat(&t.0, &limite(2), &r.violacoes);
     // `m` não detalha ligação nenhuma: `m/sub` sai completa, e a de dentro dela cita só `m/sub`.
-    assert!(texto.contains("\nm/sub\nPartida: módulos externos 3; nomes externos 3; arquivos 3\nAcoplamento eferente (Ce): 3 módulos externos, limite 2.\n- fora (mesmo pacote)"), "{texto}");
-    assert!(texto.contains("limite 2.\nLigações detalhadas em m/sub: fora, m/irmao (2)\n- m/sub/perto ("), "{texto}");
+    assert!(texto.contains("\nm/sub\nPartida: módulos externos 3; nomes externos 3; arquivos 3\nAcoplamento eferente (Ce): 3 módulos externos.\n- fora (mesmo pacote)"), "{texto}");
+    assert!(texto.contains("externos.\nLigações detalhadas em m/sub: fora, m/irmao (2)\n- m/sub/perto ("), "{texto}");
     assert!(!texto.contains("detalhadas em m:"), "{texto}");
 }
 

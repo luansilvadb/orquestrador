@@ -2430,7 +2430,7 @@ mod tests {
         let secao = "--- SAÚDE ---\n\
             app: módulos externos 2 → 1; nomes externos 2 → 1; arquivos 1 → 2\n\
             velha: não existe mais\n\
-            Violações novas: nova (acoplamento)\n";
+            Pastas que passaram a aparecer: nova (acoplamento)\n";
         let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
         assert!(prompt.contains(secao.trim_end()), "{prompt}");
         let texto = fechar_lote(&core, &session, &b);

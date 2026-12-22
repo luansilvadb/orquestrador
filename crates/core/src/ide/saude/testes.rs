@@ -379,22 +379,23 @@ fn pasta_excluida_sai_da_analise_sem_virar_duvida() {
 }
 
 #[test]
-fn violacoes_ordenadas_por_quantidade_e_depois_caminho() {
+fn violacoes_ordenadas_por_areas_e_depois_caminho() {
     let grupos: &[(&str, &[&str])] = &[
-        // `z/dois` viola as duas medidas; `b` e `a`, uma cada.
+        // `b` depende de duas áreas; as outras, de uma, e os dois grupos de `z/dois` não a adiantam.
         ("z/dois/a-nota.f", &["z/dois/b-nota.f", "lib/x.f"]),
         ("z/dois/b-nota.f", &[]),
         ("z/dois/c-frete.f", &["z/dois/d-frete.f"]),
         ("z/dois/d-frete.f", &[]),
         ("z/dois/e-nota.f", &["z/dois/b-nota.f"]),
         ("z/dois/f-frete.f", &["z/dois/d-frete.f"]),
-        ("b/a.f", &["lib/x.f"]),
+        ("b/a.f", &["lib/x.f", "outra/y.f"]),
         ("a/a.f", &["lib/x.f"]),
         ("lib/x.f", &[]),
+        ("outra/y.f", &[]),
     ];
     let t = projeto("ordem", grupos);
     // `z` herda o acoplamento de `z/dois`.
-    assert_eq!(caminhos(&medir(&t.0, 0)), ["z/dois", "a", "b", "z"]);
+    assert_eq!(caminhos(&medir(&t.0, 0)), ["b", "a", "z", "z/dois"]);
 }
 
 #[test]
@@ -433,8 +434,8 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
                     Pastas com coesão não avaliada: 2\n\
                     \x20 (raiz)\n\
                     \x20 src\n\
-                    Pastas não acusadas de coesão por nome em comum: 0\n\
-                    Pastas não acusadas de coesão por grupo sem marca: 0\n\
+                    Pastas com grupos não mostrados, por nome em comum: 0\n\
+                    Pastas com grupos não mostrados, por grupo sem marca: 0\n\
                     HTML lidos: 0\n\
                     HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão): 0\n\
                     Arquivos que deixam pastas sem coesão: 0\n\
@@ -444,8 +445,8 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
                     Arquivos pulados: 0\n\
                     Arquivos que a gramática não reconheceu por inteiro: 0\n\
                     Áreas comuns ao projeto, fora da conta do acoplamento: 0\n\
-                    Conascência de nome: 0 (0 fora das violações)\n\
-                    Conascência de posição: 0 chamadas (0 fora das violações)\n\
+                    Conascência de nome: 0 (0 fora das pastas mostradas)\n\
+                    Conascência de posição: 0 chamadas (0 fora das pastas mostradas)\n\
                     Chamadas descartadas por destino incerto: 0\n\
                     Imports curinga com nomes não resolvidos: 0\n\
                     Tempo de listagem: ";
@@ -453,6 +454,12 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
     for fase in ["leitura de disco", "parsing", "resolução", "conascência", "medidas"] {
         assert!(texto.contains(&format!("\nTempo de {fase}: ")), "{texto}");
     }
+}
+
+#[test]
+fn a_raiz_sai_com_nome_nas_areas_comuns() {
+    let texto = Diagnostico { areas_comuns: vec![(String::new(), 80)], ..Diagnostico::default() }.texto();
+    assert!(texto.contains("\n  (raiz)  (usada por 80% das pastas)\n"), "{texto}");
 }
 
 #[test]

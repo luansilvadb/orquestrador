@@ -1,5 +1,5 @@
-//! O texto de "Adicionar ao Chat": as violações escolhidas, enxutas e com o lugar de cada coisa, para a tela e o `xtask`.
-//! A rota não sugere o que fazer: dá a partida de cada pasta e o critério para julgar o depois (`partida.rs`).
+//! O texto de "Adicionar ao Chat": as medidas das pastas escolhidas, enxutas e com o lugar de cada coisa, para a tela e o
+//! `xtask`. A rota não julga nem diz o que fazer: dá os números e a partida de cada pasta (`partida.rs`).
 use super::caminho::sob;
 use super::partida::{Acompanhamento, Partida};
 use super::{Config, Dependencia, Localidade, Modulo, Posicao};
@@ -7,16 +7,9 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 
-/// Como julgar o trabalho, uma vez no fim do texto.
-const CRITERIO: &str = "
-Critério do acoplamento: resolvido quando caem os módulos externos e os nomes externos sem a pasta absorver os arquivos de que dependia. Se os números caíram e os arquivos aumentaram, confira se foi absorção.
-Critério da coesão: resolvida quando os assuntos ficam em pastas próprias. Um arquivo que só liga os grupos não conta.
-Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.
-";
-
-/// O texto de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz, e
+/// O texto das pastas de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz, e
 /// `config`, a da análise de onde elas vieram. As
-/// citações `arquivo:linha` são relativas ao módulo violado. Uma pasta dentro de outra que está no texto não repete as
+/// citações `arquivo:linha` são relativas ao módulo da vez. Uma pasta dentro de outra que está no texto não repete as
 /// ligações que a de cima detalha: só diz quais são (`detalhadas_acima`).
 ///
 /// A partida é a de `Core::preparar_saude`, sem registrar nada, e por isso analisa o projeto. Se a análise falhar, o
@@ -35,16 +28,17 @@ pub(super) fn nome_do_modulo(projeto: &Path, caminho: &str) -> String {
     }
 }
 
-/// O texto com a partida já medida de cada violação (na mesma ordem delas; sem ela, a pasta fica sem a linha). Sem
-/// violação, é só a primeira linha: não há o que julgar pelos critérios.
+/// O texto com a partida já medida de cada pasta (na mesma ordem delas; sem ela, a pasta fica sem a linha). Sem pasta,
+/// é só uma linha que diz isso: não há números a ressalvar.
 pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<Partida>]) -> String {
     let nome = |caminho: &str| nome_do_modulo(projeto, caminho);
     let mut t = String::new();
-    // `writeln!` numa `String` não falha.
-    let _ = writeln!(t, "Saúde do código: {} com violação.", quantos(violacoes.len(), "módulo", "módulos"));
     if violacoes.is_empty() {
-        return t;
+        return "Saúde do código: nenhum módulo para mostrar.\n".into();
     }
+    // `writeln!` numa `String` não falha.
+    let modulos = quantos(violacoes.len(), "módulo", "módulos");
+    let _ = writeln!(t, "Saúde do código: medidas de {modulos}. São números, não problemas apontados.");
     for (&m, partida) in violacoes.iter().zip(partidas) {
         let relativo = |caminho: &str| {
             let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));
@@ -57,7 +51,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
         let a = &m.acoplamento;
         if a.viola {
             let externos = quantos(a.valor, "módulo externo", "módulos externos");
-            let _ = writeln!(t, "Acoplamento eferente (Ce): {externos}, limite {}.", a.limite);
+            let _ = writeln!(t, "Acoplamento eferente (Ce): {externos}.");
             let acima = detalhadas_acima(violacoes, m);
             for (pasta, modulos) in &acima {
                 let lista: Vec<String> = modulos.iter().map(|modulo| nome(modulo)).collect();
@@ -98,7 +92,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
             }
         }
         if m.coesao.viola {
-            let _ = writeln!(t, "Coesão (LCOM4): {}, limite 1.", quantos(m.coesao.valor, "componente", "componentes"));
+            let _ = writeln!(t, "Coesão (LCOM4): {}.", quantos(m.coesao.valor, "componente", "componentes"));
             for (componente, marcas) in m.coesao.componentes.iter().zip(&m.coesao.marcas) {
                 let itens: Vec<String> = componente.iter().map(|i| relativo(&i.caminho) + if i.pasta { "/" } else { "" }).collect();
                 // O assunto na frente: até três das marcas, da mais frequente à menos.
@@ -110,13 +104,13 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
             let _ = writeln!(t, "Comuns ao projeto, fora da conta: {}", comuns.join(", "));
         }
     }
-    t.push_str(CRITERIO);
     t
 }
 
 /// Os módulos externos de `m` que o texto já detalha numa pasta acima dela, como (pasta, módulos na ordem em que ela os
-/// mostra), da pasta mais próxima à mais distante. Quem detalha um módulo é a violação de acoplamento mais alta que o
-/// tem: as do meio também só o citam, e por isso pode haver mais de uma pasta. A que só viola a coesão não detalha nada.
+/// mostra), da pasta mais próxima à mais distante. Quem detalha um módulo é a pasta mais alta que o tem entre as que
+/// passam do limite: as do meio também só o citam, e por isso pode haver mais de uma. A que só aparece pelos grupos não
+/// detalha nada.
 fn detalhadas_acima<'a>(violacoes: &[&'a Modulo], m: &'a Modulo) -> Vec<(&'a str, Vec<&'a str>)> {
     let e_de_cima = |x: &&Modulo| x.acoplamento.viola && x.caminho != m.caminho && sob(&m.caminho, &x.caminho);
     let mut de_cima: Vec<&Modulo> = violacoes.iter().copied().filter(e_de_cima).collect();

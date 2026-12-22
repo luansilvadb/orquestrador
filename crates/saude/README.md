@@ -1,26 +1,32 @@
 # orquestrador-saude
 
-Tela Saúde: as pastas com acoplamento alto ou coesão baixa, achadas pelo motor de `orquestrador_core::ide::saude`. Só reporta: não corrige nem sugere correção. As regras sem interface (ordem, textos, preferência) ficam em `logica`.
+Tela Saúde: as medidas de acoplamento e coesão por pasta, achadas pelo motor de `orquestrador_core::ide::saude`. Só mostra, sem veredito: não diz que há problema, não corrige nem sugere correção. Quem decide é a pessoa. As regras sem interface (ordem, textos, preferência) ficam em `logica`.
+
+## O que se vê
+
+- Aparece a pasta que depende de mais áreas que o limite (padrão 10, editável por projeto) e a que tem dois ou mais grupos de arquivos que não se importam. O limite é só um filtro do que se mostra.
+- Ordem: pelo número de áreas, da maior à menor, e depois por caminho; a que só aparece pelos grupos vem depois das que passam do limite, pelo número de grupos.
+- Linha da lista: o caminho e os números do que a fez aparecer (`Depende de 18 áreas · 2 grupos`).
+- Detalhe: as seções Acoplamento e Coesão, cada uma com o número, o que ele conta e a lista. A linha de um grupo leva as palavras em comum (até três) e o caminho do item mais citado.
+- Sem cor, ícone ou palavra de alerta.
 
 ## View
 
 `TelaSaude` (`Entity` com `Render` e `Focusable`):
 
 - `TelaSaude::new(raiz: PathBuf, cx)`: `raiz` é a pasta do projeto. Uma tela por projeto.
-- `definir_ativa(projeto_ativo, rota_aberta, window, cx)`: liga a análise do projeto à vista. Rodadas a cada 1,5 s com a janela em foco e a rota aberta, 10 s sem foco ou com a rota fechada. Com `projeto_ativo` falso, o estado da análise é descartado.
-- `cutucar()`: uma rodada já (lote terminado, arquivo salvo).
-- `violacoes()`: quantas pastas têm problema (o badge).
+- `definir_ativa(projeto_ativo, rota_aberta, window, cx)`: a análise é do projeto à vista e só começa com a rota aberta. Abrir a rota analisa na hora (o resultado anterior fica à vista até o novo chegar; sem ele, aparece o progresso); daí em diante, a cada 1,5 s com a janela em foco e 10 s sem foco. Fechada a rota, nenhuma análise começa, e a que está em curso termina e guarda o resultado. Com `projeto_ativo` falso, o estado da análise é descartado.
+- `cutucar()`: uma rodada já (lote terminado, arquivo salvo). Com a rota fechada, não analisa.
 - `envio_terminado(cx)`: o envio pedido por `AdicionarAoChat` acabou; o botão volta a valer.
 
-A análise roda em tarefa de fundo; o `Analisador` guarda o estado entre as rodadas, e a tela só redesenha quando muda o que ela mostra.
+A análise roda em tarefa de fundo; o `Analisador` guarda o estado entre as rodadas, e a tela só redesenha quando muda o que ela mostra. O `Adicionar ao Chat` e a seção `SAÚDE` do resultado do lote medem por conta própria no core, com a rota aberta ou não.
 
-Preferência (limite de dependências e pastas excluídas, por projeto) na seção `saude` do `estado` (`PreferenciaSaude`).
+Preferência (o limite de áreas e as pastas excluídas, por projeto) na seção `saude` do `estado` (`PreferenciaSaude`).
 
 ## Eventos (`EventoSaude`)
 
 - `AbrirArquivo { caminho, linha, coluna, permanente }`: coluna UTF-16 a partir de 1; clique pede prévia, duplo clique pede aba permanente.
-- `AdicionarAoChat { config, violacoes }`: as violações escolhidas e a configuração da análise na tela. Quem trata chama `Core::preparar_saude` fora da thread da interface, cola o texto no rascunho do Orquestrador, registra a `PartidaPendente` só se a colagem deu certo e chama `envio_terminado`.
-- `Violacoes`: o número de pastas com problema mudou.
+- `AdicionarAoChat { config, violacoes }`: as pastas escolhidas e a configuração da análise na tela. Quem trata chama `Core::preparar_saude` fora da thread da interface, cola o texto no rascunho do Orquestrador, registra a `PartidaPendente` só se a colagem deu certo e chama `envio_terminado`.
 - `Aviso(String)`: mensagem curta (cópia feita).
 
 O aviso de pasta excluída, com o "Desfazer", a própria tela mostra (`orquestrador_ui::avisos`).

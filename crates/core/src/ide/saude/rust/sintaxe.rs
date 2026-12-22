@@ -34,6 +34,8 @@ struct Quadro {
     corpo: Option<Bloco>,
     /// O bloco a retomar ao sair.
     voltar: Option<usize>,
+    /// Num `attribute`, o `id` do nó que é o nome dele.
+    nome_de_atributo: Option<usize>,
 }
 
 pub(super) fn percorrer(coletor: &mut Coletor, raiz: Node) {
@@ -95,6 +97,7 @@ impl<'a> Coletor<'a> {
                 }
                 Some(dentro)
             }
+            "attribute" => Some(Quadro { nome_de_atributo: no.named_child(0).map(|nome| nome.id()), ..dentro }),
             "mod_item" => self.modulo(no),
             "use_declaration" => {
                 self.uso(no);
@@ -134,7 +137,10 @@ impl<'a> Coletor<'a> {
             "visibility_modifier" => None,
             "scoped_identifier" | "scoped_type_identifier" => match self.achatar(no) {
                 Some((global, segmentos)) => {
-                    self.citar(no.start_byte(), global, segmentos, Fim::Item, false, false);
+                    match pai.nome_de_atributo == Some(no.id()) {
+                        true => self.citar_atributo(no.start_byte(), global, segmentos, false),
+                        false => self.citar(no.start_byte(), global, segmentos, Fim::Item, false, false),
+                    }
                     None
                 }
                 // `<T as X>::y`, `Vec::<u8>::new`: o que vem depois é do tipo, e só o de dentro diz algo.
@@ -155,7 +161,7 @@ impl<'a> Coletor<'a> {
         let voltar = self.escopo;
         self.escopo = self.abrir(bloco);
         self.blocos.insert(no.id(), self.escopo);
-        Quadro { itens: true, corpo: None, voltar: Some(voltar) }
+        Quadro { itens: true, voltar: Some(voltar), ..Quadro::default() }
     }
 
     fn sair(&mut self, quadro: Quadro) {

@@ -1,6 +1,6 @@
 //! O acoplamento de cada pasta: de quantas áreas do projeto ela depende. Contar pasta a pasta acusava quem só usa o que se
 //! organizou em subpastas, ou o que o projeto inteiro usa; por isso a conta é por área, e o que é comum ao projeto fica
-//! fora dela.
+//! fora dela. O comum se decide para cada lado da área: quem está dentro dela e quem está fora.
 use super::caminho::{alfabetica, ate_a_raiz, filho, sob};
 use super::{Acoplamento, Area, Citacao, Dependencia, Localidade};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,15 +26,36 @@ pub(super) fn area<'a>(pasta: &str, destino: &'a str) -> &'a str {
     }
 }
 
-/// Das áreas de que alguma pasta depende, as comuns ao projeto, cada uma com a porcentagem das pastas que a usam. Usa uma
-/// área a pasta de fora dela que depende de qualquer coisa dentro dela; o total são as pastas com alguma dependência de
-/// fora.
-pub(super) fn comuns<'a>(externos: &Externos<'a>) -> HashMap<&'a str, usize> {
-    let mut usuarias: HashMap<&str, usize> = HashMap::new();
+/// Uma área comum às pastas de dentro dela e, com `para_as_de_fora`, também às demais. São dois lados porque a de dentro
+/// conta como usuária pelo que está direto na área (sem isso a raiz, que contém todas, nunca seria comum), e o que só é
+/// comum contando-as não pode tirar uma dependência verdadeira da conta de quem está fora.
+pub(super) struct Comum {
+    /// A parte das pastas que a usam: só as de fora quando elas bastam, e senão somadas às de dentro.
+    pub porcentagem: usize,
+    pub para_as_de_fora: bool,
+}
+
+impl Comum {
+    /// Se a área, `area`, fica fora da conta de `pasta`.
+    fn vale(&self, pasta: &str, area: &str) -> bool {
+        self.para_as_de_fora || sob(pasta, area)
+    }
+}
+
+/// Das áreas de que alguma pasta depende, as comuns ao projeto. Para a pasta de fora de uma área, as usuárias dela são as
+/// de fora, que dependem de qualquer coisa dentro dela; para a de dentro, somam-se as de dentro que dependem do que está
+/// direto nela. O total são as pastas com alguma dependência de fora.
+pub(super) fn comuns<'a>(externos: &Externos<'a>) -> HashMap<&'a str, Comum> {
+    // Por área, quantas pastas de fora dela a usam, e quantas de dentro.
+    let mut usuarias: HashMap<&str, (usize, usize)> = HashMap::new();
     for (&pasta, destinos) in externos {
         let mut usadas = HashSet::new();
         for &destino in destinos.keys() {
-            // Da área que contém a pasta para cima, ela não é de fora.
+            // O destino é a pasta em que estão os arquivos: acima de quem depende, é essa área que ele usa, e só ela.
+            if sob(pasta, destino) {
+                usadas.insert(destino);
+            }
+            // Da área que contém a pasta para cima, o que está mais fundo não a faz usuária.
             for acima in ate_a_raiz(destino).take_while(|&acima| acima != pasta && !sob(pasta, acima)) {
                 // Já contada: as de cima também.
                 if !usadas.insert(acima) {
@@ -42,13 +63,22 @@ pub(super) fn comuns<'a>(externos: &Externos<'a>) -> HashMap<&'a str, usize> {
                 }
             }
         }
-        usadas.into_iter().for_each(|usada| *usuarias.entry(usada).or_default() += 1);
+        for usada in usadas {
+            let (de_fora, de_dentro) = usuarias.entry(usada).or_default();
+            *(if sob(pasta, usada) { de_dentro } else { de_fora }) += 1;
+        }
     }
     let total = externos.len();
-    let comum = |&n: &usize| n >= MINIMO_DE_USUARIAS && n * 100 >= PORCENTAGEM_DO_COMUM * total;
+    let comum = |n: usize| n >= MINIMO_DE_USUARIAS && n * 100 >= PORCENTAGEM_DO_COMUM * total;
     (externos.iter())
-        .flat_map(|(&pasta, destinos)| destinos.keys().map(move |&destino| area(pasta, destino)))
-        .filter_map(|area| Some((area, usuarias.get(area).copied().filter(comum)? * 100 / total)))
+        .flat_map(|(&pasta, destinos)| destinos.keys().map(move |&destino| (pasta, area(pasta, destino))))
+        .filter_map(|(pasta, area)| {
+            let &(de_fora, de_dentro) = usuarias.get(area)?;
+            let para_as_de_fora = comum(de_fora);
+            let contadas = if para_as_de_fora { de_fora } else { de_fora + de_dentro };
+            let achada = Comum { porcentagem: contadas * 100 / total, para_as_de_fora };
+            (comum(contadas) && achada.vale(pasta, area)).then_some((area, achada))
+        })
         .collect()
 }
 
@@ -57,14 +87,14 @@ pub(super) fn comuns<'a>(externos: &Externos<'a>) -> HashMap<&'a str, usize> {
 pub(super) fn medir(
     pasta: &str,
     destinos: HashMap<&str, Vec<&Citacao>>,
-    comuns: &HashMap<&str, usize>,
+    comuns: &HashMap<&str, Comum>,
     limite: usize,
 ) -> Acoplamento {
     let mut por_area: BTreeMap<&str, Vec<Dependencia>> = BTreeMap::new();
     let mut fora_da_conta = BTreeSet::new();
     for (modulo, citacoes) in destinos {
         let area = area(pasta, modulo);
-        if comuns.contains_key(area) {
+        if comuns.get(area).is_some_and(|comum| comum.vale(pasta, area)) {
             fora_da_conta.insert(area);
             continue;
         }

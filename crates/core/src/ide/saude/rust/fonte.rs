@@ -5,12 +5,16 @@
 //! o que as macros recebem. Os dois anotam aqui, no `Coletor`. Numa árvore sem erro, `escritos` passa de novo e anota o
 //! que só a conascência usa; numa com erro, `fichas` anota as chamadas que ainda reconhece.
 //!
-//! O especificador de cada import é `<escopo> <citado>`, `<escopo> mod <nome>` ou `include <arquivo>`; o `<citado>` é o
-//! de `Citado`.
+//! O especificador de cada import é `<escopo> <citado>`, `<escopo> mod <nome>`, `include <arquivo>` (o `include!`, que
+//! traz código) ou `texto <arquivo>` (o `include_str!` e o `include_bytes!`, que leem dado); o `<citado>` é o de `Citado`.
 use super::super::leitor::{ImportBruto, Linhas};
 use super::{escritos, fichas, sintaxe};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+
+/// Como começa o especificador de um `include!`, e o do que é lido como dado.
+pub(super) const INCLUIDO: &str = "include ";
+pub(super) const LIDO_COMO_TEXTO: &str = "texto ";
 
 /// O quanto um grupo de `use` pode aninhar: bem além do que se escreve, e sem estourar a pilha num arquivo malfeito.
 pub(super) const GRUPOS_ANINHADOS: usize = 64;
@@ -183,26 +187,29 @@ pub(super) enum Fim {
     Prefixo,
 }
 
-/// Um caminho como vai no especificador de um import: `[solto ][use |use-prefixo |prefixo ]a::b`.
+/// Um caminho como vai no especificador de um import: `[solto ][atributo |use |use-prefixo |prefixo ]a::b`.
 pub(super) struct Citado {
     /// Relativo, no corpo de um `macro_rules!`: vale onde a macro for usada.
     pub solto: bool,
     pub fim: Fim,
     /// Escrito num `use` (ou `extern crate`), onde o compilador não deixa um `use *` esconder uma crate.
     pub de_use: bool,
+    /// O nome de um atributo (`#[a::b]`): muitas vezes é de quem a macro quiser, como o `#[case::nome]` do `rstest`.
+    pub atributo: bool,
     pub caminho: Caminho,
 }
 
 impl Citado {
     pub(super) fn de(texto: &str) -> Citado {
         let (solto, texto) = texto.strip_prefix("solto ").map_or((false, texto), |resto| (true, resto));
+        let (atributo, texto) = texto.strip_prefix("atributo ").map_or((false, texto), |resto| (true, resto));
         let (fim, de_use, texto) = match texto.split_once(' ') {
             Some(("use", resto)) => (Fim::Use, true, resto),
             Some(("use-prefixo", resto)) => (Fim::Prefixo, true, resto),
             Some(("prefixo", resto)) => (Fim::Prefixo, false, resto),
             _ => (Fim::Item, false, texto),
         };
-        Citado { solto, fim, de_use, caminho: Caminho::de(texto) }
+        Citado { solto, fim, de_use, atributo, caminho: Caminho::de(texto) }
     }
 }
 
@@ -210,6 +217,9 @@ impl fmt::Display for Citado {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.solto {
             f.write_str("solto ")?;
+        }
+        if self.atributo {
+            f.write_str("atributo ")?;
         }
         f.write_str(match (self.fim, self.de_use) {
             (Fim::Item, _) => "",
@@ -330,6 +340,21 @@ impl<'a> Coletor<'a> {
     /// Guarda um caminho escrito no código. No corpo de um `macro_rules!`, um caminho relativo vale onde a macro for
     /// usada: só `$crate`, `crate` e nomes de crate querem dizer o mesmo em todo lugar.
     pub(super) fn citar(&mut self, em: usize, global: bool, segmentos: Vec<String>, fim: Fim, de_use: bool, em_macro: bool) {
+        if let Some(citado) = self.citado(global, segmentos, fim, de_use, em_macro) {
+            self.imports.push(self.linhas.import(em, format!("{} {citado}", self.escopo)));
+        }
+    }
+
+    /// O mesmo para o nome de um atributo, que se resolve com mais rigor (`Citado::atributo`).
+    pub(super) fn citar_atributo(&mut self, em: usize, global: bool, segmentos: Vec<String>, em_macro: bool) {
+        if let Some(citado) = self.citado(global, segmentos, Fim::Item, false, em_macro) {
+            let citado = Citado { atributo: true, ..citado };
+            self.imports.push(self.linhas.import(em, format!("{} {citado}", self.escopo)));
+        }
+    }
+
+    /// Como o caminho vale onde está escrito; `None` quando não diz nada.
+    fn citado(&mut self, global: bool, segmentos: Vec<String>, fim: Fim, de_use: bool, em_macro: bool) -> Option<Citado> {
         if !de_use && !global && !em_macro {
             self.fonte.caminhos.insert((self.fonte.escopos[self.escopo].modulo, segmentos[0].clone()));
         }
@@ -337,13 +362,12 @@ impl<'a> Coletor<'a> {
         let mut solto = false;
         if em_macro && !caminho.global && !matches!(caminho.segmentos[0].as_str(), "crate" | "$crate") {
             if matches!(caminho.segmentos[0].as_str(), "self" | "super" | "Self") {
-                return;
+                return None;
             }
             caminho.global = true;
             solto = true;
         }
-        let citado = Citado { solto, fim, de_use, caminho };
-        self.imports.push(self.linhas.import(em, format!("{} {citado}", self.escopo)));
+        Some(Citado { solto, fim, de_use, atributo: false, caminho })
     }
 
     /// As pontas de um `use`; `de_macro`, quando o que se lê depende do que uma macro fizer com isto.
@@ -391,9 +415,10 @@ impl<'a> Coletor<'a> {
         }
     }
 
-    /// O `include!` e as irmãs com o caminho escrito por extenso; `em` é o byte dele.
-    pub(super) fn incluir(&mut self, em: usize, arquivo: &str) {
-        self.imports.push(self.linhas.import(em, format!("include {arquivo}")));
+    /// O `include!` e as irmãs com o caminho escrito por extenso; `em` é o byte dele. `forma` é `INCLUIDO` ou
+    /// `LIDO_COMO_TEXTO`.
+    pub(super) fn incluir(&mut self, em: usize, forma: &str, arquivo: &str) {
+        self.imports.push(self.linhas.import(em, format!("{forma}{arquivo}")));
     }
 }
 

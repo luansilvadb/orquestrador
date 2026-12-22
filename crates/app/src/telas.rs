@@ -544,7 +544,6 @@ impl Bancada {
             EventoSaude::AdicionarAoChat { config, violacoes } => {
                 self.enviar_saude_ao_chat(p, config.clone(), violacoes.clone(), window, cx)
             }
-            EventoSaude::Violacoes => cx.notify(),
             EventoSaude::Aviso(texto) => avisos::mostrar(Aviso::sucesso(texto.clone(), 3000), cx),
         }
     }
@@ -805,7 +804,7 @@ impl Bancada {
         }
     }
 
-    /// Lote terminado: a Saúde analisa já (só o projeto ativo tem análise).
+    /// Lote terminado: a Saúde analisa já, se é a do projeto ativo e a rota dela está aberta.
     pub(crate) fn cutucar_saude(&self, projeto: &str, cx: &App) {
         if let Some(t) = self.telas.get(projeto) {
             t.saude.read(cx).cutucar();

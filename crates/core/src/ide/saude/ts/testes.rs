@@ -397,10 +397,11 @@ fn package_json_e_tsconfig_quebrados_nao_derrubam_o_resto() {
 
 #[test]
 fn outros_json_so_sao_manifesto_quando_sao_de_config() {
-    for sim in ["package.json", "a/tsconfig.json", "tsconfig.app.json", "x/base.tsconfig.json", "config/tsconfig/base.json", "packages/typescript-config/react.json", "jsconfig.build.json"] {
+    let lockfiles = ["yarn.lock", "package-lock.json", "npm-shrinkwrap.json", "apps/a/pnpm-lock.yaml", "bun.lock"];
+    for sim in ["package.json", "a/tsconfig.json", "tsconfig.app.json", "x/base.tsconfig.json", "config/tsconfig/base.json", "packages/typescript-config/react.json", "jsconfig.build.json"].into_iter().chain(lockfiles) {
         assert!(Ts.e_manifesto(sim), "{sim}");
     }
-    for nao in ["dados.json", "package-lock.json", "tsconfig.ts"] {
+    for nao in ["dados.json", "composer.lock", "tsconfig.ts", "node_modules/x/yarn.lock"] {
         assert!(!Ts.e_manifesto(nao), "{nao}");
     }
 }
@@ -882,8 +883,9 @@ fn nome_declarado_que_coincide_com_o_que_ha_na_raiz_ou_no_pacote_fica_em_duvida(
             r#"{"name":"app","dependencies":{"config":"1","comum":"1","raiz.config":"1","componentes":"1","hooks":"1","lodash":"4","@outro/x":"1"}}"#,
         ),
         ("p/app/componentes/botao.ts", ""),
+        // Uma pasta sem `index` não é um módulo `hooks`; com ele, é o `config`.
         ("p/app/src/hooks/usar.ts", ""),
-        ("p/app/config/a.ts", ""),
+        ("p/app/config/index.ts", ""),
         (
             "p/app/src/a.ts",
             "import 'comum/x';\nimport 'raiz.config';\nimport 'componentes/botao';\nimport 'hooks';\nimport '@hooks/usar';\n\
@@ -895,13 +897,12 @@ fn nome_declarado_que_coincide_com_o_que_ha_na_raiz_ou_no_pacote_fica_em_duvida(
         ("comum/x", COINCIDE),
         ("raiz.config", COINCIDE),
         ("componentes/botao", COINCIDE),
-        ("hooks", COINCIDE),
         ("@hooks/usar", NAO_DECLARADO),
         ("config", COINCIDE),
     ];
     assert_eq!(duvidas, esperadas);
     // Módulo embutido ou declarado que nada no projeto explica: de fora.
-    assert_eq!(r.externos(), ["fs", "node:path", "lodash", "@outro/x"]);
+    assert_eq!(r.externos(), ["hooks", "fs", "node:path", "lodash", "@outro/x"]);
 }
 
 #[test]
@@ -1045,12 +1046,12 @@ fn o_base_url_vence_a_versao_do_registro() {
         ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#),
         ("package.json", r#"{"dependencies":{"config":"1","react":"19","utils":"1"}}"#),
         ("src/config/index.ts", ""),
-        // Uma pasta sem `index` não é módulo: o TypeScript segue para o `node_modules`, mas o empacotador pode não seguir.
+        // Uma pasta sem `index` não é um módulo que o import ache.
         ("src/utils/x.ts", ""),
         ("src/a.ts", "import 'config';\nimport 'react';\nimport 'utils';\n"),
     ]);
-    assert_eq!((r.alvos("src/a.ts"), r.externos()), (vec!["src/config/index.ts"], vec!["react"]));
-    assert_eq!(r.duvidas(), [("src/a.ts", "utils", COINCIDE)]);
+    assert_eq!((r.alvos("src/a.ts"), r.externos()), (vec!["src/config/index.ts"], vec!["react", "utils"]));
+    assert!(r.duvidas().is_empty());
 }
 
 #[test]
@@ -1245,7 +1246,7 @@ fn a_coincidencia_vale_na_raiz_no_pacote_no_src_e_no_base_url() {
     let r = resolver(&[
         ("package.json", r#"{"dependencies":{"da-raiz":"1","no-src":"1","na-base":"1","no-pacote":"1","livre":"1"}}"#),
         ("da-raiz.ts", ""),
-        ("src/no-src/x.ts", ""),
+        ("src/no-src/index.ts", ""),
         ("web/tsconfig.json", r#"{"compilerOptions":{"baseUrl":"./fontes"}}"#),
         ("web/fontes/na-base/x.ts", ""),
         ("p/package.json", "{}"),
@@ -1409,9 +1410,9 @@ fn declarado_que_termina_o_caminho_de_um_arquivo_fica_em_duvida() {
         ("x/y/a/dentro.ts", ""),
         ("x/y/b/index.tsx", ""),
         ("x/y/c/estilo.css", ""),
-        // Uma pasta no `src` de outro pacote conta, mesmo sem `index`.
+        // Uma pasta no `src` de outro pacote conta pelo `index` dela. A declaração não é um módulo.
         ("p/outro/package.json", "{}"),
-        ("p/outro/src/d/x.ts", ""),
+        ("p/outro/src/d/index.ts", ""),
         ("x/e/f.d.ts", ""),
         // O sufixo é de pastas inteiras, e o instalado é biblioteca.
         ("x/outraparte/g.ts", ""),
@@ -1422,9 +1423,9 @@ fn declarado_que_termina_o_caminho_de_um_arquivo_fica_em_duvida() {
         ),
     ]);
     // `b` é só o nome do pacote, e `x/y` não é onde se procura.
-    let esperadas = ["a/dentro", "a/dentro.js", "c/estilo.css", "d", "e/f"].map(|e| ("app/a.ts", e, COINCIDE));
+    let esperadas = ["a/dentro", "a/dentro.js", "c/estilo.css", "d"].map(|e| ("app/a.ts", e, COINCIDE));
     assert_eq!(r.duvidas(), esperadas);
-    assert_eq!(r.externos(), ["b", "parte/g", "livre"]);
+    assert_eq!(r.externos(), ["b", "e/f", "parte/g", "livre"]);
 }
 
 #[test]
@@ -2000,8 +2001,8 @@ fn o_caminho_montado_liga_o_que_parecia_solto() {
     );
     let r = tudo(&t);
     assert!(r.violacoes.iter().all(|m| !m.coesao.viola), "{:?}", r.violacoes);
-    assert_eq!(externos(&r, "app"), ["lib/src"]);
-    assert_eq!(usos(dependencia(&r, "app", "lib/src")), [("src", 1)]);
+    // O caminho escrito em texto liga, mas não é dependência.
+    assert!(externos(&r, "app").is_empty(), "{:?}", r.violacoes);
 }
 
 #[test]
@@ -2339,37 +2340,346 @@ fn os_caminhos_por_constante_valem_como_do_zero_a_cada_mudanca() {
     let t = projeto(
         "constantes-incremental",
         &[
-            ("app/a.js", "require('./b');\n"),
-            ("app/b.js", ""),
-            ("app/c.js", "require('./a');\n"),
-            ("app/d.js", ""),
-            ("app/e.js", "require('./d');\n"),
+            ("app/a-nota.js", "require('./b-nota');\n"),
+            ("app/b-nota.js", ""),
+            ("app/c-nota.js", "require('./a-nota');\n"),
+            ("app/d-frete.js", ""),
+            ("app/e-frete.js", "require('./d-frete');\n"),
+            ("app/f-frete.js", "require('./d-frete');\n"),
+            ("app/g-frete.js", "require('./d-frete');\n"),
             ("app/sub/x.js", &x("")),
         ],
     );
     let config = Config { limite: 0, ..Config::default() };
     let mut analisador = Analisador::novo(&t.0);
+    // As dependências, as pastas sem coesão avaliada e se `app` se divide em dois grupos (o das notas, com `sub`, e o dos fretes), o que
+    // um caminho de `sub/x.js` para o segundo desfaz sem ser dependência.
     let mut confere = || {
         let incremental = limpo(analisador.analisar(&config, |_, _| {}).unwrap());
         assert_eq!(incremental, limpo(analisar(&t.0, &config)));
-        (incremental.diagnostico.dependencias_resolvidas, incremental.diagnostico.coesao_nao_avaliada)
+        let dividida = incremental.violacoes.iter().any(|m| m.caminho == "app" && m.coesao.viola);
+        (incremental.diagnostico.dependencias_resolvidas, incremental.diagnostico.coesao_nao_avaliada, dividida)
     };
-    assert_eq!(confere(), (3, vec![]));
+    let x = |corpo: &str| x(&format!("require('../a-nota');\n{corpo}"));
+    write(&t.0, "app/sub/x.js", x(""));
+    assert_eq!(confere(), (6, vec![], true));
     let em_duvida = || vec!["app".to_string()];
     for (corpo, esperado) in [
-        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (4, vec![])),
-        ("const raiz = __dirname;\npath.join(raiz, '..', nome);", (3, em_duvida())),
-        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (4, vec![])),
+        ("const raiz = __dirname;\npath.join(raiz, '../d-frete.js');", (6, vec![], false)),
+        ("const raiz = __dirname;\npath.join(raiz, '..', nome);", (6, em_duvida(), false)),
+        ("const raiz = __dirname;\npath.join(raiz, '../d-frete.js');", (6, vec![], false)),
         // A declaração que sobe cita a pasta de cima por si.
-        ("const raiz = `${__dirname}/..`;\npath.join(raiz, 'd.js');", (4, em_duvida())),
-        ("const raiz = __dirname;\npath.join(raiz, 'd.js');", (3, vec![])),
+        ("const raiz = `${__dirname}/..`;\npath.join(raiz, 'd-frete.js');", (6, em_duvida(), false)),
+        ("const raiz = __dirname;\npath.join(raiz, '../h-frete.js');", (6, vec![], true)),
     ] {
         write(&t.0, "app/sub/x.js", x(corpo));
         assert_eq!(confere(), esperado, "{corpo}");
     }
     // O alvo que aparece e some muda a resolução de quem o cita, sem que ele mude.
-    write(&t.0, "app/sub/d.js", "");
-    assert_eq!(confere(), (4, vec![]));
-    std::fs::remove_file(t.0.join("app/sub/d.js")).unwrap();
-    assert_eq!(confere(), (3, vec![]));
+    write(&t.0, "app/h-frete.js", "require('./d-frete');\n");
+    assert_eq!(confere(), (7, vec![], false));
+    std::fs::remove_file(t.0.join("app/h-frete.js")).unwrap();
+    assert_eq!(confere(), (6, vec![], true));
+}
+
+/// As miniaturas do outline (`server/routes` apontava o build de `app` por `path.join`) e do documenso (um `chdir` e
+/// leituras de PDF em testes de `packages/lib/server-only`).
+#[test]
+fn o_caminho_escrito_em_texto_liga_mas_nao_e_dependencia() {
+    let t = projeto(
+        "so-liga",
+        &[
+            ("server/routes/app.ts", "import path from 'node:path';\nexport const dist = path.join(__dirname, '../../app/');\n"),
+            ("app/index.ts", ""),
+            (
+                "lib/server-only/a.test.ts",
+                "import fs from 'node:fs';\nimport path from 'node:path';\n\
+                 process.chdir(path.join(__dirname, '../../apps/web'));\n\
+                 fs.readFileSync(path.resolve(__dirname, '../../assets/gerador.ts'));\n\
+                 fs.readFileSync(new URL('../../dados/modelo.ts', import.meta.url));\n\
+                 fs.readFileSync(fileURLToPath(new URL('../../dados/outro.ts', import.meta.url)));\n\
+                 fs.readFileSync(require.resolve('../../fontes/fonte.js'));\n\
+                 new URL('../../assets/modelo.pdf', import.meta.url);\n\
+                 require.resolve('../../assets/modelo.pdf');\n\
+                 require.resolve('./nao-existe');\n",
+            ),
+            // O que se carrega como código conta: o worker, o `require.resolve` de um módulo e o `import` de um estilo.
+            (
+                "lib/server-only/b.ts",
+                "new Worker(new URL('../../worker/w.ts', import.meta.url));\nrequire.resolve('../../config/y');\nimport '../../estilos/e.css';\n",
+            ),
+            ("apps/web/index.ts", ""),
+            ("assets/gerador.ts", ""),
+            ("assets/modelo.pdf", ""),
+            ("dados/modelo.ts", ""),
+            ("dados/outro.ts", ""),
+            ("fontes/fonte.js", ""),
+            ("worker/w.ts", ""),
+            ("config/y.js", ""),
+            ("estilos/e.css", ""),
+            // Dois grupos que só um caminho montado une.
+            ("z/a-nota.ts", "import './b-nota';\nimport './c-nota';\nimport path from 'node:path';\npath.join(__dirname, 'd-frete.ts');\n"),
+            ("z/b-nota.ts", ""),
+            ("z/c-nota.ts", ""),
+            ("z/d-frete.ts", "import './e-frete';\nimport './f-frete';\n"),
+            ("z/e-frete.ts", ""),
+            ("z/f-frete.ts", ""),
+        ],
+    );
+    let r = tudo(&t);
+    assert!(r.diagnostico.nao_resolvidos.is_empty(), "{:?}", r.diagnostico.nao_resolvidos);
+    assert!(externos(&r, "server").is_empty(), "{:?}", externos(&r, "server"));
+    assert_eq!(externos(&r, "lib"), ["config", "estilos", "worker"]);
+    assert!(r.violacoes.iter().all(|m| !m.coesao.viola), "{:?}", r.violacoes);
+    // Sem o caminho montado, `z` são dois grupos.
+    write(&t.0, "z/a-nota.ts", "import './b-nota';\nimport './c-nota';\n");
+    assert!(modulo(&tudo(&t), "z").coesao.viola);
+    write(&t.0, "z/a-nota.ts", "import './b-nota';\nimport './c-nota';\nimport path from 'node:path';\npath.join(__dirname, 'd-frete.ts');\n");
+    // Os quatro imports de `z` e os três de `lib/server-only/b.ts`.
+    assert_eq!(r.diagnostico.dependencias_resolvidas, 7);
+}
+
+#[test]
+fn o_require_resolve_se_le_com_o_caminho_por_extenso() {
+    let r = resolver(&[
+        (
+            "a.js",
+            "require.resolve('./b');\nrequire.resolve(nome);\nrequire.resolve('./c', { paths: [x] });\nrequire.resolve('nao-ha');\n\
+             function f(require) {\n  require.resolve('./d');\n}\n",
+        ),
+        ("b.js", ""),
+        ("c.js", ""),
+        ("d.js", ""),
+    ]);
+    assert_eq!(r.alvos("a.js"), ["b.js"]);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+}
+
+/// Os pacotes do documenso (`hono`, `react-router`) e do outline (`history`, `jszip`) que nenhum `package.json` acima
+/// declara, mas o lockfile diz instalados.
+#[test]
+fn o_pacote_instalado_segundo_o_lockfile_e_de_fora() {
+    let yarn = "hono@^4:\n  version \"4\"\n\n\"@types/history@^5\":\n  version \"5\"\n\n\"@types/e__f@1\":\n  version \"1\"\n\n\
+                \"mesmo@1\":\n  version \"1\"\n\n\"apelido@1\":\n  version \"1\"\n\n\"do-projeto@workspace:x\":\n  version \"0\"\n";
+    let r = resolver(&[
+        ("package.json", r#"{"dependencies":{"react":"19"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions":{"paths":{"apelido/*":["./nada/*"]}}}"#),
+        ("yarn.lock", yarn),
+        ("app/package.json", r#"{"devDependencies":{"@types/jszip":"1"}}"#),
+        ("app/pnpm-lock.yaml", "packages:\n\n  react-router@7.0.0:\n    resolution: {}\n"),
+        ("outro/package-lock.json", r#"{"packages":{"node_modules/sozinho":{"version":"1"}}}"#),
+        // A coincidência e os `paths` seguem vindo antes.
+        ("mesmo.ts", ""),
+        (
+            "app/a.ts",
+            "import 'hono';\nimport 'hono/cors';\nimport 'history';\nimport '@e/f';\nimport 'jszip';\nimport 'react-router';\n\
+             import 'sozinho';\nimport 'do-projeto';\nimport 'mesmo';\nimport 'apelido/x';\nimport 'nao-ha';\n",
+        ),
+    ]);
+    assert_eq!(r.externos(), ["hono", "hono/cors", "history", "@e/f", "jszip", "react-router"]);
+    let esperadas = [
+        ("app/a.ts", "sozinho", NAO_DECLARADO),
+        ("app/a.ts", "do-projeto", NAO_DECLARADO),
+        ("app/a.ts", "mesmo", COINCIDE),
+        ("app/a.ts", "apelido/x", "casa com paths de tsconfig.json"),
+        ("app/a.ts", "nao-ha", NAO_DECLARADO),
+    ];
+    assert_eq!(r.duvidas(), esperadas);
+}
+
+#[test]
+fn o_lockfile_maior_que_o_teto_dos_arquivos_se_le() {
+    let entradas: Vec<String> = (0..30_000).map(|i| format!(r#""node_modules/p{i}":{{"version":"1.0.0"}}"#)).collect();
+    let lock = format!(r#"{{"lockfileVersion":3,"packages":{{{}}}}}"#, entradas.join(","));
+    assert!(lock.len() as u64 > crate::ide::files::MAX_FILE);
+    let t = projeto("lockfile-grande", &[("package-lock.json", &lock), ("a.js", "require('p0');\nrequire('p29999');\n")]);
+    let r = analisar(&t.0, &Config::default());
+    assert!(r.diagnostico.nao_resolvidos.is_empty(), "{:?}", r.diagnostico.nao_resolvidos);
+}
+
+#[test]
+fn o_lockfile_que_muda_vale_como_do_zero() {
+    let t = projeto("lockfile-incremental", &[("package.json", "{}"), ("app/a.js", "require('hono');\n"), ("app/b.js", "require('./a');\n")]);
+    let mut analisador = Analisador::novo(&t.0);
+    let mut confere = || {
+        let incremental = limpo(analisador.analisar(&Config::default(), |_, _| {}).unwrap());
+        assert_eq!(incremental, limpo(analisar(&t.0, &Config::default())));
+        incremental.diagnostico.coesao_nao_avaliada
+    };
+    let (sem, com) = (vec![String::new(), "app".to_string()], Vec::<String>::new());
+    assert_eq!(confere(), sem);
+    write(&t.0, "yarn.lock", "hono@1:\n  version \"1\"\n");
+    assert_eq!(confere(), com);
+    write(&t.0, "yarn.lock", "outro-pacote@1:\n  version \"1\"\n");
+    assert_eq!(confere(), sem);
+    write(&t.0, "app/pnpm-lock.yaml", "packages:\n\n  hono@1.0.0:\n    resolution: {}\n");
+    assert_eq!(confere(), com);
+    std::fs::remove_file(t.0.join("app/pnpm-lock.yaml")).unwrap();
+    assert_eq!(confere(), sem);
+}
+
+/// O `vitest` do outline: `vitest.d.ts` e `vitest.config.mts` na raiz não são o `vitest`.
+#[test]
+fn so_coincide_com_um_modulo_que_o_import_acharia() {
+    let base = [
+        ("package.json", r#"{"devDependencies":{"vitest":"3"}}"#),
+        ("vitest.d.ts", ""),
+        ("vitest.config.mts", ""),
+        (".oxlint/vitest.mjs", ""),
+        ("vitest/outro.ts", ""),
+        ("app/a.ts", "import 'vitest';\n"),
+    ];
+    assert_eq!(resolver(&base).externos(), ["vitest"]);
+    for modulo in ["vitest.ts", "vitest/index.js", "src/vitest.mjs"] {
+        let mut arquivos = base.to_vec();
+        arquivos.push((modulo, ""));
+        assert_eq!(resolver(&arquivos).duvidas(), [("app/a.ts", "vitest", COINCIDE)], "{modulo}");
+    }
+}
+
+/// O `hono.ts` do documenso e o `i18n.ts` do social-app: um arquivo não importa a si mesmo, e o nome que só coincide com
+/// o caminho de quem importa é o pacote.
+#[test]
+fn o_proprio_arquivo_nao_faz_o_nome_coincidir() {
+    let r = resolver(&[
+        ("packages/api/package.json", r#"{"dependencies":{"hono":"4"}}"#),
+        ("packages/api/hono.ts", "import 'hono';\n"),
+        ("bskylink/package.json", r#"{"dependencies":{"i18n":"0.15"}}"#),
+        ("bskylink/src/i18n.ts", "import 'i18n';\n"),
+    ]);
+    assert_eq!((r.duvidas(), r.externos()), (Vec::new(), vec!["i18n", "hono"]));
+    // Pela pasta do `index`, sem a extensão ou com a do JavaScript, continua sendo ele mesmo.
+    let r = resolver(&[
+        ("package.json", r#"{"dependencies":{"tema":"1","core":"1"}}"#),
+        ("src/core/c.ts", "import 'core/c';\nimport 'core/c.js';\n"),
+        ("src/tema/index.ts", "import 'tema';\n"),
+    ]);
+    assert_eq!((r.duvidas(), r.externos()), (Vec::new(), vec!["core/c", "core/c.js", "tema"]));
+}
+
+#[test]
+fn com_outro_candidato_alem_de_quem_importa_a_duvida_continua() {
+    let pacote = ("packages/api/package.json", r#"{"dependencies":{"hono":"4"}}"#);
+    let proprio = ("packages/api/hono.ts", "import 'hono';\n");
+    for outro in ["packages/api/hono.js", "packages/api/hono/index.ts", "packages/api/src/hono.ts", "hono.tsx"] {
+        let r = resolver(&[pacote, proprio, (outro, "")]);
+        assert_eq!(r.duvidas(), [("packages/api/hono.ts", "hono", COINCIDE)], "{outro}");
+    }
+    // Para os outros arquivos, `hono.ts` é um candidato como qualquer um.
+    let r = resolver(&[pacote, proprio, ("packages/api/rota.ts", "import 'hono';\n")]);
+    assert_eq!(r.duvidas(), [("packages/api/rota.ts", "hono", COINCIDE)]);
+    assert_eq!(r.externos(), ["hono"]);
+}
+
+#[test]
+fn o_outro_candidato_que_aparece_e_some_vale_como_do_zero() {
+    let arquivos = [("package.json", r#"{"dependencies":{"hono":"4"}}"#), ("api/hono.ts", "import 'hono';\n"), ("api/b.ts", "import './hono';\n")];
+    let t = projeto("coincide-consigo", &arquivos);
+    let mut analisador = Analisador::novo(&t.0);
+    let mut confere = || {
+        let incremental = limpo(analisador.analisar(&Config::default(), |_, _| {}).unwrap());
+        assert_eq!(incremental, limpo(analisar(&t.0, &Config::default())));
+        incremental.diagnostico.coesao_nao_avaliada
+    };
+    assert_eq!(confere(), Vec::<String>::new());
+    write(&t.0, "hono.ts", "");
+    assert_eq!(confere(), [String::new(), "api".to_string()]);
+    std::fs::remove_file(t.0.join("hono.ts")).unwrap();
+    assert_eq!(confere(), Vec::<String>::new());
+}
+
+/// Os tipos de rota que o React Router gera no build.
+#[test]
+fn os_tipos_gerados_pelo_react_router_nao_deixam_duvida() {
+    let r = resolver(&[
+        ("app/routes/a.tsx", "import type { Route } from './+types/a';\nimport './nao-ha';\nimport '../+types/x';\n"),
+        // O que existe em disco resolve como qualquer arquivo.
+        ("app/routes/b.tsx", "import './+types/b';\n"),
+        ("app/routes/+types/b.ts", ""),
+    ]);
+    assert_eq!(r.alvos("app/routes/b.tsx"), ["app/routes/+types/b.ts"]);
+    assert_eq!(r.externos(), ["./+types/a"]);
+    assert_eq!(r.duvidas().iter().map(|d| d.1).collect::<Vec<_>>(), ["./nao-ha", "../+types/x"]);
+}
+
+/// A miniatura do `playground/ssr-deps/require-absolute` do vite (`require(path.resolve(__dirname, './foo.js'))`), e as
+/// outras formas: `import()`, `require.resolve`, por `const`, e o que continua sem carregar nada.
+#[test]
+fn o_require_de_um_caminho_montado_carrega_o_codigo_que_ele_diz() {
+    let cita = "const path = require('node:path');\n\
+        module.exports.hello = () => require(path.resolve(__dirname, './foo.js')).hello;\n";
+    let r = resolver(&[("require-absolute/index.js", cita), ("require-absolute/foo.js", "module.exports.hello = 'oi';\n")]);
+    assert_eq!(r.alvos("require-absolute/index.js"), ["require-absolute/foo.js"]);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+    // O caminho montado é absoluto, também para o `require` criado para resolver de outro lugar.
+    let de_outro = "const r = createRequire(outro);\nr(path.join(__dirname, './foo.js'));\n";
+    let r = resolver(&[("a.js", &format!("const path = require('path');\n{de_outro}")), ("foo.js", "")]);
+    assert_eq!(r.alvos("a.js"), ["foo.js"]);
+
+    let t = projeto(
+        "montado",
+        &[
+            (
+                "app/a.js",
+                "const path = require('node:path');\nconst { um } = require(path.resolve(__dirname, '../um/a.js'));\num();\n\
+                 await import(path.join(__dirname, '..', 'dois', 'b'));\nrequire.resolve(path.join(__dirname, '../tres/c.js'));\n\
+                 const d = path.join(__dirname, '../quatro/d.js');\nrequire(d);\n\
+                 await import(fileURLToPath(new URL('../cinco/e.js', import.meta.url)));\n\
+                 require(path.join(__dirname, '../dados/package.json'));\nawait import(path.join(__dirname, '../dados/x.css'));\n\
+                 readFileSync(require.resolve(path.join(__dirname, '../lido/f.js')));\npath.join(__dirname, '../solto/g.js');\n\
+                 function f(require) {\n  require(path.join(__dirname, '../local/h.js'));\n  require.resolve(path.join(__dirname, '../local/h.js'));\n}\n",
+            ),
+            ("um/a.js", "exports.um = () => 1;\n"),
+            ("dois/b.js", ""),
+            ("tres/c.js", ""),
+            ("quatro/d.js", ""),
+            ("cinco/e.js", ""),
+            ("dados/package.json", "{}"),
+            ("dados/x.css", ""),
+            ("lido/f.js", ""),
+            ("solto/g.js", ""),
+            ("local/h.js", ""),
+        ],
+    );
+    let r = tudo(&t);
+    assert!(r.diagnostico.nao_resolvidos.is_empty(), "{:?}", r.diagnostico.nao_resolvidos);
+    assert_eq!(externos(&r, "app"), ["cinco", "dois", "quatro", "tres", "um"]);
+    assert_eq!(dependencia(&r, "app", "um").nomes[0].nome, "um");
+
+    // O que não se sabe por inteiro, ou leva ao que não existe, continua não resolvido.
+    let r = resolver(&[(
+        "a.js",
+        "const path = require('path');\nrequire(path.join(__dirname, './seed', nome));\nrequire(path.join(process.cwd(), nome));\n\
+         require(path.join(__dirname, './dist/x.js'));\nrequire.resolve(path.join(__dirname, './nao-ha.js'));\n",
+    )]);
+    let escritos = ["path.join(__dirname, './seed', nome)", "path.join(process.cwd(), nome)", "./dist/x.js"];
+    assert_eq!(r.duvidas().iter().map(|d| d.1).collect::<Vec<_>>(), escritos);
+}
+
+#[test]
+fn o_new_url_numa_const_que_so_se_le_apenas_liga() {
+    let t = projeto(
+        "url-lida",
+        &[
+            (
+                "app/a.mjs",
+                "const u = new URL('../um/a.js', import.meta.url);\nreadFileSync(u);\nfs.createReadStream(u.pathname);\n\
+                 function g(u) { new Worker(u); }\n\
+                 const p = fileURLToPath(new URL('../dois/b.js', import.meta.url));\nawait fs.promises.readFile(p, 'utf8');\n\
+                 const w = new URL('../tres/c.js', import.meta.url);\nreadFileSync(w);\nnew Worker(w);\n\
+                 const i = new URL('../quatro/d.js', import.meta.url);\nreadFile(i);\nawait import(i.href);\n\
+                 export const e = new URL('../cinco/e.js', import.meta.url);\nreadFile(e);\n\
+                 const parada = new URL('../seis/f.js', import.meta.url);\n\
+                 let solta = new URL('../sete/g.js', import.meta.url);\nreadFile(solta);\n",
+            ),
+            ("um/a.js", ""),
+            ("dois/b.js", ""),
+            ("tres/c.js", ""),
+            ("quatro/d.js", ""),
+            ("cinco/e.js", ""),
+            ("seis/f.js", ""),
+            ("sete/g.js", ""),
+        ],
+    );
+    assert_eq!(externos(&tudo(&t), "app"), ["cinco", "quatro", "seis", "sete", "tres"]);
 }

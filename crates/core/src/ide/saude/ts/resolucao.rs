@@ -4,9 +4,9 @@
 //! o resto de `node_modules` não existe.
 //!
 //! **Quem é de fora.** Um nome de pacote que não é do projeto só é `Externa` quando é embutido do Node, ou quando um
-//! `package.json` acima de quem importa o declara, nenhum `paths` do projeto faz dele um apelido e ele não coincide com
-//! um caminho do projeto (`coincide_com_caminho`). Todo o resto é dúvida: não há como saber para onde o empacotador o
-//! leva. Sob um `tsconfig` que não se leu, nenhum nome é certo.
+//! `package.json` acima de quem importa o declara ou um lockfile acima o diz instalado (`conhecido`), nenhum `paths` do
+//! projeto faz dele um apelido e ele não coincide com um módulo do projeto (`coincide_com_caminho`). Todo o resto é
+//! dúvida: não há como saber para onde o empacotador o leva. Sob um `tsconfig` que não se leu, nenhum nome é certo.
 //!
 //! **Só o pacote.** O pacote do projeto cujo manifesto aponta para o build que não se fez não leva a um arquivo, mas
 //! diz qual pacote é (`Resolucao::Pacote`). Não vale quando o `exports` não oferece o que se pede (quem entrega é um
@@ -198,8 +198,8 @@ struct Configs {
 /// Onde um especificador pode coincidir com o projeto.
 #[derive(Default)]
 struct Caminhos {
-    /// Como se escreve cada arquivo (`true`) e cada pasta, pelo último pedaço.
-    por_fim: HashMap<String, Vec<(String, bool)>>,
+    /// Como um import escreveria cada módulo que acharia, pelo último pedaço, cada um com o arquivo que é o módulo.
+    por_fim: HashMap<String, Vec<(String, Arc<str>)>>,
     /// Onde os empacotadores procuram uma pasta, para qualquer arquivo: a raiz, os `src` dos pacotes e os `baseUrl`.
     bases: HashSet<String>,
 }
@@ -225,6 +225,8 @@ pub(super) struct Indice {
     ambiguos: HashSet<String>,
     /// Pasta de cada `package.json` → o que ele diz.
     pacotes: HashMap<String, Declarado>,
+    /// Pasta de cada lockfile → os nomes que ele diz instalados (mais de um quando há mais de um lockfile nela).
+    lockfiles: HashMap<String, Vec<Arc<HashSet<String>>>>,
 }
 
 fn opcoes(tipo: &str, condicoes: &[&str], campos: &[&str]) -> ResolveOptions {
@@ -304,10 +306,9 @@ fn e_daqui(pasta: &str, versao: &str) -> bool {
     versao.starts_with("workspace:") || alvo.is_some_and(|alvo| !empacotado(alvo) && resolver_relativo(pasta, alvo).is_some())
 }
 
-/// O caminho como um import o escreve sem a extensão; `None` no que só se importa por inteiro (um estilo, uma imagem).
+/// O caminho como um import o escreve sem a extensão de código; `None` no que só se importa por inteiro.
 fn sem_extensao(arquivo: &str) -> Option<&str> {
-    let de_codigo = |(_, e): &(&str, &str)| EXTENSOES.contains(e) || *e == "json";
-    sem_declaracao(arquivo).or_else(|| arquivo.rsplit_once('.').filter(de_codigo).map(|(base, _)| base))
+    arquivo.rsplit_once('.').filter(|(_, e)| EXTENSOES.contains(e)).map(|(base, _)| base)
 }
 
 /// Se o padrão de um `paths` casa o especificador.
@@ -346,6 +347,7 @@ impl Indice {
         let listagem = projeto.listagem();
         let mut textos = HashMap::new();
         let mut pacotes = HashMap::new();
+        let mut lockfiles: HashMap<String, Vec<Arc<HashSet<String>>>> = HashMap::new();
         // Raiz de cada workspace → os padrões dele, somados os do `package.json` e os do pnpm.
         let mut raizes: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (caminho, manifesto) in projeto.manifestos::<Manifesto>() {
@@ -363,6 +365,7 @@ impl Indice {
                     textos.insert(caminho.to_string(), texto.clone());
                 }
                 Manifesto::Workspace(padroes) => raizes.entry(pasta).or_default().extend(padroes.iter().cloned()),
+                Manifesto::Lockfile(nomes) => lockfiles.entry(pasta).or_default().push(nomes.clone()),
             }
         }
 
@@ -430,7 +433,7 @@ impl Indice {
         let estrito = ResolveOptions { tsconfig: Some(TsconfigDiscovery::AutoStrict), ..opcoes("import", PASSES[0].0, PASSES[0].1) };
         let estrito = Resolvedor::new_with_file_system(Sistema(sistema.clone()), estrito);
         let (configs, caminhos, nomes_de_arquivo) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
-        Indice { sistema, resolvedores, sem_tsconfig, estrito, configs, caminhos, nomes_de_arquivo, nomes, ambiguos, pacotes }
+        Indice { sistema, resolvedores, sem_tsconfig, estrito, configs, caminhos, nomes_de_arquivo, nomes, ambiguos, pacotes, lockfiles }
     }
 
     /// Os arquivos que os tsconfig e jsconfig do projeto estendem ou referenciam, em cadeia, qualquer que seja o nome
@@ -745,6 +748,22 @@ impl Indice {
         self.declaracao(arquivo, nome).is_some()
     }
 
+    /// Se algum lockfile na pasta do arquivo ou acima diz o nome instalado.
+    fn no_lockfile(&self, arquivo: &str, nome: &str) -> bool {
+        ate_a_raiz(pasta_de(arquivo)).any(|p| self.lockfiles.get(p).is_some_and(|l| l.iter().any(|nomes| nomes.contains(nome))))
+    }
+
+    /// Se o nome é de um pacote que se acha subindo do arquivo: declarado ou instalado. O pacote só de tipos responde
+    /// pelo nome que tipa (`@types/x` por `x`, `@types/a__b` por `@a/b`), porque o que se importa dele são os tipos.
+    fn conhecido(&self, arquivo: &str, nome: &str) -> bool {
+        let tipos = (!nome.starts_with("@types/")).then(|| match nome.strip_prefix('@').and_then(|n| n.split_once('/')) {
+            Some((escopo, pacote)) => format!("@types/{escopo}__{pacote}"),
+            None => format!("@types/{nome}"),
+        });
+        let vale = |n: &str| self.declarado(arquivo, n) || self.no_lockfile(arquivo, n);
+        vale(nome) || tipos.is_some_and(|t| vale(&t))
+    }
+
     /// O nome do pacote de workspace em que o arquivo está, o mais próximo acima que o tem; `None` fora deles.
     #[cfg(test)]
     pub(super) fn membro_de(&self, arquivo: &str) -> Option<String> {
@@ -805,6 +824,11 @@ impl Indice {
     /// `oferecido` diz que o manifesto levou a um arquivo que falta.
     fn falha(&self, arquivo: &str, especificador: &str, oferecido: bool) -> Resolucao {
         let duvida = |motivo: &'static str| Resolucao::NaoResolvida(motivo.into());
+        // Os tipos de rota que o React Router gera no build a partir do próprio arquivo: sem eles no disco, não há o que
+        // ligar.
+        if especificador.starts_with("./+types/") {
+            return Resolucao::Externa;
+        }
         if especificador.starts_with('#') {
             let tem_imports = self.pacote_de(arquivo).is_some_and(|p| p.tem_imports);
             return duvida(if tem_imports { IMPORTS } else { APELIDO });
@@ -841,7 +865,7 @@ impl Indice {
         let especificador = sem_consulta(especificador);
         let motivo = if let Some(config) = self.paths_que_casa(arquivo, especificador) {
             return duvida_do_tsconfig("casa com paths", config);
-        } else if !self.declarado(arquivo, nome) {
+        } else if !self.conhecido(arquivo, nome) {
             NAO_DECLARADO
         } else if self.coincide_com_caminho(arquivo, especificador) {
             COINCIDE
@@ -922,20 +946,19 @@ impl Indice {
             let mut caminhos = Caminhos::default();
             let Some(listagem) = &self.sistema.listagem else { return caminhos };
             let por_fim = &mut caminhos.por_fim;
-            let mut anotar = |escrito: &str, de_arquivo: bool| {
-                por_fim.entry(nome_de(escrito).to_string()).or_default().push((escrito.to_string(), de_arquivo));
-            };
-            for arquivo in listagem.arquivos.iter().filter(|a| !instalado(a)) {
-                anotar(arquivo, true);
+            // A declaração só descreve um módulo: não é um que o import carregue.
+            for arquivo in listagem.arquivos.iter().filter(|a| !instalado(a) && sem_declaracao(a).is_none()) {
+                let de: Arc<str> = arquivo.as_str().into();
+                let mut anotar = |escrito: &str| por_fim.entry(nome_de(escrito).to_string()).or_default().push((escrito.to_string(), de.clone()));
+                anotar(arquivo);
                 let Some(sem) = sem_extensao(arquivo) else { continue };
-                anotar(sem, true);
+                anotar(sem);
                 // Um `index` também se importa pela pasta. A de um pacote, não: ele se importa pelo nome dele, e
                 // `packages/x` não faz do `x` publicado um caminho do projeto.
                 if nome_de(sem) == "index" && !self.pacotes.contains_key(pasta_de(sem)) {
-                    anotar(pasta_de(sem), true);
+                    anotar(pasta_de(sem));
                 }
             }
-            listagem.pastas.keys().filter(|p| !p.is_empty() && !instalado(p)).for_each(|p| anotar(p, false));
             let dos_pacotes = self.pacotes.keys().map(|p| juntar(p, "src"));
             let dos_configs = self.configs().lidos.iter().filter_map(|(_, t)| relativo(t.compiler_options.base_url.as_deref()?));
             caminhos.bases = [String::new(), "src".to_string()].into_iter().chain(dos_pacotes).chain(dos_configs).collect();
@@ -943,11 +966,13 @@ impl Indice {
         })
     }
 
-    /// Se o nome declarado também é um caminho do projeto. Com um caminho dentro do pacote (`core/c`), um arquivo conta
-    /// onde estiver (`src/app/core/c.ts`), porque um apelido do empacotador, que não se lê, pode levar a qualquer pasta.
-    /// O nome sozinho é homônimo de muito arquivo sem relação (`esbuild` e `plugins/esbuild.ts`): ele, e uma pasta em
-    /// qualquer caso, só contam onde os empacotadores procuram, que são as `bases`, a pasta do pacote e os `src` acima
-    /// do arquivo.
+    /// Se o nome declarado também é um módulo do projeto: um arquivo que o import acharia, escrito por inteiro, sem a
+    /// extensão de código ou pela pasta do `index`. Nem uma declaração (`vitest.d.ts`) nem um nome com outro pedaço no
+    /// meio (`vitest.config.mts`) é o `vitest`. Com um caminho dentro do pacote (`core/c`), ele conta onde estiver
+    /// (`src/app/core/c.ts`), porque um apelido do empacotador, que não se lê, pode levar a qualquer pasta. O nome
+    /// sozinho é homônimo de muito arquivo sem relação (`esbuild` e `plugins/esbuild.ts`): só conta onde os
+    /// empacotadores procuram, que são as `bases`, a pasta do pacote e os `src` acima do arquivo. Quem importa fica fora:
+    /// um arquivo não importa a si mesmo, e o `hono.ts` que importa `hono` quer o pacote.
     fn coincide_com_caminho(&self, arquivo: &str, especificador: &str) -> bool {
         let caminho = especificador.trim_end_matches('/');
         // No pacote com escopo, `@org/ui` é o nome sozinho.
@@ -959,10 +984,10 @@ impl Indice {
         let procurada = |base: &str| base == pacote || caminhos.bases.contains(base) || (nome_de(base) == "src" && sob(arquivo, base));
         [Some(caminho), sem_js].into_iter().flatten().any(|escrito| {
             caminhos.por_fim.get(nome_de(escrito)).is_some_and(|achados| {
-                achados.iter().any(|(achado, de_arquivo)| {
+                achados.iter().filter(|(_, de)| de.as_ref() != arquivo).any(|(achado, _)| {
                     // O fim do caminho, em pastas inteiras.
                     let antes = achado.strip_suffix(escrito).filter(|antes| antes.is_empty() || antes.ends_with('/'));
-                    antes.is_some_and(|antes| (*de_arquivo && dentro_do_pacote) || procurada(antes.trim_end_matches('/')))
+                    antes.is_some_and(|antes| dentro_do_pacote || procurada(antes.trim_end_matches('/')))
                 })
             })
         })

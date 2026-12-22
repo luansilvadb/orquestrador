@@ -1,8 +1,9 @@
-//! O que se tira dos manifestos: o texto, que o resolvedor lê, e o que o leitor precisa saber de cada `package.json` e
-//! `pnpm-workspace.yaml` para montar os pacotes do projeto.
+//! O que se tira dos manifestos: o texto, que o resolvedor lê, o que o leitor precisa saber de cada `package.json` e
+//! `pnpm-workspace.yaml` para montar os pacotes do projeto, e os nomes que um lockfile diz instalados (`lockfile`).
+use super::lockfile;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) enum Manifesto {
@@ -11,6 +12,8 @@ pub(super) enum Manifesto {
     Config(Arc<str>),
     /// Os padrões dos pacotes, de um `pnpm-workspace.yaml` ou de um `lerna.json`.
     Workspace(Vec<String>),
+    /// Os nomes dos pacotes instalados, de um lockfile.
+    Lockfile(Arc<HashSet<String>>),
 }
 
 pub(super) struct Pacote {
@@ -29,6 +32,7 @@ pub(super) fn ler(nome: &str, texto: &str) -> Manifesto {
         "package.json" => Manifesto::Pacote(pacote(texto)),
         "pnpm-workspace.yaml" => Manifesto::Workspace(padroes_do_pnpm(texto)),
         "lerna.json" => Manifesto::Workspace(padroes_do_lerna(texto)),
+        _ if lockfile::ARQUIVOS.contains(&nome) => Manifesto::Lockfile(Arc::new(lockfile::nomes(nome, texto))),
         _ => Manifesto::Config(texto.into()),
     }
 }

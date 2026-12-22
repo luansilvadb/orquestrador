@@ -31,9 +31,9 @@ pub struct Diagnostico {
     /// Das pastas sem coesão avaliada, as que um arquivo de dentro delas cita por um caminho (algo delas é usado e não se
     /// sabe o quê), cada uma com a primeira citação. Não é um import não resolvido.
     pub citadas_de_dentro: BTreeMap<String, Citacao>,
-    /// Pastas com dois ou mais grupos pelos imports que o nome em comum junta num só, e por isso não se acusam.
+    /// Pastas com dois ou mais grupos pelos imports que o nome em comum junta num só, e por isso não aparecem.
     pub caladas_pelo_nome: Vec<String>,
-    /// As que não se acusam porque menos de dois grupos delas têm nome em comum entre os próprios arquivos (`assunto`).
+    /// As que não aparecem porque menos de dois grupos delas têm nome em comum entre os próprios arquivos (`assunto`).
     pub caladas_sem_marca: Vec<String>,
     /// Quantos HTML (`Leitor::paginas`) foram lidos.
     pub paginas_lidas: usize,
@@ -69,6 +69,15 @@ pub struct Diagnostico {
     pub tempos: Vec<(&'static str, Duration)>,
 }
 
+/// Como uma pasta sai nas listas do diagnóstico: a raiz ("") não tem nome.
+fn ou_raiz(pasta: &str) -> &str {
+    if pasta.is_empty() {
+        "(raiz)"
+    } else {
+        pasta
+    }
+}
+
 impl Diagnostico {
     /// O texto de "Copiar diagnóstico": uma informação por linha, e os itens de cada lista recuados abaixo da contagem.
     pub fn texto(&self) -> String {
@@ -84,7 +93,7 @@ impl Diagnostico {
         }
         let _ = writeln!(t, "Pastas com coesão não avaliada: {}", self.coesao_nao_avaliada.len());
         for pasta in &self.coesao_nao_avaliada {
-            let nome = if pasta.is_empty() { "(raiz)" } else { pasta };
+            let nome = ou_raiz(pasta);
             let motivo = self.citadas_de_dentro.get(pasta).map_or(String::new(), |c| {
                 format!("  (um arquivo de dentro dela a cita por um caminho, e não se sabe o que usa: {}:{})", c.arquivo, c.linha)
             });
@@ -92,9 +101,9 @@ impl Diagnostico {
         }
         let caladas = [("por nome em comum", &self.caladas_pelo_nome), ("por grupo sem marca", &self.caladas_sem_marca)];
         for (porque, pastas) in caladas {
-            let _ = writeln!(t, "Pastas não acusadas de coesão {porque}: {}", pastas.len());
+            let _ = writeln!(t, "Pastas com grupos não mostrados, {porque}: {}", pastas.len());
             for pasta in pastas {
-                let _ = writeln!(t, "  {}", if pasta.is_empty() { "(raiz)" } else { pasta });
+                let _ = writeln!(t, "  {}", ou_raiz(pasta));
             }
         }
         let _ = writeln!(t, "HTML lidos: {}", self.paginas_lidas);
@@ -128,12 +137,13 @@ impl Diagnostico {
         }
         let _ = writeln!(t, "Áreas comuns ao projeto, fora da conta do acoplamento: {}", self.areas_comuns.len());
         for (area, porcentagem) in &self.areas_comuns {
-            let _ = writeln!(t, "  {area}  (usada por {porcentagem}% das pastas)");
+            let _ = writeln!(t, "  {}  (usada por {porcentagem}% das pastas)", ou_raiz(area));
         }
         let nome = self.conascencia_de_nome;
-        let _ = writeln!(t, "Conascência de nome: {} ({} fora das violações)", nome.total, nome.fora_das_violacoes);
+        let _ = writeln!(t, "Conascência de nome: {} ({} fora das pastas mostradas)", nome.total, nome.fora_das_violacoes);
         let posicao = self.conascencia_de_posicao;
-        let _ = writeln!(t, "Conascência de posição: {} chamadas ({} fora das violações)", posicao.total, posicao.fora_das_violacoes);
+        let (chamadas, fora) = (posicao.total, posicao.fora_das_violacoes);
+        let _ = writeln!(t, "Conascência de posição: {chamadas} chamadas ({fora} fora das pastas mostradas)");
         let _ = writeln!(t, "Chamadas descartadas por destino incerto: {}", self.chamadas_incertas);
         let _ = writeln!(t, "Imports curinga com nomes não resolvidos: {}", self.curingas_sem_nomes);
         for (fase, tempo) in &self.tempos {

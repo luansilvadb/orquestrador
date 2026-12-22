@@ -602,10 +602,12 @@ fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
     b.update(cx, |b, cx| b.abrir(pasta.clone(), cx));
     esperar(cx, janela, Duration::from_secs(10), |cx| cx.update(|cx| b.read(cx).ativa.is_some()));
     let id = cx.update(|cx| b.read(cx).ativa.clone()).expect("ativa");
-    let saude = cx.update(|cx| b.read(cx).telas[&id].saude.clone());
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, cx| window.click("nav-saude", cx)).expect("janela");
-    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| saude.read(cx).violacoes() == 1));
+    // A linha da pasta na lista é o sinal de que a análise terminou.
+    esperar(cx, janela, Duration::from_secs(30), |cx| {
+        cx.update_window(janela.into(), |_, w, _| w.try_find(("saude-item", 0_usize)).is_some()).expect("janela")
+    });
     NaSaude { janela, b, id, pasta, _tmp: tmp }
 }
 
@@ -614,6 +616,12 @@ impl NaSaude {
     /// `esperar`), nada foi colado.
     fn adicionar_ao_chat(&self, cx: &mut TestAppContext) {
         cx.update_window(self.janela.into(), |_, window, cx| window.click("saude-tudo", cx)).expect("janela");
+    }
+
+    /// Sai da rota Saúde para a de arquivos.
+    fn fechar_rota(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.janela.into(), |_, window, cx| window.click("nav-arquivos", cx)).expect("janela");
+        desenhar(cx, self.janela);
     }
 
     #[track_caller]
@@ -632,7 +640,27 @@ fn avisos_com(cx: &mut TestAppContext, texto: &str) -> usize {
     cx.update(|cx| orquestrador_ui::avisos::visiveis(cx).iter().filter(|a| a.titulo == texto).count())
 }
 
-/// A rota Saúde de ponta a ponta: o badge e a lista saem da análise, e "Adicionar ao Chat" cola o texto no rascunho do
+/// Os textos desenhados dentro do botão `id` da barra de navegação.
+fn textos_do_botao(cx: &mut TestAppContext, janela: WindowHandle<Root>, id: &'static str) -> Vec<String> {
+    let id = gpui_kit::ElementId::from(id);
+    cx.update_window(janela.into(), |_, window, _| {
+        let dentro = gpui_kit::base::test_support::texts(window).into_iter().filter(|t| t.path().contains(&id));
+        dentro.map(|t| t.text().to_string()).collect()
+    })
+    .expect("janela")
+}
+
+/// O ícone da Saúde não leva número: com uma pasta na lista, o botão continua sem texto. O do Git, com um arquivo
+/// alterado, leva, o que mostra que o teste enxergaria o número se houvesse um.
+#[gpui_kit::test]
+fn a_barra_da_saude_nao_leva_numero(cx: &mut TestAppContext) {
+    let s = na_saude(cx, "saude-barra");
+    std::fs::write(s.pasta.join("novo.txt"), "x\n").expect("novo");
+    esperar(cx, s.janela, Duration::from_secs(60), |cx| !textos_do_botao(cx, s.janela, "nav-git").is_empty());
+    assert_eq!(textos_do_botao(cx, s.janela, "nav-saude"), Vec::<String>::new());
+}
+
+/// A rota Saúde de ponta a ponta: a lista sai da análise, e "Adicionar ao Chat" cola o texto no rascunho do
 /// orquestrador com o bracketed paste que a CLI ligou (a sequência atravessa o ConPTY) e registra a partida no core.
 #[gpui_kit::test]
 fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) {
@@ -647,6 +675,8 @@ fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) 
     let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
     cx.update_window(s.janela.into(), |_, window, _| assert!(window.find("tela-saude").visible())).expect("janela");
     s.adicionar_ao_chat(cx);
+    // Fechar a rota logo depois não larga o envio, que o core mede por conta própria.
+    s.fechar_rota(cx);
     // A tela fica no fim do texto: a última dependência, na ordem do motor, é a de `src/m9`.
     esperar(cx, s.janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("src/m9 (mesmo pacote)"));
     s.esperar_aviso(cx, ADICIONADO, 1);
@@ -707,6 +737,8 @@ fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
     let t = terminais(cx, &s.b);
     s.adicionar_ao_chat(cx);
     s.esperar_aviso(cx, ADICIONADO, 1);
+    // A seção do resultado não depende da rota aberta.
+    s.fechar_rota(cx);
 
     // O trabalho: `pedidos` passa a depender de duas pastas e ganha um arquivo. Feito antes do lote, que assim não
     // altera nada e dispensa o revisor.
@@ -725,7 +757,7 @@ fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
     let texto = std::fs::read_to_string(&resultado).expect("resultado");
     let secao = "--- SAÚDE ---\n\
         src/pedidos: módulos externos 11 → 2; nomes externos 11 → 2; arquivos 1 → 2\n\
-        Violações novas: nenhuma\n\
+        Pastas que passaram a aparecer: nenhuma\n\
         --- REVISÃO ---\n";
     assert!(texto.contains(secao), "{texto}");
 }

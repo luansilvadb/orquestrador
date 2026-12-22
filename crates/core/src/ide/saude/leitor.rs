@@ -10,6 +10,7 @@
 //! `use *` de fora que traga um nome igual ao de uma crate do projeto), listados no topo de `rust::nomes`. O
 //! de TypeScript/JavaScript não tem o compilador nem a configuração do empacotador; os limites dele estão no topo de `ts`.
 use super::caminho::{ate_a_raiz, nome_de, pasta_de};
+use crate::ide::files;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -139,6 +140,12 @@ pub(crate) trait Leitor: Send + Sync {
         self.manifestos().contains(&nome_de(caminho))
     }
 
+    /// Até quantos bytes se lê o manifesto `caminho`. O padrão é o teto dos arquivos de código; quem só tira nomes de um
+    /// arquivo que passa dele (um lockfile) sobrescreve.
+    fn teto_do_manifesto(&self, _caminho: &str) -> u64 {
+        files::MAX_FILE
+    }
+
     /// Os arquivos que os manifestos já lidos mandam ler também, qualquer que seja o nome deles (o `extends` de um
     /// `tsconfig`). O motor os lê, mesmo em pasta excluída, entrega-os ao `preparar` deste leitor e pergunta de novo, até
     /// não faltar nenhum.
@@ -205,6 +212,12 @@ pub(crate) trait Leitor: Send + Sync {
     /// cita ao que ela carrega.
     fn paginas(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Se o import de `arquivo` só usa o `alvo` (o de `Resolucao::Interna`) como dado, sem o carregar como código, como o
+    /// `include_str!` de Rust: não é dependência, e só liga os dois na coesão, como o que uma página cita.
+    fn so_liga(&self, _arquivo: &str, _import: &ImportBruto, _alvo: &str) -> bool {
+        false
     }
 
     /// Diz se o manifesto que `preparar` guardou é o de um pacote, que é a fronteira da localidade.

@@ -30,6 +30,8 @@ pub(super) struct Pacote {
     pub automaticos: [bool; 4],
     /// As de `[dependencies]` e `[dev-dependencies]`, inclusive as de `[target.*]`, por chave.
     pub dependencias: Vec<(String, Dependencia)>,
+    /// Só as de `[dependencies]`: o que a lib leva a quem depende dela, e por isso o que um `use *` dela pode trazer.
+    pub dependencias_normais: Vec<(String, Dependencia)>,
     pub dependencias_de_build: Vec<(String, Dependencia)>,
 }
 
@@ -83,6 +85,7 @@ fn pacote(tabela: &Table) -> Option<Pacote> {
         declarados,
         automaticos: FAMILIAS.map(|(_, _, chave)| ligado(chave)),
         dependencias: das(&["dependencies", "dev-dependencies", "dev_dependencies"]),
+        dependencias_normais: das(&["dependencies"]),
         dependencias_de_build: das(&["build-dependencies", "build_dependencies"]),
         nome,
     })

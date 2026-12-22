@@ -1,5 +1,5 @@
 //! Regras da tela sem interface: a ordem e os textos da lista, os estados, o que cada seção do detalhe lista e a
-//! preferência por projeto. A tela é para leigos: cada problema é uma frase fixa, sem o termo técnico nem a medida.
+//! preferência por projeto. A tela mostra as medidas sem veredito: quem decide se há algo a mudar é a pessoa.
 use orquestrador_core::ide::saude::{Citacao, Config, Modulo, Resultado};
 use orquestrador_ui::caminhos::nome_arquivo;
 use orquestrador_ui::colagem;
@@ -8,14 +8,20 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
-pub const SEM_PROBLEMAS: &str = "Nenhum problema encontrado.";
 pub const NAO_SUPORTADA: &str = "Linguagem ainda não suportada.";
 pub const SEM_ARQUIVOS: &str = "Nenhum arquivo para analisar.";
-pub const ACOPLAMENTO: &str = "Acoplamento alto";
-pub const COESAO: &str = "Coesão baixa";
+pub const ACOPLAMENTO: &str = "Acoplamento";
+pub const COESAO: &str = "Coesão";
+/// O que a medida conta, sem dizer se é muito.
 pub const PORQUE_ACOPLAMENTO: &str =
-    "Quanto mais dependências, maior a chance de uma mudança em outro lugar quebrar este código.";
-pub const PORQUE_COESAO: &str = "Assuntos misturados dificultam entender e alterar o código.";
+    "Uma área é uma pasta de fora, com as subpastas dela. As que quase todo o projeto usa não entram na conta.";
+pub const PORQUE_COESAO: &str = "Nenhum arquivo de um grupo importa um arquivo do outro.";
+/// O rótulo do número no ⚙: o limite filtra o que se mostra, não julga. Em duas partes, para a quebra de linha não deixar
+/// uma palavra sozinha.
+pub const LIMITE: [&str; 2] = ["Mostrar pastas que dependem", "de mais de"];
+
+/// Quantas palavras em comum cabem no rótulo de um grupo, como no texto do chat.
+const PALAVRAS_DO_GRUPO: usize = 3;
 
 /// Teto do limite ajustável: acima disso o número não diz mais nada.
 pub const LIMITE_MAXIMO: usize = 999;
@@ -24,18 +30,34 @@ pub fn progresso(feitos: usize, total: usize) -> String {
     format!("Analisando {feitos} de {total} {}", if total == 1 { "arquivo" } else { "arquivos" })
 }
 
-pub fn frase_acoplamento(dependencias: usize) -> String {
-    match dependencias {
-        1 => "Foi encontrada 1 dependência, acima do limite.".into(),
-        n => format!("Foram encontradas {n} dependências, acima do limite."),
+/// "área" ou "áreas", para o número de `n`.
+pub fn palavra_area(n: usize) -> &'static str {
+    if n == 1 {
+        "área"
+    } else {
+        "áreas"
     }
 }
 
+fn areas(n: usize) -> String {
+    format!("{n} {}", palavra_area(n))
+}
+
+fn grupos_de_arquivos(n: usize) -> String {
+    format!("{n} {} de arquivos", if n == 1 { "grupo" } else { "grupos" })
+}
+
+pub fn frase_acoplamento(quantas: usize) -> String {
+    format!("Depende de {} do projeto.", areas(quantas))
+}
+
 pub fn frase_coesao(grupos: usize) -> String {
-    match grupos {
-        1 => "Foi encontrado 1 grupo de arquivos sem relação entre si, acima do limite.".into(),
-        n => format!("Foram encontrados {n} grupos de arquivos sem relação entre si, acima do limite."),
-    }
+    format!("{} que não se importam.", grupos_de_arquivos(grupos))
+}
+
+/// A lista sem nenhuma pasta, com o limite da análise que está na tela.
+pub fn vazia(limite: usize) -> String {
+    format!("Nenhuma pasta passa do limite de {} nem tem grupos de arquivos que não se importam.", areas(limite))
 }
 
 /// O que a área abaixo do cabeçalho mostra quando não há detalhe aberto.
@@ -48,7 +70,8 @@ pub enum Estado<'a> {
     NaoSuportada,
     /// Não há código a analisar e há pastas excluídas: a causa provável são elas, não a linguagem.
     SemArquivos,
-    SemProblemas,
+    /// Há código e nenhuma pasta a mostrar.
+    Vazia,
     Lista,
 }
 
@@ -61,7 +84,7 @@ pub fn estado<'a>(
         (Some(e), _) => Estado::Erro(e),
         (None, Some(r)) if !r.linguagem_suportada && ha_excluidas => Estado::SemArquivos,
         (None, Some(r)) if !r.linguagem_suportada => Estado::NaoSuportada,
-        (None, Some(r)) if r.violacoes.is_empty() => Estado::SemProblemas,
+        (None, Some(r)) if r.violacoes.is_empty() => Estado::Vazia,
         (None, Some(_)) => Estado::Lista,
         (None, None) => match andamento {
             Some((feitos, total)) if total > 0 => Estado::Analisando(feitos, total),
@@ -75,9 +98,15 @@ pub fn titulo(caminho: &str, projeto: &str) -> String {
     if caminho.is_empty() { projeto.to_string() } else { caminho.to_string() }
 }
 
+/// Entre os números da linha da lista. A tela separa por ele para quebrar a linha.
+pub const ENTRE_NUMEROS: &str = " · ";
+
+/// Os números da linha, só os que fizeram a pasta aparecer. Curtos, para caberem juntos em 280 px; os grupos só aparecem
+/// a partir de dois, e por isso não têm singular.
 pub fn subtitulo(m: &Modulo) -> String {
-    let problemas = [(m.acoplamento.viola, ACOPLAMENTO), (m.coesao.viola, COESAO)];
-    problemas.iter().filter(|p| p.0).map(|p| p.1).collect::<Vec<_>>().join(" · ")
+    let acoplamento = m.acoplamento.viola.then(|| format!("Depende de {}", areas(m.acoplamento.valor)));
+    let coesao = m.coesao.viola.then(|| format!("{} grupos", m.coesao.valor));
+    acoplamento.into_iter().chain(coesao).collect::<Vec<_>>().join(ENTRE_NUMEROS)
 }
 
 /// Uma linha da lista.
@@ -89,13 +118,15 @@ pub struct Item {
     pub subtitulo: String,
 }
 
-/// Um item por pasta com violação: as com os dois problemas primeiro, depois por caminho (como o `localeCompare`).
+/// Um item por pasta: as que passam do limite, da que depende de mais áreas à de menos; depois as que só aparecem pelos
+/// grupos, da que tem mais à que tem menos; no empate, por caminho (como o `localeCompare`).
 pub fn lista(violacoes: &[Modulo], projeto: &str) -> Vec<Item> {
-    let quantos = |m: &Modulo| u8::from(m.acoplamento.viola) + u8::from(m.coesao.viola);
+    let ordem = |m: &Modulo| {
+        let a = &m.acoplamento;
+        Reverse((a.viola, if a.viola { a.valor } else { m.coesao.valor }))
+    };
     let mut ordenados: Vec<&Modulo> = violacoes.iter().collect();
-    ordenados.sort_by(|a, b| {
-        Reverse(quantos(a)).cmp(&Reverse(quantos(b))).then_with(|| colagem::comparar(&a.caminho, &b.caminho))
-    });
+    ordenados.sort_by(|a, b| ordem(a).cmp(&ordem(b)).then_with(|| colagem::comparar(&a.caminho, &b.caminho)));
     ordenados
         .into_iter()
         .map(|m| Item { modulo: m.caminho.clone(), titulo: titulo(&m.caminho, projeto), subtitulo: subtitulo(m) })
@@ -149,14 +180,26 @@ pub struct Membro {
     pub pasta: bool,
 }
 
-/// Os grupos sem relação entre si, cada um com o mais citado primeiro (a ordem do motor): é o caminho dele que dá o
-/// rótulo da linha do grupo.
-pub fn grupos(m: &Modulo) -> Vec<Vec<Membro>> {
+/// Um grupo de arquivos que não importa os outros.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grupo {
+    /// As palavras em comum, as mesmas e na mesma ordem do texto do chat: é o que diz o assunto.
+    pub palavras: String,
+    /// O mais citado primeiro (a ordem do motor): é o caminho dele que acompanha as palavras na linha do grupo.
+    pub membros: Vec<Membro>,
+}
+
+/// Os grupos na ordem do motor.
+pub fn grupos(m: &Modulo) -> Vec<Grupo> {
     let membro = |i: &orquestrador_core::ide::saude::Item| {
         let nome = nome_arquivo(&i.caminho).to_string() + if i.pasta { "/" } else { "" };
         Membro { nome, caminho: i.caminho.clone(), pasta: i.pasta }
     };
-    m.coesao.componentes.iter().map(|g| g.iter().map(membro).collect()).collect()
+    let grupo = |(itens, marcas): (&Vec<orquestrador_core::ide::saude::Item>, &Vec<String>)| Grupo {
+        palavras: marcas[..marcas.len().min(PALAVRAS_DO_GRUPO)].join(", "),
+        membros: itens.iter().map(membro).collect(),
+    };
+    m.coesao.componentes.iter().zip(&m.coesao.marcas).map(grupo).collect()
 }
 
 /// Põe a pasta do módulo nas excluídas (com "/" no fim) e devolve o que entrou, para o "Desfazer". `None` quando nada
@@ -230,11 +273,19 @@ mod testes {
     use super::*;
     use orquestrador_core::ide::saude::{Acoplamento, Area, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade};
 
-    fn modulo(caminho: &str, acoplamento: bool, coesao: bool) -> Modulo {
+    /// Uma pasta que depende de `areas` (acima do limite de 10 quando passa dele) e tem `grupos` (dois já a mostram).
+    fn modulo(caminho: &str, areas: usize, grupos: usize) -> Modulo {
         Modulo {
             caminho: caminho.into(),
-            acoplamento: Acoplamento { valor: 0, limite: 10, viola: acoplamento, areas: Vec::new(), comuns: Vec::new() },
-            coesao: Coesao { avaliada: true, valor: 0, viola: coesao, componentes: Vec::new(), marcas: Vec::new(), isolados: Vec::new() },
+            acoplamento: Acoplamento { valor: areas, limite: 10, viola: areas > 10, areas: Vec::new(), comuns: Vec::new() },
+            coesao: Coesao {
+                avaliada: true,
+                valor: grupos,
+                viola: grupos > 1,
+                componentes: Vec::new(),
+                marcas: Vec::new(),
+                isolados: Vec::new(),
+            },
         }
     }
 
@@ -243,31 +294,59 @@ mod testes {
     }
 
     #[test]
-    fn lista_poe_as_pastas_com_os_dois_problemas_primeiro_e_depois_o_caminho() {
+    fn lista_vai_pelo_numero_de_areas_e_depois_pelos_grupos() {
         let violacoes = [
-            modulo("src/utils", false, true),
-            modulo("src/Zeta", true, true),
-            modulo("", true, false),
-            modulo("src/pedidos", true, true),
-            modulo("src/api", true, false),
+            modulo("src/soltos", 3, 2),
+            modulo("src/Zeta", 12, 0),
+            modulo("", 18, 2),
+            modulo("src/muitos", 0, 4),
+            modulo("src/api", 12, 5),
+            modulo("src/avulsos", 0, 2),
         ];
         let itens = lista(&violacoes, "loja");
-        let titulos: Vec<&str> = itens.iter().map(|i| i.titulo.as_str()).collect();
-        assert_eq!(titulos, ["src/pedidos", "src/Zeta", "loja", "src/api", "src/utils"]);
-        assert_eq!(itens[0].subtitulo, "Acoplamento alto · Coesão baixa");
-        assert_eq!(itens[2].subtitulo, "Acoplamento alto");
-        assert_eq!(itens[4].subtitulo, "Coesão baixa");
-        assert_eq!(itens[2].modulo, "", "a raiz segue com o caminho vazio");
+        let linhas: Vec<(&str, &str)> = itens.iter().map(|i| (i.titulo.as_str(), i.subtitulo.as_str())).collect();
+        // Os grupos não desempatam quem passa do limite: `api` e `Zeta`, com 12, vão pelo caminho. Quem não passa do
+        // limite vem depois de todos os que passam, mesmo com mais grupos, e sem o número de áreas na linha.
+        assert_eq!(
+            linhas,
+            [
+                ("loja", "Depende de 18 áreas · 2 grupos"),
+                ("src/api", "Depende de 12 áreas · 5 grupos"),
+                ("src/Zeta", "Depende de 12 áreas"),
+                ("src/muitos", "4 grupos"),
+                ("src/avulsos", "2 grupos"),
+                ("src/soltos", "2 grupos"),
+            ]
+        );
+        assert_eq!(itens[0].modulo, "", "a raiz segue com o caminho vazio");
     }
 
     #[test]
     fn textos_no_singular_e_no_plural() {
         assert_eq!(progresso(0, 1), "Analisando 0 de 1 arquivo");
         assert_eq!(progresso(12, 340), "Analisando 12 de 340 arquivos");
-        assert_eq!(frase_acoplamento(1), "Foi encontrada 1 dependência, acima do limite.");
-        assert_eq!(frase_acoplamento(13), "Foram encontradas 13 dependências, acima do limite.");
-        assert_eq!(frase_coesao(1), "Foi encontrado 1 grupo de arquivos sem relação entre si, acima do limite.");
-        assert_eq!(frase_coesao(2), "Foram encontrados 2 grupos de arquivos sem relação entre si, acima do limite.");
+        assert_eq!(frase_acoplamento(1), "Depende de 1 área do projeto.");
+        assert_eq!(frase_acoplamento(18), "Depende de 18 áreas do projeto.");
+        assert_eq!(frase_coesao(1), "1 grupo de arquivos que não se importam.");
+        assert_eq!(frase_coesao(2), "2 grupos de arquivos que não se importam.");
+        assert_eq!(
+            vazia(10),
+            "Nenhuma pasta passa do limite de 10 áreas nem tem grupos de arquivos que não se importam."
+        );
+        assert_eq!(vazia(1), "Nenhuma pasta passa do limite de 1 área nem tem grupos de arquivos que não se importam.");
+        assert_eq!(palavra_area(1), "área");
+        assert_eq!(palavra_area(2), "áreas");
+    }
+
+    #[test]
+    fn o_detalhe_diz_a_medida_sem_juizo() {
+        assert_eq!((ACOPLAMENTO, COESAO), ("Acoplamento", "Coesão"));
+        assert_eq!(
+            PORQUE_ACOPLAMENTO,
+            "Uma área é uma pasta de fora, com as subpastas dela. As que quase todo o projeto usa não entram na conta."
+        );
+        assert_eq!(PORQUE_COESAO, "Nenhum arquivo de um grupo importa um arquivo do outro.");
+        assert_eq!(LIMITE.join(" "), "Mostrar pastas que dependem de mais de");
     }
 
     #[test]
@@ -276,8 +355,8 @@ mod testes {
         assert_eq!(estado(None, None, None, false), Estado::Aguardando);
         assert_eq!(estado(None, None, Some((0, 0)), false), Estado::Aguardando, "sem arquivos a ler, sem contagem");
         assert_eq!(estado(None, None, Some((3, 9)), false), Estado::Analisando(3, 9));
-        assert_eq!(estado(Some(&vazio), None, Some((3, 9)), false), Estado::SemProblemas, "rodadas seguintes não piscam");
-        assert_eq!(estado(Some(&resultado(vec![modulo("a", true, false)], true)), None, None, false), Estado::Lista);
+        assert_eq!(estado(Some(&vazio), None, Some((3, 9)), false), Estado::Vazia, "rodadas seguintes não piscam");
+        assert_eq!(estado(Some(&resultado(vec![modulo("a", 11, 0)], true)), None, None, false), Estado::Lista);
         assert_eq!(estado(Some(&vazio), Some("falhou"), None, false), Estado::Erro("falhou"));
     }
 
@@ -286,7 +365,7 @@ mod testes {
         let sem_codigo = resultado(Vec::new(), false);
         assert_eq!(estado(Some(&sem_codigo), None, None, false), Estado::NaoSuportada);
         assert_eq!(estado(Some(&sem_codigo), None, None, true), Estado::SemArquivos);
-        assert_eq!(estado(Some(&resultado(Vec::new(), true)), None, None, true), Estado::SemProblemas, "resta código");
+        assert_eq!(estado(Some(&resultado(Vec::new(), true)), None, None, true), Estado::Vazia, "resta código");
     }
 
     #[test]
@@ -300,7 +379,7 @@ mod testes {
             nomes: Vec::new(),
         };
         let area = |caminho: &str, dependencias| Area { caminho: caminho.into(), dependencias };
-        let mut m = modulo("src/pedidos", true, false);
+        let mut m = modulo("src/pedidos", 11, 0);
         m.acoplamento.areas = vec![
             area(
                 "src/estoque",
@@ -325,18 +404,21 @@ mod testes {
     }
 
     #[test]
-    fn grupos_com_o_mais_citado_na_frente_os_nomes_e_a_barra_na_subpasta() {
+    fn grupos_com_ate_tres_palavras_o_mais_citado_na_frente_e_a_barra_na_subpasta() {
         let item = |caminho: &str, pasta| Filho { caminho: caminho.into(), pasta };
-        let mut m = modulo("src", false, true);
+        let palavras = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let mut m = modulo("src", 0, 2);
         m.coesao.componentes = vec![
             vec![item("src/total.ts", false), item("src/api", true)],
             vec![item("src/frete", true), item("src/cep.ts", false)],
         ];
+        m.coesao.marcas = vec![palavras(&["forecast", "balance", "series", "month"]), palavras(&["frete"])];
         let g = grupos(&m);
-        assert_eq!(g[0].iter().map(|x| x.nome.as_str()).collect::<Vec<_>>(), ["total.ts", "api/"]);
-        // O rótulo da linha é o primeiro de cada grupo, com o caminho completo; a subpasta, sem a "/" do nome.
-        let rotulos: Vec<(&str, bool)> = g.iter().map(|g| (g[0].caminho.as_str(), g[0].pasta)).collect();
-        assert_eq!(rotulos, [("src/total.ts", false), ("src/frete", true)]);
+        assert_eq!(g.iter().map(|g| g.palavras.as_str()).collect::<Vec<_>>(), ["forecast, balance, series", "frete"]);
+        assert_eq!(g[0].membros.iter().map(|x| x.nome.as_str()).collect::<Vec<_>>(), ["total.ts", "api/"]);
+        // Na linha vai o primeiro de cada grupo, com o caminho completo; a subpasta, sem a "/" do nome.
+        let citados: Vec<(&str, bool)> = g.iter().map(|g| (g.membros[0].caminho.as_str(), g.membros[0].pasta)).collect();
+        assert_eq!(citados, [("src/total.ts", false), ("src/frete", true)]);
     }
 
     #[test]

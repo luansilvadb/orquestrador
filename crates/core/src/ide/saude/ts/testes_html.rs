@@ -62,8 +62,8 @@ fn src_href_e_os_imports_do_script_embutido_sao_citacoes() {
     let html = r#"<!doctype html>
 <html><head>
 <link rel="icon" href="./icone.svg">
-<LINK HREF='estilo.css?v=1#x' />
-<!-- <script src="comentado.js"></script> <link href="comentado.css"> -->
+<LINK REL=StyleSheet HREF='estilo.css?v=1#x' />
+<!-- <script src="comentado.js"></script> <link rel=stylesheet href="comentado.css"> -->
 <script SRC=main.js defer>import './ignorado-por-ter-src.js'</script>
 <script type="module">
   import a from './a';
@@ -76,7 +76,7 @@ fn src_href_e_os_imports_do_script_embutido_sao_citacoes() {
   const d = require('./requerido.js');
 </script>
 <script type="text/typescript">import { e } from './e.js'; const n: number = e;</script>
-<script type="text/template"><link href="modelo.css"></script>
+<script type="text/template"><link rel=stylesheet href="modelo.css"></script>
 <script type="application/ld+json">{"x": "import './json.js'"}</script>
 <script type="importmap">{"imports": {"x": "./mapa.js"}}</script>
 </head><body><a href="ancora.js">x</a><img src="foto.png"><iframe src="quadro.html"></iframe></body></html>"#;
@@ -91,8 +91,8 @@ fn src_href_e_os_imports_do_script_embutido_sao_citacoes() {
 
 #[test]
 fn endereco_com_esquema_ou_de_outro_host_e_externo() {
-    let html = r##"<link href="https://x.dev/a.css"><link href="//x.dev/b.css"><link href="data:,"><link href="#topo">
-<link href="?q"><link href=""><a href="mailto:x@y.z">x</a><script src="HTTP://x.dev/c.js"></script>
+    let html = r##"<link rel=stylesheet href="https://x.dev/a.css"><link rel=stylesheet href="//x.dev/b.css"><link rel=stylesheet href="data:,"><link rel=stylesheet href="#topo">
+<link rel=stylesheet href="?q"><link rel=stylesheet href=""><a href="mailto:x@y.z">x</a><script src="HTTP://x.dev/c.js"></script>
 <script src="/node_modules/x/d.js"></script><script src="../node_modules/x/e.js"></script>
 <script type="module">
   import 'https://x.dev/f.js';
@@ -116,7 +116,7 @@ fn endereco_com_esquema_ou_de_outro_host_e_externo() {
 
 #[test]
 fn o_caminho_absoluto_vale_na_primeira_pasta_acima_em_que_o_arquivo_existe() {
-    let html = r#"<script src="/src/main.js"></script><link href="/raiz.css">
+    let html = r#"<script src="/src/main.js"></script><link rel=stylesheet href="/raiz.css">
 <script type="module">import '/src/outro'; import '/src/pasta'; new URL('/raiz.css', import.meta.url);</script>"#;
     // `a/b/src` não existe: o `main.js` de `a` vem antes do da raiz do projeto.
     let c = citado("a/b/index.html", html, &vazios(&["a/src/main.js", "src/main.js", "raiz.css", "a/src/outro.ts", "src/pasta/index.js"]));
@@ -129,7 +129,7 @@ fn o_caminho_absoluto_vale_na_primeira_pasta_acima_em_que_o_arquivo_existe() {
 
 #[test]
 fn caminho_codificado_espacos_e_barra_invertida_chegam_ao_arquivo() {
-    let html = "<link href=\"  ./com%20espa%C3%A7o.css \"><script src=\".\\sub\\a.js\"></script><link href=\"./%E3%83%86.png\">";
+    let html = "<link rel=stylesheet href=\"  ./com%20espa%C3%A7o.css \"><script src=\".\\sub\\a.js\"></script><link rel=stylesheet href=\"./%E3%83%86.png\">";
     let c = citado("p/index.html", html, &vazios(&["p/com espaço.css", "p/sub/a.js", "p/テ.png"]));
     assert_eq!(c.internos, ["p/com espaço.css", "p/sub/a.js", "p/テ.png"]);
 }
@@ -137,12 +137,12 @@ fn caminho_codificado_espacos_e_barra_invertida_chegam_ao_arquivo() {
 #[test]
 fn marcador_de_template_codigo_que_falta_e_import_nao_literal_sao_duvida() {
     let html = r#"<script src="{{cdn}}/z.js"></script>
-<link href="<%= BASE_URL %>favicon.ico">
-<link href="%PUBLIC_URL%/favicon.ico">
+<link rel=stylesheet href="<%= BASE_URL %>favicon.ico">
+<link rel=stylesheet href="%PUBLIC_URL%/favicon.ico">
 <script src="${raiz}/b.js"></script>
-<link href="{% static 'c.css' %}">
+<link rel=stylesheet href="{% static 'c.css' %}">
 <script src="./falta.js"></script>
-<link href="/falta.css">
+<link rel=stylesheet href="/falta.css">
 <script src="../../fora.js"></script>
 <script src="./pasta"></script>
 <script src="a"></script>
@@ -194,9 +194,9 @@ fn a_tag_que_a_gramatica_nao_entendeu_e_duvida_e_o_resto_do_html_nao() {
     for html in [
         "<p>a < b</p><script src=a.js></script>",
         "<div></span><script src=a.js></script>",
-        "<% if (x) { %><link href=a.js><% } %>",
+        "<% if (x) { %><link rel=stylesheet href=a.js><% } %>",
         "<template><script src=a.js></script></template>",
-        "<a href='x'><div></a><link href=a.js></body></p>",
+        "<a href='x'><div></a><link rel=stylesheet href=a.js></body></p>",
     ] {
         let c = citado("p/index.html", html, &vazios(&["p/a.js"]));
         assert_eq!((c.internos, c.duvidas), (vec!["p/a.js".to_string()], vec![]), "{html}");
@@ -206,7 +206,7 @@ fn a_tag_que_a_gramatica_nao_entendeu_e_duvida_e_o_resto_do_html_nao() {
 #[test]
 fn outro_html_e_o_pacote_do_proprio_html() {
     // Outro HTML não é item: citá-lo não une nem é dúvida.
-    let c = citado("p/index.html", r#"<link rel="prerender" href="b.html"><script type="module">import './b.html?raw';</script>"#, &vazios(&["p/b.html"]));
+    let c = citado("p/index.html", r#"<link rel="prefetch" href="b.html"><script type="module">import './b.html?raw';</script>"#, &vazios(&["p/b.html"]));
     assert_eq!((c.internos.len(), c.externos.len(), c.duvidas), (0, 2, vec![]));
     // Um pacote do projeto sem build: de fora dele, vale a pasta do pacote; de dentro, o alvo pode ser qualquer coisa.
     let arquivos = [
@@ -222,7 +222,7 @@ fn outro_html_e_o_pacote_do_proprio_html() {
 
 #[test]
 fn o_absoluto_que_nao_se_acha_nas_pastas_vale_na_public_delas() {
-    let html = r#"<link href="/vite.svg"><script src="/raw.js"></script><link href="/perto.css"><link href="vite.svg">
+    let html = r#"<link rel=stylesheet href="/vite.svg"><script src="/raw.js"></script><link rel=stylesheet href="/perto.css"><link rel=stylesheet href="vite.svg">
 <script type="module">import '/outro'; new URL('/y.png', import.meta.url);</script>"#;
     // Toda pasta vem antes de qualquer `public/`: o `raw.js` da raiz ganha do `a/b/public`.
     let arquivos = vazios(&[
@@ -237,7 +237,7 @@ fn o_absoluto_que_nao_se_acha_nas_pastas_vale_na_public_delas() {
 
 #[test]
 fn a_pasta_nao_e_citacao_e_o_src_de_uma_com_entrada_e_duvida() {
-    let html = r#"<link href="/"><link href="./"><link href=".."><link href="/sub?v=1"><link href="com-index">
+    let html = r#"<link rel=stylesheet href="/"><link rel=stylesheet href="./"><link rel=stylesheet href=".."><link rel=stylesheet href="/sub?v=1"><link rel=stylesheet href="com-index">
 <script src="sub"></script><script src="./com-index"></script><script src="pacote/"></script>"#;
     let arquivos = [("p/sub/x.js", ""), ("p/com-index/index.ts", ""), ("p/pacote/package.json", "{}")];
     let c = citado("p/index.html", html, &arquivos);
@@ -317,7 +317,7 @@ fn o_html_so_une_e_nunca_cria_uma_acusacao() {
         ("app/j-nota.js", "import './d-nota.js';\n"),
         ("app/estilo.css", ""),
         ("base/x.js", ""),
-        ("app/index.html", "<script src=\"e.js\"></script><script src=\"f.js\"></script><script src=\"i.js\"></script><link href=\"estilo.css\">\n"),
+        ("app/index.html", "<script src=\"e.js\"></script><script src=\"f.js\"></script><script src=\"i.js\"></script><link rel=stylesheet href=\"estilo.css\">\n"),
     ];
     let t = projeto("nunca-acusa", &arquivos);
     let r = analisar(&t.0, &Config::default());
@@ -330,7 +330,7 @@ fn o_html_so_une_e_nunca_cria_uma_acusacao() {
     assert_eq!(grupos(&r, "app"), [["app/d-nota.js", "app/c-nota.js", "app/j-nota.js"], ["app/h-frete.js", "app/g-frete.js", "app/k-frete.js"]]);
     assert_eq!(nomes(&modulo(&r, "app").coesao.isolados), ["app/e.js", "app/f.js", "app/i.js"]);
     // Citando um de um grupo, os soltos entram nele; o número de grupos não muda.
-    write(&t.0, "app/index.html", "<script src=\"e.js\"></script><script src=\"c-nota.js\"></script><link href=\"estilo.css\">\n");
+    write(&t.0, "app/index.html", "<script src=\"e.js\"></script><script src=\"c-nota.js\"></script><link rel=stylesheet href=\"estilo.css\">\n");
     let r = analisar(&t.0, &Config::default());
     let com_os_soltos = vec!["app/d-nota.js", "app/c-nota.js", "app/e.js", "app/estilo.css", "app/j-nota.js"];
     assert_eq!(grupos(&r, "app"), [com_os_soltos, vec!["app/h-frete.js", "app/g-frete.js", "app/k-frete.js"]]);
@@ -341,8 +341,8 @@ fn o_html_so_une_e_nunca_cria_uma_acusacao() {
 fn o_que_so_o_html_cita_serve_de_ponte_entre_dois_grupos() {
     let t = projeto("ponte", &DOIS_GRUPOS);
     write(&t.0, "app/comum.css", "");
-    write(&t.0, "app/a.html", "<script src=\"a-nota.js\"></script><link href=\"comum.css\">\n");
-    write(&t.0, "app/b.html", "<link href=\"comum.css\"><script src=\"b-frete.js\"></script>\n");
+    write(&t.0, "app/a.html", "<script src=\"a-nota.js\"></script><link rel=stylesheet href=\"comum.css\">\n");
+    write(&t.0, "app/b.html", "<link rel=stylesheet href=\"comum.css\"><script src=\"b-frete.js\"></script>\n");
     assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
 }
 
@@ -380,8 +380,8 @@ fn o_html_que_o_codigo_cita_leva_ao_que_carrega_e_nao_e_item_de_grupo() {
         ("app/async-nota.js", ""),
         ("app/util-nota.js", "import './async-nota.js';\n"),
         ("app/linked.css", ""),
-        ("app/index.html", "<link href=\"./linked.css\"><script src=\"./index.js\"></script>\n"),
-        ("app/sub.html", "<link href=\"./linked.css\">\n"),
+        ("app/index.html", "<link rel=stylesheet href=\"./linked.css\"><script src=\"./index.js\"></script>\n"),
+        ("app/sub.html", "<link rel=stylesheet href=\"./linked.css\">\n"),
     ];
     let t = projeto("citado", &arquivos);
     let r = tudo(&t);
@@ -540,9 +540,9 @@ fn o_recurso_que_nao_se_acha_so_e_duvida_se_ha_um_arquivo_com_o_nome() {
     write(&t.0, "node_modules/x/falta.svg", "");
     let citar = |resto: &str| write(&t.0, "app/index.html", format!("<script src=\"a-nota.js\"></script>\n{resto}\n"));
     for resto in [
-        "<link href=\"/favicon.ico\"><link href=\"/site.webmanifest\"><link href=\"/manifest.json\"><link href=\"falta.svg\">",
-        "<link href=\"%PUBLIC_URL%/favicon.ico\"><link href=\"<%= BASE_URL %>favicon.ico\">",
-        "<link href=\"/estilo.css\"><script type=\"module\">import './falta.css'; new URL('./falta.png', import.meta.url);</script>",
+        "<link rel=stylesheet href=\"/favicon.ico\"><link rel=stylesheet href=\"/site.webmanifest\"><link rel=stylesheet href=\"/manifest.json\"><link rel=stylesheet href=\"falta.svg\">",
+        "<link rel=stylesheet href=\"%PUBLIC_URL%/favicon.ico\"><link rel=stylesheet href=\"<%= BASE_URL %>favicon.ico\">",
+        "<link rel=stylesheet href=\"/estilo.css\"><script type=\"module\">import './falta.css'; new URL('./falta.png', import.meta.url);</script>",
     ] {
         citar(resto);
         let r = analisar(&t.0, &Config::default());
@@ -550,8 +550,8 @@ fn o_recurso_que_nao_se_acha_so_e_duvida_se_ha_um_arquivo_com_o_nome() {
     }
     // O `b.css` existe: de outra raiz do servidor, ou por um apelido, o HTML pode estar juntando os grupos.
     for resto in [
-        "<link href=\"/tema/b-frete.css\">",
-        "<link href=\"%PUBLIC_URL%/tema/b-frete.css\">",
+        "<link rel=stylesheet href=\"/tema/b-frete.css\">",
+        "<link rel=stylesheet href=\"%PUBLIC_URL%/tema/b-frete.css\">",
         "<script type=\"module\">import '@/b-frete.css';</script>",
     ] {
         citar(resto);
@@ -562,10 +562,10 @@ fn o_recurso_que_nao_se_acha_so_e_duvida_se_ha_um_arquivo_com_o_nome() {
     for resto in [
         "<script src=\"/falta.js\"></script>",
         "<script src=\"/falta.vue\"></script>",
-        "<link href=\"/falta\">",
-        "<link href=\"/app.module\">",
-        "<link href=\"{% static 'x.css' %}\">",
-        "<link href=\"/x.{{ formato }}\">",
+        "<link rel=stylesheet href=\"/falta\">",
+        "<link rel=stylesheet href=\"/app.module\">",
+        "<link rel=stylesheet href=\"{% static 'x.css' %}\">",
+        "<link rel=stylesheet href=\"/x.{{ formato }}\">",
     ] {
         citar(resto);
         assert_eq!(duvidas(&analisar(&t.0, &Config::default())), (vec!["", "app"], 1), "{resto}");
@@ -576,7 +576,7 @@ fn o_recurso_que_nao_se_acha_so_e_duvida_se_ha_um_arquivo_com_o_nome() {
 fn o_endereco_que_e_uma_pasta_nao_e_duvida() {
     let t = projeto("pasta", &DOIS_GRUPOS);
     write(&t.0, "docs/leia.md", "");
-    write(&t.0, "app/index.html", "<link href=\"/\"><link href=\"./\"><link href=\"..\"><link href=\"/docs\"><a href=\"x\">x</a><link href=\"/docs/?v=1\">\n");
+    write(&t.0, "app/index.html", "<link rel=stylesheet href=\"/\"><link rel=stylesheet href=\"./\"><link rel=stylesheet href=\"..\"><link rel=stylesheet href=\"/docs\"><a href=\"x\">x</a><link rel=stylesheet href=\"/docs/?v=1\">\n");
     let r = analisar(&t.0, &Config::default());
     assert_eq!((duvidas(&r), caminhos(&r)), ((vec![], 0), vec!["app"]));
     // O `<script src>` para uma pasta com `index` é o caso em que há código do outro lado: o empacotador o carrega.
@@ -589,7 +589,7 @@ fn o_endereco_que_e_uma_pasta_nao_e_duvida() {
 fn o_recurso_com_o_nome_em_outro_lugar_e_duvida_mesmo_sem_ninguem_o_importar() {
     // O servidor pode montar `/estilos` em `app/temas`: é o HTML que liga os dois grupos, e não se sabe.
     let arquivos = [
-        ("app/index.html", "<link href=\"/estilos/tema.css\"><script src=\"main-nota.js\"></script>\n"),
+        ("app/index.html", "<link rel=stylesheet href=\"/estilos/tema.css\"><script src=\"main-nota.js\"></script>\n"),
         ("app/temas/tema.css", ""),
         ("app/main-nota.js", "import './util.js';\n"),
         ("app/util.js", ""),
@@ -617,19 +617,19 @@ fn duas_paginas_que_citam_o_mesmo_nome_que_nao_ha_ficam_ligadas() {
     };
     // Os dois caminhos podem levar ao mesmo arquivo, que o build escreve ou o servidor tem de fora do projeto.
     for (um, dois) in [
-        ("<link href=\"tema.css\">", "<link href=\"/static/tema.css\">"),
-        ("<link href=\"<%= BASE_URL %>tema.css\">", "<link href=\"/tema.css\">"),
-        ("<script type=\"module\">import './tema.css';</script>", "<link href=\"tema.css\">"),
+        ("<link rel=stylesheet href=\"tema.css\">", "<link rel=stylesheet href=\"/static/tema.css\">"),
+        ("<link rel=stylesheet href=\"<%= BASE_URL %>tema.css\">", "<link rel=stylesheet href=\"/tema.css\">"),
+        ("<script type=\"module\">import './tema.css';</script>", "<link rel=stylesheet href=\"tema.css\">"),
     ] {
         let r = citar(um, dois);
         assert_eq!((r.violacoes.clone(), duvidas(&r)), (vec![], (vec![], 0)), "{um} {dois}");
     }
     // Com nomes diferentes não há o que as ligue.
-    let r = citar("<link href=\"um.css\">", "<link href=\"dois.css\">");
+    let r = citar("<link rel=stylesheet href=\"um.css\">", "<link rel=stylesheet href=\"dois.css\">");
     assert_eq!((grupos(&r, "app").len(), duvidas(&r)), (2, (vec![], 0)));
     // Havendo um arquivo com o nome, em qualquer pasta, é dúvida.
     write(&t.0, "estilos/tema.css", "");
-    let r = citar("<link href=\"tema.css\">", "<link href=\"/static/tema.css\">");
+    let r = citar("<link rel=stylesheet href=\"tema.css\">", "<link rel=stylesheet href=\"/static/tema.css\">");
     assert_eq!((grupos(&r, "app"), duvidas(&r)), (Vec::<Vec<String>>::new(), (vec!["", "app"], 2)));
 }
 
@@ -649,7 +649,7 @@ fn o_src_de_uma_pasta_com_codigo_de_mesmo_nome_ao_lado_e_duvida() {
         assert_eq!((grupos(&r, "app"), duvidas(&r)), (Vec::<Vec<String>>::new(), (vec!["", "app"], 1)), "{pagina}");
     }
     // O `href` não carrega código, e `.` é a própria pasta.
-    for pagina in ["<link href=\"./main\">", "<script type=\"module\">new URL('.', import.meta.url);</script>"] {
+    for pagina in ["<link rel=stylesheet href=\"./main\">", "<script type=\"module\">new URL('.', import.meta.url);</script>"] {
         write(&t.0, "app/index.html", pagina);
         assert_eq!(duvidas(&analisar(&t.0, &Config::default())), (vec![], 0), "{pagina}");
     }
@@ -735,10 +735,10 @@ fn o_nome_codificado_e_decodificado_antes_de_se_procurar() {
     // O `meu tema.css` pode ser o que a página cita em qualquer destas formas. O `%BA` de `%BASE_URL%` não é um código.
     let arquivos = vazios(&["app/temas/meu tema.css"]);
     for html in [
-        "<link href=\"{{ cdn }}/meu%20tema.css\">",
-        "<link href=\"%BASE_URL%/meu%20tema.css\">",
-        "<link href=\"<%= BASE_URL %>meu%20tema.css\">",
-        "<link href=\"/estilos/meu%20tema.css?v=1\">",
+        "<link rel=stylesheet href=\"{{ cdn }}/meu%20tema.css\">",
+        "<link rel=stylesheet href=\"%BASE_URL%/meu%20tema.css\">",
+        "<link rel=stylesheet href=\"<%= BASE_URL %>meu%20tema.css\">",
+        "<link rel=stylesheet href=\"/estilos/meu%20tema.css?v=1\">",
         "<script type=\"module\">import '{{ cdn }}/meu%20tema.css';</script>",
         "<script type=\"module\">import '/meu%20tema.css';</script>",
         "<script type=\"module\">import './meu%20tema.css';</script>",
@@ -748,12 +748,12 @@ fn o_nome_codificado_e_decodificado_antes_de_se_procurar() {
         assert_eq!((c.duvidas.len(), c.recursos, c.internos.len()), (1, vec![], 0), "{html}");
     }
     // Sem arquivo nenhum, o nome que liga as páginas é o decodificado, e o `%23` não vira um fragmento.
-    let html = "<link href=\"{{ cdn }}/meu%20tema.css\"><link href=\"./meu%20tema.css\"><link href=\"/a%23b.css\">\n\
+    let html = "<link rel=stylesheet href=\"{{ cdn }}/meu%20tema.css\"><link rel=stylesheet href=\"./meu%20tema.css\"><link rel=stylesheet href=\"/a%23b.css\">\n\
         <script type=\"module\">import '/x/meu%20tema.css';</script>";
     let c = citado("app/index.html", html, &[]);
     assert_eq!(c.recursos.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["meu tema.css", "meu tema.css", "a#b.css", "meu tema.css"]);
     let mut arquivos = DOIS_GRUPOS.to_vec();
-    arquivos.extend([("app/temas/meu tema.css", ""), ("app/index.html", "<script src=\"a-nota.js\"></script><link href=\"{{ cdn }}/meu%20tema.css\">\n")]);
+    arquivos.extend([("app/temas/meu tema.css", ""), ("app/index.html", "<script src=\"a-nota.js\"></script><link rel=stylesheet href=\"{{ cdn }}/meu%20tema.css\">\n")]);
     let r = analisar(&projeto("codificado", &arquivos).0, &Config::default());
     assert_eq!((caminhos(&r), duvidas(&r)), (vec![], (vec!["", "app"], 1)));
 }
@@ -773,11 +773,11 @@ fn o_icone_dos_projetos_padrao_se_acha_na_public_e_a_raiz_e_avaliada() {
 
 #[test]
 fn depois_do_marcador_do_comeco_e_no_relativo_que_falta_vale_o_que_so_ha_num_lugar() {
-    let html = r#"<link href="%PUBLIC_URL%/favicon.ico"><link href="<%= BASE_URL %>logo.png?v=%VERSAO%"><script src="${base}/env.js"></script>
-<link href="favicon.ico"><link href="./img/a%20b.svg"><link href="{{ x }}/perto.css"><link href="{% static %}img/a%20b.svg">
-<link href="{{ x }}/dois.css"><link href="dois.ico">
-<link href="{{ x }}/{{ y }}/favicon.ico"><link href="/{{ x }}/favicon.ico"><link href="img/{{ x }}.svg"><link href="{{ x }}/favicon.ico{{ v }}">
-<link href="{{ x }}/../favicon.ico"><link href="../favicon.ico">"#;
+    let html = r#"<link rel=stylesheet href="%PUBLIC_URL%/favicon.ico"><link rel=stylesheet href="<%= BASE_URL %>logo.png?v=%VERSAO%"><script src="${base}/env.js"></script>
+<link rel=stylesheet href="favicon.ico"><link rel=stylesheet href="./img/a%20b.svg"><link rel=stylesheet href="{{ x }}/perto.css"><link rel=stylesheet href="{% static %}img/a%20b.svg">
+<link rel=stylesheet href="{{ x }}/dois.css"><link rel=stylesheet href="dois.ico">
+<link rel=stylesheet href="{{ x }}/{{ y }}/favicon.ico"><link rel=stylesheet href="/{{ x }}/favicon.ico"><link rel=stylesheet href="img/{{ x }}.svg"><link rel=stylesheet href="{{ x }}/favicon.ico{{ v }}">
+<link rel=stylesheet href="{{ x }}/../favicon.ico"><link rel=stylesheet href="../favicon.ico">"#;
     let arquivos = vazios(&[
         "public/favicon.ico", "public/logo.png", "public/env.js", "public/img/a b.svg", "a/src/perto.css", "a/src/dois.css",
         "public/dois.css", "a/public/dois.ico", "public/dois.ico",
@@ -796,7 +796,7 @@ fn depois_do_marcador_do_comeco_e_no_relativo_que_falta_vale_o_que_so_ha_num_lug
     ];
     assert_eq!((em_duvida, c.recursos), (esperados.to_vec(), vec![]));
     // No Create React App a pasta do HTML é a `public/` da raiz: um candidato só.
-    let c = citado("public/index.html", "<link href=\"%PUBLIC_URL%/favicon.ico\">", &arquivos);
+    let c = citado("public/index.html", "<link rel=stylesheet href=\"%PUBLIC_URL%/favicon.ico\">", &arquivos);
     assert_eq!((c.internos, c.duvidas), (vec!["public/favicon.ico".to_string()], vec![]));
 }
 
@@ -807,7 +807,7 @@ fn o_marcador_de_porcento_tem_qualquer_nome_e_o_codigo_de_url_nao_e_um() {
     let t = projeto("porcento", &arquivos);
     // O que o Vite troca (`/%(\S+?)%/g`), seja o nome como for, até o que começa por dois hexadecimais (`%base%`).
     for caminho in ["temas/%VITE_THEME%.css", "temas/%VITE_theme%.css", "temas/%skin%.css", "%base%escuro.css", "temas/%sveltekit.theme%.css"] {
-        write(&t.0, "app/index.html", format!("<script src=\"a-nota.js\"></script><link href=\"{caminho}\">\n"));
+        write(&t.0, "app/index.html", format!("<script src=\"a-nota.js\"></script><link rel=stylesheet href=\"{caminho}\">\n"));
         let r = analisar(&t.0, &Config::default());
         assert_eq!((duvidas(&r), caminhos(&r)), ((vec!["", "app"], 1), vec![]), "{caminho}");
     }
@@ -821,13 +821,54 @@ fn o_marcador_de_porcento_tem_qualquer_nome_e_o_codigo_de_url_nao_e_um() {
         ("100%.css", "100%.css"),
         ("50% e 60%.css", "50% e 60%.css"),
     ] {
-        let c = citado("app/index.html", &format!("<link href=\"{caminho}\">"), &vazio);
+        let c = citado("app/index.html", &format!("<link rel=stylesheet href=\"{caminho}\">"), &vazio);
         let recursos: Vec<&str> = c.recursos.iter().map(|r| r.1.as_str()).collect();
         assert_eq!((recursos, c.duvidas), (vec![nome], vec![]), "{caminho}");
     }
     // No começo do endereço, o que vem depois do marcador se acha como depois do `%PUBLIC_URL%`.
     for marcador in ["%skin%", "%sveltekit.assets%", "%BASE_URL%"] {
-        let c = citado("app/index.html", &format!("<link href=\"{marcador}/favicon.ico\">"), &vazios(&["public/favicon.ico"]));
+        let c = citado("app/index.html", &format!("<link rel=stylesheet href=\"{marcador}/favicon.ico\">"), &vazios(&["public/favicon.ico"]));
         assert_eq!((c.internos, c.duvidas), (vec!["public/favicon.ico".to_string()], vec![]), "{marcador}");
     }
+}
+
+/// O `browse.html` do `caddy`: o `canonical` é o endereço da própria página, com um marcador, e não um arquivo.
+#[test]
+fn o_link_so_cita_quando_o_rel_carrega_o_que_aponta() {
+    let html = r#"<link rel="canonical" href="{{.Path}}/">
+<link rel="alternate" type="application/rss+xml" href="/feed.xml"><link rel="next" href="./dois"><link rel="prev" href="{{ x }}">
+<link rel="author" href="humans.txt"><link rel="preconnect dns-prefetch" href="/api"><link href="sem-rel.css"><link rel="" href="vazio.css">
+<link rel="stylesheet" href="a.css"><link REL="Alternate StyleSheet" href="b.css"><link rel="shortcut icon" href="c.ico">
+<link rel="apple-touch-icon-precomposed" href="d.png"><link rel="mask-icon" href="e.svg"><link rel="manifest" href="f.webmanifest">
+<link rel="modulepreload" href="g.js"><link rel="preload" href="h.woff2"><link href="i.js" rel=prefetch>"#;
+    let carregados = ["p/a.css", "p/b.css", "p/c.ico", "p/d.png", "p/e.svg", "p/f.webmanifest", "p/g.js", "p/h.woff2", "p/i.js"];
+    let mut arquivos = vazios(&carregados);
+    arquivos.extend(vazios(&["p/sem-rel.css", "p/vazio.css", "p/dois", "p/humans.txt"]));
+    let c = citado("p/index.html", html, &arquivos);
+    assert_eq!(c.internos, carregados);
+    // Os outros não são citação: nem dúvida, nem externo, nem recurso que falta.
+    assert_eq!((c.duvidas, c.externos, c.recursos), (vec![], vec![], vec![]));
+}
+
+/// A página em `testdata` do `caddy` cita de propósito scripts que não há.
+#[test]
+fn o_html_de_testdata_nao_se_le_nem_deixa_duvida() {
+    let pagina = "<script src=\"nao-ha.js\"></script><script src=\"../a-nota.js\"></script><script src=\"../b-frete.js\"></script>\n";
+    let t = projeto(
+        "testdata",
+        &[
+            ("app/a-nota.js", "import './x-nota';\n"), ("app/x-nota.js", ""), ("app/c-nota.js", "import './x-nota';\n"),
+            ("app/b-frete.js", "import './y-frete';\n"), ("app/y-frete.js", ""), ("app/d-frete.js", "import './y-frete';\n"),
+            ("app/testdata/index.html", pagina),
+        ],
+    );
+    // Nem une os dois grupos nem os deixa em dúvida.
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!(caminhos(&r), ["app"]);
+    let d = &r.diagnostico;
+    assert_eq!((d.paginas_lidas, d.paginas_em_duvida.len(), d.coesao_nao_avaliada.len()), (0, 0, 0));
+    // Só `testdata`: numa pasta de outro nome, a mesma página se lê.
+    write(&t.0, "app/testdata2/index.html", pagina);
+    let d = analisar(&t.0, &Config::default()).diagnostico;
+    assert_eq!((d.paginas_lidas, d.paginas_em_duvida.len(), d.coesao_nao_avaliada.len()), (1, 1, 3));
 }

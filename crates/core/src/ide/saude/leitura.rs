@@ -27,16 +27,17 @@ pub(super) fn carimbo(dir: &Path, rel: &str) -> Option<Carimbo> {
     (!meta.is_dir()).then(|| Carimbo { tamanho: meta.len(), modificado: meta.modified().ok() })
 }
 
-/// O texto de `rel`, sem BOM, com as recusas e o teto da pesquisa. `base` é o projeto canonizado (`files::base_projeto`).
-pub(super) fn ler(dir: &Path, base: &Result<PathBuf, String>, rel: &str) -> Result<String, SkipReason> {
+/// O texto de `rel`, sem BOM, com as recusas da pesquisa e até `teto` bytes. `base` é o projeto canonizado
+/// (`files::base_projeto`).
+pub(super) fn ler(dir: &Path, base: &Result<PathBuf, String>, rel: &str, teto: u64) -> Result<String, SkipReason> {
     // Link ou junção em qualquer parte do caminho levaria a ler o que está fora do projeto.
     files::plain_em(dir, base, rel, false).map_err(|_| SkipReason::NotFile)?;
     let arquivo = std::fs::File::open(dir.join(rel)).map_err(|_| SkipReason::Unreadable)?;
-    if arquivo.metadata().map_err(|_| SkipReason::Unreadable)?.len() > files::MAX_FILE {
+    if arquivo.metadata().map_err(|_| SkipReason::Unreadable)?.len() > teto {
         return Err(SkipReason::TooLarge);
     }
-    let bytes = files::ler_ate(arquivo, files::MAX_FILE).map_err(|_| SkipReason::Unreadable)?;
-    match files::classificar(&bytes, files::MAX_FILE) {
+    let bytes = files::ler_ate(arquivo, teto).map_err(|_| SkipReason::Unreadable)?;
+    match files::classificar(&bytes, teto) {
         files::Texto::Grande => Err(SkipReason::TooLarge),
         files::Texto::Binario => Err(SkipReason::Binary),
         files::Texto::Lido { utf8: None, .. } => Err(SkipReason::NotUtf8),
