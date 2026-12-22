@@ -208,12 +208,8 @@ fn tres_aneis_na_ordem_no_rodape_da_navegacao(cx: &mut TestAppContext) {
 fn aneis_mudam_de_cor_no_aviso_e_no_critico(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-uso", "tons");
     let falso = Falso::new();
-    // Resta 25% na sessão (aviso) e 10% na semana mais apertada (crítico), que é a de um modelo.
-    *falso.claude.lock().unwrap() = plano(&[
-        ("Sessão", TipoJanela::Sessao, 75.),
-        ("Semana", TipoJanela::Semana, 50.),
-        ("Semana · Fable", TipoJanela::SemanaModelo, 90.),
-    ]);
+    // Resta 25% na sessão (aviso) e 10% na semana (crítico).
+    *falso.claude.lock().unwrap() = plano(&[("Sessão", TipoJanela::Sessao, 75.), ("Semana", TipoJanela::Semana, 90.)]);
     *falso.maquina.lock().unwrap() = maquina(75, 90.);
     let (_janela, bancada) = montar(cx, &tmp, &falso);
     let duplo = |fora, dentro| Some(Desenho::Duplo { fora: Some(fora), dentro: Some(dentro) });
@@ -255,11 +251,7 @@ fn arco_em_aviso_ou_critico_nao_muda_a_cor_do_outro(cx: &mut TestAppContext) {
 fn clique_fixa_o_cartao_e_fecha_com_clique_esc_ou_fora(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-uso", "clique");
     let falso = Falso::new();
-    *falso.claude.lock().unwrap() = plano(&[
-        ("Semana · Fable", TipoJanela::SemanaModelo, 16.),
-        ("Semana", TipoJanela::Semana, 40.),
-        ("Sessão", TipoJanela::Sessao, 10.),
-    ]);
+    *falso.claude.lock().unwrap() = plano(&[("Semana", TipoJanela::Semana, 40.), ("Sessão", TipoJanela::Sessao, 10.)]);
     let (janela, _bancada) = montar(cx, &tmp, &falso);
 
     clicar(cx, janela, "uso-claude");
@@ -274,9 +266,6 @@ fn clique_fixa_o_cartao_e_fecha_com_clique_esc_ou_fora(cx: &mut TestAppContext) 
             "Redefinição em 4 h 6 min",
             "60%",
             "Semana restante",
-            "Redefinição em 2 d 4 h",
-            "84%",
-            "Semana · Fable restante",
             "Redefinição em 2 d 4 h",
         ]
     );

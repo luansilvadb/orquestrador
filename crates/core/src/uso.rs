@@ -34,8 +34,6 @@ pub enum TipoJanela {
     Sessao,
     /// A cota longa de todos os modelos.
     Semana,
-    /// A cota semanal de um modelo só.
-    SemanaModelo,
 }
 
 /// Uma cota do plano.
@@ -77,7 +75,8 @@ impl Leitura {
         self.janelas.iter().find(|j| j.tipo == TipoJanela::Sessao)
     }
 
-    /// Das janelas semanais, a de maior uso (a mais perto de acabar); no empate, a primeira. Chame sobre a leitura `vigente`.
+    /// Das janelas longas (o Codex pode informar duas), a de maior uso, a mais perto de acabar; no empate, a primeira. Chame
+    /// sobre a leitura `vigente`.
     pub fn semana_do_anel(&self) -> Option<&Janela> {
         self.janelas.iter().filter(|j| j.tipo != TipoJanela::Sessao).rev().max_by(|a, b| a.usado.total_cmp(&b.usado))
     }
@@ -347,19 +346,16 @@ fn uso_e_reset(limite: &Value, chave: &str) -> Option<(f64, Option<i64>)> {
     Some((usado, limite["resets_at"].as_str().and_then(segundos_unix)))
 }
 
-/// Um item de `rate_limits.limits`; `None` para o `kind` desconhecido ou sem percentual.
+/// Um item de `rate_limits.limits`; `None` para o `kind` que não é mostrado ou sem percentual.
 fn limite_claude(limite: &Value) -> Option<Janela> {
     let (rotulo, tipo, duracao) = match limite["kind"].as_str()? {
-        "session" => ("Sessão".to_string(), TipoJanela::Sessao, SESSAO_MIN),
-        "weekly_all" => ("Semana".to_string(), TipoJanela::Semana, SEMANA_MIN),
-        "weekly_scoped" => {
-            let modelo = limite["scope"]["model"]["display_name"].as_str()?;
-            (format!("Semana · {modelo}"), TipoJanela::SemanaModelo, SEMANA_MIN)
-        }
+        "session" => ("Sessão", TipoJanela::Sessao, SESSAO_MIN),
+        "weekly_all" => ("Semana", TipoJanela::Semana, SEMANA_MIN),
+        // Os desconhecidos e, de propósito, `weekly_scoped`: a cota de um modelo só não vai ao cartão nem ao anel.
         _ => return None,
     };
     let (usado, reset) = uso_e_reset(limite, "percent")?;
-    Some(janela(&rotulo, tipo, usado, reset, Some(duracao)))
+    Some(janela(rotulo, tipo, usado, reset, Some(duracao)))
 }
 
 /// A saída do `codex app-server`: as respostas de id 2 (`account/rateLimits/read`) e 3 (`account/read`). `agora` vira
@@ -482,7 +478,6 @@ mod tests {
             [
                 ("Sessão", TipoJanela::Sessao, 145, Some(1_797_425_999), Some(300)),
                 ("Semana", TipoJanela::Semana, 592, Some(1_797_598_799), Some(10_080)),
-                ("Semana · Fable", TipoJanela::SemanaModelo, 162, Some(1_797_598_799), Some(10_080)),
             ]
         );
         assert_eq!(l.sessao().unwrap().rotulo, "Sessão");
@@ -553,6 +548,36 @@ mod tests {
         assert_eq!(resumo(&l), [("Sessão", TipoJanela::Sessao, 70, None, Some(300))]);
     }
 
+    /// A cota semanal de um modelo só, com a forma que o Claude Code manda.
+    fn por_modelo(percent: u32) -> Value {
+        json!({ "kind": "weekly_scoped", "percent": percent, "resets_at": null, "scope": { "model": { "display_name": "Modelo" } } })
+    }
+
+    #[test]
+    fn claude_ignora_o_limite_por_modelo() {
+        let uso = json!({ "rate_limits_available": true, "rate_limits": { "limits": [
+            { "kind": "weekly_all", "percent": 40, "resets_at": null },
+            por_modelo(95),
+        ]}});
+        let l = leitura(interpretar_claude(&claude(json!({}), uso), AGORA));
+        assert_eq!(resumo(&l), [("Semana", TipoJanela::Semana, 400, None, Some(10_080))]);
+        assert_eq!(l.semana_do_anel().unwrap().rotulo, "Semana");
+    }
+
+    #[test]
+    fn claude_so_com_limite_por_modelo_cai_para_five_hour_e_seven_day() {
+        let uso = json!({ "rate_limits_available": true, "rate_limits": {
+            "limits": [por_modelo(95)],
+            "five_hour": { "utilization": 15, "resets_at": null },
+            "seven_day": { "utilization": 60, "resets_at": null },
+        }});
+        let l = leitura(interpretar_claude(&claude(json!({}), uso), AGORA));
+        assert_eq!(
+            resumo(&l),
+            [("Sessão", TipoJanela::Sessao, 150, None, Some(300)), ("Semana", TipoJanela::Semana, 600, None, Some(10_080))]
+        );
+    }
+
     #[test]
     fn codex_por_id_do_limite_e_rotulo_pela_duracao() {
         let codex = linhas(&[
@@ -592,17 +617,24 @@ mod tests {
         assert_eq!(l.vigente(AGORA), Some(l.clone()));
         // No segundo do reset da sessão ela já não vale.
         let depois = l.vigente(1_797_425_999).unwrap();
-        assert_eq!(depois.janelas.len(), 2);
+        assert_eq!(depois.janelas.len(), 1);
         assert!(depois.sessao().is_none());
         assert_eq!(l.vigente(1_797_598_799), None);
     }
 
     #[test]
     fn anel_usa_a_semana_de_maior_uso() {
-        let mut l = leitura(interpretar_claude(CLAUDE_LOGADO, AGORA));
-        l.janelas[2].usado = 80.0;
-        assert_eq!(l.semana_do_anel().unwrap().rotulo, "Semana · Fable");
-        l.janelas[2].usado = l.janelas[1].usado;
+        // Duas janelas longas, como o Codex pode informar.
+        let codex = linhas(&[
+            json!({ "id": 2, "result": { "rateLimits": {
+                "primary": { "usedPercent": 20, "windowDurationMins": 10_080 },
+                "secondary": { "usedPercent": 80, "windowDurationMins": 43_200 },
+            }}}),
+            json!({ "id": 3, "result": { "account": { "type": "chatgpt" } } }),
+        ]);
+        let mut l = leitura(interpretar_codex(&codex, AGORA));
+        assert_eq!(l.semana_do_anel().unwrap().rotulo, "30 dias");
+        l.janelas[1].usado = l.janelas[0].usado;
         assert_eq!(l.semana_do_anel().unwrap().rotulo, "Semana", "no empate, a primeira");
     }
 

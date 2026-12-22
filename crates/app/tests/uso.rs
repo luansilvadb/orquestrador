@@ -34,7 +34,7 @@ fn falso() -> PathBuf {
 fn le_o_claude_e_o_codex() {
     let _trava = ambiente(None);
     for (cli, rotulos, semana) in [
-        (Cli::Claude, &["Sessão", "Semana", "Semana · Fable"][..], 59.2),
+        (Cli::Claude, &["Sessão", "Semana"][..], 59.2),
         (Cli::Codex, &["Sessão", "Semana"][..], 25.0),
     ] {
         let antes = uso::agora();

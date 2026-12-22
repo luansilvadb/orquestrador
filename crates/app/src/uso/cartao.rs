@@ -170,11 +170,10 @@ impl PainelUso {
             Situacao::Falha => partes.push(aviso("Não foi possível ler o uso")),
             Situacao::Numeros { leitura, falhou } => {
                 let mut janelas: Vec<&Janela> = leitura.janelas.iter().collect();
-                // Sessão, semana e as semanas por modelo, nesta ordem.
+                // A sessão e depois as janelas longas, nesta ordem.
                 janelas.sort_by_key(|j| match j.tipo {
                     TipoJanela::Sessao => 0,
                     TipoJanela::Semana => 1,
-                    TipoJanela::SemanaModelo => 2,
                 });
                 if janelas.is_empty() {
                     partes.push(aviso("Aguardando a próxima leitura"));
