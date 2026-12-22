@@ -7,8 +7,10 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 
 `AreaEditor` (`Entity` com `Render`, `Focusable`, `EventEmitter<EventoEditor>`).
 
-- `AreaEditor::new(projeto, window, cx)`: `projeto` é a raiz absoluta (vazia sem projeto). Recuperação em
-  `%LOCALAPPDATA%\orquestrador\editor-recuperacao.json`, chave por projeto, com os limites e a validação de `workspace-store.ts`.
+- `instalar_recuperacao(Option<PathBuf>, cx)`: o arquivo da recuperação (`None`: só em memória), uma vez, antes do
+  primeiro `AreaEditor::new`. O app passa `%LOCALAPPDATA%\orquestrador\editor-recuperacao.json`; o editor não tem arquivo padrão.
+- `AreaEditor::new(projeto, window, cx)`: `projeto` é a raiz absoluta (vazia sem projeto). Recuperação no arquivo
+  instalado, chave por projeto, com os limites e a validação de `workspace-store.ts`.
 - `AreaEditor::com_armazenamento(projeto, Rc<RefCell<dyn armazem::Chaves>>, window, cx)`: outro armazenamento (testes).
 
 ### Métodos

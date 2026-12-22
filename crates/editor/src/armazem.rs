@@ -441,8 +441,8 @@ fn ler_rolagem(v: &Value) -> Option<Rolagem> {
     Some(Rolagem { top: ok("top")?, left: ok("left")? })
 }
 
-/// Recuperação num arquivo próprio em `%LOCALAPPDATA%\orquestrador\editor-recuperacao.json`: um mapa chave → texto, com
-/// a mesma semântica do `localStorage` (gravação atômica por renomeação).
+/// Recuperação num arquivo próprio (no app, `editor-recuperacao.json` ao lado do `interface.json`): um mapa chave → texto,
+/// com a mesma semântica do `localStorage` (gravação atômica por renomeação).
 pub struct ArquivoChaves {
     arquivo: Option<std::path::PathBuf>,
     mapa: BTreeMap<String, String>,
@@ -456,12 +456,6 @@ impl ArquivoChaves {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         ArquivoChaves { arquivo, mapa }
-    }
-
-    /// O arquivo padrão do app.
-    pub fn padrao() -> ArquivoChaves {
-        let arquivo = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("orquestrador").join("editor-recuperacao.json"));
-        ArquivoChaves::abrir(arquivo)
     }
 
     fn salvar(&self) -> Result<(), String> {

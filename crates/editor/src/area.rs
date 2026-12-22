@@ -53,6 +53,16 @@ const ESPERA_RECUPERACAO: Duration = Duration::from_millis(400);
 struct AtalhosRegistrados;
 impl gpui::Global for AtalhosRegistrados {}
 
+/// Onde os editores de [`AreaEditor::new`] guardam a recuperação.
+struct ArquivoDeRecuperacao(Option<PathBuf>);
+impl gpui::Global for ArquivoDeRecuperacao {}
+
+/// Diz em que arquivo os editores de [`AreaEditor::new`] guardam a recuperação (`None`: só em memória). Quem monta o app
+/// escolhe: sem um arquivo padrão aqui, um teste não tem como cair nos dados reais do usuário.
+pub fn instalar_recuperacao(arquivo: Option<PathBuf>, cx: &mut App) {
+    cx.set_global(ArquivoDeRecuperacao(arquivo));
+}
+
 /// Avisos para a bancada.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EventoEditor {
@@ -365,9 +375,12 @@ fn item_de_menu(
 }
 
 impl AreaEditor {
-    /// `projeto`: raiz absoluta (vazia sem projeto), chave da recuperação.
+    /// `projeto`: raiz absoluta (vazia sem projeto), chave da recuperação. Exige [`instalar_recuperacao`] antes.
     pub fn new(projeto: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::com_armazenamento(projeto, Rc::new(RefCell::new(ArquivoChaves::padrao())), window, cx)
+        let instalado = cx.try_global::<ArquivoDeRecuperacao>().expect("chame instalar_recuperacao antes de criar o editor");
+        // Cada editor abre o seu `ArquivoChaves`: o mapa em memória não é compartilhado entre eles.
+        let armazenamento = Rc::new(RefCell::new(ArquivoChaves::abrir(instalado.0.clone())));
+        Self::com_armazenamento(projeto, armazenamento, window, cx)
     }
 
     /// Como [`AreaEditor::new`], com a recuperação noutro armazenamento (testes).

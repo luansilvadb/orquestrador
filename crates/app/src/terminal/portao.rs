@@ -25,7 +25,8 @@ pub enum Portao {
 
 impl Portao {
     pub fn inicial() -> Portao {
-        if cfg!(debug_assertions) {
+        // `test` também: um `cargo test --release` não pode atualizar o app nem os CLIs de quem roda os testes.
+        if cfg!(debug_assertions) || cfg!(test) {
             Portao::Pronto
         } else {
             Portao::Atualizacao(Fase::Verificando)

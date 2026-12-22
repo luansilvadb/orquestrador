@@ -435,6 +435,18 @@ fn sujar_readme(cx: &mut TestAppContext, janela: WindowHandle<Root>, bancada: &E
     assert_eq!(cx.update(|cx| editor.read(cx).nao_salvos()), ["README.md"]);
 }
 
+/// Guarda contra a volta a um arquivo padrão: a recuperação do editor cai na pasta do teste, nunca em `%LOCALAPPDATA%`.
+#[gpui_kit::test]
+fn recuperacao_do_editor_fica_na_pasta_do_teste(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "recuperacao");
+    let (janela, bancada, id) = com_projeto(cx, &tmp, "exemplo");
+    sujar_readme(cx, janela, &bancada, &id);
+    let editor = cx.update(|cx| bancada.read(cx).telas[&id].editor.clone());
+    cx.update(|cx| editor.update(cx, |e, cx| e.gravar_recuperacao(cx)));
+    let gravado = std::fs::read_to_string(tmp.0.join("editor-recuperacao.json")).expect("a recuperação saiu da pasta do teste");
+    assert!(gravado.contains("README.md"), "{gravado}");
+}
+
 #[gpui_kit::test]
 fn fechar_aba_com_nao_salvos_pergunta(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "fechar");
