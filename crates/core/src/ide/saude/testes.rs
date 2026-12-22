@@ -124,12 +124,12 @@ fn importar_a_pasta_acima_conta_uma_vez_so() {
 fn alvo_pasta_sao_os_arquivos_diretos_dela() {
     let t = projeto(
         "diretos",
-        &[("main.f", &["/"]), ("x.f", &[]), ("y.f", &[]), ("sub/z.f", &[]), ("p/q.f", &["r/s.f"]), ("r/s.f", &[])],
+        &[("main.f", &["/"]), ("x.f", &[]), ("y.f", &[]), ("sub/z.f", &[]), ("p/q.f", &["r/s.f"]), ("r/s.f", &[]), ("t/u.f", &["r/s.f"])],
     );
     let r = medir(&t.0, 10);
     let c = &modulo(&r, "").coesao;
     // `sub` não é do pacote da raiz: não entra no grupo de quem a importa.
-    assert_eq!(c.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [vec!["x.f", "main.f", "y.f"], vec!["r/", "p/"]]);
+    assert_eq!(c.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [vec!["r/", "p/", "t/"], vec!["x.f", "main.f", "y.f"]]);
     assert!(c.isolados.is_empty());
 }
 
@@ -158,9 +158,12 @@ fn importar_o_pacote_da_raiz_conta_e_une() {
     let t = projeto_go(
         "raiz",
         &[
+            // Três itens de cada lado: sem o import do pacote da raiz, ela teria dois grupos.
             ("app.go", "package app\nimport \"ex.com/app/internal/a\"\n"),
+            ("x.go", "package app\n"),
             ("internal/a/a.go", "package a\n"),
-            ("cmd/tool/main.go", "package main\nimport (\n\t\"ex.com/app\"\n\t\"ex.com/app/pkg/b\"\n)\n"),
+            ("cmd/tool/main.go", "package main\nimport (\n\t\"ex.com/app\"\n\t\"ex.com/app/ferramentas\"\n\t\"ex.com/app/pkg/b\"\n)\n"),
+            ("ferramentas/f.go", "package ferramentas\n"),
             ("pkg/b/b.go", "package b\n"),
         ],
     );
@@ -168,14 +171,14 @@ fn importar_o_pacote_da_raiz_conta_e_une() {
     // A raiz não tem módulo de fora, então só apareceria por coesão: está tudo ligado.
     assert_eq!(caminhos(&r), ["cmd", "cmd/tool"]);
     for caminho in ["cmd", "cmd/tool"] {
-        assert_eq!(dependencias(modulo(&r, caminho)), [("", 1), ("pkg/b", 1)]);
+        assert_eq!(dependencias(modulo(&r, caminho)), [("", 1), ("ferramentas", 1), ("pkg/b", 1)]);
     }
-    assert_eq!(r.diagnostico.dependencias_resolvidas, 3);
+    assert_eq!(r.diagnostico.dependencias_resolvidas, 4);
 }
 
 #[test]
 fn subpacote_que_importa_o_pai_conta_e_une() {
-    // Sem a aresta de `y` para o pai, `m` teria dois grupos: o dos seus arquivos com `x`, e `y` com `z`.
+    // Sem a aresta de `y` para o pai, `m` teria dois grupos: o dos seus arquivos com `x`, e `y` com `w` e `z`.
     let t = projeto_go(
         "pai",
         &[
@@ -183,14 +186,15 @@ fn subpacote_que_importa_o_pai_conta_e_une() {
             ("m/b.go", "package m\n"),
             ("m/c.go", "package m\n"),
             ("m/x/x.go", "package x\n"),
-            ("m/y/y.go", "package y\nimport (\n\t\"ex.com/app/m\"\n\t\"ex.com/app/m/z\"\n)\n"),
+            ("m/y/y.go", "package y\nimport (\n\t\"ex.com/app/m\"\n\t\"ex.com/app/m/w\"\n\t\"ex.com/app/m/z\"\n)\n"),
+            ("m/w/w.go", "package w\n"),
             ("m/z/z.go", "package z\n"),
         ],
     );
     let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
     assert_eq!(caminhos(&r), ["m/y"], "`m` está ligada por inteiro");
     // O pacote `m` tem três arquivos, e a dependência tem uma citação só.
-    assert_eq!(dependencias(modulo(&r, "m/y")), [("m", 1), ("m/z", 1)]);
+    assert_eq!(dependencias(modulo(&r, "m/y")), [("m", 1), ("m/w", 1), ("m/z", 1)]);
 }
 
 #[test]
@@ -198,9 +202,11 @@ fn arquivos_do_mesmo_pacote_ficam_juntos_sem_import() {
     let t = projeto_go(
         "pacote",
         &[
-            ("m/a.go", "package m\nimport \"ex.com/app/m/x\"\n"),
-            ("m/b.go", "package m\nimport \"ex.com/app/m/y\"\n"),
+            ("m/a.go", "package m\nimport (\n\t\"ex.com/app/m/x\"\n\t\"ex.com/app/m/w\"\n)\n"),
+            ("m/b.go", "package m\nimport (\n\t\"ex.com/app/m/y\"\n\t\"ex.com/app/m/v\"\n)\n"),
             ("m/c.go", "package m\nimport \"ex.com/app/m/z\"\n"),
+            ("m/w/w.go", "package w\n"),
+            ("m/v/v.go", "package v\n"),
             ("m/x/x.go", "package x\n"),
             ("m/y/y.go", "package y\n"),
             ("m/z/z.go", "package z\n"),
@@ -218,18 +224,21 @@ fn grupos_de_subpacotes_sem_ligacao_continuam_violando() {
             ("m/b/b.go", "package b\n"),
             ("m/c/c.go", "package c\nimport \"ex.com/app/m/d\"\n"),
             ("m/d/d.go", "package d\n"),
+            ("m/e/e.go", "package e\nimport \"ex.com/app/m/b\"\n"),
+            ("m/f/f.go", "package f\nimport \"ex.com/app/m/d\"\n"),
         ],
     );
     let grupos = |r: &Resultado| modulo(r, "m").coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>();
     let r = analisar(&t.0, &Config::default());
     assert_eq!(caminhos(&r), ["m"]);
-    assert_eq!(grupos(&r), [["m/b/", "m/a/"], ["m/d/", "m/c/"]]);
+    assert_eq!(grupos(&r), [["m/b/", "m/a/", "m/e/"], ["m/d/", "m/c/", "m/f/"]]);
 
     // Os arquivos do próprio pacote participam mesmo sem import nenhum: juntos, são mais um grupo.
     write(&t.0, "m/p.go", "package m\n");
     write(&t.0, "m/q.go", "package m\n");
+    write(&t.0, "m/r.go", "package m\n");
     let r = analisar(&t.0, &Config::default());
-    assert_eq!(grupos(&r), [["m/b/", "m/a/"], ["m/d/", "m/c/"], ["m/p.go", "m/q.go"]]);
+    assert_eq!(grupos(&r), [["m/b/", "m/a/", "m/e/"], ["m/d/", "m/c/", "m/f/"], ["m/p.go", "m/q.go", "m/r.go"]]);
 }
 
 #[test]
@@ -268,7 +277,7 @@ fn go_mod_de_pasta_excluida_nao_e_lido() {
 }
 
 #[test]
-fn coesao_conta_grupos_de_dois_ou_mais_com_o_mais_citado_primeiro() {
+fn coesao_conta_grupos_de_tres_ou_mais_com_o_mais_citado_primeiro() {
     let t = projeto(
         "coesao",
         &[
@@ -277,6 +286,7 @@ fn coesao_conta_grupos_de_dois_ou_mais_com_o_mais_citado_primeiro() {
             ("m/z.f", &[]),
             ("m/c.f", &["m/d/y.f"]),
             ("m/d/y.f", &[]),
+            ("m/e.f", &["m/d/y.f"]),
             ("m/i.f", &["fora/x.f"]),
             ("m/h/w.f", &["fora/x.f"]),
             ("m/solto.f", &["ext:libc"]),
@@ -288,14 +298,16 @@ fn coesao_conta_grupos_de_dois_ou_mais_com_o_mais_citado_primeiro() {
     let c = &modulo(&r, "m").coesao;
     assert_eq!((c.avaliada, c.valor, c.viola), (true, 2, true));
     let componentes: Vec<Vec<String>> = c.componentes.iter().map(|c| nomes(c)).collect();
-    assert_eq!(componentes, [vec!["m/z.f", "m/a.f", "m/b.f"], vec!["m/d/", "m/c.f"]]);
+    assert_eq!(componentes, [vec!["m/d/", "m/c.f", "m/e.f"], vec!["m/z.f", "m/a.f", "m/b.f"]]);
     // `solto.f` não participa de dependência interna nenhuma: nem isolado é.
     assert_eq!(nomes(&c.isolados), ["m/h/", "m/i.f"]);
 }
 
 #[test]
 fn um_grupo_so_nao_viola_mesmo_com_isolados() {
-    let t = projeto("um-grupo", &[("m/a.f", &["m/b.f"]), ("m/b.f", &[]), ("m/i.f", &["fora/x.f"]), ("fora/x.f", &[])]);
+    let arquivos: [(&str, &[&str]); 5] =
+        [("m/a.f", &["m/b.f"]), ("m/b.f", &[]), ("m/c.f", &["m/b.f"]), ("m/i.f", &["fora/x.f"]), ("fora/x.f", &[])];
+    let t = projeto("um-grupo", &arquivos);
     assert!(medir(&t.0, 10).violacoes.is_empty());
 }
 
@@ -308,12 +320,16 @@ fn na_duvida_nao_acusa_coesao_mas_o_acoplamento_segue() {
             ("m/b.f", &[]),
             ("m/c.f", &["m/d.f"]),
             ("m/d.f", &[]),
+            ("m/e.f", &["m/b.f"]),
+            ("m/f.f", &["m/d.f"]),
             ("m/sub/q.f", &["?sumido"]),
             ("fora/x.f", &[]),
             ("ok/a.f", &["ok/b.f"]),
             ("ok/b.f", &[]),
             ("ok/c.f", &["ok/d.f"]),
             ("ok/d.f", &[]),
+            ("ok/e.f", &["ok/b.f"]),
+            ("ok/f.f", &["ok/d.f"]),
         ],
     );
     let r = medir(&t.0, 0);
@@ -364,6 +380,8 @@ fn violacoes_ordenadas_por_quantidade_e_depois_caminho() {
         ("z/dois/b.f", &[]),
         ("z/dois/c.f", &["z/dois/d.f"]),
         ("z/dois/d.f", &[]),
+        ("z/dois/e.f", &["z/dois/b.f"]),
+        ("z/dois/f.f", &["z/dois/d.f"]),
         ("b/a.f", &["lib/x.f"]),
         ("a/a.f", &["lib/x.f"]),
         ("lib/x.f", &[]),
@@ -375,7 +393,9 @@ fn violacoes_ordenadas_por_quantidade_e_depois_caminho() {
 
 #[test]
 fn arquivo_pulado_deixa_a_coesao_em_duvida_e_binario_nao() {
-    let t = projeto("pulados", &[("m/a.f", &["m/b.f"]), ("m/b.f", &[]), ("m/c.f", &["m/d.f"]), ("m/d.f", &[])]);
+    let grupos: [(&str, &[&str]); 6] =
+        [("m/a.f", &["m/b.f"]), ("m/b.f", &[]), ("m/e.f", &["m/b.f"]), ("m/c.f", &["m/d.f"]), ("m/d.f", &[]), ("m/f.f", &["m/d.f"])];
+    let t = projeto("pulados", &grupos);
     write(&t.0, "m/bin.f", b"usa x\0\0");
     let r = medir(&t.0, 10);
     assert!(modulo(&r, "m").coesao.viola);

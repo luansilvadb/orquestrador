@@ -472,6 +472,8 @@ mod tests {
                 ("m/b/b.go", "package b\nimport \"ex.com/app/m/y\"\n"),
                 ("m/x/x.go", "package x\n"),
                 ("m/y/y.go", "package y\n"),
+                ("m/c/c.go", "package c\nimport \"ex.com/app/m/x\"\n"),
+                ("m/d/d.go", "package d\nimport \"ex.com/app/m/y\"\n"),
             ],
         );
         let r = analisar(&t.0, &Config::default());
@@ -479,7 +481,7 @@ mod tests {
         let c = &modulo(&r, "m").coesao;
         assert!(c.avaliada && c.viola);
         assert_eq!(c.valor, 2);
-        assert_eq!(c.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [["m/x/", "m/a/"], ["m/y/", "m/b/"]]);
+        assert_eq!(c.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [["m/x/", "m/a/", "m/c/"], ["m/y/", "m/b/", "m/d/"]]);
     }
 
     #[test]

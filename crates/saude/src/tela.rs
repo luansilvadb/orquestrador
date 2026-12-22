@@ -873,6 +873,8 @@ mod testes {
         for par in ["a", "b"] {
             escrever(&format!("src/soltos/{par}.ts"), &format!("export const {par} = 1;\n"));
             escrever(&format!("src/soltos/usa-{par}.ts"), &format!("import {{ {par} }} from './{par}';\nexport const u{par} = {par};\n"));
+            // O terceiro do grupo: com dois não há grupo.
+            escrever(&format!("src/soltos/mais-{par}.ts"), &format!("import {{ {par} }} from './{par}';\nexport const m{par} = {par};\n"));
         }
         raiz
     }

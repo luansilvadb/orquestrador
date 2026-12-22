@@ -702,13 +702,15 @@ fn monorepo_pelo_motor_conta_acoplamento_coesao_e_nao_resolvidos() {
             ("packages/app/src/d.ts", ""),
             ("packages/app/src/e/f.ts", "import './g';\nimport './nada';\n"),
             ("packages/app/src/e/g.ts", ""),
+            ("packages/app/src/h.ts", "import './b';\n"),
+            ("packages/app/src/i.ts", "import './d';\n"),
             ("packages/lib/package.json", r#"{"name":"lib","exports":"./index.ts"}"#),
             ("packages/lib/index.ts", "export const x = 1;\n"),
         ],
     );
     let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
-    assert_eq!(r.diagnostico.arquivos_analisados, 7);
-    assert_eq!(r.diagnostico.dependencias_resolvidas, 4);
+    assert_eq!(r.diagnostico.arquivos_analisados, 9);
+    assert_eq!(r.diagnostico.dependencias_resolvidas, 6);
     assert_eq!(r.diagnostico.nao_resolvidos.len(), 1);
     assert_eq!(r.diagnostico.conascencia_de_nome, Contagem { total: 1, fora_das_violacoes: 0 });
     // O import não resolvido em `src/e` desliga a coesão de toda a cadeia acima, que sem isso violaria em `src`.
@@ -767,7 +769,9 @@ fn projeto_sem_nada_de_manifesto_tambem_se_analisa() {
 /// biblioteca, `src` é acusada sem razão.
 fn ponte(tag: &str, especificador: &str, extras: &[(&str, &str)]) -> Tmp {
     let b = format!("import '{especificador}';\n");
+    // Três itens de cada lado: sem o import de `b.ts`, são dois grupos.
     let mut arquivos = vec![("src/a.ts", "import './b';\n"), ("src/b.ts", b.as_str()), ("src/e.ts", "import './core/c';\n"), ("src/core/c.ts", "")];
+    arquivos.extend([("src/g.ts", "import './a';\n"), ("src/h.ts", "import './e';\n")]);
     arquivos.extend_from_slice(extras);
     projeto(tag, &arquivos)
 }
@@ -776,7 +780,7 @@ fn ponte(tag: &str, especificador: &str, extras: &[(&str, &str)]) -> Tmp {
 fn ligada(t: &Tmp, config: &Config) {
     let r = analisar(&t.0, config);
     assert_eq!(r.diagnostico.nao_resolvidos, Vec::new());
-    assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (3, Vec::new()));
+    assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (5, Vec::new()));
 }
 
 /// O import da ponte ficou em dúvida, por este motivo: `src` fica sem coesão avaliada, e não é acusada.
@@ -920,7 +924,16 @@ fn a_implementacao_vence_a_declaracao_ao_lado() {
     assert_eq!(r.alvos("src/main.ts"), ["src/a.js", "src/b.ts", "src/c.ts", "src/a.d.ts"]);
     let t = projeto(
         "declaracao-ao-lado",
-        &[("src/main.js", "require('./a');\nrequire('./b');\n"), ("src/a.js", "require('./x');\n"), ("src/a.d.ts", ""), ("src/x.js", ""), ("src/b.js", "")],
+        &[
+            // Três itens de cada lado: sem o `main.js` chegar ao `a`, são dois grupos.
+            ("src/main.js", "require('./a');\nrequire('./b');\nrequire('./c');\n"),
+            ("src/a.js", "require('./x');\nrequire('./y');\n"),
+            ("src/a.d.ts", ""),
+            ("src/x.js", ""),
+            ("src/y.js", ""),
+            ("src/b.js", ""),
+            ("src/c.js", ""),
+        ],
     );
     assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
 }
@@ -989,7 +1002,14 @@ fn o_require_de_create_require_vale_com_o_nome_que_tiver() {
     ] {
         let t = projeto(
             tag,
-            &[("src/a.mjs", "import './b.mjs';\n"), ("src/b.mjs", b), ("src/e.mjs", "import './core/c.js';\n"), ("src/core/c.js", "")],
+            &[
+                ("src/a.mjs", "import './b.mjs';\n"),
+                ("src/b.mjs", b),
+                ("src/e.mjs", "import './core/c.js';\n"),
+                ("src/core/c.js", ""),
+                ("src/g.mjs", "import './a.mjs';\n"),
+                ("src/h.mjs", "import './e.mjs';\n"),
+            ],
         );
         assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new(), "{tag}");
     }
@@ -1247,6 +1267,8 @@ fn apelido_do_empacotador_para_pasta_funda_e_pacote_nao_declarado() {
             ("src/b.ts", "import 'core/c';\n"),
             ("src/e.ts", "import './app/core/c';\n"),
             ("src/app/core/c.ts", ""),
+            ("src/g.ts", "import './a';\n"),
+            ("src/h.ts", "import './e';\n"),
         ],
     );
     em_duvida(&t, NAO_DECLARADO);
@@ -1377,6 +1399,8 @@ fn declarado_que_termina_o_caminho_de_um_arquivo_fica_em_duvida() {
             ("src/b.ts", "import 'core/c';\n"),
             ("src/e.ts", "import './app/core/c';\n"),
             ("src/app/core/c.ts", ""),
+            ("src/g.ts", "import './a';\n"),
+            ("src/h.ts", "import './e';\n"),
         ],
     );
     em_duvida(&t, COINCIDE);
@@ -1539,18 +1563,22 @@ fn o_pacote_sem_build_e_o_destino_do_acoplamento_do_nome_e_da_posicao() {
 
 #[test]
 fn o_pacote_sem_build_une_os_filhos_na_pasta_que_os_contem() {
-    // Sem a ligação de `app` com `lib`, `packages` teria os grupos {app, x} e {lib, y}; o {w, z} é solto de verdade.
+    // Sem a ligação de `app` com `lib`, `packages` teria os grupos {app, x, xa} e {lib, y, ya}; o {v, w, z} é solto de
+    // verdade.
     let mut arquivos = SEM_BUILD.to_vec();
     arquivos.extend([
         ("packages/x.ts", "import './app/src/main';\n"),
         ("packages/y.ts", "import './lib/src/index';\n"),
         ("packages/z.ts", "import './w';\n"),
         ("packages/w.ts", ""),
+        ("packages/xa.ts", "import './app/src/main';\n"),
+        ("packages/ya.ts", "import './lib/src/index';\n"),
+        ("packages/v.ts", "import './w';\n"),
     ]);
     let r = analisar(&projeto("sem-build-coesao", &arquivos).0, &Config::default());
     let grupos: Vec<Vec<String>> = modulo(&r, "packages").coesao.componentes.iter().map(|g| nomes(g)).collect();
-    let ligado = vec!["packages/lib/", "packages/app/", "packages/x.ts", "packages/y.ts"];
-    assert_eq!(grupos, [ligado, vec!["packages/w.ts", "packages/z.ts"]]);
+    let ligado = vec!["packages/lib/", "packages/app/", "packages/x.ts", "packages/xa.ts", "packages/y.ts", "packages/ya.ts"];
+    assert_eq!(grupos, [ligado, vec!["packages/w.ts", "packages/v.ts", "packages/z.ts"]]);
 }
 
 #[test]
@@ -1635,7 +1663,10 @@ fn pacote_que_nao_se_sabe_qual_e_continua_em_duvida() {
 // O que cita código sem ser um import: sem isso, o que está ligado parece solto.
 
 /// Uma pasta `lib` com dois grupos soltos: a violação que só a dúvida sobre ela própria pode calar.
-const SOLTOS: [(&str, &str); 4] = [("lib/x.ts", "import './y';\n"), ("lib/y.ts", ""), ("lib/z.ts", "import './w';\n"), ("lib/w.ts", "")];
+const SOLTOS: [(&str, &str); 6] = [
+    ("lib/x.ts", "import './y';\n"), ("lib/y.ts", ""), ("lib/v.ts", "import './y';\n"),
+    ("lib/z.ts", "import './w';\n"), ("lib/w.ts", ""), ("lib/u.ts", "import './w';\n"),
+];
 
 const PAGINA: &str = "<script type=\"module\">import '../a'</script>\n";
 
@@ -1679,6 +1710,8 @@ fn o_arquivo_nao_lido_so_conta_com_codigo_javascript_na_analise() {
             ("p/b/b.go", "package b\n"),
             ("p/c/c.go", "package c\nimport _ \"m/p/d\"\n"),
             ("p/d/d.go", "package d\n"),
+            ("p/e/e.go", "package e\nimport _ \"m/p/b\"\n"),
+            ("p/f/f.go", "package f\nimport _ \"m/p/d\"\n"),
             ("p/pagina.vue", PAGINA),
         ],
     );
@@ -1735,14 +1768,17 @@ fn o_worker_de_um_new_url_une_o_que_ele_importa_e_tem_nome() {
     let t = projeto(
         "worker",
         &[
-            ("app/main.js", "import './a';\nnew Worker(new URL('./worker.js', import.meta.url));\n"),
+            // Três itens de cada lado: sem o `new URL`, são dois grupos.
+            ("app/main.js", "import './a';\nimport './b';\nnew Worker(new URL('./worker.js', import.meta.url));\n"),
             ("app/a.js", ""),
-            ("app/worker.js", "import './dep';\n"),
+            ("app/b.js", ""),
+            ("app/worker.js", "import './dep';\nimport './util';\n"),
             ("app/dep.js", ""),
+            ("app/util.js", ""),
         ],
     );
     let r = analisar(&t.0, &Config::default());
-    assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (3, Vec::new()));
+    assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (5, Vec::new()));
     let (nomes, _) = nomes_de("url", "new Worker(new URL('../base/tema.ts', import.meta.url));\n");
     assert_eq!(nomes, lista(&[("tema", 1)]));
 }
@@ -1826,6 +1862,8 @@ fn o_pacote_da_raiz_do_projeto_envolve_tudo_e_nada_o_conta_como_de_fora() {
             ("examples/um/a.ts", ""),
             ("examples/um/c.ts", "import './d';\n"),
             ("examples/um/d.ts", ""),
+            ("examples/um/b.ts", "import './a';\n"),
+            ("examples/um/e.ts", "import './d';\n"),
         ],
     );
     let r = tudo(&t);
@@ -1850,6 +1888,7 @@ fn package_json_sem_name_nao_e_fronteira_de_pacote() {
             ("packages/lib/src/d.js", ""),
             ("packages/lib/src/e/package.json", r#"{"private":true}"#),
             ("packages/lib/src/e/x.js", "import '../d.js';\n"),
+            ("packages/lib/src/g.js", "import './a.js';\n"),
         ],
     );
     let r = tudo(&t);
@@ -1870,6 +1909,8 @@ fn package_json_sem_name_nao_e_fronteira_de_pacote() {
             ("dep/c.js", "import 'dep';\n"),
             ("dep/d.js", "import './e';\n"),
             ("dep/e.js", ""),
+            ("dep/f.js", "import './b';\n"),
+            ("dep/g.js", "import './e';\n"),
         ],
     );
     let r = analisar(&t.0, &Config::default());
@@ -2004,11 +2045,18 @@ fn link_e_file_para_fora_do_projeto_nao_viram_pacote() {
 
 #[test]
 fn a_pasta_citada_de_dentro_dela_fica_sem_coesao_avaliada() {
-    // `pacote` tem dois grupos, `{a, b}` e `{d, meio}`, e um arquivo de `meio/sub` monta o caminho até ela: algo dela é
+    // `pacote` tem dois grupos, `{a, b, c}` e `{d, e, meio}`, e um arquivo de `meio/sub` monta o caminho até ela: algo dela é
     // usado, não se sabe o quê. `m`, acima, e `meio`, no caminho, também têm dois grupos e continuam avaliadas.
     let t = projeto(
         "de-dentro",
         &[
+            // O terceiro item de cada grupo.
+            ("m/quatro.js", "require('./um');\n"),
+            ("m/cinco.js", "require('./tres');\n"),
+            ("m/pacote/c.js", "require('./b');\n"),
+            ("m/pacote/e.js", "require('./d');\n"),
+            ("m/pacote/meio/quatro.js", "require('./um');\n"),
+            ("m/pacote/meio/cinco.js", "require('./tres');\n"),
             ("m/um.js", "require('./pacote/a');\n"),
             ("m/dois.js", "require('./tres');\n"),
             ("m/tres.js", ""),
@@ -2024,9 +2072,9 @@ fn a_pasta_citada_de_dentro_dela_fica_sem_coesao_avaliada() {
     );
     let r = analisar(&t.0, &Config::default());
     assert_eq!(caminhos(&r), ["m", "m/pacote/meio"]);
-    // Sem dependência, nome nem import não resolvido por causa da citação: são os sete `require`.
+    // Sem dependência, nome nem import não resolvido por causa da citação: são os treze `require`.
     let d = &r.diagnostico;
-    assert_eq!((d.dependencias_resolvidas, d.nao_resolvidos.len()), (7, 0));
+    assert_eq!((d.dependencias_resolvidas, d.nao_resolvidos.len()), (13, 0));
     assert_eq!(d.coesao_nao_avaliada, ["m/pacote"]);
     let r = tudo(&t);
     assert_eq!(dependencia(&r, "m/pacote/meio/sub", "m/pacote").citacoes.len(), 1);
@@ -2214,11 +2262,18 @@ fn o_caminho_sabido_em_parte_cita_a_menor_pasta_com_quem_cita_e_o_comeco() {
 
 #[test]
 fn o_caminho_sabido_em_parte_so_deixa_a_menor_pasta_sem_coesao() {
-    // `pacote` tem dois grupos, `{a, b}` e `{d, meio}`, e um arquivo de `meio/sub` monta um caminho em `dados`: algo de
+    // `pacote` tem dois grupos, `{a, b, c}` e `{d, e, meio}`, e um arquivo de `meio/sub` monta um caminho em `dados`: algo de
     // lá é usado. `m`, acima, e `meio`, no caminho, também têm dois grupos e continuam avaliadas.
     let t = projeto(
         "em-parte",
         &[
+            // O terceiro item de cada grupo.
+            ("m/quatro.js", "require('./um');\n"),
+            ("m/cinco.js", "require('./tres');\n"),
+            ("m/pacote/c.js", "require('./b');\n"),
+            ("m/pacote/e.js", "require('./d');\n"),
+            ("m/pacote/meio/quatro.js", "require('./um');\n"),
+            ("m/pacote/meio/cinco.js", "require('./tres');\n"),
             ("m/um.js", "require('./pacote/a');\n"),
             ("m/dois.js", "require('./tres');\n"),
             ("m/tres.js", ""),
@@ -2238,9 +2293,9 @@ fn o_caminho_sabido_em_parte_so_deixa_a_menor_pasta_sem_coesao() {
     );
     let r = analisar(&t.0, &Config::default());
     assert_eq!(caminhos(&r), ["m", "m/pacote/meio"]);
-    // Sem dependência, nome nem import não resolvido por causa do caminho: são os sete `require`.
+    // Sem dependência, nome nem import não resolvido por causa do caminho: são os treze `require`.
     let d = &r.diagnostico;
-    assert_eq!((d.dependencias_resolvidas, d.nao_resolvidos.len()), (7, 0));
+    assert_eq!((d.dependencias_resolvidas, d.nao_resolvidos.len()), (13, 0));
     assert_eq!(d.coesao_nao_avaliada, ["m/pacote"]);
     assert_eq!(d.citadas_de_dentro["m/pacote"].linha, 5);
 }
@@ -2262,7 +2317,7 @@ fn o_caminho_literal_para_uma_pasta_em_volta_cita_de_dentro() {
     let r = resolver(&[("app/sub/x.mjs", fonte), ("app/a.js", "")]);
     assert_eq!(r.de_dentro("app/sub/x.mjs"), ["app", "", "app", "app/sub", "app"]);
     assert_eq!((r.alvos("app/sub/x.mjs"), r.duvidas()), (vec!["app/a.js"], vec![]));
-    // `app` tem dois grupos, `{a, b}` e `{d, sub}`: a citação de dentro a deixa sem coesão avaliada.
+    // `app` tem dois grupos, `{a, b, c}` e `{d, e, sub}`: a citação de dentro a deixa sem coesão avaliada.
     let t = projeto(
         "url-acima",
         &[
@@ -2270,6 +2325,8 @@ fn o_caminho_literal_para_uma_pasta_em_volta_cita_de_dentro() {
             ("app/b.js", ""),
             ("app/d.js", ""),
             ("app/sub/x.mjs", "import '../d.js';\nnew URL('..', import.meta.url);\n"),
+            ("app/c.js", "require('./a');\n"),
+            ("app/e.js", "require('./d');\n"),
         ],
     );
     let r = analisar(&t.0, &Config::default());
@@ -2281,7 +2338,14 @@ fn os_caminhos_por_constante_valem_como_do_zero_a_cada_mudanca() {
     let x = |corpo: &str| format!("const path = require('path');\n{corpo}\n");
     let t = projeto(
         "constantes-incremental",
-        &[("app/a.js", "require('./b');\n"), ("app/b.js", ""), ("app/d.js", ""), ("app/sub/x.js", &x(""))],
+        &[
+            ("app/a.js", "require('./b');\n"),
+            ("app/b.js", ""),
+            ("app/c.js", "require('./a');\n"),
+            ("app/d.js", ""),
+            ("app/e.js", "require('./d');\n"),
+            ("app/sub/x.js", &x("")),
+        ],
     );
     let config = Config { limite: 0, ..Config::default() };
     let mut analisador = Analisador::novo(&t.0);
@@ -2290,22 +2354,22 @@ fn os_caminhos_por_constante_valem_como_do_zero_a_cada_mudanca() {
         assert_eq!(incremental, limpo(analisar(&t.0, &config)));
         (incremental.diagnostico.dependencias_resolvidas, incremental.diagnostico.coesao_nao_avaliada)
     };
-    assert_eq!(confere(), (1, vec![]));
+    assert_eq!(confere(), (3, vec![]));
     let em_duvida = || vec!["app".to_string()];
     for (corpo, esperado) in [
-        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (2, vec![])),
-        ("const raiz = __dirname;\npath.join(raiz, '..', nome);", (1, em_duvida())),
-        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (2, vec![])),
+        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (4, vec![])),
+        ("const raiz = __dirname;\npath.join(raiz, '..', nome);", (3, em_duvida())),
+        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (4, vec![])),
         // A declaração que sobe cita a pasta de cima por si.
-        ("const raiz = `${__dirname}/..`;\npath.join(raiz, 'd.js');", (2, em_duvida())),
-        ("const raiz = __dirname;\npath.join(raiz, 'd.js');", (1, vec![])),
+        ("const raiz = `${__dirname}/..`;\npath.join(raiz, 'd.js');", (4, em_duvida())),
+        ("const raiz = __dirname;\npath.join(raiz, 'd.js');", (3, vec![])),
     ] {
         write(&t.0, "app/sub/x.js", x(corpo));
         assert_eq!(confere(), esperado, "{corpo}");
     }
     // O alvo que aparece e some muda a resolução de quem o cita, sem que ele mude.
     write(&t.0, "app/sub/d.js", "");
-    assert_eq!(confere(), (2, vec![]));
+    assert_eq!(confere(), (4, vec![]));
     std::fs::remove_file(t.0.join("app/sub/d.js")).unwrap();
-    assert_eq!(confere(), (1, vec![]));
+    assert_eq!(confere(), (3, vec![]));
 }

@@ -664,7 +664,9 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     let t = Tmp::new("orq-saude-rust", "ponta");
     for (caminho, texto) in duas_crates(&[
         ("app/src/lib.rs", "pub mod m;\n"),
-        ("app/src/m/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n"),
+        ("app/src/m/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\npub mod f;\n"),
+        ("app/src/m/e.rs", "use super::b;\n"),
+        ("app/src/m/f.rs", "fn f() {\n    crate::m::d::f();\n}\n"),
         ("app/src/m/a.rs", "use super::b;\nuse nucleo::ide::git;\n"),
         ("app/src/m/b.rs", "pub fn f() {\n    nucleo::util::aviso();\n}\n"),
         ("app/src/m/c.rs", "fn f() {\n    crate::m::d::f();\n}\n"),
@@ -676,10 +678,11 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     let r = analisar(&t.0, &Config { limite: 1, ..Config::default() });
     assert!(r.linguagem_suportada);
     assert!(r.diagnostico.nao_resolvidos.is_empty());
-    // `mod.rs` declara os quatro sem usar nenhum: há dois grupos.
+    // `mod.rs` declara os seis sem usar nenhum: há dois grupos.
     let m = modulo(&r, "app/src/m");
     assert!(m.coesao.viola);
-    assert_eq!(m.coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [["app/src/m/b.rs", "app/src/m/a.rs"], ["app/src/m/d.rs", "app/src/m/c.rs"]]);
+    let componentes = [["app/src/m/b.rs", "app/src/m/a.rs", "app/src/m/e.rs"], ["app/src/m/d.rs", "app/src/m/c.rs", "app/src/m/f.rs"]];
+    assert_eq!(m.coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), componentes);
     assert_eq!((m.acoplamento.valor, m.acoplamento.viola), (2, true));
     let alvos: Vec<&str> = m.acoplamento.dependencias.iter().map(|d| d.modulo.as_str()).collect();
     assert_eq!(alvos, ["base/src", "base/src/ide"]);
@@ -698,12 +701,13 @@ fn acoplamento_e_coesao_de_ponta_a_ponta() {
     let config = Config { limite: 1, ..Config::default() };
     analisador.analisar(&config, |_, _| {}).unwrap();
     assert_eq!(analisador.analisar(&config, |_, _| {}).unwrap().diagnostico.arquivos_lidos, 0);
-    write(&t.0, "app/src/m/mod.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+    write(&t.0, "app/src/m/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod e;\npub mod f;\n");
     let r = analisador.analisar(&config, |_, _| {}).unwrap();
     assert_eq!(r.diagnostico.arquivos_lidos, 1);
     // Sem o `mod d;`, `crate::m::d` vira item do `mod.rs`.
     assert!(r.diagnostico.nao_resolvidos.is_empty());
-    assert_eq!(modulo(&r, "app/src/m").coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), [["app/src/m/b.rs", "app/src/m/a.rs"], ["app/src/m/mod.rs", "app/src/m/c.rs"]]);
+    let componentes = [["app/src/m/b.rs", "app/src/m/a.rs", "app/src/m/e.rs"], ["app/src/m/mod.rs", "app/src/m/c.rs", "app/src/m/f.rs"]];
+    assert_eq!(modulo(&r, "app/src/m").coesao.componentes.iter().map(|c| nomes(c)).collect::<Vec<_>>(), componentes);
 }
 
 /// O workspace dos casos em que o nome tem de ser o módulo local: a crate `util` devolve `u8` no `g`, e o

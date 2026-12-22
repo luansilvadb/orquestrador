@@ -220,6 +220,8 @@ mod tests {
                 ("loja/b/b.go", "package b\nimport \"ex.com/app/y\"\nfunc B() { y.H() }\n"),
                 ("loja/c/c.go", "package c\nimport \"ex.com/app/loja/d\"\nfunc C() { d.D() }\n"),
                 ("loja/d/d.go", "package d\nfunc D() {}\n"),
+                ("loja/e/e.go", "package e\nimport \"ex.com/app/loja/b\"\nfunc E() { b.B() }\n"),
+                ("loja/f/f.go", "package f\nimport \"ex.com/app/loja/d\"\nfunc F() { d.D() }\n"),
                 ("x/x.go", "package x\nfunc F() {}\nfunc G() {}\n"),
                 ("y/y.go", "package y\nfunc H() {}\n"),
             ],
@@ -250,10 +252,10 @@ mod tests {
         let (a, texto) = registrado(&t, &LIMITE_1);
         let app = Partida { modulos_externos: 2, nomes_externos: 3, arquivos: 2, grupos: None };
         // Sem violar o acoplamento, os nomes também são medidos.
-        let loja = Partida { modulos_externos: 1, nomes_externos: 1, arquivos: 4, grupos: Some(2) };
+        let loja = Partida { modulos_externos: 1, nomes_externos: 1, arquivos: 6, grupos: Some(2) };
         assert_eq!(partidas(&a), BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
         assert!(texto.contains("\napp\nPartida: módulos externos 2; nomes externos 3; arquivos 2\n"), "{texto}");
-        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 4; grupos 2\n"), "{texto}");
+        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 6; grupos 2\n"), "{texto}");
     }
 
     #[test]
@@ -284,14 +286,14 @@ mod tests {
         // Um import liga os dois grupos: resta um, e a pasta ainda depende de `y`, então vem medida.
         write(&t.0, "loja/b/b.go", "package b\nimport (\n\t\"ex.com/app/loja/c\"\n\t\"ex.com/app/y\"\n)\nfunc B() { y.H(); c.C() }\n");
         let ligada = a.comparar().unwrap();
-        assert!(ligada.contains("loja: módulos externos 1 → 1; nomes externos 1 → 1; arquivos 4 → 4; grupos 2 → 1\n"), "{ligada}");
+        assert!(ligada.contains("loja: módulos externos 1 → 1; nomes externos 1 → 1; arquivos 6 → 6; grupos 2 → 1\n"), "{ligada}");
         // Sem depender de ninguém e sem violar, o motor não a traz.
         write(&t.0, "loja/b/b.go", "package b\nfunc B() {}\n");
-        for pasta in ["c", "d"] {
+        for pasta in ["c", "d", "f"] {
             std::fs::remove_dir_all(t.0.join("loja").join(pasta)).unwrap();
         }
         let solta = a.comparar().unwrap();
-        assert!(solta.contains("loja: módulos externos 1 → 0; nomes externos 1 → 0; arquivos 4 → 2; grupos 2 → no máximo 1\n"), "{solta}");
+        assert!(solta.contains("loja: módulos externos 1 → 0; nomes externos 1 → 0; arquivos 6 → 3; grupos 2 → no máximo 1\n"), "{solta}");
     }
 
     #[test]
@@ -303,7 +305,7 @@ mod tests {
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         let texto = super::super::texto_para_chat(&t.0, &config, &r.violacoes);
         // Sem a pasta excluída nos arquivos, e com os nomes da pasta que só viola a coesão.
-        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 4; grupos 2\n"), "{texto}");
+        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 6; grupos 2\n"), "{texto}");
         assert_eq!(texto, registro);
         assert!(texto.ends_with("Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.\n"), "{texto}");
     }
@@ -365,6 +367,6 @@ mod tests {
         primeiro(&a);
         segundo(&a);
         let registradas = partidas(&a);
-        assert_eq!((registradas["app"].arquivos, registradas["loja"].arquivos), (3, 4), "vale o último colado, sem perder o outro");
+        assert_eq!((registradas["app"].arquivos, registradas["loja"].arquivos), (3, 6), "vale o último colado, sem perder o outro");
     }
 }

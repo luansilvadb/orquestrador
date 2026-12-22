@@ -438,7 +438,9 @@ pub(super) fn invariante(tag: &str) -> Tmp {
             // Viola o acoplamento: o que é dela aparece.
             ("src/a/mod.rs", "pub fn f() {\n    crate::x::fx();\n    crate::x::q(1, 2, 3, 4);\n    crate::y::fy();\n}\n"),
             // Só viola a coesão: não aparece.
-            ("src/b/mod.rs", "pub mod dois;\npub mod quatro;\npub mod tres;\npub mod um;\n"),
+            ("src/b/mod.rs", "pub mod cinco;\npub mod dois;\npub mod quatro;\npub mod seis;\npub mod tres;\npub mod um;\n"),
+            ("src/b/cinco.rs", "use super::dois;\n"),
+            ("src/b/seis.rs", "use super::quatro;\n"),
             ("src/b/um.rs", "use super::dois;\npub fn f() {\n    dois::g();\n    crate::x::q(1, 2, 3, 4);\n}\n"),
             ("src/b/dois.rs", "pub fn g() {}\n"),
             ("src/b/tres.rs", "use super::quatro;\npub fn f() {\n    quatro::g();\n}\n"),
@@ -490,7 +492,7 @@ pub(super) fn chat(tag: &str) -> Tmp {
             ("crates/app/src/lib.rs", "pub mod loja;\npub mod painel;\npub mod terminal;\n"),
             (
                 "crates/app/src/painel/mod.rs",
-                "pub mod exportar;\npub mod itens;\npub mod paineis;\npub mod pedido;\npub mod relatorio;\npub mod sub;\npub mod total;\n",
+                "pub mod exportar;\npub mod imprimir;\npub mod itens;\npub mod paineis;\npub mod pedido;\npub mod relatorio;\npub mod sub;\npub mod total;\n",
             ),
             (
                 "crates/app/src/painel/paineis.rs",
@@ -514,7 +516,10 @@ pub(super) fn chat(tag: &str) -> Tmp {
             ("crates/app/src/painel/pedido.rs", "use super::total;\npub fn f() {\n    total::t();\n}\n"),
             ("crates/app/src/painel/exportar.rs", "pub fn e() {}\n"),
             ("crates/app/src/painel/relatorio.rs", "use super::exportar;\npub fn f() {\n    exportar::e();\n}\n"),
-            ("crates/app/src/loja/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n"),
+            ("crates/app/src/painel/imprimir.rs", "use super::exportar;\npub fn f() {\n    exportar::e();\n}\n"),
+            ("crates/app/src/loja/mod.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\npub mod f;\n"),
+            ("crates/app/src/loja/e.rs", "use super::b;\n"),
+            ("crates/app/src/loja/f.rs", "use super::d;\n"),
             ("crates/app/src/loja/a.rs", "use super::b;\n"),
             ("crates/app/src/loja/b.rs", "pub fn f() {}\n"),
             ("crates/app/src/loja/c.rs", "use super::d;\n"),
@@ -544,7 +549,7 @@ fn texto_para_o_chat_no_formato_exato() {
     let esperado = "Saúde do código: 2 módulos com violação.\n\
                     \n\
                     crates/app/src/painel\n\
-                    Partida: módulos externos 2; nomes externos 6; arquivos 9; grupos 2\n\
+                    Partida: módulos externos 2; nomes externos 6; arquivos 10; grupos 2\n\
                     Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
                     - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
                     \x20 Posição: widgets::alca com 5 argumentos posicionais, em paineis.rs:9\n\
@@ -552,14 +557,14 @@ fn texto_para_o_chat_no_formato_exato() {
                     - crates/app/src/terminal (mesmo pacote): paineis.rs:1\n\
                     \x20 Nome, grau 2: abrir, fechar\n\
                     Coesão (LCOM4): 2 componentes, limite 1.\n\
+                    - exportar.rs, imprimir.rs, relatorio.rs\n\
                     - total.rs, itens.rs, pedido.rs\n\
-                    - exportar.rs, relatorio.rs\n\
                     \n\
                     crates/app/src/loja\n\
-                    Partida: módulos externos 0; nomes externos 0; arquivos 5; grupos 2\n\
+                    Partida: módulos externos 0; nomes externos 0; arquivos 7; grupos 2\n\
                     Coesão (LCOM4): 2 componentes, limite 1.\n\
-                    - b.rs, a.rs\n\
-                    - d.rs, c.rs\n";
+                    - b.rs, a.rs, e.rs\n\
+                    - d.rs, c.rs, f.rs\n";
     assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{esperado}{CRITERIO}"));
 
     // Uma violação escolhida sozinha.
@@ -568,7 +573,7 @@ fn texto_para_o_chat_no_formato_exato() {
 }
 
 /// `m` com dois níveis de pastas violadas dentro dela. `fora` e `longe` são de fora das três; `m/irmao`, só das duas de
-/// dentro; `m/sub/perto`, só da última. Os pares `sub`/`irmao` e `g1`/`g2` violam a coesão de `m`.
+/// dentro; `m/sub/perto`, só da última. Os grupos `sub`/`irmao`/`vizinho` e `g1`/`g2`/`g3` violam a coesão de `m`.
 fn aninhadas(tag: &str) -> Tmp {
     projeto(
         tag,
@@ -581,6 +586,8 @@ fn aninhadas(tag: &str) -> Tmp {
             ("m/irmao/i.go", "package irmao\n"),
             ("m/g1/g.go", "package g1\nimport \"ex.com/app/m/g2\"\n"),
             ("m/g2/g.go", "package g2\n"),
+            ("m/g3/g.go", "package g3\nimport \"ex.com/app/m/g2\"\n"),
+            ("m/vizinho/v.go", "package vizinho\nimport \"ex.com/app/m/irmao\"\n"),
             ("fora/f.go", "package fora\n"),
             ("longe/l.go", "package longe\n"),
         ],
@@ -593,15 +600,15 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
     let r = analisar(&t.0, &Config { limite: 1, ..Config::default() });
     assert_eq!(caminhos(&r), ["m", "m/sub", "m/sub/fundo"]);
     let de_m = "m\n\
-                Partida: módulos externos 2; nomes externos 2; arquivos 7; grupos 2\n\
+                Partida: módulos externos 2; nomes externos 2; arquivos 9; grupos 2\n\
                 Acoplamento eferente (Ce): 2 módulos externos, limite 1.\n\
                 - fora (mesmo pacote): m.go:2, sub/fundo/f.go:3, sub/s.go:3\n\
                 \x20 Nome, grau 1: fora\n\
                 - longe (mesmo pacote): sub/s.go:4\n\
                 \x20 Nome, grau 1: longe\n\
                 Coesão (LCOM4): 2 componentes, limite 1.\n\
-                - g2/, g1/\n\
-                - irmao/, sub/\n";
+                - g2/, g1/, g3/\n\
+                - irmao/, sub/, vizinho/\n";
     // O Ce continua o da própria pasta; `m/irmao`, que `m` não detalha por ser de dentro dela, sai por extenso.
     let de_sub = "m/sub\n\
                   Partida: módulos externos 3; nomes externos 3; arquivos 3\n\

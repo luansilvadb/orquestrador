@@ -567,7 +567,10 @@ fn em_ts_a_citacao_de_dentro_entra_e_sai_como_do_zero() {
 fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     let mut c = Cenario::novo(
         "html",
-        &[("app/a.js", "import './x';\n"), ("app/x.js", ""), ("app/b.js", "import './y';\n"), ("app/y.js", "")],
+        &[
+            ("app/a.js", "import './x';\n"), ("app/x.js", ""), ("app/c.js", "import './x';\n"),
+            ("app/b.js", "import './y';\n"), ("app/y.js", ""), ("app/d.js", "import './y';\n"),
+        ],
     );
     let vistos = |r: &Rodada| {
         let app = r.resultado.violacoes.iter().find(|m| m.caminho == "app" && m.coesao.viola);
@@ -609,7 +612,7 @@ fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
     assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
     // Sem código JavaScript, o HTML deixa de se ler; com ele de volta, volta.
     c.escrever("web/index.html", pagina);
-    for arquivo in ["app/a.js", "app/x.js", "app/b.ts", "app/y.js"] {
+    for arquivo in ["app/a.js", "app/x.js", "app/c.js", "app/b.ts", "app/y.js", "app/d.js"] {
         c.apagar(arquivo);
     }
     assert_eq!(vistos(&c.rodar()), (false, 0, 0, 0));
@@ -652,6 +655,8 @@ fn em_ts_o_arquivo_com_o_nome_do_recurso_que_falta_criado_ou_apagado_em_qualquer
         ("app/x.js", ""),
         ("app/b.js", "import './y';\n"),
         ("app/y.js", ""),
+        ("app/c.js", "import './x';\n"),
+        ("app/d.js", "import './y';\n"),
         ("app/um.html", "<script src=\"a.js\"></script><link href=\"tema.css\">\n"),
         ("app/package.json", r#"{"name":"app"}"#),
     ];
@@ -708,4 +713,62 @@ fn em_ts_o_que_se_acha_na_public_pelo_relativo_ou_depois_do_marcador_sai_como_do
     assert_eq!(vistos(&c.rodar()), (2, vec![1]));
     c.escrever("public/favicon.ico", "");
     assert_eq!(vistos(&c.rodar()), (0, vec![]));
+}
+
+#[test]
+fn o_que_conta_para_o_grupo_e_o_mesmo_de_uma_analise_do_zero() {
+    let mut c = Cenario::novo(
+        "acompanhantes",
+        &[
+            ("m/pedido.ts", "import './pedidoItem';\n"),
+            ("m/pedidoItem.ts", ""),
+            ("m/pedidoTotal.ts", "import './pedido';\n"),
+            ("m/usuario.ts", "import './usuario.module.css';\nimport './usuarioPerfil';\n"),
+            ("m/usuarioPerfil.ts", ""),
+            ("m/usuario.module.css", ""),
+        ],
+    );
+    // Cada rodada confere o incremental com a análise do zero.
+    let grupos = |r: Rodada| r.resultado.violacoes.iter().find(|m| m.caminho == "m").map_or(0, |m| m.coesao.valor);
+    assert_eq!(grupos(c.rodar()), 0, "o estilo não faz um segundo grupo");
+    c.escrever("m/sessao.test.ts", "import './usuario';\n");
+    assert_eq!(grupos(c.rodar()), 0, "nem o teste");
+    c.escrever("m/perfil.ts", "");
+    c.escrever("m/usuario.ts", "import './usuario.module.css';\nimport './usuarioPerfil';\nimport './perfil';\n");
+    assert_eq!(grupos(c.rodar()), 2);
+    // Sem import nenhum mudar de lugar: o que deixa de contar é o arquivo, pelo nome.
+    c.apagar("m/perfil.ts");
+    c.escrever("m/usuario.ts", "import './usuario.module.css';\nimport './usuarioPerfil';\nimport './perfil.spec';\n");
+    c.escrever("m/perfil.spec.ts", "");
+    assert_eq!(grupos(c.rodar()), 0);
+    // A subpasta passa a contar quando ganha um código que conta.
+    c.escrever("m/usuario.ts", "import './usuarioPerfil';\nimport './partes/a.css';\n");
+    c.escrever("m/partes/a.css", "");
+    assert_eq!(grupos(c.rodar()), 0);
+    c.escrever("m/partes/b.ts", "");
+    assert_eq!(grupos(c.rodar()), 2);
+}
+
+#[test]
+fn a_pagina_que_so_une_chega_muda_e_sai_como_numa_analise_do_zero() {
+    let mut c = Cenario::novo(
+        "pagina-e-grupos",
+        &[
+            ("m/a.js", "import './a.css';\nimport './h.js';\n"), ("m/a.css", ""), ("m/h.js", ""), ("m/b.js", ""),
+            ("m/c.js", "import './d.js';\nimport './f.js';\n"), ("m/d.js", ""), ("m/f.js", ""),
+        ],
+    );
+    // Cada rodada confere o incremental com a análise do zero.
+    let grupos = |r: Rodada| r.resultado.violacoes.iter().find(|m| m.caminho == "m").map_or(0, |m| m.coesao.valor);
+    assert_eq!(grupos(c.rodar()), 0);
+    c.escrever("index.html", "<script src=\"m/a.js\"></script><script src=\"m/b.js\"></script>\n");
+    assert_eq!(grupos(c.rodar()), 0, "o par não completa um grupo com o que a página cita");
+    c.escrever("m/b.js", "import './e.js';\nimport './g.js';\n");
+    c.escrever("m/e.js", "");
+    c.escrever("m/g.js", "");
+    assert_eq!(grupos(c.rodar()), 2);
+    c.escrever("index.html", "<script src=\"m/b.js\"></script><script src=\"m/c.js\"></script>\n");
+    assert_eq!(grupos(c.rodar()), 0, "a página une os dois");
+    c.apagar("index.html");
+    assert_eq!(grupos(c.rodar()), 2);
 }

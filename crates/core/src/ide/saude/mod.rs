@@ -18,6 +18,8 @@ mod testes;
 #[cfg(test)]
 mod testes_chamadas;
 #[cfg(test)]
+mod testes_coesao;
+#[cfg(test)]
 mod testes_conascencia;
 #[cfg(test)]
 mod testes_incremental;
@@ -118,7 +120,8 @@ pub struct Citacao {
 }
 
 /// Coesão: quantos grupos de itens (filhos diretos da pasta) que não dependem uns dos outros há nela. Mais de um viola.
-/// Os arquivos de um pacote implícito (Go) estão sempre no mesmo grupo.
+/// Os arquivos de um pacote implícito (Go) e os de mesmo nome-base estão sempre no mesmo grupo. Teste, story e o que não é
+/// código não formam grupo (`medidas`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Coesao {
     /// Falso quando há dúvida sobre algum import de dentro da pasta: então não viola e o resto vem vazio.
@@ -126,10 +129,11 @@ pub struct Coesao {
     /// Quantos componentes.
     pub valor: usize,
     pub viola: bool,
-    /// Grupos de dois ou mais itens, do maior ao menor; em cada um, o item mais citado vem primeiro.
+    /// Grupos com o mínimo de itens de código que contam (`medidas::MINIMO_DE_ITENS`), do maior ao menor, cada um com os
+    /// acompanhantes; em cada um, o mais citado dos que contam vem primeiro.
     pub componentes: Vec<Vec<Item>>,
-    /// Itens que dependem de algo (ou de que algo depende), ou o arquivo único de um pacote implícito, sem ligação com os
-    /// irmãos. Não contam.
+    /// Itens que dependem de algo (ou de que algo depende), ou o arquivo único de um pacote implícito, e que não chegam a
+    /// grupo: sozinhos, em par, com ou sem os acompanhantes. Não contam.
     pub isolados: Vec<Item>,
 }
 
@@ -372,12 +376,13 @@ impl Analisador {
         let (_, coleta) = fase("conascência");
 
         let arquivos: Vec<&str> = ativos.iter().map(|&(rel, _)| rel).collect();
+        let de_codigo: Vec<&str> = codigo.iter().map(|&(rel, _, _)| rel).collect();
         let implicitos: Vec<&[&str]> = pacotes
             .iter()
             .filter(|((_, leitor), _)| self.leitores[*leitor].pacote_implicito())
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
-        let mut violacoes = medidas::violacoes(&arquivos, &arestas, &implicitos, &citados, &em_duvida, config.limite);
+        let mut violacoes = medidas::violacoes(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida, config.limite);
         let medidas = fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
         (diagnostico.conascencia_de_nome, diagnostico.conascencia_de_posicao) = conascencia::anexar(&mut violacoes, &registro, localidade);

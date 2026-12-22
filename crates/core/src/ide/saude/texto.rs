@@ -35,12 +35,16 @@ pub(super) fn nome_do_modulo(projeto: &Path, caminho: &str) -> String {
     }
 }
 
-/// O texto com a partida já medida de cada violação (na mesma ordem delas; sem ela, a pasta fica sem a linha).
+/// O texto com a partida já medida de cada violação (na mesma ordem delas; sem ela, a pasta fica sem a linha). Sem
+/// violação, é só a primeira linha: não há o que julgar pelos critérios.
 pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<Partida>]) -> String {
     let nome = |caminho: &str| nome_do_modulo(projeto, caminho);
     let mut t = String::new();
     // `writeln!` numa `String` não falha.
     let _ = writeln!(t, "Saúde do código: {} com violação.", quantos(violacoes.len(), "módulo", "módulos"));
+    if violacoes.is_empty() {
+        return t;
+    }
     for (&m, partida) in violacoes.iter().zip(partidas) {
         let relativo = |caminho: &str| {
             let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));

@@ -141,20 +141,52 @@ fn externo(url: &str) -> bool {
     url.starts_with("//") || url.split_once(':').is_some_and(|(antes, _)| esquema(antes))
 }
 
-/// O nome entre os `%` de um `%PUBLIC_URL%`. Os três caracteres no mínimo o separam do `%C3%A9` de um caminho
-/// codificado.
-fn e_variavel(nome: &str) -> bool {
-    let do_nome = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
-    nome.len() >= 3 && nome.starts_with(|c: char| c.is_ascii_uppercase()) && nome.chars().all(do_nome)
+/// Quantos bytes ocupa o código de URL no começo de `texto` (`%20`, ou o `%C3%A9` inteiro). `None` quando não é um: o `%`
+/// não tem dois hexadecimais depois, ou os bytes não são UTF-8, como o do `%ba` de `%base%`.
+fn codigo_de_url(texto: &str) -> Option<usize> {
+    let byte = |i: usize| match texto.as_bytes().get(i..i + 3)? {
+        &[b'%', a, b] => Some(((a as char).to_digit(16)? * 16 + (b as char).to_digit(16)?) as u8),
+        _ => None,
+    };
+    let quantos = match byte(0)? {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let bytes = (0..quantos).map(|i| byte(3 * i)).collect::<Option<Vec<u8>>>()?;
+    std::str::from_utf8(&bytes).ok().map(|_| 3 * quantos)
 }
 
-/// Onde acaba o último `%PUBLIC_URL%` do texto.
+/// Quantos bytes ocupa o marcador `%nome%` no começo de `texto`, com qualquer nome sem espaço, como o Vite o troca
+/// (`/%(\S+?)%/g`). O `%` de um código de URL não abre um, e o nome sem `<>{}` deixa de fora o `%>` de um `<% x %>`.
+fn marcador_de_porcento(texto: &str) -> Option<usize> {
+    let resto = texto.strip_prefix('%').filter(|_| codigo_de_url(texto).is_none())?;
+    let (fim, _) = resto.match_indices('%').find(|&(i, _)| i > 0)?;
+    let fora_do_nome = |c: char| c.is_whitespace() || "<>{}".contains(c);
+    (!resto[..fim].contains(fora_do_nome)).then_some(fim + 2)
+}
+
+/// Onde acaba o último `%nome%` do texto, contados da esquerda e sem um dividir o `%` com outro.
 fn fim_da_variavel(texto: &str) -> Option<usize> {
-    let porcentos: Vec<usize> = texto.match_indices('%').map(|(i, _)| i).collect();
-    porcentos.windows(2).rev().find(|p| e_variavel(&texto[p[0] + 1..p[1]])).map(|p| p[1] + 1)
+    let (mut em, mut fim) = (0, None);
+    while let Some(porcento) = texto[em..].find('%') {
+        let inicio = em + porcento;
+        let aqui = &texto[inicio..];
+        em = match (codigo_de_url(aqui), marcador_de_porcento(aqui)) {
+            (Some(codigo), _) => inicio + codigo,
+            (None, Some(marcador)) => {
+                fim = Some(inicio + marcador);
+                inicio + marcador
+            }
+            (None, None) => inicio + 1,
+        };
+    }
+    fim
 }
 
-/// `{{ x }}`, `{% x %}`, `<% x %>`, `${x}` e `%PUBLIC_URL%`.
+/// `{{ x }}`, `{% x %}`, `<% x %>`, `${x}` e `%nome%` (o `%PUBLIC_URL%`).
 fn com_marcador(url: &str) -> bool {
     ["{{", "{%", "<%", "${"].iter().any(|m| url.contains(m)) || fim_da_variavel(url).is_some()
 }
@@ -164,8 +196,8 @@ fn com_marcador(url: &str) -> bool {
 fn parte_fixa(url: &str) -> Option<String> {
     let com_chaves = [("{{", "}}"), ("{%", "%}"), ("<%", "%>"), ("${", "}")];
     let chaves = com_chaves.iter().find_map(|&(abre, fecha)| url.strip_prefix(abre)?.split_once(fecha));
-    let variavel = || url.strip_prefix('%')?.split_once('%').filter(|(nome, _)| e_variavel(nome));
-    let (_, resto) = chaves.or_else(variavel)?;
+    let variavel = || marcador_de_porcento(url).map(|fim| &url[fim..]);
+    let resto = chaves.map(|(_, resto)| resto).or_else(variavel)?;
     let caminho = resto.split(['?', '#']).next()?.trim_start_matches(['/', '\\']);
     let fixo = !caminho.is_empty() && !com_marcador(caminho) && !caminho.contains(['{', '}', '<', '>']);
     fixo.then(|| decodificado(caminho))
