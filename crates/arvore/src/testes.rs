@@ -874,3 +874,5 @@ fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
         assert!(depois.iter().any(|(g, b)| g == f && b == bytes), "formato {f} do usuário não voltou");
     }
 }
+
+mod teclado;

@@ -18,7 +18,7 @@ use gpui_kit::TestSupportExt;
 use gpui_kit::{
     anchored, deferred, div, img, point, prelude::*, px, rgb, rgba, uniform_list, AnyElement, App, ClickEvent,
     ClipboardItem, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Subscription,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Subscription,
     ScrollHandle, UniformListScrollHandle, WeakEntity, Window, actions, Bounds, KeyBinding,
 };
 use std::cell::RefCell;
@@ -27,11 +27,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod teclado;
+use teclado::{DaArvore, Passo, Pedido, Segunda};
+
 /// Linha de 22 px e recuo de 8 px por nível, as medidas do Explorer do Antigravity.
 pub const ALTURA_LINHA: f32 = 22.;
 const RECUO: f32 = 8.;
 const POLL: Duration = Duration::from_millis(1500);
 const POLL_SEM_FOCO: Duration = Duration::from_secs(10);
+/// Quanto o Ctrl+K espera a segunda tecla.
+const PRAZO_ACORDE: Duration = Duration::from_millis(1500);
 actions!(arvore, [FocarProximo, FocarAnterior]);
 
 /// Tab e Shift+Tab percorrem o foco como no navegador; o painel da árvore é uma parada. Uma vez no início do app.
@@ -200,7 +205,7 @@ impl Render for VistaArrasto {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Acao {
     NovoArquivo(String),
     NovaPasta(String),
@@ -1351,188 +1356,137 @@ impl Explorador {
     }
 
     /// Teclas da árvore e do painel. Com o cursor numa linha, valem para a seleção (ou
-    /// só para a linha, se ela não está nela); sem cursor, para a raiz.
+    /// só para a linha, se ela não está nela); sem cursor, para a raiz. O que cada tecla pede está em [`teclado`].
     fn tecla(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.foco.is_focused(window) {
             return;
         }
         let k = &ev.keystroke;
-        let m = k.modifiers;
-        let tecla = k.key.as_str();
         self.garantir_linhas();
         let linhas = self.linhas.clone();
         let cursor = self.chave_cursor();
+        if cursor.as_deref().is_some_and(modelo::provisoria) {
+            return;
+        }
         let indice = cursor.as_ref().and_then(|c| linhas.iter().position(|l| &l.chave == c));
-        let real = cursor.as_ref().is_some_and(|c| !modelo::provisoria(c));
-        if cursor.is_some() && !real {
-            return;
-        }
-        let ctrl = m.control && !m.alt && !m.platform;
-        let simples = !m.control && !m.alt && !m.platform && !m.shift;
-        let alt_shift = m.shift && m.alt && !m.control && !m.platform;
-
-        if ctrl && !m.shift && tecla == "a" {
-            self.selecao = linhas.iter().filter(|l| l.real()).map(|l| l.chave.clone()).collect();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if (m.shift && tecla == "f10") || tecla == "menu" || tecla == "contextmenu" || tecla == "apps" {
-            cx.stop_propagation();
-            let posicao = self.posicao_menu_teclado(indice, window);
-            match cursor.filter(|_| real).and_then(|c| linhas.iter().find(|l| l.chave == c).cloned()) {
-                Some(l) => self.clique_direito_linha(&l, posicao, window, cx),
-                None => {
-                    let itens = self.menu_raiz();
-                    self.abrir_menu(itens, posicao, window, cx);
-                }
+        match teclado::atalho_da_arvore(k, !linhas.is_empty()) {
+            Some(DaArvore::SelecionarTudo) => {
+                self.selecao = linhas.iter().filter(|l| l.real()).map(|l| l.chave.clone()).collect();
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            return;
-        }
-        // Navegação da árvore (sem Ctrl nem Alt).
-        if !m.control && !m.alt && !m.platform && !linhas.is_empty() {
-            let n = linhas.len();
-            let ultimo = n - 1;
-            let ativa = indice.or_else(|| self.marcados().iter().find_map(|k| linhas.iter().position(|l| &l.chave == k))).unwrap_or(0);
-            let linha = linhas.get(indice.unwrap_or(ativa)).cloned();
-            let feito = match tecla {
-                "down" => {
-                    self.ir_para(indice.map_or(0, |i| (i + 1) % n), cx);
-                    true
-                }
-                "up" => {
-                    self.ir_para(indice.map_or(ultimo, |i| (i + n - 1) % n), cx);
-                    true
-                }
-                "home" => {
-                    self.ir_para(0, cx);
-                    true
-                }
-                "end" => {
-                    self.ir_para(ultimo, cx);
-                    true
-                }
-                "left" => {
-                    if let Some(l) = linha.clone() {
-                        if l.expansivel && self.arvore.aberta(&l.chave) {
-                            self.alternar(&l.chave, cx);
-                        } else if !l.pai.is_empty() {
-                            if let Some(i) = linhas.iter().position(|x| x.chave == l.pai) {
-                                self.ir_para(i, cx);
-                            }
-                        }
-                    }
-                    true
-                }
-                "right" => {
-                    if let Some(l) = linha.clone().filter(|l| l.expansivel) {
-                        if self.arvore.aberta(&l.chave) {
-                            if let Some(i) = linhas.iter().position(|x| x.chave == l.chave) {
-                                self.ir_para(i + 1, cx);
-                            }
-                        } else {
-                            self.alternar(&l.chave, cx);
-                        }
-                    }
-                    true
-                }
-                "space" => {
-                    if let Some(l) = linha.clone().filter(|_| indice.is_some()) {
-                        self.clicar_linha(&l, Mods { ctrl: false, shift: m.shift }, window, cx);
-                    }
-                    true
-                }
-                _ if k.key_char.as_deref() == Some("*") || tecla == "*" => {
-                    if let Some(l) = linha.clone() {
-                        let irmas: Vec<String> = linhas
-                            .iter()
-                            .filter(|r| r.pai == l.pai && r.expansivel && !self.arvore.aberta(&r.chave))
-                            .map(|r| r.chave.clone())
-                            .collect();
-                        for p in irmas {
-                            self.abrir_pasta(p, cx);
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            };
-            if feito {
+            Some(DaArvore::Menu) => {
+                cx.stop_propagation();
+                let posicao = self.posicao_menu_teclado(indice, window);
+                self.abrir_menu_de_contexto(cursor, posicao, window, cx);
+                return;
+            }
+            Some(DaArvore::Navegar(passo)) => {
+                self.navegar(passo, indice, k.modifiers.shift, window, cx);
                 cx.stop_propagation();
                 return;
             }
-            if tecla == "enter" {
-                if let Some(l) = linha.clone().filter(|_| indice.is_some()) {
-                    self.clicar_linha(&l, Mods { ctrl: false, shift: m.shift }, window, cx);
-                }
-            }
+            // O clique vem antes de tudo o que lê a seleção.
+            Some(DaArvore::Enter) => self.clicar_no_cursor(indice, k.modifiers.shift, window, cx),
+            None => {}
         }
-
-        let alvos: Vec<String> = match &cursor {
-            Some(c) if real => {
-                if self.selecao.contains(c) {
-                    self.selecao.clone()
-                } else {
-                    vec![c.clone()]
-                }
-            }
-            _ => Vec::new(),
-        };
-        let caminho = if real { cursor.clone().unwrap_or_default() } else { String::new() };
-        if let Some(t) = self.acorde.take() {
-            if cx.background_executor().now().duration_since(t) <= Duration::from_millis(1500) {
-                if ctrl && !m.shift && tecla == "k" {
-                    self.acorde = Some(cx.background_executor().now());
-                    cx.stop_propagation();
-                    return;
-                }
-                if ctrl && m.shift && tecla == "c" && !alvos.is_empty() {
-                    cx.stop_propagation();
-                    self.copiar_caminhos(TipoCopia::Relativo, &alvos, cx);
-                }
-                return;
-            }
-        }
-        let pasta = real && !self.arvore.eh_arquivo(&caminho);
-        let dir_de = if real {
-            if pasta { caminho.clone() } else { dividir(&caminho).0.to_string() }
-        } else {
-            String::new()
-        };
-        let mut tratado = true;
-        if ctrl && !m.shift && tecla == "k" {
-            self.acorde = Some(cx.background_executor().now());
-        } else if ctrl && !m.shift && tecla == "v" {
-            self.colar(dir_de, cx);
-        } else if real && ctrl && !m.shift && tecla == "x" {
-            self.copiar_itens(alvos.clone(), true, cx);
-        } else if real && ctrl && !m.shift && tecla == "c" {
-            self.copiar_itens(alvos.clone(), false, cx);
-        } else if real && simples && tecla == "f2" {
-            self.renomear(caminho.clone(), window, cx);
-        } else if simples && tecla == "delete" && (real || !self.selecao.is_empty()) {
-            // Ctrl+A sem cursor também exclui a seleção: só o que está à vista.
-            let alvos = if real { alvos.clone() } else { linhas.iter().map(|l| &l.chave).filter(|c| self.selecao.contains(c)).cloned().collect() };
-            if !alvos.is_empty() {
-                self.excluir(alvos, window, cx);
-            }
-        } else if real && simples && tecla == "enter" && !pasta {
-            cx.emit(EventoArvore::Abrir { caminho: caminho.clone(), fixo: true, ao_lado: false });
-        } else if alt_shift && tecla == "r" {
-            self.revelar_no_windows(caminho.clone(), !real || pasta, cx);
-        } else if alt_shift && tecla == "f" {
-            cx.emit(EventoArvore::Pesquisar(dir_de));
-        } else if alt_shift && tecla == "c" {
-            let alvos = if real { alvos.clone() } else { vec![String::new()] };
-            self.copiar_caminhos(TipoCopia::Absoluto, &alvos, cx);
-        } else {
-            tratado = tecla == "enter";
-        }
-        if !tratado {
+        if self.tecla_do_acorde(k, cursor.as_deref(), cx) {
             return;
         }
-        if real && !self.selecao.contains(&caminho) {
-            self.selecao = vec![caminho];
+        self.tecla_de_arquivo(k, cursor.as_deref(), window, cx);
+    }
+
+    /// Esquerda, direita e `*` partem da linha do cursor; sem cursor, do primeiro marcado à vista ou da primeira linha.
+    fn navegar(&mut self, passo: Passo, indice: Option<usize>, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let linhas = self.linhas.clone();
+        let n = linhas.len();
+        let ativa = indice
+            .or_else(|| self.marcados().iter().find_map(|k| linhas.iter().position(|l| &l.chave == k)))
+            .unwrap_or(0);
+        let Some(linha) = linhas.get(ativa) else { return };
+        match passo {
+            Passo::Abaixo => self.ir_para(indice.map_or(0, |i| (i + 1) % n), cx),
+            Passo::Acima => self.ir_para(indice.map_or(n - 1, |i| (i + n - 1) % n), cx),
+            Passo::Inicio => self.ir_para(0, cx),
+            Passo::Fim => self.ir_para(n - 1, cx),
+            // Fecha a pasta aberta; senão vai à de cima.
+            Passo::Esquerda => {
+                if linha.expansivel && self.arvore.aberta(&linha.chave) {
+                    self.alternar(&linha.chave, cx);
+                } else if let Some(i) = linhas.iter().position(|l| l.chave == linha.pai) {
+                    self.ir_para(i, cx);
+                }
+            }
+            // Abre a pasta fechada; na aberta, vai ao primeiro filho.
+            Passo::Direita if linha.expansivel => {
+                if self.arvore.aberta(&linha.chave) {
+                    self.ir_para(ativa + 1, cx);
+                } else {
+                    self.alternar(&linha.chave, cx);
+                }
+            }
+            Passo::Direita => {}
+            Passo::Espaco => self.clicar_no_cursor(indice, shift, window, cx),
+            Passo::AbrirIrmas => {
+                let fechadas: Vec<String> = linhas
+                    .iter()
+                    .filter(|r| r.pai == linha.pai && r.expansivel && !self.arvore.aberta(&r.chave))
+                    .map(|r| r.chave.clone())
+                    .collect();
+                for p in fechadas {
+                    self.abrir_pasta(p, cx);
+                }
+            }
+        }
+    }
+
+    /// Espaço e Enter: o clique na linha do cursor (com Shift, o intervalo). Sem cursor, nada.
+    fn clicar_no_cursor(&mut self, indice: Option<usize>, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(l) = indice.and_then(|i| self.linhas.get(i).cloned()) {
+            self.clicar_linha(&l, Mods { ctrl: false, shift }, window, cx);
+        }
+    }
+
+    /// Com um Ctrl+K pendente e no prazo, a tecla é do acorde e não vale para mais nada: devolve verdadeiro.
+    fn tecla_do_acorde(&mut self, k: &Keystroke, cursor: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let Some(inicio) = self.acorde.take() else { return false };
+        let agora = cx.background_executor().now();
+        if agora.duration_since(inicio) > PRAZO_ACORDE {
+            return false;
+        }
+        match teclado::segunda_do_acorde(k) {
+            Segunda::Renovar => {
+                self.acorde = Some(agora);
+                cx.stop_propagation();
+            }
+            Segunda::CopiarRelativo => {
+                if let Some(c) = cursor {
+                    cx.stop_propagation();
+                    let alvos = teclado::alvos(c, &self.selecao);
+                    self.copiar_caminhos(TipoCopia::Relativo, &alvos, cx);
+                }
+            }
+            Segunda::Engolir => {}
+        }
+        true
+    }
+
+    /// Passado o acorde, as ações sobre os arquivos.
+    fn tecla_de_arquivo(&mut self, k: &Keystroke, cursor: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let linha = cursor.map(|caminho| teclado::Cursor { caminho, pasta: !self.arvore.eh_arquivo(caminho) });
+        let Some(pedido) = teclado::atalho_de_arquivo(k, linha, &self.selecao, &self.linhas) else { return };
+        match pedido {
+            Pedido::IniciarAcorde => self.acorde = Some(cx.background_executor().now()),
+            Pedido::Executar(acao) => self.executar(acao, window, cx),
+            Pedido::AbrirFixo(caminho) => cx.emit(EventoArvore::Abrir { caminho, fixo: true, ao_lado: false }),
+            Pedido::Nada => {}
+        }
+        // Depois da ação: se a linha do cursor não está na seleção, ela passa a ser a seleção.
+        if let Some(c) = cursor {
+            if !self.selecao.iter().any(|s| s == c) {
+                self.selecao = vec![c.to_string()];
+            }
         }
         cx.stop_propagation();
         cx.notify();
