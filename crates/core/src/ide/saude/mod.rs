@@ -30,7 +30,7 @@ pub(crate) use partida::Acompanhamento;
 pub use texto::texto_para_chat;
 
 use crate::ide::files;
-use crate::ide::search::{self, SkipReason, Skipped};
+use crate::ide::search::{self, reason_text, SkipReason, Skipped};
 use caminho::{alfabetica, ate_a_raiz, nome_de, pasta_de};
 use conascencia::Registro;
 use julgamento::{Cena, Julgado};
@@ -39,7 +39,7 @@ use leitura::{carimbo, em_paralelo, ler, Carimbo};
 use medidas::Aresta;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -159,11 +159,12 @@ impl<T> Guardado<T> {
     }
 }
 
-/// Um arquivo a ler nesta rodada: código de um leitor, ou manifesto (`leitor` vazio).
+/// Um arquivo a ler nesta rodada: código ou página de um leitor, ou manifesto (`leitor` vazio).
 struct Pedido<'a> {
     caminho: &'a str,
     carimbo: Carimbo,
     leitor: Option<usize>,
+    pagina: bool,
 }
 
 enum Lido {
@@ -182,6 +183,8 @@ struct Anterior {
     indices: Vec<Option<Preparado>>,
     /// Um por arquivo de código da análise, na ordem deles.
     julgados: Vec<Julgado>,
+    /// Um por página (`Leitor::paginas`), na ordem delas.
+    paginas: Vec<Julgado>,
     resultado: Resultado,
 }
 
@@ -202,6 +205,8 @@ pub struct Analisador {
     dir: PathBuf,
     leitores: Vec<Box<dyn Leitor>>,
     codigo: HashMap<String, Guardado<Extraido>>,
+    /// As páginas (`Leitor::paginas`), à parte do código: não são arquivos dele.
+    paginas: HashMap<String, Guardado<Extraido>>,
     manifestos: HashMap<String, Guardado<Vec<Preparado>>>,
     /// Os manifestos que outros mandam ler (`Leitor::manifestos_referidos`), e de qual leitor são.
     referidos: HashMap<String, usize>,
@@ -214,7 +219,7 @@ impl Analisador {
     }
 
     fn com_leitores(dir: impl Into<PathBuf>, leitores: Vec<Box<dyn Leitor>>) -> Analisador {
-        Analisador { dir: dir.into(), leitores, codigo: HashMap::new(), manifestos: HashMap::new(), referidos: HashMap::new(), anterior: None }
+        Analisador { dir: dir.into(), leitores, codigo: HashMap::new(), paginas: HashMap::new(), manifestos: HashMap::new(), referidos: HashMap::new(), anterior: None }
     }
 
     /// Lista o projeto, lê o que mudou e acerta a resolução e as medidas com isso. `progresso(lidos, total)` conta os
@@ -241,12 +246,13 @@ impl Analisador {
             .filter_map(|&(rel, c)| Some((rel, c, self.leitor_de(rel)?)))
             .filter(|&(rel, _, leitor)| !self.leitores[leitor].ignora(rel))
             .collect();
+        let paginas = self.paginas_de(&ativos, &codigo);
         // Os referidos já conhecidos entram desde o começo, para não serem relidos à toa; estes valem mesmo em pasta
         // excluída, porque quem os estende pode não estar nela.
         let mut manifestos: Vec<(&str, Carimbo)> = (presentes.iter().copied())
             .filter(|&(rel, _)| self.referidos.contains_key(rel) || (!excluido(rel) && self.eh_manifesto(rel)))
             .collect();
-        let mut lido = self.atualizar(&codigo, &manifestos, &mut progresso)?;
+        let mut lido = self.atualizar(&codigo, &paginas, &manifestos, &mut progresso)?;
         let (_, leitura) = fase("leitura");
         let disco = leitura.mul_f64(lido.parte_do_disco);
         diagnostico.tempos.push(("leitura de disco", disco));
@@ -269,7 +275,7 @@ impl Analisador {
         // Com os mesmos arquivos e manifestos, os pedidos são os de antes.
         let projeto = match anterior {
             Some(_) if lido.manifestos_mudados.is_empty() => None,
-            _ => Some(self.completar_manifestos(&presentes, &excluidas, &codigo, &mut manifestos, &mut lido)?),
+            _ => Some(self.completar_manifestos(&presentes, &excluidas, &codigo, &paginas, &mut manifestos, &mut lido)?),
         };
         diagnostico.arquivos_lidos = lido.lidos;
 
@@ -280,13 +286,17 @@ impl Analisador {
         }
         let com_pacote = self.pastas_de_pacote();
         let mut resolucao = None;
-        let (julgados, indices) = match anterior {
+        let (julgados, das_paginas, indices) = match anterior {
             // Só o limite mudou: os julgamentos são os mesmos.
-            Some(a) if nada_mudou => (a.julgados, a.indices),
+            Some(a) if nada_mudou => (a.julgados, a.paginas, a.indices),
             anterior => {
                 let projeto = projeto.unwrap_or_else(|| self.projeto(&presentes, &HashSet::new()));
-                let cena = Cena { leitores: &self.leitores, codigo: &self.codigo, projeto, excluidas: &excluidas, pacotes: &pacotes, com_pacote: &com_pacote };
-                julgar(cena, anterior, &codigo, &lido, || resolucao = Some(fase("resolução")))?
+                let mut cena = Cena { leitores: &self.leitores, codigo: &self.codigo, projeto, excluidas: &excluidas, pacotes: &pacotes, com_pacote: &com_pacote };
+                let (julgados, indices) = julgar(&mut cena, anterior, &codigo, &lido, || resolucao = Some(fase("resolução")))?;
+                // As páginas, na mesma cena e já com os índices, sempre de novo: são poucas e não têm conascência.
+                cena.codigo = &self.paginas;
+                let das_paginas = em_paralelo(&paginas, |&(rel, _, leitor)| cena.resolver(rel, leitor).0, |_| {})?;
+                (julgados, das_paginas, indices)
             }
         };
         diagnostico.tempos.push(resolucao.unwrap_or_else(|| fase("resolução")));
@@ -345,6 +355,19 @@ impl Analisador {
             *citam_sem_ler.entry(extensao).or_default() += 1;
         }
         diagnostico.citam_sem_ler = da_mais_numerosa(citam_sem_ler);
+        // Uma página só une o que cita (`medidas`); o que dela não se sabe deixa em dúvida a pasta dela e as de cima.
+        let mut citados: Vec<(&str, Vec<&str>)> = Vec::with_capacity(paginas.len());
+        for (&(rel, _, _), julgada) in paginas.iter().zip(&das_paginas) {
+            match julgada.pulado {
+                Some(motivo) => diagnostico.paginas_em_duvida.push(pagina_nao_lida(rel, motivo)),
+                None => diagnostico.paginas_lidas += 1,
+            }
+            diagnostico.paginas_em_duvida.extend_from_slice(&julgada.nao_resolvidos);
+            if julgada.pulado.is_some() || !julgada.nao_resolvidos.is_empty() {
+                em_duvida.extend(ate_a_raiz(pasta_de(rel)));
+            }
+            citados.push((rel, julgada.arestas.iter().flat_map(Aresta::caminhos).map(String::as_str).collect()));
+        }
         let (_, coleta) = fase("conascência");
 
         let arquivos: Vec<&str> = ativos.iter().map(|&(rel, _)| rel).collect();
@@ -353,7 +376,7 @@ impl Analisador {
             .filter(|((_, leitor), _)| self.leitores[*leitor].pacote_implicito())
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
-        let mut violacoes = medidas::violacoes(&arquivos, &arestas, &implicitos, &em_duvida, config.limite);
+        let mut violacoes = medidas::violacoes(&arquivos, &arestas, &implicitos, &citados, &em_duvida, config.limite);
         let medidas = fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
         (diagnostico.conascencia_de_nome, diagnostico.conascencia_de_posicao) = conascencia::anexar(&mut violacoes, &registro, localidade);
@@ -373,7 +396,7 @@ impl Analisador {
         diagnostico.sem_leitor = self.sem_leitor(&arquivos);
         let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), diagnostico };
         let presentes = presentes.iter().map(|p| p.0.to_string()).collect();
-        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, resultado: resultado.clone() });
+        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, indices, julgados, paginas: das_paginas, resultado: resultado.clone() });
         Ok(resultado)
     }
 
@@ -385,6 +408,7 @@ impl Analisador {
         presentes: &[(&'a str, Carimbo)],
         excluidas: &[String],
         codigo: &[(&str, Carimbo, usize)],
+        paginas: &[(&str, Carimbo, usize)],
         manifestos: &mut Vec<(&'a str, Carimbo)>,
         lido: &mut Atualizacao,
     ) -> Result<Projeto, String> {
@@ -419,7 +443,7 @@ impl Analisador {
                 self.manifestos.retain(|rel, _| vivos.contains(rel.as_str()));
                 return Ok(self.projeto(presentes, &HashSet::new()));
             }
-            let mais = self.atualizar(codigo, manifestos, &mut |_, _| {})?;
+            let mais = self.atualizar(codigo, paginas, manifestos, &mut |_, _| {})?;
             lido.lidos += mais.lidos;
             lido.manifestos_mudados.extend(mais.manifestos_mudados);
         }
@@ -437,22 +461,30 @@ impl Analisador {
     }
 
     /// Acerta o cache com o que há agora: descarta o que sumiu e lê, em paralelo, o que é novo ou mudou.
-    fn atualizar(&mut self, codigo: &[(&str, Carimbo, usize)], manifestos: &[(&str, Carimbo)], progresso: &mut impl FnMut(usize, usize)) -> Result<Atualizacao, String> {
+    fn atualizar(
+        &mut self,
+        codigo: &[(&str, Carimbo, usize)],
+        paginas: &[(&str, Carimbo, usize)],
+        manifestos: &[(&str, Carimbo)],
+        progresso: &mut impl FnMut(usize, usize),
+    ) -> Result<Atualizacao, String> {
         let vivos: HashSet<&str> = codigo.iter().map(|c| c.0).collect();
         self.codigo.retain(|rel, _| vivos.contains(rel.as_str()));
+        let vivos: HashSet<&str> = paginas.iter().map(|c| c.0).collect();
+        self.paginas.retain(|rel, _| vivos.contains(rel.as_str()));
         let vivos: HashSet<&str> = manifestos.iter().map(|m| m.0).collect();
         self.manifestos.retain(|rel, _| vivos.contains(rel.as_str()));
 
-        let mut pedidos: Vec<Pedido> = codigo
-            .iter()
-            .filter(|(rel, c, _)| self.codigo.get(*rel).is_none_or(|g| g.carimbo != Some(*c)))
-            .map(|&(caminho, carimbo, leitor)| Pedido { caminho, carimbo, leitor: Some(leitor) })
-            .collect();
+        let mut pedidos: Vec<Pedido> = Vec::new();
+        for (arquivos, cache, pagina) in [(codigo, &self.codigo, false), (paginas, &self.paginas, true)] {
+            let novos = arquivos.iter().filter(|(rel, c, _)| cache.get(*rel).is_none_or(|g| g.carimbo != Some(*c)));
+            pedidos.extend(novos.map(|&(caminho, carimbo, leitor)| Pedido { caminho, carimbo, leitor: Some(leitor), pagina }));
+        }
         pedidos.extend(
             manifestos
                 .iter()
                 .filter(|(rel, c)| self.manifestos.get(*rel).is_none_or(|g| g.carimbo != Some(*c)))
-                .map(|&(caminho, carimbo)| Pedido { caminho, carimbo, leitor: None }),
+                .map(|&(caminho, carimbo)| Pedido { caminho, carimbo, leitor: None, pagina: false }),
         );
 
         // Os maiores primeiro: um grande pego no fim deixaria as outras threads esperando por ele.
@@ -491,10 +523,11 @@ impl Analisador {
             match lido {
                 Lido::Codigo(leitura) => {
                     let novo = Guardado::novo(pedido.carimbo, leitura);
-                    if self.codigo.get(&caminho).is_none_or(|g| !g.mesma_recusa(&novo)) {
+                    let cache = if pedido.pagina { &mut self.paginas } else { &mut self.codigo };
+                    if cache.get(&caminho).is_none_or(|g| !g.mesma_recusa(&novo)) {
                         mudados.insert(caminho.clone());
                     }
-                    self.codigo.insert(caminho, novo);
+                    cache.insert(caminho, novo);
                 }
                 Lido::Manifesto(leitura) => {
                     let novo = Guardado::novo(pedido.carimbo, leitura);
@@ -510,6 +543,16 @@ impl Analisador {
         // Sem nada a ler, a etapa é só de disco.
         let parte_do_disco = if disco + parsing == 0 { 1.0 } else { disco as f64 / (disco + parsing) as f64 };
         Ok(Atualizacao { lidos: total, parte_do_disco, mudados, manifestos_mudados })
+    }
+
+    /// As páginas (`Leitor::paginas`) dos leitores com código na análise, cada uma com o dela.
+    fn paginas_de<'a>(&self, arquivos: &[(&'a str, Carimbo)], codigo: &[(&str, Carimbo, usize)]) -> Vec<(&'a str, Carimbo, usize)> {
+        let com_codigo: BTreeSet<usize> = codigo.iter().map(|c| c.2).collect();
+        let de = |rel: &str| {
+            let extensao = extensao(rel);
+            com_codigo.iter().copied().find(|&i| self.leitores[i].paginas().contains(&extensao.as_str()) && !self.leitores[i].ignora(rel))
+        };
+        arquivos.iter().filter_map(|&(rel, c)| Some((rel, c, de(rel)?))).collect()
     }
 
     /// Qual leitor lê o arquivo, pela extensão.
@@ -530,11 +573,12 @@ impl Analisador {
         self.leitores.iter().map(|leitor| de(leitor.as_ref())).collect()
     }
 
-    /// Quantos arquivos há de cada extensão que nenhum leitor lê (os manifestos são lidos), da mais numerosa à menos.
+    /// Quantos arquivos há de cada extensão que nenhum leitor lê (os manifestos e as páginas são lidos), da mais numerosa
+    /// à menos.
     fn sem_leitor(&self, arquivos: &[&str]) -> Vec<(String, usize)> {
         let mut contagem: BTreeMap<String, usize> = BTreeMap::new();
-        let manifesto = |rel: &str| self.eh_manifesto(rel) || self.referidos.contains_key(rel);
-        for rel in arquivos.iter().filter(|rel| self.leitor_de(rel).is_none() && !manifesto(rel)) {
+        let lido = |rel: &str| self.eh_manifesto(rel) || self.referidos.contains_key(rel) || self.paginas.contains_key(rel);
+        for rel in arquivos.iter().filter(|rel| self.leitor_de(rel).is_none() && !lido(rel)) {
             *contagem.entry(extensao(rel)).or_default() += 1;
         }
         da_mais_numerosa(contagem)
@@ -554,6 +598,12 @@ impl Analisador {
         let cita = |rel: &str, extensao: &str| leitores.iter().any(|l| l.citam_sem_ler().contains(&extensao) && !l.ignora(rel));
         arquivos.iter().filter_map(|&(rel, _)| Some((rel, extensao(rel))).filter(|(_, e)| cita(rel, e))).collect()
     }
+}
+
+/// A página que não se leu: o motivo vai com a linha 0.
+fn pagina_nao_lida(rel: &str, motivo: SkipReason) -> NaoResolvido {
+    let citacao = Citacao { arquivo: rel.to_string(), linha: 0, coluna: 0, trecho: String::new() };
+    NaoResolvido { citacao, motivo: format!("o HTML não se leu: {}", reason_text(motivo)).into() }
 }
 
 /// As contagens por extensão, da maior à menor; no empate, na ordem das extensões.
@@ -592,7 +642,7 @@ fn listar_e_carimbar(dir: &Path, antes: &[String]) -> Result<(Vec<String>, Vec<O
 /// Julga os arquivos que a análise anterior não responde mais, em paralelo; os outros vêm dela como estão. Devolve um
 /// julgamento por arquivo de `codigo` e os índices dos leitores. `resolvido` é chamado entre a resolução e a conascência.
 fn julgar(
-    mut cena: Cena,
+    cena: &mut Cena,
     anterior: Option<Anterior>,
     codigo: &[(&str, Carimbo, usize)],
     lido: &Atualizacao,

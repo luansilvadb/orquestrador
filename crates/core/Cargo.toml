@@ -20,6 +20,7 @@ tree-sitter = "0.27.3"
 tree-sitter-rust = "0.24.2"
 tree-sitter-go = "0.25.0"
 tree-sitter-typescript = "0.23.2"
+tree-sitter-html = "0.23.2"
 # A resolução de import de TypeScript/JavaScript da Saúde (`ide/saude/ts`): ESM, CommonJS, `exports` e `tsconfig`.
 oxc_resolver = "11.25.0"
 # Respostas HTTP de mídia com Range (`ide::files::serve_stream`).

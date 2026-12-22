@@ -2,7 +2,7 @@
 use super::{Citacao, Contagem};
 use crate::ide::search::{reason_text, Skipped};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -31,6 +31,11 @@ pub struct Diagnostico {
     /// Das pastas sem coesão avaliada, as que um arquivo de dentro delas cita por um caminho (algo delas é usado e não se
     /// sabe o quê), cada uma com a primeira citação. Não é um import não resolvido.
     pub citadas_de_dentro: BTreeMap<String, Citacao>,
+    /// Quantos HTML (`Leitor::paginas`) foram lidos.
+    pub paginas_lidas: usize,
+    /// Por que cada HTML em dúvida deixa a pasta dele e as de cima sem coesão avaliada: um por citação que não se
+    /// resolveu, e o que não se leu com a linha 0.
+    pub paginas_em_duvida: Vec<NaoResolvido>,
     /// Quantos arquivos há de cada extensão que pode citar código e não é lida, da mais numerosa à menos: a pasta de cada
     /// um e as de cima estão entre as sem coesão avaliada.
     pub citam_sem_ler: Vec<(String, usize)>,
@@ -77,6 +82,15 @@ impl Diagnostico {
                 format!("  (um arquivo de dentro dela a cita por um caminho, e não se sabe o que usa: {}:{})", c.arquivo, c.linha)
             });
             let _ = writeln!(t, "  {nome}{motivo}");
+        }
+        let _ = writeln!(t, "HTML lidos: {}", self.paginas_lidas);
+        let em_duvida: BTreeSet<&str> = self.paginas_em_duvida.iter().map(|n| n.citacao.arquivo.as_str()).collect();
+        let _ = writeln!(t, "HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão): {}", em_duvida.len());
+        for NaoResolvido { citacao: c, motivo } in &self.paginas_em_duvida {
+            let _ = match c.linha {
+                0 => writeln!(t, "  {}  ({motivo})", c.arquivo),
+                linha => writeln!(t, "  {}:{linha}  {}  ({motivo})", c.arquivo, c.trecho),
+            };
         }
         let _ = writeln!(t, "Arquivos que deixam pastas sem coesão: {}", self.citam_sem_ler.iter().map(|(_, n)| n).sum::<usize>());
         for (extensao, n) in &self.citam_sem_ler {

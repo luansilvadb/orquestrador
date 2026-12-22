@@ -185,10 +185,19 @@ pub(crate) trait Leitor: Send + Sync {
         None
     }
 
-    /// Extensões (sem o ponto, em minúsculas) de arquivos que podem citar código da linguagem e que o leitor não lê, como o
-    /// HTML com `<script>`. Havendo código do leitor na análise, a pasta de um deles e as de cima ficam sem coesão
+    /// Extensões (sem o ponto, em minúsculas) de arquivos que podem citar código da linguagem e que o leitor não lê, como um
+    /// componente `.vue`. Havendo código do leitor na análise, a pasta de um deles e as de cima ficam sem coesão
     /// avaliada: o que ele cita pode ligar o que parece solto. O acoplamento não muda.
     fn citam_sem_ler(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Extensões (sem o ponto, em minúsculas) das páginas que citam código da linguagem, como o HTML. Havendo código do
+    /// leitor na análise, cada uma passa por `extrair` e `resolver` como um arquivo dele, mas só une, nunca acusa: o que
+    /// ela cita fica no mesmo grupo nas pastas que o contêm (e, com ele, a subpasta dela que já seja item ali), e um import
+    /// seu não resolvido tira a coesão da pasta dela e das de cima. Ela não é item de grupo nem conta em arquivos,
+    /// acoplamento ou conascência; a que o código cita leva quem a cita ao que ela carrega.
+    fn paginas(&self) -> &'static [&'static str] {
         &[]
     }
 

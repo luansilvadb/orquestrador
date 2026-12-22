@@ -407,6 +407,8 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
                     Pastas com coesão não avaliada: 2\n\
                     \x20 (raiz)\n\
                     \x20 src\n\
+                    HTML lidos: 0\n\
+                    HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão): 0\n\
                     Arquivos que deixam pastas sem coesão: 0\n\
                     Arquivos sem leitor: 3\n\
                     \x20 .md: 2\n\

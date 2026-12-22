@@ -461,6 +461,7 @@ impl Indice {
             Tipo::Padrao => return Resolucao::NaoResolvida(POR_PADRAO.into()),
             Tipo::Url => return self.citado_por_url(arquivo, especificador),
             Tipo::Caminho => return self.citado_por_caminho(arquivo, especificador),
+            Tipo::CaminhoEmParte => return self.citado_em_parte(arquivo, especificador),
             _ => {}
         }
         // De outro lugar, o que é do projeto pode ser outro arquivo; o de fora continua de fora.
@@ -526,10 +527,14 @@ impl Indice {
     /// O arquivo de um `new URL(x, import.meta.url)`. O caminho é de URL, relativo à pasta de quem o escreve (`x` é
     /// `./x`), sem a busca de extensão nem de `index` de um import; num TypeScript, o `x.js` pode ser o `x.ts`. Só o
     /// arquivo que existe é dependência: não o são uma pasta, um endereço ou o que falta (a saída que um script escreve).
+    /// A pasta que contém quem a escreve vale como num `path.join`: algo dela se usa (`citado_por_caminho`).
     fn citado_por_url(&self, arquivo: &str, caminho: &str) -> Resolucao {
         let Some(alvo) = resolver_relativo(pasta_de(arquivo), sem_consulta(caminho)) else { return Resolucao::Externa };
         if self.sistema.arquivo(&alvo) && !instalado(&alvo) {
             return Resolucao::Interna(alvo);
+        }
+        if sob(arquivo, &alvo) && !instalado(&alvo) {
+            return Resolucao::CitadaDeDentro(alvo);
         }
         let de_typescript = arquivo.rsplit_once('.').is_some_and(|(_, e)| ["ts", "tsx", "mts", "cts"].contains(&e));
         let fonte = alvo.rsplit_once('.').filter(|_| de_typescript).and_then(|(base, extensao)| {
@@ -568,6 +573,18 @@ impl Indice {
             true => Resolucao::Interna(format!("{alvo}/")),
             false => Resolucao::Externa,
         }
+    }
+
+    /// Um caminho de que só se sabe o começo (`path.join(__dirname, nome)`): algo a partir dele se usa. Só fica em dúvida
+    /// a coesão da menor pasta que tem quem cita e o começo, porque dali para cima os dois estão no mesmo filho. Um começo
+    /// que o projeto não tem (a saída de um build) não leva a nada daqui.
+    fn citado_em_parte(&self, arquivo: &str, caminho: &str) -> Resolucao {
+        let Some(comeco) = resolver_relativo(pasta_de(arquivo), caminho).filter(|c| !instalado(c)) else { return Resolucao::Externa };
+        if !self.sistema.arquivo(&comeco) && !self.sistema.pasta(&comeco) {
+            return Resolucao::Externa;
+        }
+        let pasta = ate_a_raiz(pasta_de(arquivo)).find(|p| comeco == *p || sob(&comeco, p));
+        Resolucao::CitadaDeDentro(pasta.unwrap_or("").to_string())
     }
 
     /// Num JavaScript, o caminho relativo que já é um arquivo, ou a que só falta o `.js`, é o que o Node carrega; só o

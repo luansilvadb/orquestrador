@@ -1641,7 +1641,8 @@ const PAGINA: &str = "<script type=\"module\">import '../a'</script>\n";
 
 #[test]
 fn arquivo_que_pode_citar_codigo_e_nao_e_lido_deixa_a_pasta_e_as_de_cima_sem_coesao() {
-    for extensao in ["html", "htm", "vue", "svelte", "astro", "mdx"] {
+    // O HTML é lido (`testes_html`); estes não.
+    for extensao in ["xhtml", "vue", "svelte", "astro", "mdx"] {
         let pagina = format!("src/web/pagina.{extensao}");
         let mut extras = SOLTOS.to_vec();
         extras.extend([
@@ -1669,7 +1670,7 @@ fn arquivo_que_pode_citar_codigo_e_nao_e_lido_deixa_a_pasta_e_as_de_cima_sem_coe
 
 #[test]
 fn o_arquivo_nao_lido_so_conta_com_codigo_javascript_na_analise() {
-    // Só Go: o HTML não cita o código dele por caminho, e a violação fica.
+    // Só Go: um componente não cita o código dele por caminho, e a violação fica.
     let t = projeto(
         "nao-lido-go",
         &[
@@ -1678,7 +1679,7 @@ fn o_arquivo_nao_lido_so_conta_com_codigo_javascript_na_analise() {
             ("p/b/b.go", "package b\n"),
             ("p/c/c.go", "package c\nimport _ \"m/p/d\"\n"),
             ("p/d/d.go", "package d\n"),
-            ("p/pagina.html", PAGINA),
+            ("p/pagina.vue", PAGINA),
         ],
     );
     assert_eq!(caminhos(&analisar(&t.0, &Config::default())), ["p"]);
@@ -1689,8 +1690,8 @@ fn o_arquivo_nao_lido_so_conta_com_codigo_javascript_na_analise() {
     // O que está fora da análise (instalado ou em pasta excluída) não conta.
     let extras = [
         ("package.json", r#"{"dependencies":{"react":"19"}}"#),
-        ("src/node_modules/x/index.html", PAGINA),
-        ("src/gerado/pagina.html", PAGINA),
+        ("src/node_modules/x/pagina.vue", PAGINA),
+        ("src/gerado/pagina.vue", PAGINA),
     ];
     let t = ponte("nao-lido-fora", "react", &extras);
     git(&t.0, &["init", "-q"]);
@@ -1896,7 +1897,7 @@ fn path_resolve_e_join_a_partir_da_pasta_do_arquivo_citam_o_que_ha() {
              join(url.fileURLToPath(new URL('./', import.meta.url)), '/src/quatro.js');\n\
              p.join(__dirname, 'pasta', '../src/pasta');\n\
              path.resolve(__dirname, 'src', '../src/cinco.js');\n\
-             // Não citam: não literal, outra base, caminho absoluto, o que não existe, pasta sem código, sem caminho, ou não é o `path`.\n\
+             // Não são dependência: não literal (só dúvida), outra base, caminho absoluto, o que não existe, pasta sem código, sem caminho, ou não é o `path`.\n\
              path.resolve(__dirname, nome); path.resolve(__dirname, `${x}.js`); path.resolve(raiz, 'src/main.js'); path.resolve('src/main.js');\n\
              path.resolve(__dirname, '/src/main.js'); path.join(__dirname, 'nao-ha.js'); path.join(__dirname, '../fora/x');\n\
              path.join(__dirname, 'estilos'); path.resolve(__dirname); outro.join(__dirname, 'src/main.js'); resolve(__dirname, 'src/main.js');\n\
@@ -1933,8 +1934,9 @@ fn path_resolve_e_join_a_partir_da_pasta_do_arquivo_citam_o_que_ha() {
     assert_eq!(r.alvos("app/src/sub/base.js"), ["app/src/main.js"]);
     assert_eq!(r.alvos("app/esm.mjs"), ["app/src/main.js"]);
     assert_eq!((r.alvos("app/outro.js"), r.alvos("app/proprio.js")), (vec![], vec![]));
-    // O que não é literal não vira dúvida, como uma string solta não vira.
+    // O que não é literal não é import não resolvido: os dois primeiros só deixam a coesão de `app` em dúvida.
     assert_eq!(r.duvidas(), []);
+    assert_eq!(r.de_dentro("app/vite.config.js"), ["app", "app", "app", "", "app"]);
 }
 
 #[test]
@@ -2078,4 +2080,232 @@ fn o_auto_import_nao_vira_do_registro_por_causa_de_quem_esta_acima() {
         ("vendor/lib/teste.js", "import 'lib';\n"),
     ]);
     assert_eq!(r.alvos("vendor/lib/teste.js"), ["vendor/lib/index.js"]);
+}
+
+// Os caminhos montados por constante, os sabidos só em parte e os que apontam para uma pasta em volta.
+
+impl Resolvido {
+    /// As pastas que `arquivo` cita de dentro delas, na ordem dos imports.
+    fn de_dentro(&self, arquivo: &str) -> Vec<&str> {
+        self.0[arquivo]
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Resolucao::CitadaDeDentro(pasta) => Some(pasta.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn o_caminho_montado_por_constante_chega_ao_que_cita() {
+    let config = "import path, { dirname } from 'node:path';\n\
+        import { fileURLToPath } from 'node:url';\n\
+        const __filename = fileURLToPath(import.meta.url);\n\
+        const __dirname = dirname(__filename);\n\
+        const a = __dirname;\n\
+        const b = import.meta.dirname;\n\
+        const c = fileURLToPath(new URL('.', import.meta.url));\n\
+        const d = path.dirname(fileURLToPath(import.meta.url));\n\
+        const e = fileURLToPath(new URL('./x', import.meta.url));\n\
+        const f: string = `${d}/x`;\n\
+        const g = f as string;\n\
+        const raiz = path.resolve(a, 'x');\n\
+        const nome = fileURLToPath(import.meta.url);\n\
+        const h = dirname(nome);\n\
+        path.join(a, 'x/1.js'); path.join(b, 'x/2.js'); path.resolve(c, 'x/3.js'); path.join(d, 'x/4.js');\n\
+        path.join(e, '5.js'); path.join(f, '6.js'); path.join(g, '7.js'); path.resolve(raiz, '8.js'); path.join(h, 'x/9.js');\n\
+        // As mesmas formas escritas no argumento.\n\
+        path.join(dirname(fileURLToPath(import.meta.url)), 'x/10.js');\n\
+        path.join(fileURLToPath(new URL('./x', import.meta.url)), '11.js');\n\
+        path.join(`${__dirname}/x`, '12.js');\n\
+        path.resolve(`${raiz}/13.js`);\n\
+        // Quem cita é o caminho de fora: o de dentro é a base dele.\n\
+        path.join(path.resolve(__dirname, '..'), 'app/x/14.js');\n\
+        // No `resolve`, um caminho sabido recomeça dele.\n\
+        path.resolve(__dirname, raiz, '15.js');\n\
+        const arquivo = '18.js'; const outro = arquivo; path.join(__dirname, 'x', outro);\n\
+        function usa() { path.join(depois, '16.js'); }\n\
+        const depois = path.join(__dirname, 'x');\n\
+        { const a = raiz; path.join(a, '17.js'); }\n";
+    let numerados: Vec<String> = (1..=18).map(|n| format!("app/x/{n}.js")).collect();
+    let mut arquivos: Vec<(&str, &str)> = vec![("app/vite.config.ts", config)];
+    arquivos.extend(numerados.iter().map(|c| (c.as_str(), "")));
+    let r = resolver(&arquivos);
+    let mut esperados = vec!["app/x/"];
+    esperados.extend(numerados[..15].iter().map(String::as_str));
+    esperados.extend([numerados[17].as_str(), numerados[15].as_str(), "app/x/", numerados[16].as_str()]);
+    assert_eq!(r.alvos("app/vite.config.ts"), esperados);
+    assert_eq!((r.de_dentro("app/vite.config.ts"), r.duvidas()), (vec![], vec![]));
+}
+
+#[test]
+fn a_constante_que_nao_e_um_caminho_sabido_nao_inventa_o_alvo() {
+    let config = "import path from 'node:path';\n\
+        import { join as juntar } from './meu';\n\
+        const raiz = path.join(__dirname, 'x');\n\
+        // O nome de dentro encobre o de fora, e um parâmetro não se sabe o que recebe.\n\
+        function f(raiz) { path.join(raiz, 'a.js'); }\n\
+        const g = ({ raiz }) => path.join(raiz, 'a.js');\n\
+        for (const raiz of lista) path.join(raiz, 'a.js');\n\
+        try {} catch (raiz) { path.join(raiz, 'a.js'); }\n\
+        { const raiz = outra(); path.join(raiz, 'a.js'); }\n\
+        let solta = __dirname; solta = '/tmp'; path.join(solta, 'a.js');\n\
+        var velha = __dirname; path.join(velha, 'a.js');\n\
+        const { desfeita } = { desfeita: __dirname }; path.join(desfeita, 'a.js');\n\
+        // Uma função daqui ou de outro módulo não é a do `path`.\n\
+        function join(a, b) {} join(raiz, 'a.js'); join(__dirname, 'a.js'); juntar(raiz, 'a.js');\n\
+        const dirname = (p) => p; const q = dirname(fileURLToPath(import.meta.url)); path.join(q, 'a.js');\n\
+        // Uma volta não acaba em lugar nenhum, e um nome que só começa igual é outro lugar.\n\
+        const volta = path.join(gira, 'a.js'); const gira = path.join(volta, 'a.js');\n\
+        const irmao = `${__dirname}-tmp`; path.join(irmao, 'a.js');\n\
+        const antes = `tmp/${__dirname}`; path.join(antes, 'a.js');\n";
+    let proprio = "const path = require('path');\n\
+        function fileURLToPath(u) { return u; }\n\
+        const r = fileURLToPath(new URL('./x', import.meta.url)); path.join(r, 'a.js');\n\
+        path.join(fileURLToPath(new URL('./x', import.meta.url)), 'a.js');\n";
+    let r = resolver(&[
+        ("app/vite.config.js", config),
+        ("app/proprio.js", proprio),
+        ("app/meu.js", ""),
+        ("app/a.js", ""),
+        ("app/x/a.js", ""),
+    ]);
+    assert_eq!(r.alvos("app/vite.config.js"), ["app/meu.js", "app/x/"]);
+    assert_eq!(r.alvos("app/proprio.js"), Vec::<&str>::new());
+}
+
+#[test]
+fn as_constantes_que_se_multiplicam_nao_travam_a_leitura() {
+    // Cada uma olha a anterior duas vezes: sem um limite para o total, seriam 2³⁹ voltas.
+    let mut texto = "const path = require('path');\nconst a0 = __dirname;\n".to_string();
+    for i in 1..40 {
+        texto += &format!("const a{i} = path.resolve(__dirname, a{0}, a{0});\n", i - 1);
+    }
+    assert_eq!(Ts.extrair("a.js", &texto).imports.len(), 40);
+}
+
+#[test]
+fn o_caminho_sabido_em_parte_cita_a_menor_pasta_com_quem_cita_e_o_comeco() {
+    let fonte = "const path = require('path');\n\
+        path.join(__dirname, nome);\n\
+        path.join(__dirname, '..', 'dados', nome);\n\
+        path.resolve(__dirname, '../../outra', `${nome}.js`);\n\
+        path.join(__dirname, ...partes);\n\
+        path.join(__dirname, `../${nome}`);\n\
+        const d = `${__dirname}/../dados/${nome}`; path.join(d, 'f.js');\n\
+        // Sem começo sabido, ou começando onde não há nada daqui, não se cita nada.\n\
+        path.join(__dirname, 'dist', nome); path.join(__dirname, `dist/${nome}`); path.join(dir, nome);\n\
+        path.join(__dirname, 'node_modules', nome); path.join(__dirname, '../../../fora', nome);\n\
+        path.resolve(__dirname, nome, '/x');\n\
+        // O texto que uma constante guarda se sabe; o de uma variável, não.\n\
+        const feito = 'gerado'; path.join(__dirname, feito); path.join(__dirname, '..', feito, nome);\n\
+        const fora = '/x'; path.resolve(__dirname, fora);\n\
+        let trocavel = 'gerado'; path.join(__dirname, trocavel);\n";
+    let r = resolver(&[
+        ("app/sub/x.js", fonte),
+        ("app/sub/node_modules/y/index.js", ""),
+        ("app/dados/f.js", ""),
+        ("outra/g.js", ""),
+    ]);
+    assert_eq!(r.de_dentro("app/sub/x.js"), ["app/sub", "app", "", "app/sub", "app", "app", "app/sub"]);
+    assert_eq!((r.alvos("app/sub/x.js"), r.duvidas()), (vec![], vec![]));
+}
+
+#[test]
+fn o_caminho_sabido_em_parte_so_deixa_a_menor_pasta_sem_coesao() {
+    // `pacote` tem dois grupos, `{a, b}` e `{d, meio}`, e um arquivo de `meio/sub` monta um caminho em `dados`: algo de
+    // lá é usado. `m`, acima, e `meio`, no caminho, também têm dois grupos e continuam avaliadas.
+    let t = projeto(
+        "em-parte",
+        &[
+            ("m/um.js", "require('./pacote/a');\n"),
+            ("m/dois.js", "require('./tres');\n"),
+            ("m/tres.js", ""),
+            ("m/pacote/a.js", "require('./b');\n"),
+            ("m/pacote/b.js", ""),
+            ("m/pacote/d.js", ""),
+            ("m/pacote/meio/um.js", "require('./sub/y');\n"),
+            ("m/pacote/meio/dois.js", "require('./tres');\n"),
+            ("m/pacote/meio/tres.js", ""),
+            (
+                "m/pacote/meio/sub/x.js",
+                "const path = require('path');\nrequire('./y');\nrequire('../../d');\nconst aqui = __dirname;\npath.join(aqui, '../..', 'dados', nome);\n",
+            ),
+            ("m/pacote/meio/sub/y.js", ""),
+            ("m/pacote/dados/f.js", ""),
+        ],
+    );
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!(caminhos(&r), ["m", "m/pacote/meio"]);
+    // Sem dependência, nome nem import não resolvido por causa do caminho: são os sete `require`.
+    let d = &r.diagnostico;
+    assert_eq!((d.dependencias_resolvidas, d.nao_resolvidos.len()), (7, 0));
+    assert_eq!(d.coesao_nao_avaliada, ["m/pacote"]);
+    assert_eq!(d.citadas_de_dentro["m/pacote"].linha, 5);
+}
+
+#[test]
+fn o_caminho_literal_para_uma_pasta_em_volta_cita_de_dentro() {
+    let fonte = "import path from 'node:path';\n\
+        import { fileURLToPath } from 'node:url';\n\
+        new URL('..', import.meta.url);\n\
+        rodar({ cwd: fileURLToPath(new URL('../..', import.meta.url)) });\n\
+        new URL('../', import.meta.url).pathname;\n\
+        new URL('../sub', import.meta.url);\n\
+        rodar({ cwd: `${__dirname}/..` });\n\
+        // A própria pasta escrita assim é o `__dirname` de um módulo: a base, que não cita nada.\n\
+        const __dirname = fileURLToPath(new URL('.', import.meta.url));\n\
+        rodar({ root: fileURLToPath(new URL('./', import.meta.url)) }, `${__dirname}`, `${__dirname}/`);\n\
+        // Como base de um caminho que se sabe, quem cita é o caminho.\n\
+        path.join(fileURLToPath(new URL('..', import.meta.url)), 'a.js');\n";
+    let r = resolver(&[("app/sub/x.mjs", fonte), ("app/a.js", "")]);
+    assert_eq!(r.de_dentro("app/sub/x.mjs"), ["app", "", "app", "app/sub", "app"]);
+    assert_eq!((r.alvos("app/sub/x.mjs"), r.duvidas()), (vec!["app/a.js"], vec![]));
+    // `app` tem dois grupos, `{a, b}` e `{d, sub}`: a citação de dentro a deixa sem coesão avaliada.
+    let t = projeto(
+        "url-acima",
+        &[
+            ("app/a.js", "require('./b');\n"),
+            ("app/b.js", ""),
+            ("app/d.js", ""),
+            ("app/sub/x.mjs", "import '../d.js';\nnew URL('..', import.meta.url);\n"),
+        ],
+    );
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!((r.violacoes, r.diagnostico.coesao_nao_avaliada), (Vec::new(), vec!["app".to_string()]));
+}
+
+#[test]
+fn os_caminhos_por_constante_valem_como_do_zero_a_cada_mudanca() {
+    let x = |corpo: &str| format!("const path = require('path');\n{corpo}\n");
+    let t = projeto(
+        "constantes-incremental",
+        &[("app/a.js", "require('./b');\n"), ("app/b.js", ""), ("app/d.js", ""), ("app/sub/x.js", &x(""))],
+    );
+    let config = Config { limite: 0, ..Config::default() };
+    let mut analisador = Analisador::novo(&t.0);
+    let mut confere = || {
+        let incremental = limpo(analisador.analisar(&config, |_, _| {}).unwrap());
+        assert_eq!(incremental, limpo(analisar(&t.0, &config)));
+        (incremental.diagnostico.dependencias_resolvidas, incremental.diagnostico.coesao_nao_avaliada)
+    };
+    assert_eq!(confere(), (1, vec![]));
+    let em_duvida = || vec!["app".to_string()];
+    for (corpo, esperado) in [
+        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (2, vec![])),
+        ("const raiz = __dirname;\npath.join(raiz, '..', nome);", (1, em_duvida())),
+        ("const raiz = __dirname;\npath.join(raiz, '../d.js');", (2, vec![])),
+        // A declaração que sobe cita a pasta de cima por si.
+        ("const raiz = `${__dirname}/..`;\npath.join(raiz, 'd.js');", (2, em_duvida())),
+        ("const raiz = __dirname;\npath.join(raiz, 'd.js');", (1, vec![])),
+    ] {
+        write(&t.0, "app/sub/x.js", x(corpo));
+        assert_eq!(confere(), esperado, "{corpo}");
+    }
+    // O alvo que aparece e some muda a resolução de quem o cita, sem que ele mude.
+    write(&t.0, "app/sub/d.js", "");
+    assert_eq!(confere(), (2, vec![]));
+    std::fs::remove_file(t.0.join("app/sub/d.js")).unwrap();
+    assert_eq!(confere(), (1, vec![]));
 }

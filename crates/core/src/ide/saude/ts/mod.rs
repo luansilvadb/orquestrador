@@ -9,18 +9,21 @@
 //! que usa o nome de um pacote declarado para um caminho que não o repete (`tema/x` para `src/app/core/x`), ou o nome
 //! sozinho para um arquivo fora de onde se procura (`tema` para `src/app/tema.ts`): passa por biblioteca (a regra está no
 //! topo de `resolucao`). Um tsconfig referenciado que não se lê só põe em dúvida a pasta dele, mesmo que cobrisse outra.
-//! O `import.meta.glob`, o `require.context` e o caminho não literal são dúvida, e o HTML e os componentes (`.vue`,
-//! `.svelte`…), que não se leem, tiram a coesão das pastas até a raiz. Não se veem `jest.mock`, as `/// <reference>` nem o
-//! caminho montado a partir de um apelido da pasta (`const dirname = import.meta.dirname`): a dependência que só passa
-//! por eles se perde. Na conascência, um nome que vem por um valor (`const g = f`) não tem destino certo, e um método
-//! sobre um valor não conta.
+//! O `import.meta.glob`, o `require.context` e o caminho não literal são dúvida, e os componentes (`.vue`, `.svelte`…),
+//! que não se leem, tiram a coesão das pastas até a raiz. O HTML é lido e só une o que cita (`html`). Não se veem
+//! `jest.mock`, as `/// <reference>` nem o caminho montado a partir de um apelido da pasta (`const dirname =
+//! import.meta.dirname`): a dependência que só passa por eles se perde. Na conascência, um nome que vem por um valor
+//! (`const g = f`) não tem destino certo, e um método sobre um valor não conta.
 mod fonte;
+mod html;
 mod manifesto;
 #[cfg(test)]
 mod projeto_real;
 mod resolucao;
 #[cfg(test)]
 mod testes;
+#[cfg(test)]
+mod testes_html;
 
 use super::caminho::{nome_de, pasta_de, sob};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
@@ -34,9 +37,9 @@ pub(super) struct Ts;
 
 const EXTENSOES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
-/// O que embute código ou um `<script src>`. Os modelos de servidor (`ejs`, `pug`, `php`) ficam fora, porque o que citam
+/// O que embute código ou um `<script src>` e não se lê. Os modelos de servidor (`ejs`, `pug`, `php`) ficam fora, porque o que citam
 /// são endereços, e o Markdown também, ou quase toda pasta com um README ficaria sem avaliação.
-const CITAM_SEM_LER: [&str; 10] = ["html", "htm", "xhtml", "vue", "svelte", "astro", "mdx", "marko", "gjs", "gts"];
+const CITAM_SEM_LER: [&str; 8] = ["xhtml", "vue", "svelte", "astro", "mdx", "marko", "gjs", "gts"];
 
 impl Leitor for Ts {
     fn extensoes(&self) -> &'static [&'static str] {
@@ -77,11 +80,18 @@ impl Leitor for Ts {
         &CITAM_SEM_LER
     }
 
+    fn paginas(&self) -> &'static [&'static str] {
+        &html::EXTENSOES
+    }
+
     fn preparar(&self, caminho: &str, texto: &str) -> Option<Preparado> {
         Some(Arc::new(manifesto::ler(nome_de(caminho), texto)))
     }
 
     fn extrair(&self, caminho: &str, texto: &str) -> Extraido {
+        if html::e_pagina(caminho) {
+            return html::extrair(texto).into();
+        }
         let (imports, fonte, com_erro) = fonte::ler(caminho, texto);
         Extraido { imports, dados: Some(Arc::new(fonte)), com_erro }
     }
@@ -104,6 +114,9 @@ impl Leitor for Ts {
     fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao {
         // `indexar` é deste leitor: o índice sempre está lá.
         let Some(indice) = projeto.indice::<Indice>() else { return Resolucao::Externa };
+        if html::e_pagina(arquivo) {
+            return html::resolver(indice, arquivo, &import.especificador, projeto);
+        }
         let (tipo, especificador) = Tipo::decodificar(&import.especificador);
         indice.resolver(arquivo, tipo, especificador)
     }

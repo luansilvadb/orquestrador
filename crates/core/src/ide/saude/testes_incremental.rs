@@ -69,6 +69,14 @@ impl<L: Leitor> Leitor for Espiao<L> {
     fn pacote_implicito(&self) -> bool {
         self.0.pacote_implicito()
     }
+
+    fn citam_sem_ler(&self) -> &'static [&'static str] {
+        self.0.citam_sem_ler()
+    }
+
+    fn paginas(&self) -> &'static [&'static str] {
+        self.0.paginas()
+    }
 }
 
 /// Um projeto e o analisador que o acompanha de uma mudança à outra.
@@ -553,4 +561,58 @@ fn em_ts_a_citacao_de_dentro_entra_e_sai_como_do_zero() {
     assert!(sem_coesao(&c.rodar()).is_empty());
     c.escrever("app/sub/x.js", com);
     assert_eq!(sem_coesao(&c.rodar()), ["app"]);
+}
+
+#[test]
+fn em_ts_o_html_e_o_que_ele_cita_entram_mudam_e_saem_como_do_zero() {
+    let mut c = Cenario::novo(
+        "html",
+        &[("app/a.js", "import './x';\n"), ("app/x.js", ""), ("app/b.js", "import './y';\n"), ("app/y.js", "")],
+    );
+    let vistos = |r: &Rodada| {
+        let app = r.resultado.violacoes.iter().find(|m| m.caminho == "app" && m.coesao.viola);
+        let d = &r.resultado.diagnostico;
+        (app.is_some(), d.coesao_nao_avaliada.len(), d.paginas_lidas, d.paginas_em_duvida.len())
+    };
+    assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
+    // Criado: une os dois grupos.
+    let pagina = "<script src=\"/app/a.js\"></script>\n<script type=\"module\">import '../app/b'</script>\n";
+    c.escrever("web/index.html", pagina);
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    // Sem mudança, o que se guardou vale, também quando só o limite muda.
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    c.config.limite = 3;
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    c.config.limite = 0;
+    // Um arquivo citado sai: dúvida. Volta com outra extensão, e o import sem extensão o acha.
+    c.apagar("app/b.js");
+    assert_eq!(vistos(&c.rodar()), (false, 2, 1, 1));
+    c.escrever("app/b.ts", "import './y';\n");
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    c.apagar("app/a.js");
+    assert_eq!(vistos(&c.rodar()), (false, 2, 1, 1));
+    // O caminho absoluto passa a valer numa pasta mais perto do HTML.
+    c.escrever("web/app/a.js", "");
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    c.apagar("web/app/a.js");
+    c.escrever("app/a.js", "import './x';\n");
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    // O HTML muda: deixa de unir, sem julgar de novo nenhum arquivo de código; ilegível; e some.
+    c.escrever("web/index.html", "<script src=\"/app/a.js\"></script>\n");
+    let r = c.rodar();
+    assert_eq!((vistos(&r), r.julgados), ((true, 0, 1, 0), Vec::<String>::new()));
+    c.escrever("web/index.html", "\0");
+    assert_eq!(vistos(&c.rodar()), (true, 2, 0, 1));
+    c.escrever("web/index.html", pagina);
+    assert_eq!(vistos(&c.rodar()), (false, 0, 1, 0));
+    c.apagar("web/index.html");
+    assert_eq!(vistos(&c.rodar()), (true, 0, 0, 0));
+    // Sem código JavaScript, o HTML deixa de se ler; com ele de volta, volta.
+    c.escrever("web/index.html", pagina);
+    for arquivo in ["app/a.js", "app/x.js", "app/b.ts", "app/y.js"] {
+        c.apagar(arquivo);
+    }
+    assert_eq!(vistos(&c.rodar()), (false, 0, 0, 0));
+    c.escrever("app/a.js", "");
+    assert_eq!(c.rodar().resultado.diagnostico.paginas_lidas, 1);
 }
