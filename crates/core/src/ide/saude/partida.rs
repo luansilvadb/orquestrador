@@ -41,12 +41,12 @@ impl Partida {
         format!("pastas externas {pastas}; nomes externos {nomes}; imports curinga {curingas}; arquivos {arquivos}{grupos}")
     }
 
-    /// `None` na pasta sem função nenhuma.
+    /// `None` na pasta sem função nenhuma. A soma do projeto, que é a mesma para todas, o texto do chat diz no topo.
     pub(super) fn linha_das_funcoes(&self) -> Option<String> {
         self.decisoes.maior.as_ref()?;
         let Decisoes { soma, em_macros, .. } = self.decisoes;
-        let (maior, projeto) = (maior_funcao(&self.decisoes), self.decisoes_do_projeto);
-        Some(format!("maior função {maior}; decisões da pasta {soma}; decisões do projeto {projeto}; decisões em macros {em_macros}"))
+        let maior = maior_funcao(&self.decisoes);
+        Some(format!("maior função {maior}; decisões da pasta {soma}; decisões em macros {em_macros}"))
     }
 }
 
@@ -438,7 +438,8 @@ mod tests {
         let app = |resto: &str| format!("package app\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\n{resto}");
         write(&t.0, "app/a.go", app(&format!("func A() {{\n\ty.H()\n{}}}\n", ses(20))));
         let (a, texto) = registrado(&t, &LIMITE_1);
-        assert!(texto.contains("\nPartida das funções: maior função 21 (A); decisões da pasta 20; decisões do projeto 20; decisões em macros 0\n"), "{texto}");
+        assert!(texto.contains("\nPartida das funções: maior função 21 (A); decisões da pasta 20; decisões em macros 0\n"), "{texto}");
+        assert!(texto.contains("\nDecisões do projeto: 20.\n"), "{texto}");
         let funcoes = |a: &Acompanhamento| {
             let texto = a.comparar().unwrap();
             texto.lines().find_map(|linha| linha.strip_prefix("  ")).unwrap_or_else(|| panic!("{texto}")).to_string()

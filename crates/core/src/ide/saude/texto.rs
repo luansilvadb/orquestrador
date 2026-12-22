@@ -38,11 +38,13 @@ pub(super) fn nome_do_modulo(projeto: &Path, caminho: &str) -> String {
     }
 }
 
-/// O que dizem as linhas de partida que o texto vai ter.
+/// O que dizem as linhas de partida que o texto vai ter, e a soma do projeto: as partidas são de uma medida só, e ela é a
+/// mesma em todas.
 fn ressalvas(partidas: &[Option<Partida>]) -> String {
-    let das_pastas = partidas.iter().any(Option::is_some).then_some(SOBRE_A_PARTIDA);
-    let das_funcoes = partidas.iter().flatten().any(|p| p.linha_das_funcoes().is_some()).then_some(SOBRE_AS_FUNCOES);
-    [das_pastas, das_funcoes].into_iter().flatten().collect()
+    let das_pastas = partidas.iter().any(Option::is_some).then(|| SOBRE_A_PARTIDA.to_string());
+    let das_funcoes = partidas.iter().flatten().find(|p| p.linha_das_funcoes().is_some());
+    let das_funcoes = das_funcoes.map(|p| format!("{SOBRE_AS_FUNCOES}Decisões do projeto: {}.\n", p.decisoes_do_projeto));
+    das_pastas.into_iter().chain(das_funcoes).collect()
 }
 
 /// O texto com a partida já medida de cada pasta (na mesma ordem delas; sem ela, a pasta fica sem a linha). Sem pasta,
