@@ -61,8 +61,9 @@ Pede `gh` logado, `cargo-packager` 0.11.8, `pwsh` e a [chave de assinatura](#cha
 
 ## Chave de assinatura
 
-- Chave privada: `%USERPROFILE%\.tauri\orquestrador-updater.key`, fora do repositório, com acesso só para o usuário e sem senha. É a que o `publicar` usa; `ORQ_CHAVE_ASSINATURA` (caminho ou conteúdo) indica outra.
-- Guarde um backup. Sem ela não há como publicar atualizações que os apps instalados aceitem; trocar a chave exige nova instalação manual em todos.
+- Chave privada: `%USERPROFILE%\.tauri\orquestrador-updater.key`, fora do repositório, com acesso só para o usuário. É a que o `publicar` usa; `ORQ_CHAVE_ASSINATURA` (caminho ou conteúdo) indica outra.
+- Senha: a chave nasceu sem. `cargo xtask release senha-da-chave` põe ou troca, num terminal; a chave pública continua a mesma, então os apps instalados não percebem. Com senha, o `publicar` (e o `--ensaio`) a pede no fim das conferências, antes dos testes; `ORQ_CHAVE_SENHA` serve no lugar do teclado. Sem senha, ele publica com um aviso.
+- Guarde um backup, e a senha fora dele: uma chave cuja senha se perdeu vale o mesmo que nenhuma. Ao pôr ou trocar a senha, refaça o backup, porque a cópia antiga continua a abrir como antes. Sem a chave não há como publicar atualizações que os apps instalados aceitem; trocar a chave exige nova instalação manual em todos.
 - O secret `TAURI_SIGNING_PRIVATE_KEY` no GitHub ficou da época do workflow: não é usado por nada e não substitui o backup, porque o GitHub não deixa lê-lo de volta.
 
 ## Correção editorial do corpo publicado

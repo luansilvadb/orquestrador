@@ -1,5 +1,6 @@
 //! O `release publicar` sem rede: um `Mundo` falso responde pelo git, pelo GitHub e pelas ferramentas e registra a ordem.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use crate::release::testes::valid_notes;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,19 +17,25 @@ struct Falha {
 }
 
 /// Mudança no estado simulado.
-type Mudanca = fn(&mut Falso);
+pub type Mudanca = fn(&mut Falso);
 
 /// Projeto e PC temporários mais o estado simulado do git e do GitHub.
-struct Falso {
+pub struct Falso {
     dir: PathBuf,
     versao: String,
-    chave_env: Option<String>,
-    linhas: Vec<String>,
-    falas: Vec<String>,
+    pub chave_env: Option<String>,
+    pub senha_env: Option<String>,
+    /// A senha da chave; vazia, ela não tem.
+    pub senha: String,
+    /// O que será digitado, e o que se perguntou.
+    pub digitadas: Vec<String>,
+    pub perguntas: Vec<String>,
+    pub linhas: Vec<String>,
+    pub falas: Vec<String>,
     /// Pausas pedidas; o falso não espera.
     pausas: Vec<Duration>,
     /// Variáveis passadas a algum processo: (linha do comando, nome, valor).
-    envs: Vec<(String, &'static str, String)>,
+    pub envs: Vec<(String, &'static str, String)>,
     origin: String,
     branch: String,
     sujeira: String,
@@ -62,7 +69,7 @@ fn escrever(caminho: PathBuf, conteudo: &str) {
     std::fs::write(caminho, conteudo).unwrap();
 }
 
-fn falso() -> Falso {
+pub fn falso() -> Falso {
     falso_da("0.6.0", "0.5.0")
 }
 
@@ -84,6 +91,10 @@ fn falso_da(versao: &str, anterior: &str) -> Falso {
         dir,
         versao: versao.into(),
         chave_env: None,
+        senha_env: None,
+        senha: String::new(),
+        digitadas: Vec::new(),
+        perguntas: Vec::new(),
         linhas: Vec::new(),
         falas: Vec::new(),
         pausas: Vec::new(),
@@ -135,17 +146,18 @@ impl Falso {
         self.dir.join("raiz")
     }
 
-    fn pc(&self) -> Pc {
+    pub fn pc(&self) -> Pc {
         Pc {
             raiz: self.raiz(),
             alvo: self.raiz().join("target"),
             chave: self.chave_env.clone(),
+            senha: self.senha_env.clone(),
             perfil: Some(self.dir.join("perfil")),
             temporarios: self.dir.join("tmp"),
         }
     }
 
-    fn rodar(&mut self, extra: &[&str]) -> R<String> {
+    pub fn rodar(&mut self, extra: &[&str]) -> R<String> {
         let args: Vec<String> = [self.versao.as_str()].iter().chain(extra).map(|a| a.to_string()).collect();
         let (pc, op) = (self.pc(), opcoes(&args)?);
         publicar(self, &pc, &op)
@@ -235,28 +247,36 @@ impl Falso {
             }
             ("cargo", ["test" | "clippy" | "build", ..]) => ok(""),
             ("orquestrador-assinador.exe" | "orquestrador-compat-tauri.exe", ["verificar", PUBKEY, ..]) => ok(""),
+            ("orquestrador-assinador.exe", ["abre"] | ["senha", _]) => {
+                let env = |nome: &str| c.env.iter().find(|e| e.0 == nome).map(|e| e.1.clone());
+                if env(SENHA).as_ref() != Some(&self.senha) {
+                    return Saida { codigo: Some(3), ..erro("a senha não abre a chave privada") };
+                }
+                self.senha = env(SENHA_NOVA).unwrap_or(self.senha.clone());
+                ok("")
+            }
             _ => panic!("comando que o falso não conhece: {linha}"),
         }
     }
 
-    fn contando(&self, trecho: &str) -> usize {
+    pub fn contando(&self, trecho: &str) -> usize {
         self.linhas.iter().filter(|l| l.contains(trecho)).count()
     }
 
-    fn posicao(&self, trecho: &str) -> usize {
+    pub fn posicao(&self, trecho: &str) -> usize {
         self.linhas.iter().position(|l| l.contains(trecho)).unwrap_or_else(|| panic!("não rodou: {trecho}"))
     }
 
-    fn ultima_posicao(&self, trecho: &str) -> usize {
+    pub fn ultima_posicao(&self, trecho: &str) -> usize {
         self.linhas.iter().rposition(|l| l.contains(trecho)).unwrap_or_else(|| panic!("não rodou: {trecho}"))
     }
 
     /// Comandos que criam tag ou mudam algo no GitHub.
-    fn alteracoes(&self) -> Vec<&str> {
+    pub fn alteracoes(&self) -> Vec<&str> {
         self.linhas.iter().map(String::as_str).filter(|l| !e_leitura(l)).filter(|l| l.starts_with("git ") || l.starts_with("gh ")).collect()
     }
 
-    fn disse(&self, trecho: &str) -> bool {
+    pub fn disse(&self, trecho: &str) -> bool {
         self.falas.iter().any(|f| f.contains(trecho))
     }
 }
@@ -291,13 +311,27 @@ impl Mundo for Falso {
         self.falas.push(texto.to_string());
     }
 
+    fn perguntar(&mut self, pedido: &str) -> R<String> {
+        self.perguntas.push(pedido.to_string());
+        if self.digitadas.is_empty() {
+            return Err("sem terminal".into());
+        }
+        Ok(self.digitadas.remove(0))
+    }
+
     fn esperar(&mut self, pausa: Duration) {
         self.pausas.push(pausa);
     }
 }
 
+impl Falso {
+    pub fn falhar(&mut self, trecho: &'static str, vez: usize) {
+        self.falhas.push(Falha { trecho, vez, stderr: "falha simulada" });
+    }
+}
+
 fn falhar(f: &mut Falso, trecho: &'static str, vez: usize) {
-    f.falhas.push(Falha { trecho, vez, stderr: "falha simulada" });
+    f.falhar(trecho, vez);
 }
 
 // ---------------------------------------------------------------- a sequência
@@ -318,9 +352,10 @@ gh api repos/luansilvadb/orquestrador/releases/latest --jq .tag_name
 gh release view v0.6.0 -R luansilvadb/orquestrador --json isDraft
 git rev-parse -q --verify refs/tags/v0.6.0^{commit}
 git ls-remote --tags origin refs/tags/v0.6.0 refs/tags/v0.6.0^{}
+cargo build --release --locked --manifest-path crates/app/empacotamento/assinador/Cargo.toml --target-dir crates/app/empacotamento/assinador/target
+orquestrador-assinador.exe abre
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release --locked --manifest-path crates/app/empacotamento/assinador/Cargo.toml --target-dir crates/app/empacotamento/assinador/target
 cargo build --release --locked --manifest-path crates/app/empacotamento/compat-tauri/Cargo.toml --target-dir crates/app/empacotamento/compat-tauri/target
 pwsh -NoProfile -File ./crates/app/empacotamento/empacotar.ps1 -Versao 0.6.0 -Notas ./releases/v0.6.0.md -Saida ./target/pacote
 orquestrador-assinador.exe verificar PUBKEY-DE-TESTE 0.6.0 ./target/pacote/latest.json ./target/pacote/Orquestrador_0.6.0_x64-setup.exe
@@ -388,7 +423,7 @@ fn barrado(mut f: Falso, motivo: &str) -> Falso {
     f
 }
 
-fn com(mudar: impl FnOnce(&mut Falso)) -> Falso {
+pub fn com(mudar: impl FnOnce(&mut Falso)) -> Falso {
     let mut f = falso();
     mudar(&mut f);
     f
@@ -490,7 +525,7 @@ fn falha_de_teste_ou_clippy_barra() {
         let mut f = com(|f| falhar(f, trecho, 1));
         assert!(f.rodar(&[]).unwrap_err().contains("Corrija"));
         assert_eq!(f.alteracoes(), Vec::<&str>::new());
-        assert_eq!((f.contando("cargo build"), f.contando("empacotar")), (0, 0));
+        assert_eq!((f.contando("compat-tauri"), f.contando("empacotar.ps1")), (0, 0));
     }
 }
 
@@ -527,7 +562,7 @@ fn conferencia_no_pc_barra_antes_da_tag() {
 }
 
 #[test]
-fn chave_vai_so_pela_variavel_do_empacotamento() {
+fn chave_vai_so_pela_variavel_de_quem_a_usa() {
     let conteudo = STANDARD.encode("untrusted comment: rsign encrypted secret key\nCONTEUDO-SECRETO\n");
     for (env, esperado) in [(Some(conteudo.clone()), Some(conteudo.clone())), (None, None)] {
         let mut f = com(|f| f.chave_env = env);
@@ -535,10 +570,9 @@ fn chave_vai_so_pela_variavel_do_empacotamento() {
         f.rodar(&[]).unwrap();
         // Sem a variável, segue só o caminho.
         let esperado = esperado.unwrap_or(padrao);
-        assert_eq!(f.envs.len(), 1);
-        let (linha, nome, valor) = &f.envs[0];
-        assert!(linha.contains("empacotar.ps1"));
-        assert_eq!((*nome, valor), (CHAVE, &esperado));
+        let (quem, valores): (Vec<&str>, Vec<&String>) = f.envs.iter().filter(|e| e.1 == CHAVE).map(|e| (e.0.as_str(), &e.2)).unzip();
+        assert!(matches!(quem[..], ["orquestrador-assinador.exe abre", empacotar] if empacotar.contains("empacotar.ps1")), "{quem:?}");
+        assert_eq!(valores, [&esperado, &esperado]);
         assert!(!f.linhas.iter().chain(&f.falas).any(|t| t.contains(&conteudo) || t.contains("-Chave")));
     }
 }
@@ -669,7 +703,7 @@ fn ensaio_nunca_altera_tag_nem_github() {
     assert_eq!(f.alteracoes(), Vec::<&str>::new());
 
     for mudar in [(|f: &mut Falso| f.release = Some(true)) as Mudanca, |f| falhar(f, "cargo test", 1), |f| {
-        falhar(f, "orquestrador-assinador.exe", 1)
+        falhar(f, "orquestrador-assinador.exe verificar", 1)
     }] {
         let mut f = com(mudar);
         let _ = f.rodar(&["--ensaio"]);
@@ -684,7 +718,7 @@ fn ensaio_continua_parando_no_que_nao_e_so_da_publicacao() {
         (|f| f.escreve = "false", "não escreve em"),
         (|f| falhar(f, "releases/latest", 1), "Sem saber"),
         (|f| falhar(f, "release view", 1), "falha simulada"),
-        (|f| falhar(f, "orquestrador-assinador.exe", 1), "recusariam"),
+        (|f| falhar(f, "orquestrador-assinador.exe verificar", 1), "recusariam"),
     ] {
         let mut f = com(mudar);
         let e = f.rodar(&["--ensaio"]).unwrap_err();
@@ -707,11 +741,11 @@ fn argumento_desconhecido_e_erro() {
 
 #[test]
 fn processos_nao_herdam_o_que_o_cargo_run_acrescenta() {
-    for nome in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "ORQ_CHAVE_ASSINATURA", "ORQ_ATUALIZACAO_URL"] {
+    for nome in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "ORQ_CHAVE_ASSINATURA", "ORQ_CHAVE_SENHA", "orq_chave_senha_nova", "ORQ_ATUALIZACAO_URL"] {
         assert!(nao_passa(nome), "{nome}");
     }
     // Configuração do usuário segue.
-    for nome in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "ORQ_CHAVE_SENHA", "Path"] {
+    for nome in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "Path"] {
         assert!(!nao_passa(nome), "{nome}");
     }
     let path = r"D:\p\target\debug\deps;D:\P\Target\debug;C:\r\toolchains\s\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\Windows;D:\p\targets;C:\r\bin";

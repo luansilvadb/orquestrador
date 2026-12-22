@@ -3,14 +3,13 @@
 //! antes de tudo o que dá para conferir no PC, e a publicação é a última alteração.
 //!
 //! Todo processo e toda pausa passam por `Mundo`; os testes o trocam por um falso, que registra a sequência sem rede.
+use crate::chave::{self, Chave, CHAVE, SENHA, SENHA_NOVA};
 use crate::release::{self, R, REPO};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const USO: &str = "uso: cargo xtask release publicar X.Y.Z [--sem-testes] [--ensaio]";
-const CHAVE: &str = "ORQ_CHAVE_ASSINATURA";
 const EMPACOTAMENTO: [&str; 3] = ["crates", "app", "empacotamento"];
 /// Depois de publicar, o `releases/latest` pode levar alguns segundos para responder a tag nova: até 6 × 5 s de espera.
 const REPETICOES: u32 = 6;
@@ -26,7 +25,7 @@ pub struct Comando {
 }
 
 impl Comando {
-    fn novo(programa: impl Into<String>, args: &[&str]) -> Self {
+    pub fn novo(programa: impl Into<String>, args: &[&str]) -> Self {
         Comando { programa: programa.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Vec::new(), ao_vivo: false }
     }
 
@@ -35,7 +34,7 @@ impl Comando {
         self
     }
 
-    /// Como aparece nas mensagens. A chave nunca está nos argumentos.
+    /// Como aparece nas mensagens. A chave e a senha dela nunca estão nos argumentos.
     fn linha(&self) -> String {
         let programa = Path::new(&self.programa).file_name().map_or(self.programa.clone(), |n| n.to_string_lossy().into_owned());
         format!("{programa} {}", self.args.join(" "))
@@ -52,6 +51,8 @@ pub trait Mundo {
     /// `Err` quando o processo nem começa.
     fn executar(&mut self, comando: &Comando) -> R<Saida>;
     fn dizer(&mut self, texto: &str);
+    /// Uma linha do teclado, que não aparece na tela. `Err` sem terminal.
+    fn perguntar(&mut self, pedido: &str) -> R<String>;
     fn esperar(&mut self, pausa: Duration);
 }
 
@@ -61,6 +62,8 @@ pub struct Pc {
     pub alvo: PathBuf,
     /// `ORQ_CHAVE_ASSINATURA`: caminho ou conteúdo.
     pub chave: Option<String>,
+    /// `ORQ_CHAVE_SENHA`: sem ela, a senha se pede.
+    pub senha: Option<String>,
     pub perfil: Option<PathBuf>,
     /// Onde nasce a pasta do download do rascunho.
     pub temporarios: PathBuf,
@@ -89,7 +92,7 @@ pub fn opcoes(args: &[String]) -> R<Opcoes> {
 
 // ---------------------------------------------------------------- processos
 
-fn falha(c: &Comando, s: &Saida) -> String {
+pub fn falha(c: &Comando, s: &Saida) -> String {
     let codigo = s.codigo.map_or("nenhum".into(), |n| n.to_string());
     let detalhe = if c.ao_vivo { "a saída está acima" } else { s.stderr.trim() };
     format!("`{}` falhou (código {codigo}): {detalhe}", c.linha())
@@ -117,7 +120,7 @@ fn arquivo(caminho: &Path) -> R<String> {
     std::fs::read_to_string(caminho).map_err(|e| format!("{}: {e}", caminho.display()))
 }
 
-fn texto(caminho: &Path) -> String {
+pub fn texto(caminho: &Path) -> String {
     caminho.display().to_string()
 }
 
@@ -223,26 +226,8 @@ fn e_do_repo(url: &str) -> bool {
 struct Conferido {
     head: String,
     notas: String,
-    /// O que o empacotamento recebe em `ORQ_CHAVE_ASSINATURA`.
-    chave: String,
+    chave: Chave,
     impedimentos: usize,
-}
-
-/// O caminho da chave ou, se a variável já a traz, o conteúdo. O conteúdo não entra em mensagem nenhuma.
-fn chave(pc: &Pc) -> R<String> {
-    if let Some(v) = pc.chave.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        let e_conteudo = || STANDARD.decode(v).is_ok_and(|b| b.starts_with(b"untrusted comment:"));
-        if pc.raiz.join(v).is_file() || e_conteudo() {
-            return Ok(v.to_string());
-        }
-        return Err(format!(
-            "{CHAVE} não é um arquivo nem o conteúdo de uma chave privada. Corrija ou apague a variável (releases/README.md, \"Chave de assinatura\")."
-        ));
-    }
-    let padrao = pc.perfil.as_ref().map(|p| p.join(".tauri").join("orquestrador-updater.key"));
-    padrao.filter(|c| c.is_file()).map(|c| texto(&c)).ok_or_else(|| {
-        format!("Sem a chave de assinatura: defina {CHAVE} ou restaure %USERPROFILE%\\.tauri\\orquestrador-updater.key do backup (releases/README.md, \"Chave de assinatura\").")
-    })
 }
 
 fn ferramentas(m: &mut dyn Mundo) -> R<()> {
@@ -279,7 +264,7 @@ fn conferir(m: &mut dyn Mundo, pc: &Pc, op: &Opcoes) -> R<Conferido> {
     release::check_versions(&release::manifest_versions(&pc.raiz)?, versao)
         .map_err(|e| format!("{e}\nSuba a versão no Cargo.toml e no Cargo.lock e faça commit e push antes."))?;
     ferramentas(m)?;
-    let chave = chave(pc)?;
+    let chave = chave::achar(pc)?;
 
     // Busca e envio da tag usam URLs que podem diferir.
     for envio in [&[][..], &["--push"][..]] {
@@ -328,6 +313,8 @@ fn conferir(m: &mut dyn Mundo, pc: &Pc, op: &Opcoes) -> R<Conferido> {
     // No ensaio de uma versão que não é maior que a última, não há anterior a citar.
     release::check_notes(&notas, versao, anterior.as_deref().filter(|_| maior))?;
 
+    // Por último, para só perguntar com o resto certo, e antes dos testes, que demoram.
+    let chave = chave::abrir_para_publicar(m, pc, chave)?;
     Ok(Conferido { head, notas, chave, impedimentos })
 }
 
@@ -363,6 +350,18 @@ fn pasta_empacotamento(pc: &Pc) -> PathBuf {
     EMPACOTAMENTO.iter().fold(pc.raiz.clone(), |p, parte| p.join(parte))
 }
 
+/// O executável de uma das ferramentas do empacotamento.
+pub fn ferramenta(pc: &Pc, pasta: &str) -> String {
+    texto(&pasta_empacotamento(pc).join(pasta).join("target").join("release").join(format!("orquestrador-{pasta}.exe")))
+}
+
+pub fn compilar(m: &mut dyn Mundo, pasta: &str) -> R<()> {
+    let base = format!("{}/{pasta}", EMPACOTAMENTO.join("/"));
+    let (manifesto, alvo) = (format!("{base}/Cargo.toml"), format!("{base}/target"));
+    let args = ["build", "--release", "--locked", "--manifest-path", &manifesto, "--target-dir", &alvo];
+    rodar(m, &Comando::novo("cargo", &args).ao_vivo()).map(|_| ())
+}
+
 /// Manifesto e assinatura, esta pelo assinador e pelo updater do 0.1.48, com a chave pública dele (a mesma do app).
 fn conferir_pacote(m: &mut dyn Mundo, pc: &Pc, versao: &str, pacote: &Pacote, notas: &str) -> R<()> {
     let manifesto = arquivo(&pacote.manifesto)?;
@@ -372,10 +371,9 @@ fn conferir_pacote(m: &mut dyn Mundo, pc: &Pc, versao: &str, pacote: &Pacote, no
     let base = pasta_empacotamento(pc);
     let pubkey = json(&arquivo(&base.join("compat-tauri").join("updater-0.1.48.json"))?)?;
     let pubkey = pubkey["updater"]["pubkey"].as_str().filter(|p| !p.is_empty()).ok_or("pubkey não encontrada em updater-0.1.48.json.")?;
-    let exe = |pasta: &str| texto(&base.join(pasta).join("target").join("release").join(format!("orquestrador-{pasta}.exe")));
     let (manifesto, instalador) = (texto(&pacote.manifesto), texto(&pacote.instalador));
-    let assinador = Comando::novo(exe("assinador"), &["verificar", pubkey, versao, &manifesto, &instalador]);
-    let compat = Comando::novo(exe("compat-tauri"), &["verificar", pubkey, &manifesto, &instalador]);
+    let assinador = Comando::novo(ferramenta(pc, "assinador"), &["verificar", pubkey, versao, &manifesto, &instalador]);
+    let compat = Comando::novo(ferramenta(pc, "compat-tauri"), &["verificar", pubkey, &manifesto, &instalador]);
     for c in [assinador, compat] {
         rodar(m, &c.ao_vivo()).map_err(|e| {
             format!("{e}\nOs apps instalados recusariam este instalador. Confira se a chave é a de releases/README.md, \"Chave de assinatura\".")
@@ -386,20 +384,15 @@ fn conferir_pacote(m: &mut dyn Mundo, pc: &Pc, versao: &str, pacote: &Pacote, no
 
 fn instalador(m: &mut dyn Mundo, pc: &Pc, op: &Opcoes, c: &Conferido) -> R<Pacote> {
     let versao = &op.versao;
-    for pasta in ["assinador", "compat-tauri"] {
-        let base = format!("{}/{pasta}", EMPACOTAMENTO.join("/"));
-        let manifesto = format!("{base}/Cargo.toml");
-        let alvo = format!("{base}/target");
-        let args = ["build", "--release", "--locked", "--manifest-path", &manifesto, "--target-dir", &alvo];
-        rodar(m, &Comando::novo("cargo", &args).ao_vivo())?;
-    }
+    // O assinador já foi compilado, para conferir a senha.
+    compilar(m, "compat-tauri")?;
     let saida = pc.alvo.join("pacote");
     let script = texto(&pasta_empacotamento(pc).join("empacotar.ps1"));
     let notas = texto(&pc.raiz.join("releases").join(format!("v{versao}.md")));
     let args = ["-NoProfile", "-File", &script, "-Versao", versao, "-Notas", &notas, "-Saida", &texto(&saida)];
     let mut empacotar = Comando::novo("pwsh", &args).ao_vivo();
-    // Pela variável, e não por argumento: o conteúdo da chave nunca vai para uma linha de comando.
-    empacotar.env.push((CHAVE, c.chave.clone()));
+    // Por variável, e não por argumento: a chave e a senha nunca vão para uma linha de comando.
+    empacotar.env.extend(c.chave.ambiente());
     rodar(m, &empacotar)?;
     let pacote = Pacote::em(&saida, versao);
     conferir_pacote(m, pc, versao, &pacote, &c.notas)?;
@@ -546,7 +539,7 @@ pub fn publicar(m: &mut dyn Mundo, pc: &Pc, op: &Opcoes) -> R<String> {
 // ---------------------------------------------------------------- o PC de verdade
 
 /// Variáveis que não passam aos processos: as que o `cargo run` do alias dá ao xtask (o `ring` recompila quando as vê
-/// mudar), a chave (só o empacotamento a recebe) e as trocas do e2e.ps1, que o exe publicado levaria dentro.
+/// mudar), a chave e a senha dela (só quem assina as recebe) e as trocas do e2e.ps1, que o exe publicado levaria dentro.
 fn nao_passa(nome: &str) -> bool {
     let nome = nome.to_ascii_uppercase();
     ["CARGO_MANIFEST_", "CARGO_PKG_", "CARGO_BIN_EXE_"].iter().any(|p| nome.starts_with(p))
@@ -557,6 +550,8 @@ fn nao_passa(nome: &str) -> bool {
             "CARGO_TARGET_TMPDIR",
             "OUT_DIR",
             CHAVE,
+            SENHA,
+            SENHA_NOVA,
             "ORQ_VERSAO",
             "ORQ_ATUALIZACAO_URL",
             "ORQ_ATUALIZACAO_CHAVE",
@@ -571,6 +566,30 @@ fn path_limpo(path: &str, alvo: &Path) -> String {
     let alvo = normal(&texto(alvo));
     let do_cargo = |p: &str| p == alvo || p.starts_with(&format!("{alvo}\\")) || (p.contains("\\lib\\rustlib\\") && p.ends_with("\\lib"));
     path.split(';').filter(|p| !do_cargo(&normal(p))).collect::<Vec<_>>().join(";")
+}
+
+/// Lê uma linha do teclado sem a mostrar. O `cargo xtask` herda o console de quem o chamou.
+fn ler_sem_eco(pedido: &str) -> R<String> {
+    use std::io::Write;
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE};
+    // SAFETY: a alça é a da entrada padrão, que o processo não fecha, e o modo é uma variável local.
+    let entrada = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut modo = 0;
+    if unsafe { GetConsoleMode(entrada, &mut modo) } == 0 {
+        return Err("Não há terminal para digitar a senha: rode o comando numa janela do PowerShell.".into());
+    }
+    print!("{pedido}");
+    let _ = std::io::stdout().flush();
+    // Se o eco não desliga, não se lê: a senha apareceria.
+    if unsafe { SetConsoleMode(entrada, modo & !ENABLE_ECHO_INPUT) } == 0 {
+        return Err(format!("Não foi possível esconder a senha: {}", std::io::Error::last_os_error()));
+    }
+    let mut linha = String::new();
+    let lida = std::io::stdin().read_line(&mut linha);
+    unsafe { SetConsoleMode(entrada, modo) };
+    println!();
+    lida.map_err(|e| format!("Não foi possível ler a senha: {e}"))?;
+    Ok(linha.trim_end_matches(['\r', '\n']).to_string())
 }
 
 struct Real {
@@ -606,6 +625,10 @@ impl Mundo for Real {
         println!("{texto}");
     }
 
+    fn perguntar(&mut self, pedido: &str) -> R<String> {
+        ler_sem_eco(pedido)
+    }
+
     fn esperar(&mut self, pausa: Duration) {
         std::thread::sleep(pausa);
     }
@@ -626,8 +649,8 @@ fn soltar_executavel(exe: &Path) -> std::io::Result<()> {
     std::fs::hard_link(exe, pasta.join(format!("{em_uso}{}", std::process::id())))
 }
 
-pub fn run(root: &Path, args: &[String]) -> R<String> {
-    let op = opcoes(args)?;
+/// Este PC e o mundo de verdade, para o comando que começa.
+fn daqui(root: &Path) -> (Real, Pc) {
     if let Err(e) = std::env::current_exe().and_then(|exe| soltar_executavel(&exe)) {
         println!("AVISO: o xtask.exe segue em uso ({e}); se o Cargo não conseguir substituí-lo, rode de novo.");
     }
@@ -636,12 +659,25 @@ pub fn run(root: &Path, args: &[String]) -> R<String> {
         raiz: root.to_path_buf(),
         alvo: alvo.clone(),
         chave: std::env::var(CHAVE).ok(),
+        senha: std::env::var(SENHA).ok(),
         perfil: std::env::var_os("USERPROFILE").map(PathBuf::from),
         temporarios: std::env::temp_dir(),
     };
-    publicar(&mut Real { raiz: root.to_path_buf(), alvo }, &pc, &op)
+    (Real { raiz: root.to_path_buf(), alvo }, pc)
+}
+
+pub fn run(root: &Path, args: &[String]) -> R<String> {
+    let op = opcoes(args)?;
+    let (mut real, pc) = daqui(root);
+    publicar(&mut real, &pc, &op)
+}
+
+/// `cargo xtask release senha-da-chave`.
+pub fn senha_da_chave(root: &Path) -> R<String> {
+    let (mut real, pc) = daqui(root);
+    chave::trocar_senha(&mut real, &pc)
 }
 
 #[cfg(test)]
 #[path = "publicar_testes.rs"]
-mod testes;
+pub mod testes;

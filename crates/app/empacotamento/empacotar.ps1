@@ -1,5 +1,6 @@
 # Gera o instalador NSIS por usuário (cargo-packager), o .sig e o latest.json no formato do updater do Tauri 2.
 # Uso: pwsh crates/app/empacotamento/empacotar.ps1 -Versao 0.2.0 -Chave <caminho ou conteúdo da chave privada>
+# A senha da chave, se houver, vem de ORQ_CHAVE_SENHA.
 # Sem -Url, o instalador aponta para a release vX.Y.Z do GitHub. -Produto/-Binario diferentes só para teste.
 param(
     [Parameter(Mandatory)][string]$Versao,
@@ -27,6 +28,13 @@ $palco = Join-Path $Saida 'palco'
 Remove-Item -Recurse -Force $Saida -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $palco | Out-Null
 
+# Roda o bloco sem a chave nem a senha dela no ambiente: os build scripts das dependências e o cargo-packager o herdariam.
+function Invoke-SemChave([scriptblock]$Bloco) {
+    $guardadas = $env:ORQ_CHAVE_ASSINATURA, $env:ORQ_CHAVE_SENHA
+    $env:ORQ_CHAVE_ASSINATURA = $env:ORQ_CHAVE_SENHA = $null
+    try { & $Bloco } finally { $env:ORQ_CHAVE_ASSINATURA, $env:ORQ_CHAVE_SENHA = $guardadas }
+}
+
 if (-not $SemBuild) {
     # Os caminhos deste PC não vão dentro do exe: Cargo, perfil e projeto viram prefixos neutros. Quando mais de um casa, o
     # rustc fica com o último, por isso vão do mais curto ao mais longo.
@@ -44,9 +52,6 @@ if (-not $SemBuild) {
     $cortar = $trocas[($trocas.Count - 1)..0] | ForEach-Object { "`"/d1trimfile:$($_.De.Replace('/', '\').TrimEnd('\'))`"" }
     $env:_CL_ = (@($env:_CL_) + $cortar) -join ' '
 
-    # A compilação não vê a chave: os build scripts das dependências rodam com este ambiente.
-    $chaveNoAmbiente = $env:ORQ_CHAVE_ASSINATURA
-    $env:ORQ_CHAVE_ASSINATURA = $null
     $env:ORQ_VERSAO = $Versao
     $flagsAntes = $env:CARGO_ENCODED_RUSTFLAGS
     try {
@@ -59,14 +64,13 @@ if (-not $SemBuild) {
         Set-Content (Join-Path $sonda 'Cargo.toml') "[package]`nname = 'sonda'`nversion = '0.0.0'`nedition = '2021'`n[workspace]"
         Set-Content (Join-Path $sonda 'src\lib.rs') ''
         Set-Content (Join-Path $sonda 'build.rs') 'fn main() { std::fs::write("flags", std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap()).unwrap(); }'
-        cargo build --quiet --manifest-path (Join-Path $sonda 'Cargo.toml') --target-dir (Join-Path $sonda 'target')
+        Invoke-SemChave { cargo build --quiet --manifest-path (Join-Path $sonda 'Cargo.toml') --target-dir (Join-Path $sonda 'target') }
         $atuais = "$(Get-Content -Raw (Join-Path $sonda 'flags'))" -split [char]0x1f
         $env:CARGO_ENCODED_RUSTFLAGS = (@($atuais | Where-Object { $_ }) + $remapear) -join [char]0x1f
-        cargo build --release --locked -p orquestrador-app --bin $Origem
+        Invoke-SemChave { cargo build --release --locked -p orquestrador-app --bin $Origem }
     } finally {
         # Só o app é distribuído: o assinador, abaixo, compila com as flags de sempre.
         $env:ORQ_VERSAO = $null
-        $env:ORQ_CHAVE_ASSINATURA = $chaveNoAmbiente
         $env:CARGO_ENCODED_RUSTFLAGS = $flagsAntes
         $env:_CL_ = $clAntes
     }
@@ -116,7 +120,7 @@ if (-not $packager) { throw 'cargo-packager ausente: cargo install cargo-package
 $versaoPackager = "$(& $packager --version)"
 if ($versaoPackager -notmatch '\b0\.11\.8\b') { throw "cargo-packager 0.11.8 exigido; encontrado: $versaoPackager" }
 Push-Location $palco
-try { & $packager --config $arquivoConfig -f nsis } finally { Pop-Location }
+try { Invoke-SemChave { & $packager --config $arquivoConfig -f nsis } } finally { Pop-Location }
 
 $exe = Get-ChildItem $Saida -Filter '*-setup.exe' | Select-Object -First 1
 if (-not $exe) { throw "cargo-packager não gerou o instalador em $Saida" }
@@ -128,7 +132,7 @@ if (-not $Url) { $Url = "https://github.com/luansilvadb/orquestrador/releases/do
 # Target próprio do workspace do assinador, fora do CARGO_TARGET_DIR: o `release publicar` e o e2e.ps1 o procuram aí.
 $alvoAssinador = Join-Path $aqui 'assinador\target'
 $assinador = Join-Path $alvoAssinador 'release\orquestrador-assinador.exe'
-cargo build --release --locked --manifest-path (Join-Path $aqui 'assinador\Cargo.toml') --target-dir $alvoAssinador
+Invoke-SemChave { cargo build --release --locked --manifest-path (Join-Path $aqui 'assinador\Cargo.toml') --target-dir $alvoAssinador }
 # O assinador recebe a chave na linha de comando: quando ela veio como conteúdo, vai por um arquivo temporário, para o
 # conteúdo nunca aparecer lá.
 $temporaria = $null

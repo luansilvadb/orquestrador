@@ -230,7 +230,7 @@ pub fn verify_body(body: &str, notes: &str) -> R<String> {
 
 // ---------------------------------------------------------------- comandos
 
-const USO: &str = "comandos: publicar X.Y.Z [--sem-testes] [--ensaio], check-versions [X.Y.Z], check-notes X.Y.Z [anterior], verify-manifest X.Y.Z latest.json arquivo.sig [notas.md], release-body X.Y.Z corpo.md, verify-body corpo.md notas.md";
+const USO: &str = "comandos: publicar X.Y.Z [--sem-testes] [--ensaio], senha-da-chave, check-versions [X.Y.Z], check-notes X.Y.Z [anterior], verify-manifest X.Y.Z latest.json arquivo.sig [notas.md], release-body X.Y.Z corpo.md, verify-body corpo.md notas.md";
 
 pub fn run(root: &Path, args: &[String]) -> R<String> {
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
@@ -238,6 +238,7 @@ pub fn run(root: &Path, args: &[String]) -> R<String> {
     let precisa = |n: usize| if args.len() > n { Ok(()) } else { Err(USO.to_string()) };
     match arg(0) {
         Some("publicar") => crate::publicar::run(root, &args[1..]),
+        Some("senha-da-chave") if args.len() == 1 => crate::publicar::senha_da_chave(root),
         Some("check-versions") => {
             let v = manifest_versions(root)?;
             let expected = match arg(1) {
