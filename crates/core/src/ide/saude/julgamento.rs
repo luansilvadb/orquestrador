@@ -48,9 +48,12 @@ pub(super) struct Julgado {
     /// da pasta dele também estão, porque podem ser só o repasse do que é de fora.
     pub usados: Vec<Ponto>,
     pub ofertas: Vec<Oferta>,
+    /// Os imports curinga, também para a medida crua, e também com os da pasta dele.
+    pub abertos: Vec<Ponto>,
     /// Os de Nome e de Posição, na ordem em que o leitor os deu.
     pub achados: Vec<Conascencia>,
     pub chamadas_incertas: usize,
+    /// Os imports curinga de outra pasta, para o diagnóstico.
     pub curingas: usize,
     /// As senhas do leitor que o julgamento consultou: vencida uma, ele é refeito.
     pub consultas: Vec<u32>,
@@ -163,6 +166,12 @@ impl Cena<'_> {
                     }
                     continue;
                 }
+                Ligacao::Tudo(ponto) => {
+                    if na_analise(&ponto) {
+                        julgado.abertos.push(ponto);
+                    }
+                    continue;
+                }
                 Ligacao::Oferta(oferta) => {
                     julgado.ofertas.push(Oferta { de: oferta.de.filter(na_analise), ..oferta });
                     continue;
@@ -176,6 +185,7 @@ impl Cena<'_> {
         julgado.usados.dedup();
         julgado.usados.shrink_to_fit();
         julgado.ofertas.shrink_to_fit();
+        julgado.abertos.shrink_to_fit();
         julgado.consultas.extend(ledor.consultas());
         julgado.consultas.sort_unstable();
         julgado.consultas.dedup();

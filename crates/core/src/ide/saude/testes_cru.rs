@@ -87,7 +87,7 @@ fn linha_1_doze_modulos_cada_um_na_sua_subpasta_de_libs() {
     }
     t.escrever("src/app/a.ts", &usa_os_doze(|i| format!("../libs/m{i}")));
     assert!(t.na_tela().is_empty(), "12 áreas viram 1");
-    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 12; nomes externos 24 → 24; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 12; nomes externos 24 → 24; imports curinga 0 → 0; arquivos 1 → 1\n{NENHUMA_NOVA}"));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn linha_2_doze_modulos_soltos_na_mesma_pasta() {
     t.escrever("src/app/a.ts", &usa_os_doze(|i| format!("../libs/m{i}")));
     assert!(t.na_tela().is_empty(), "12 áreas viram 1");
     // Os 12 `formatar` continuam 12: cada um é de um arquivo.
-    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; imports curinga 0 → 0; arquivos 1 → 1\n{NENHUMA_NOVA}"));
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn linha_3_dois_arquivos_com_a_palavra_do_outro_grupo() {
     assert!(t.na_tela().is_empty(), "a palavra em comum junta os dois");
     assert_eq!(
         t.secao(),
-        format!("src/loja: pastas externas 0 → 0; nomes externos 0 → 0; arquivos 6 → 6; grupos por import 2 → 2\n{NENHUMA_NOVA}")
+        format!("src/loja: pastas externas 0 → 0; nomes externos 0 → 0; imports curinga 0 → 0; arquivos 6 → 6; grupos por import 2 → 2\n{NENHUMA_NOVA}")
     );
 }
 
@@ -122,7 +122,7 @@ fn linha_4_um_arquivo_com_o_nome_do_outro_ate_o_primeiro_ponto() {
     assert!(t.na_tela().is_empty(), "`pedido.ts` e `pedido.envio.ts` contam como um item");
     assert_eq!(
         t.secao(),
-        format!("src/loja: pastas externas 0 → 0; nomes externos 0 → 0; arquivos 6 → 6; grupos por import 2 → 2\n{NENHUMA_NOVA}")
+        format!("src/loja: pastas externas 0 → 0; nomes externos 0 → 0; imports curinga 0 → 0; arquivos 6 → 6; grupos por import 2 → 2\n{NENHUMA_NOVA}")
     );
 }
 
@@ -138,7 +138,7 @@ fn linha_5_cada_grupo_na_sua_subpasta_resolve() {
     assert!(t.na_tela().is_empty());
     assert_eq!(
         t.secao(),
-        format!("src/loja: pastas externas 0 → 0; nomes externos 0 → 0; arquivos 6 → 6; grupos por import 2 → 0\n{NENHUMA_NOVA}")
+        format!("src/loja: pastas externas 0 → 0; nomes externos 0 → 0; imports curinga 0 → 0; arquivos 6 → 6; grupos por import 2 → 0\n{NENHUMA_NOVA}")
     );
 }
 
@@ -155,8 +155,8 @@ fn em_ts_a_fachada_de_export_asterisco_as_nao_diminui_os_nomes() {
     t.escrever("src/libs/index.ts", &doze(|i| format!("export * as m{i} from '../m{i}';")));
     t.escrever("src/app/a.ts", &doze(|i| format!("import {{ m{i} }} from '../libs';\nm{i}.formatar(m{i}.n{i});")));
     assert_eq!(t.na_tela(), ["src/libs"], "a fachada fica com as 12 áreas de `src/app`");
-    let nova = "Pastas que passaram a aparecer: src/libs (acoplamento: pastas externas 0 → 12; nomes externos 0 → 0)\n";
-    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; arquivos 1 → 1\n{nova}"));
+    let nova = "Pastas que passaram a aparecer: src/libs (acoplamento: pastas externas 0 → 12; nomes externos 0 → 0; imports curinga 0 → 12)\n";
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; imports curinga 0 → 0; arquivos 1 → 1\n{nova}"));
 }
 
 #[test]
@@ -172,8 +172,8 @@ fn em_rust_a_fachada_de_pub_use_de_modulo_nao_diminui_os_nomes() {
     t.escrever("src/libs/mod.rs", &doze(|i| format!("pub use crate::m{i};")));
     t.escrever("src/app/mod.rs", &format!("{}{}", doze(|i| format!("use crate::libs::m{i};")), usa()));
     assert_eq!(t.na_tela(), ["src/libs"], "a fachada fica com as 12 áreas de `src/app`");
-    let nova = "Pastas que passaram a aparecer: src/libs (acoplamento: pastas externas 0 → 12; nomes externos 0 → 12)\n";
-    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; arquivos 1 → 1\n{nova}"));
+    let nova = "Pastas que passaram a aparecer: src/libs (acoplamento: pastas externas 0 → 12; nomes externos 0 → 12; imports curinga 0 → 0)\n";
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; imports curinga 0 → 0; arquivos 1 → 1\n{nova}"));
 }
 
 /// As medidas cruas de `pasta` num projeto com estes arquivos.
@@ -364,6 +364,79 @@ fn incremental_segue_a_fachada_que_muda_sozinha() {
     assert_eq!(nomes(), 1, "`a` e `b` são o mesmo nome");
 }
 
+// ---------------------------------------------------------------- trocar os nomes por um curinga
+
+/// Abrir os módulos com um curinga baixa os nomes sem desfazer dependência nenhuma: a contagem dos curingas o diz.
+#[test]
+fn trocar_os_nomes_por_um_import_curinga_aparece_no_antes_e_depois() {
+    let t = doze_modulos("cru-curinga-ts");
+    t.escrever("src/app/a.ts", &doze(|i| format!("export * from '../m{i}';")));
+    let de_app = "src/app: pastas externas 12 → 12; nomes externos 24 → 0; imports curinga 0 → 12; arquivos 1 → 1\n";
+    assert_eq!(t.secao(), format!("{de_app}{NENHUMA_NOVA}"));
+
+    let mut arquivos = vec![("Cargo.toml".to_string(), CRATE.to_string()), ("src/lib.rs".into(), format!("pub mod app;\n{}", doze(|i| format!("pub mod m{i};"))))];
+    arquivos.push(("src/app/mod.rs".into(), format!("pub fn f() {{\n{}}}\n", doze(|i| format!("    crate::m{i}::f{i}(crate::m{i}::N{i});")))));
+    arquivos.extend((1..=12).map(|i| (format!("src/m{i}/mod.rs"), format!("pub fn f{i}(x: u8) {{}}\npub const N{i}: u8 = {i};\n"))));
+    let arquivos: Vec<(&str, &str)> = arquivos.iter().map(|(c, t)| (c.as_str(), t.as_str())).collect();
+    let t = Trabalho::novo("cru-curinga-rust", 10, &arquivos, &["src/app"]);
+    let abertos = doze(|i| format!("use crate::m{i}::*;"));
+    t.escrever("src/app/mod.rs", &format!("{abertos}pub fn f() {{\n{}}}\n", doze(|i| format!("    f{i}(N{i});"))));
+    assert_eq!(t.secao(), format!("{de_app}{NENHUMA_NOVA}"));
+
+    let arquivos = [
+        ("go.mod", GO_MOD),
+        ("app/a.go", "package app\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\nfunc A() { x.F(); x.G(); y.H() }\n"),
+        ("x/x.go", "package x\nfunc F() {}\nfunc G() {}\n"),
+        ("y/y.go", "package y\nfunc H() {}\n"),
+    ];
+    let t = Trabalho::novo("cru-curinga-go", 1, &arquivos, &["app"]);
+    t.escrever("app/a.go", "package app\nimport (\n\t. \"ex.com/app/x\"\n\t. \"ex.com/app/y\"\n)\nfunc A() { F(); G(); H() }\n");
+    assert_eq!(t.secao(), format!("app: pastas externas 2 → 2; nomes externos 3 → 0; imports curinga 0 → 2; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+}
+
+/// Conta o import que traz de fora da pasta, e cada um uma vez: não o de dentro dela, o de biblioteca, nem o sem alvo.
+#[test]
+fn so_conta_o_curinga_do_que_e_de_fora_da_pasta() {
+    let arquivos = [
+        ("src/app/a.ts", "export * from './b';\nexport * from '../m1';\nexport * from 'react';\nexport * from './nao-existe';\n"),
+        ("src/app/b.ts", "import * as m1 from '../m1';\nguardar(m1);\nm1.a();\nmostrar({ ...m1 });\n"),
+        ("src/app/dentro/c.ts", "export * from '../b';\n"),
+        ("src/m1.ts", "export const a = 1;\n"),
+    ];
+    let de = |pasta: &str| {
+        let Crua { nomes, curingas, .. } = crua("cru-curinga-de-fora", &arquivos, pasta);
+        (nomes, curingas)
+    };
+    // `a.ts` e `b.ts` abrem o `m1`; o `a` que `b.ts` escreve continua um nome.
+    assert_eq!(de("src/app"), (1, 2));
+    assert_eq!(de("src/app/dentro"), (0, 1), "`b.ts` é de fora de `dentro`");
+    assert_eq!(de("src"), (0, 0));
+}
+
+/// O módulo que chega por uma fachada da própria pasta é de fora; o enum, por onde quer que chegue, é um nome.
+#[test]
+fn em_rust_o_curinga_e_seguido_pelos_repasses() {
+    let de = |tag: &str, app: &str| {
+        let arquivos = [
+            ("Cargo.toml", CRATE),
+            ("src/lib.rs", "pub mod app;\npub mod libs;\npub mod m1;\n"),
+            ("src/m1.rs", "pub fn carregar() {}\npub enum Erro { A, B }\npub mod dentro {\n    pub fn outro() {}\n}\n"),
+            ("src/libs/mod.rs", "pub use crate::m1;\npub use crate::m1::Erro;\n"),
+            ("src/app/mod.rs", app),
+            ("src/app/fachada.rs", "pub use crate::m1;\n"),
+        ];
+        crua(tag, &arquivos, "src/app").curingas
+    };
+    assert_eq!(de("cru-curinga-direto", "use crate::m1::*;\npub fn f() {\n    carregar();\n}\n"), 1);
+    assert_eq!(de("cru-curinga-fachada", "use crate::libs::m1::*;\npub fn f() {\n    carregar();\n}\n"), 1);
+    assert_eq!(de("cru-curinga-use-de-use", "use crate::libs::m1;\nuse m1::dentro::*;\npub fn f() {\n    outro();\n}\n"), 1);
+    assert_eq!(de("cru-curinga-de-dentro", "mod fachada;\nuse fachada::m1::*;\npub fn f() {\n    carregar();\n}\n"), 1);
+    assert_eq!(de("cru-curinga-so-de-dentro", "mod fachada;\nuse fachada::*;\npub fn f() {\n    m1::carregar();\n}\n"), 0);
+    for (tag, caminho) in [("cru-curinga-enum", "m1::Erro"), ("cru-curinga-enum-fachada", "libs::Erro"), ("cru-curinga-enum-modulo", "libs::m1::Erro")] {
+        assert_eq!(de(tag, &format!("use crate::{caminho}::*;\npub fn f() {{\n    let _ = A;\n}}\n")), 0, "{caminho}");
+    }
+}
+
 // ---------------------------------------------------------------- o que mais ela promete
 
 /// O outro lado das linhas 1 e 2: largar metade dos módulos tira os nomes deles.
@@ -372,7 +445,7 @@ fn desfazer_a_dependencia_diminui_os_nomes() {
     let t = doze_modulos("cru-desfaz");
     let metade: String = usa_os_doze(|i| format!("../m{i}")).lines().enumerate().filter(|(k, _)| k % 12 < 6).map(|(_, l)| format!("{l}\n")).collect();
     t.escrever("src/app/a.ts", &metade);
-    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 6; nomes externos 24 → 12; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 6; nomes externos 24 → 12; imports curinga 0 → 0; arquivos 1 → 1\n{NENHUMA_NOVA}"));
 }
 
 /// Num arquivo só, os 12 `formatar` precisam de nomes diferentes, e a conta não cai.
@@ -386,7 +459,7 @@ fn juntar_os_modulos_num_arquivo_nao_diminui_os_nomes() {
     }
     t.escrever("src/libs.ts", &juntos);
     t.escrever("src/app/a.ts", &imports);
-    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("src/app: pastas externas 12 → 1; nomes externos 24 → 24; imports curinga 0 → 0; arquivos 1 → 1\n{NENHUMA_NOVA}"));
 }
 
 /// Em Rust um arquivo pode ter vários módulos escritos nele, cada um com o seu `formatar`: o lugar é o módulo.
@@ -415,7 +488,7 @@ fn em_rust_o_lugar_e_o_modulo_mesmo_com_todos_num_arquivo() {
     t.escrever("src/lib.rs", "pub mod app;\npub mod libs;\n");
     t.escrever("src/libs/mod.rs", &(1..=4).map(|i| format!("pub mod m{i} {{\n{modulo}}}\n")).collect::<String>());
     t.escrever("src/app/mod.rs", &usa("crate::libs::"));
-    assert_eq!(t.secao(), format!("src/app: pastas externas 4 → 1; nomes externos 8 → 8; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("src/app: pastas externas 4 → 1; nomes externos 8 → 8; imports curinga 0 → 0; arquivos 1 → 1\n{NENHUMA_NOVA}"));
 }
 
 /// Em Go o lugar é o pacote: o mesmo nome em dois pacotes são dois, usado por quantos arquivos for.
@@ -436,7 +509,7 @@ fn em_go_o_lugar_e_o_pacote() {
     t.escrever("app/a.go", &usa("libs/"));
     t.escrever("app/b.go", &usa("libs/").replace("func A", "func B"));
     assert!(t.na_tela().is_empty());
-    assert_eq!(t.secao(), format!("app: pastas externas 2 → 2; nomes externos 2 → 2; arquivos 2 → 2\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("app: pastas externas 2 → 2; nomes externos 2 → 2; imports curinga 0 → 0; arquivos 2 → 2\n{NENHUMA_NOVA}"));
 }
 
 /// O que o projeto inteiro usa conta como o resto: a área virar comum, por causa das outras pastas, não muda os números.
@@ -450,7 +523,7 @@ fn a_area_que_vira_comum_nao_muda_os_numeros() {
         t.escrever(&format!("{p}/p.go"), &format!("package {p}\nimport \"ex.com/app/y\"\nfunc P() {{ y.F() }}\n"));
     }
     assert!(t.na_tela().is_empty(), "`y` virou comum");
-    assert_eq!(t.secao(), format!("app: pastas externas 2 → 2; nomes externos 2 → 2; arquivos 1 → 1\n{NENHUMA_NOVA}"));
+    assert_eq!(t.secao(), format!("app: pastas externas 2 → 2; nomes externos 2 → 2; imports curinga 0 → 0; arquivos 1 → 1\n{NENHUMA_NOVA}"));
 }
 
 /// E o contrário: a área que deixa de ser comum traz à tela uma pasta em que ninguém mexeu, e os números dizem isso.
@@ -475,7 +548,7 @@ fn a_pasta_que_aparece_sem_mudar_traz_os_mesmos_numeros() {
     let t = Trabalho::novo("cru-deixa-de-ser-comum", 1, &arquivos, &["outra"]);
     std::fs::remove_dir_all(t.tmp.0.join("p4")).unwrap();
     assert_eq!(t.na_tela(), ["app", "outra"]);
-    let novas = "Pastas que passaram a aparecer: app (acoplamento: pastas externas 2 → 2; nomes externos 2 → 2)\n";
+    let novas = "Pastas que passaram a aparecer: app (acoplamento: pastas externas 2 → 2; nomes externos 2 → 2; imports curinga 0 → 0)\n";
     assert!(t.secao().ends_with(novas), "{}", t.secao());
 }
 
@@ -490,7 +563,7 @@ fn a_pasta_enviada_que_muda_de_lugar_e_achada() {
     // `b.ts` nasceu depois do envio: dos arquivos de antes havia um, e é ele que se acha.
     let secao = t.secao();
     let achada = "src/app: agora em src/nucleo/tela (1 de 1 arquivos, pelo nome e pelo tamanho): \
-                  pastas externas 12 → 12; nomes externos 24 → 24; arquivos 1 → 2\n";
+                  pastas externas 12 → 12; nomes externos 24 → 24; imports curinga 0 → 0; arquivos 1 → 2\n";
     assert!(secao.starts_with(achada), "{secao}");
     assert!(!secao.contains("src/nucleo/tela (acoplamento"), "{secao}");
 }
@@ -523,10 +596,10 @@ fn incremental_da_o_mesmo_que_do_zero() {
     analisador.analisar(&config, |_, _| {}).unwrap();
     let do_zero = || Analisador::novo(&t.tmp.0).analisar_com_cruas(&config).unwrap().1;
     let (_, cruas) = analisador.analisar_com_cruas(&config).unwrap();
-    assert_eq!(cruas["src/app"], Crua { pastas: 12, nomes: 24, arquivos: 1, grupos: Some(0) });
+    assert_eq!(cruas["src/app"], Crua { pastas: 12, nomes: 24, curingas: 0, arquivos: 1, grupos: Some(0) });
     assert_eq!(cruas, do_zero());
     t.escrever("src/app/a.ts", "import { n1 } from '../m1';\nn1;\n");
     let (_, cruas) = analisador.analisar_com_cruas(&config).unwrap();
-    assert_eq!(cruas["src/app"], Crua { pastas: 1, nomes: 1, arquivos: 1, grupos: Some(0) });
+    assert_eq!(cruas["src/app"], Crua { pastas: 1, nomes: 1, curingas: 0, arquivos: 1, grupos: Some(0) });
     assert_eq!(cruas, do_zero());
 }

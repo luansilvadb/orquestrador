@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// O que a partida conta, que não é o que as linhas de baixo contam.
 pub(super) const SOBRE_A_PARTIDA: &str = "Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, \
-                               cada nome pelo lugar onde está definido e os grupos só pelos imports.\n";
+                               cada nome pelo lugar onde está definido e os grupos só pelos imports. \
+                               O que vem por um import curinga não entra nos nomes.\n";
 
 /// O texto das pastas de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz, e
 /// `config`, a da análise de onde elas vieram. As

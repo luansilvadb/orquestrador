@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(super) struct Partida {
     pub pastas_externas: usize,
     pub nomes_externos: usize,
+    /// Os imports curinga de fora: se sobem enquanto os nomes caem, pode ter sido só a troca de uns pelos outros.
+    pub curingas: usize,
     /// Os arquivos de código sob a pasta que entram na análise.
     pub arquivos: usize,
     /// Os grupos só por import, quando a tela mostra a pasta pelos grupos dela: são outra conta, e o número pode diferir.
@@ -27,8 +29,8 @@ pub(super) struct Partida {
 impl Partida {
     pub(super) fn linha(&self) -> String {
         let grupos = self.grupos.map_or(String::new(), |g| format!("; grupos por import {g}"));
-        let (pastas, nomes, arquivos) = (self.pastas_externas, self.nomes_externos, self.arquivos);
-        format!("pastas externas {pastas}; nomes externos {nomes}; arquivos {arquivos}{grupos}")
+        let (pastas, nomes, curingas, arquivos) = (self.pastas_externas, self.nomes_externos, self.curingas, self.arquivos);
+        format!("pastas externas {pastas}; nomes externos {nomes}; imports curinga {curingas}; arquivos {arquivos}{grupos}")
     }
 }
 
@@ -147,6 +149,7 @@ impl Acompanhamento {
             let depois = agora.crua(mudou.map_or(pasta, |m| m.para));
             let _ = write!(t, "pastas externas {} → {}", antes.pastas_externas, depois.pastas);
             let _ = write!(t, "; nomes externos {} → {}", antes.nomes_externos, depois.nomes);
+            let _ = write!(t, "; imports curinga {} → {}", antes.curingas, depois.curingas);
             let _ = write!(t, "; arquivos {} → {}", antes.arquivos, depois.arquivos);
             if let Some(grupos) = antes.grupos {
                 let _ = write!(t, "; grupos por import {grupos} → {}", quantos_grupos(&depois));
@@ -177,7 +180,10 @@ impl Acompanhamento {
             let (a, d) = (antes.crua(de_antes), agora.crua(pasta));
             let numeros = match *tipo {
                 COESAO => format!("grupos por import {} → {}", quantos_grupos(&a), quantos_grupos(&d)),
-                _ => format!("pastas externas {} → {}; nomes externos {} → {}", a.pastas, d.pastas, a.nomes, d.nomes),
+                _ => format!(
+                    "pastas externas {} → {}; nomes externos {} → {}; imports curinga {} → {}",
+                    a.pastas, d.pastas, a.nomes, d.nomes, a.curingas, d.curingas
+                ),
             };
             novas.push(format!("{} ({tipo}: {numeros})", nome_do_modulo(&self.projeto, pasta)));
         }
@@ -209,9 +215,9 @@ impl Foto {
     }
 
     fn partida(&self, pasta: &str) -> Partida {
-        let Crua { pastas, nomes, arquivos, grupos } = self.crua(pasta);
+        let Crua { pastas, nomes, curingas, arquivos, grupos } = self.crua(pasta);
         let pelos_grupos = self.mostradas.contains(&(pasta.to_string(), COESAO));
-        Partida { pastas_externas: pastas, nomes_externos: nomes, arquivos, grupos: grupos.filter(|_| pelos_grupos) }
+        Partida { pastas_externas: pastas, nomes_externos: nomes, curingas, arquivos, grupos: grupos.filter(|_| pelos_grupos) }
     }
 }
 
@@ -330,15 +336,15 @@ mod tests {
     }
 
     #[test]
-    fn os_quatro_numeros_de_cada_pasta_enviada() {
+    fn os_numeros_de_cada_pasta_enviada() {
         let t = pequeno("partida");
         let (a, texto) = registrado(&t, &LIMITE_1);
-        let app = Partida { pastas_externas: 2, nomes_externos: 3, arquivos: 2, grupos: None };
+        let app = Partida { pastas_externas: 2, nomes_externos: 3, curingas: 0, arquivos: 2, grupos: None };
         // Sem passar do limite, as pastas e os nomes também são medidos.
-        let loja = Partida { pastas_externas: 1, nomes_externos: 1, arquivos: 6, grupos: Some(2) };
+        let loja = Partida { pastas_externas: 1, nomes_externos: 1, curingas: 0, arquivos: 6, grupos: Some(2) };
         assert_eq!(partidas(&a), BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
-        assert!(texto.contains("\napp\nPartida: pastas externas 2; nomes externos 3; arquivos 2\n"), "{texto}");
-        assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; arquivos 6; grupos por import 2\n"), "{texto}");
+        assert!(texto.contains("\napp\nPartida: pastas externas 2; nomes externos 3; imports curinga 0; arquivos 2\n"), "{texto}");
+        assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; imports curinga 0; arquivos 6; grupos por import 2\n"), "{texto}");
     }
 
     #[test]
@@ -356,9 +362,9 @@ mod tests {
         write(&t.0, "z/z.go", "package z\nfunc Z() {}\n");
         assert_eq!(
             a.comparar().unwrap(),
-            "app: pastas externas 2 → 1; nomes externos 3 → 1; arquivos 2 → 3\n\
+            "app: pastas externas 2 → 1; nomes externos 3 → 1; imports curinga 0 → 0; arquivos 2 → 3\n\
              loja: não existe mais\n\
-             Pastas que passaram a aparecer: x (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2)\n"
+             Pastas que passaram a aparecer: x (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2; imports curinga 0 → 0)\n"
         );
     }
 
@@ -369,14 +375,14 @@ mod tests {
         // Um import liga os dois grupos: resta um, e a pasta ainda depende de `y`, então vem medida.
         write(&t.0, "loja/b_nota/b.go", "package b\nimport (\n\t\"ex.com/app/loja/c_frete\"\n\t\"ex.com/app/y\"\n)\nfunc B() { y.H(); c.C() }\n");
         let ligada = a.comparar().unwrap();
-        assert!(ligada.contains("loja: pastas externas 1 → 1; nomes externos 1 → 1; arquivos 6 → 6; grupos por import 2 → 1\n"), "{ligada}");
+        assert!(ligada.contains("loja: pastas externas 1 → 1; nomes externos 1 → 1; imports curinga 0 → 0; arquivos 6 → 6; grupos por import 2 → 1\n"), "{ligada}");
         // Sem depender de ninguém e com um grupo só, a tela não a mostra, e o número continua exato.
         write(&t.0, "loja/b_nota/b.go", "package b\nfunc B() {}\n");
         for pasta in ["c_frete", "d_frete", "f_frete"] {
             std::fs::remove_dir_all(t.0.join("loja").join(pasta)).unwrap();
         }
         let solta = a.comparar().unwrap();
-        assert!(solta.contains("loja: pastas externas 1 → 0; nomes externos 1 → 0; arquivos 6 → 3; grupos por import 2 → 1\n"), "{solta}");
+        assert!(solta.contains("loja: pastas externas 1 → 0; nomes externos 1 → 0; imports curinga 0 → 0; arquivos 6 → 3; grupos por import 2 → 1\n"), "{solta}");
     }
 
     #[test]
@@ -388,7 +394,7 @@ mod tests {
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         let texto = super::super::texto_para_chat(&t.0, &config, &r.violacoes);
         // Sem a pasta excluída nos arquivos, e com os nomes da pasta que só viola a coesão.
-        assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; arquivos 6; grupos por import 2\n"), "{texto}");
+        assert!(texto.contains("\nloja\nPartida: pastas externas 1; nomes externos 1; imports curinga 0; arquivos 6; grupos por import 2\n"), "{texto}");
         assert_eq!(texto, registro);
         assert!(texto.ends_with("- frete: d_frete/, c_frete/, f_frete/\n"), "o texto acaba nos números e nos lugares: {texto}");
     }
@@ -401,7 +407,7 @@ mod tests {
         let config = Config { limite: 1, excluidas: vec!["y".into()] };
         enviar(&a, &t, &config, |pasta| pasta == "loja");
         let texto = a.comparar().unwrap();
-        assert!(texto.starts_with("app: pastas externas 1 → 1; nomes externos 2 → 2; arquivos 2 → 2\n"), "{texto}");
+        assert!(texto.starts_with("app: pastas externas 1 → 1; nomes externos 2 → 2; imports curinga 0 → 0; arquivos 2 → 2\n"), "{texto}");
     }
 
     /// O limite só escolhe o que a tela mostra: mudá-lo no meio do trabalho não pode apagar o antes.
@@ -412,7 +418,7 @@ mod tests {
         write(&t.0, "app/a.go", "package app\nimport \"ex.com/app/x\"\nfunc A() { x.F() }\n");
         enviar(&a, &t, &Config { limite: 0, excluidas: Vec::new() }, |pasta| pasta == "loja");
         let texto = a.comparar().unwrap();
-        assert!(texto.starts_with("app: pastas externas 2 → 1; nomes externos 3 → 1; arquivos 2 → 2\n"), "{texto}");
+        assert!(texto.starts_with("app: pastas externas 2 → 1; nomes externos 3 → 1; imports curinga 0 → 0; arquivos 2 → 2\n"), "{texto}");
     }
 
     #[test]
@@ -447,7 +453,7 @@ mod tests {
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
         drop(a.preparar(&config, &r.violacoes).unwrap());
         assert_eq!(partidas(&a), antes.0);
-        assert!(a.comparar().unwrap().contains("app: pastas externas 2 → 2; nomes externos 3 → 3; arquivos 2 → 3\n"));
+        assert!(a.comparar().unwrap().contains("app: pastas externas 2 → 2; nomes externos 3 → 3; imports curinga 0 → 0; arquivos 2 → 3\n"));
     }
 
     #[test]

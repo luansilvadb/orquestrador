@@ -397,7 +397,7 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
     assert_eq!((a.valor, a.comuns.clone()), (3, vec!["comum".to_string()]));
 
     let de_m = "m\n\
-                Partida: pastas externas 5; nomes externos 5; arquivos 4\n\
+                Partida: pastas externas 5; nomes externos 5; imports curinga 0; arquivos 4\n\
                 Acoplamento eferente (Ce): 3 áreas.\n\
                 - ui:\n\
                 \x20 - ui/a (mesmo pacote): m.go:3, sub/s.go:3\n\
@@ -411,7 +411,7 @@ fn no_texto_uma_linha_por_area_com_as_pastas_dela_e_as_comuns_no_fim() {
                 Comuns ao projeto, fora da conta de áreas: comum\n";
     // Em `m/sub`, o que `m` detalha só se cita; a área de dentro de `m` é só dela.
     let de_sub = "m/sub\n\
-                  Partida: pastas externas 5; nomes externos 5; arquivos 1\n\
+                  Partida: pastas externas 5; nomes externos 5; imports curinga 0; arquivos 1\n\
                   Acoplamento eferente (Ce): 3 áreas.\n\
                   Ligações detalhadas em m: ui/a, y (2)\n\
                   - m/irmao:\n\

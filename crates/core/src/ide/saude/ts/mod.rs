@@ -220,6 +220,10 @@ impl Leitor for Ts {
             }
         }
         ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: certo(i)? })));
+        // Um import pode ter mais de um uso sem nome. Eles vêm em ordem.
+        let mut abertos = fonte.curingas.clone();
+        abertos.dedup();
+        ligacoes.extend(abertos.into_iter().filter_map(|i| Some(Ligacao::Tudo(Ponto::tudo(certo(i)?)))));
         for chamada in &fonte.chamadas {
             let (argumentos, linha, coluna) = (chamada.argumentos, chamada.linha, chamada.coluna);
             match &chamada.destino {

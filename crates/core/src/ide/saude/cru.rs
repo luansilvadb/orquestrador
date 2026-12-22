@@ -7,6 +7,9 @@
 //! dela, não muda a conta. O que se segue é só o repasse escrito (`export … from`, `export { a }` do que se importou,
 //! `pub use`). A busca para, e o nome fica com o último lugar certo, onde alguém faz coisa nova do que recebeu (um objeto
 //! com os módulos dentro, como o de um `module.exports`, ou uma função que só chama outra) e onde dois repasses discordam.
+//!
+//! Um import curinga (`use x::*`, `import . "x"`, `export * from`, o módulo inteiro passado como valor) não diz os nomes que
+//! traz, e trocar por ele os imports escritos baixa os nomes sem desfazer dependência nenhuma: ele é contado à parte.
 use super::caminho::{ate_a_raiz, pasta_de, sob};
 use super::julgamento::Julgado;
 use super::leitor::{Oferta, Ponto, TUDO};
@@ -24,6 +27,8 @@ pub(super) struct Crua {
     pub pastas: usize,
     /// Pares distintos (lugar onde está definido, nome) dos nomes usados de fora.
     pub nomes: usize,
+    /// Os imports curinga do que é de fora, cujos nomes não estão em `nomes`.
+    pub curingas: usize,
     /// Os arquivos de código.
     pub arquivos: usize,
     /// `Grafo::grupos_por_import`; `None` quando a coesão está em dúvida.
@@ -127,8 +132,9 @@ pub(super) fn medir<'a>(grafo: &Grafo, codigo: impl Iterator<Item = (&'a str, &'
     let ofertas = Ofertas::de(codigo.clone().flat_map(|(_, julgado)| &julgado.ofertas));
     let mut definicoes: HashMap<&Ponto, Definicao> = HashMap::new();
     let mut nomes: HashMap<&str, HashSet<&Definicao>> = HashMap::new();
+    let mut curingas: HashMap<&str, usize> = HashMap::new();
     let mut arquivos: HashMap<&str, usize> = HashMap::new();
-    for ponto in codigo.clone().flat_map(|(_, julgado)| &julgado.usados) {
+    for ponto in codigo.clone().flat_map(|(_, julgado)| julgado.usados.iter().chain(&julgado.abertos)) {
         definicoes.entry(ponto).or_insert_with(|| {
             let caminho: Vec<&str> = ponto.caminho.iter().map(String::as_str).collect();
             ofertas.definicao(&ponto.lugar, &caminho, &mut PASSOS.clone())
@@ -138,6 +144,17 @@ pub(super) fn medir<'a>(grafo: &Grafo, codigo: impl Iterator<Item = (&'a str, &'
         for pasta in ate_a_raiz(pasta_de(arquivo)) {
             *arquivos.entry(pasta).or_default() += 1;
         }
+        // Da primeira pasta que contém também o lugar para cima, o que há nele é de dentro.
+        let de_fora = |lugar: &'a str| ate_a_raiz(pasta_de(arquivo)).take_while(move |pasta| !sob(lugar, pasta));
+        for ponto in &julgado.abertos {
+            let (lugar, nome) = &definicoes[ponto];
+            // O de um enum que chega por um repasse é um nome, e está entre os usados.
+            if nome.last() == Some(&TUDO) {
+                for pasta in de_fora(lugar) {
+                    *curingas.entry(pasta).or_default() += 1;
+                }
+            }
+        }
         for (i, ponto) in julgado.usados.iter().enumerate() {
             let definicao @ (lugar, nome) = &definicoes[ponto];
             // O módulo inteiro só conta quando nada dele é citado pelo nome. Eles vêm em ordem: o que o arquivo escreve mais
@@ -146,8 +163,7 @@ pub(super) fn medir<'a>(grafo: &Grafo, codigo: impl Iterator<Item = (&'a str, &'
             if nome.last() == Some(&TUDO) || nome.is_empty() && mais_dentro() {
                 continue;
             }
-            // Da primeira pasta que contém também o lugar para cima, o nome é de dentro.
-            for pasta in ate_a_raiz(pasta_de(arquivo)).take_while(|pasta| !sob(lugar, pasta)) {
+            for pasta in de_fora(lugar) {
                 nomes.entry(pasta).or_default().insert(definicao);
             }
         }
@@ -160,6 +176,7 @@ pub(super) fn medir<'a>(grafo: &Grafo, codigo: impl Iterator<Item = (&'a str, &'
     let de = |pasta: &str| Crua {
         pastas: grafo.externos().get(pasta).map_or(0, HashMap::len),
         nomes: nomes.get(pasta).map_or(0, quantos),
+        curingas: curingas.get(pasta).copied().unwrap_or_default(),
         arquivos: arquivos.get(pasta).copied().unwrap_or_default(),
         grupos: grafo.grupos_por_import(pasta),
     };

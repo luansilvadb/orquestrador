@@ -155,6 +155,7 @@ impl Leitor for Go {
             match apelido.as_deref() {
                 Some(".") => {
                     ligacoes.push(Ligacao::Curinga { alvo: alvo.clone() });
+                    ligacoes.push(Ligacao::Tudo(Ponto::tudo(alvo.clone())));
                     let dele = fonte.soltas.iter().filter(|nome| destino.is_some_and(|d| d.funcoes.contains(*nome)));
                     // Nem a expressão de método `T.M(x, …)` de um tipo dele.
                     let de_tipo = fonte.usos.iter().filter(|u| {

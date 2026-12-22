@@ -95,13 +95,22 @@ pub(super) fn de(indice: &Indice, nome: &str, fonte: &Fonte, imports: &[ImportBr
     let pontos: Vec<Option<Ponto>> = (0..destinos.len()).map(|i| arquivo.ponto(i, &destinos, SALTOS)).collect();
     arquivo.caminhos(imports, resolvidos, &pontos, &mut usados);
     arquivo.usos(&destinos, &mut usados);
-    for uso in fonte.usos.iter().filter(|u| u.nome.is_none() && !u.de_macro) {
-        match arquivo.glob(uso) {
-            Some(Ligacao::Nome { alvo, nome, .. }) => {
-                usados.nomes.entry((alvo, nome)).or_insert(1);
-            }
-            outro => ligacoes.extend(outro),
+    for (uso, ponto) in fonte.usos.iter().zip(&pontos).filter(|(u, _)| u.nome.is_none() && !u.de_macro) {
+        let ligacao = arquivo.glob(uso);
+        if let Some(Ligacao::Nome { alvo, nome, .. }) = ligacao {
+            usados.nomes.entry((alvo, nome)).or_insert(1);
+            continue;
         }
+        // Para a medida crua, o caminho escrito, que ela segue pelos repasses; sem ele, o arquivo do módulo.
+        let do_modulo = match &ligacao {
+            Some(Ligacao::Curinga { alvo }) => Some(Ponto { lugar: alvo.clone(), caminho: Vec::new() }),
+            _ => None,
+        };
+        if let Some(mut ponto) = ponto.clone().or(do_modulo) {
+            ponto.caminho.push(TUDO.to_string());
+            ligacoes.push(Ligacao::Tudo(ponto));
+        }
+        ligacoes.extend(ligacao);
     }
     // O que só um repasse liga ao módulo não chegou acima. Do módulo inteiro, `usos` já disse se conta.
     for (uso, ponto) in fonte.usos.iter().zip(&pontos) {

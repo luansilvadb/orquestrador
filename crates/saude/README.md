@@ -28,9 +28,10 @@ A área, a área comum e a palavra em comum escolhem o que a tela mostra. A linh
 
 - `pastas externas`: as pastas reais de que se depende, também as comuns ao projeto. É só contexto: juntar arquivos numa pasta baixa o número.
 - `nomes externos`: cada nome usado de fora, pelo lugar onde está definido (o arquivo em TypeScript e JavaScript, o módulo em Rust, o pacote em Go). As reexportações são seguidas até a definição (`export … from`, `export * as`, `pub use`), então passar os módulos por uma fachada não muda o número.
+- `imports curinga`: os imports que trazem algo de fora sem dizer o nome (`use x::*`, `import . "x"`, `export * from`, o módulo inteiro passado como valor). O que vem por eles não entra nos `nomes externos`: nomes que caem com curingas que sobem podem ser só essa troca, sem nenhuma dependência a menos. O `use` de um enum (`use x::Erro::*`) conta como o nome dele.
 - `grupos por import`: sem juntar por nome-base nem por palavra em comum. Pôr cada grupo na sua subpasta resolve, e o número cai.
 
-A pasta enviada que mudou de lugar é procurada pelos arquivos dela, e as que passaram a aparecer na tela saem com os números crus. O que a medida crua não vê: o que alguém monta com o que importou (um objeto com os módulos dentro, como o de um `module.exports`, ou uma função que só chama outra) é um nome novo, e um import sem nome, como o curinga, só conta nas pastas.
+A pasta enviada que mudou de lugar é procurada pelos arquivos dela, e as que passaram a aparecer na tela saem com os números crus. O que a medida crua não vê: o que alguém monta com o que importou (um objeto com os módulos dentro, como o de um `module.exports`, ou uma função que só chama outra) é um nome novo.
 
 Preferência (o limite de áreas e as pastas excluídas, por projeto) na seção `saude` do `estado` (`PreferenciaSaude`).
 

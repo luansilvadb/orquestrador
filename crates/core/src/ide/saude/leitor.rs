@@ -80,6 +80,8 @@ pub(crate) enum Ligacao {
     Curinga { alvo: String },
     /// O mesmo que `Nome`, como a medida crua o segue até a definição (`cru`).
     Usado(Ponto),
+    /// O mesmo que `Curinga`, para a medida crua: um por import, com o caminho até `TUDO`.
+    Tudo(Ponto),
     /// O que o arquivo oferece a quem o usa: é por onde a medida crua segue.
     Oferta(Oferta),
 }
@@ -95,6 +97,13 @@ pub(crate) struct Ponto {
     pub lugar: String,
     /// Vazio é o próprio lugar.
     pub caminho: Vec<String>,
+}
+
+impl Ponto {
+    /// Tudo o que há em `lugar`.
+    pub(crate) fn tudo(lugar: String) -> Ponto {
+        Ponto { lugar, caminho: vec![TUDO.to_string()] }
+    }
 }
 
 /// Um nome que um lugar oferece.

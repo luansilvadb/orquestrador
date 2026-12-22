@@ -542,10 +542,10 @@ fn texto_para_o_chat_no_formato_exato() {
     let t = chat("chat");
     let r = analisar(&t.0, &limite(1));
     let esperado = "Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n\
-                    Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports.\n\
+                    Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
                     \n\
                     crates/app/src/painel\n\
-                    Partida: pastas externas 2; nomes externos 6; arquivos 10; grupos por import 2\n\
+                    Partida: pastas externas 2; nomes externos 6; imports curinga 0; arquivos 10; grupos por import 2\n\
                     Acoplamento eferente (Ce): 2 áreas.\n\
                     - crates/ui:\n\
                     \x20 - crates/ui/src (outro pacote): paineis.rs:2, sub/telas.rs:2\n\
@@ -558,7 +558,7 @@ fn texto_para_o_chat_no_formato_exato() {
                     - pedido: total_pedido.rs, itens_pedido.rs, pedido.rs\n\
                     \n\
                     crates/app/src/loja\n\
-                    Partida: pastas externas 0; nomes externos 0; arquivos 7; grupos por import 2\n\
+                    Partida: pastas externas 0; nomes externos 0; imports curinga 0; arquivos 7; grupos por import 2\n\
                     Coesão (LCOM4): 2 componentes.\n\
                     - nota: b_nota.rs, a_nota.rs, e_nota.rs\n\
                     - frete: d_frete.rs, c_frete.rs, f_frete.rs\n";
@@ -598,7 +598,7 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
     // As de 3 áreas antes de `m`, que tem 2.
     assert_eq!(caminhos(&r), ["m/sub", "m/sub/fundo", "m"]);
     let de_m = "m\n\
-                Partida: pastas externas 2; nomes externos 2; arquivos 9; grupos por import 2\n\
+                Partida: pastas externas 2; nomes externos 2; imports curinga 0; arquivos 9; grupos por import 2\n\
                 Acoplamento eferente (Ce): 2 áreas.\n\
                 - fora (mesmo pacote): m.go:2, sub/fundo/f.go:3, sub/s.go:3\n\
                 \x20 Nome, grau 1: fora\n\
@@ -609,21 +609,21 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                 - irmao: irmao/, irmao_vizinho/, sub/\n";
     // O Ce continua o da própria pasta; `m/irmao`, que `m` não detalha por ser de dentro dela, sai por extenso.
     let de_sub = "m/sub\n\
-                  Partida: pastas externas 3; nomes externos 3; arquivos 3\n\
+                  Partida: pastas externas 3; nomes externos 3; imports curinga 0; arquivos 3\n\
                   Acoplamento eferente (Ce): 3 áreas.\n\
                   Ligações detalhadas em m: fora, longe (2)\n\
                   - m/irmao (mesmo pacote): fundo/f.go:4, s.go:5\n\
                   \x20 Nome, grau 1: irmao\n";
     // Dois níveis: o que `m/sub` detalha se cita nela, a mais próxima; `fora`, que ela só cita, continua sendo de `m`.
     let de_fundo = "m/sub/fundo\n\
-                    Partida: pastas externas 3; nomes externos 3; arquivos 1\n\
+                    Partida: pastas externas 3; nomes externos 3; imports curinga 0; arquivos 1\n\
                     Acoplamento eferente (Ce): 3 áreas.\n\
                     Ligações detalhadas em m/sub: m/irmao (1)\n\
                     Ligações detalhadas em m: fora (1)\n\
                     - m/sub/perto (mesmo pacote): f.go:5\n\
                     \x20 Nome, grau 1: perto\n";
     let cabecalho = "Saúde do código: medidas de 3 módulos. São números, não problemas apontados.\n\
-                     Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports.\n";
+                     Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n";
     assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{cabecalho}\n{de_sub}\n{de_fundo}\n{de_m}"));
     // A ordem das violações no texto não muda o que cada uma diz.
     let invertidas = texto_para_chat(&t.0, &limite(1), r.violacoes.iter().rev());
@@ -631,10 +631,10 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
 
     // Sozinha, a aninhada sai completa.
     let sozinha = "Saúde do código: medidas de 1 módulo. São números, não problemas apontados.\n\
-                   Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports.\n\
+                   Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
                    \n\
                    m/sub\n\
-                   Partida: pastas externas 3; nomes externos 3; arquivos 3\n\
+                   Partida: pastas externas 3; nomes externos 3; imports curinga 0; arquivos 3\n\
                    Acoplamento eferente (Ce): 3 áreas.\n\
                    - fora (mesmo pacote): fundo/f.go:3, s.go:3\n\
                    \x20 Nome, grau 1: fora\n\
@@ -652,7 +652,7 @@ fn pasta_de_cima_que_so_viola_a_coesao_nao_e_citada() {
     assert!(!modulo(&r, "m").acoplamento.viola);
     let texto = texto_para_chat(&t.0, &limite(2), &r.violacoes);
     // `m` não detalha ligação nenhuma: `m/sub` sai completa, e a de dentro dela cita só `m/sub`.
-    assert!(texto.contains("\nm/sub\nPartida: pastas externas 3; nomes externos 3; arquivos 3\nAcoplamento eferente (Ce): 3 áreas.\n- fora (mesmo pacote)"), "{texto}");
+    assert!(texto.contains("\nm/sub\nPartida: pastas externas 3; nomes externos 3; imports curinga 0; arquivos 3\nAcoplamento eferente (Ce): 3 áreas.\n- fora (mesmo pacote)"), "{texto}");
     assert!(texto.contains("áreas.\nLigações detalhadas em m/sub: fora, m/irmao (2)\n- m/sub/perto ("), "{texto}");
     assert!(!texto.contains("detalhadas em m:"), "{texto}");
 }
