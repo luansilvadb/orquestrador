@@ -586,15 +586,15 @@ fn alt_shift_r_revela_a_linha_ou_a_raiz(cx: &mut TestAppContext) {
     assert!(aviso == "Pasta não encontrada: " || aviso == "Não é uma pasta: ", "{aviso:?}");
 }
 
-/// Mexe no clipboard de arquivos do Windows: rodando junto de `copiar_recortar_e_colar_pelo_clipboard_de_arquivos`, um
-/// estraga o do outro. Rode sozinho.
+/// Mexe no clipboard de arquivos do Windows de verdade: usa sozinho, como
+/// `copiar_recortar_e_colar_pelo_clipboard_de_arquivos`, e devolve o conteúdo do usuário no fim.
 #[gpui_kit::test]
-#[ignore = "usa o clipboard do Windows: cargo test -p orquestrador-arvore testes::teclado -- --ignored"]
 fn ctrl_v_cola_na_pasta_do_cursor_ou_na_raiz(cx: &mut TestAppContext) {
     use orquestrador_core::platform;
-    let _guarda = clipboard::Guarda::new();
+    let vez = clipboard::sozinho();
+    let _guarda = clipboard::Guarda::new(&vez);
     let tmp = projeto("tk-colar");
-    let mut m = montar(cx, &tmp.0);
+    let mut m = montar_sozinho(cx, &tmp.0, &vez);
     let s = Sobras::observar(&mut m);
     m.expandir(&["a", "b"]);
     m.cursor_em("a/um.txt");
@@ -616,5 +616,5 @@ fn ctrl_v_cola_na_pasta_do_cursor_ou_na_raiz(cx: &mut TestAppContext) {
     assert!(!s.segue(&mut m, "ctrl-x"));
     m.esperar();
     let snap = platform::snapshot();
-    assert!(snap.cut && snap.paths.len() == 2, "{snap:?}");
+    assert!(snap.cut && snap.paths.len() == 2, "recorte de 2 itens; cut={} itens={}", snap.cut, snap.paths.len());
 }

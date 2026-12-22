@@ -1,5 +1,6 @@
 //! Testes da árvore numa janela de teste do Kit com o core numa pasta temporária de verdade. Excluir manda os arquivos temporários à Lixeira. Recortar,
-//! copiar e colar usam o clipboard de arquivos do Windows de verdade: o teste guarda o conteúdo do usuário e devolve no fim.
+//! copiar e colar usam o clipboard de arquivos do Windows de verdade: cada teste que o confere o usa sozinho (ver
+//! [`clipboard::sozinho`]), guarda o conteúdo do usuário e devolve no fim.
 use crate::{EventoArvore, Explorador};
 use gpui_kit::base::Root;
 use orquestrador_core::ide::files::{Exclusao, Falha};
@@ -54,9 +55,23 @@ struct Mesa {
     arvore: Entity<Explorador>,
     eventos: Rc<RefCell<Vec<EventoArvore>>>,
     cx: VisualTestContext,
+    /// A vez no clipboard, junto com os outros testes. `None` em quem já o usa sozinho.
+    _vez: Option<clipboard::Junto>,
 }
 
 fn montar(cx: &mut TestAppContext, raiz: &Path) -> Mesa {
+    let vez = clipboard::junto();
+    let mut m = montar_sem_pedir_a_vez(cx, raiz);
+    m._vez = Some(vez);
+    m
+}
+
+/// Para o teste que confere o clipboard e já o usa sozinho: pedir a vez de novo travaria o teste nele mesmo.
+fn montar_sozinho(cx: &mut TestAppContext, raiz: &Path, _vez: &clipboard::Sozinho) -> Mesa {
+    montar_sem_pedir_a_vez(cx, raiz)
+}
+
+fn montar_sem_pedir_a_vez(cx: &mut TestAppContext, raiz: &Path) -> Mesa {
     let raiz = raiz.to_path_buf();
     let (janela, arvore) = cx.update(|cx| {
         gpui_kit::init(cx);
@@ -75,7 +90,7 @@ fn montar(cx: &mut TestAppContext, raiz: &Path) -> Mesa {
         cx.subscribe(&arvore, move |_, ev: &EventoArvore, _| e.borrow_mut().push(ev.clone())).detach();
     });
     let vcx = VisualTestContext::from_window(janela.into(), cx);
-    let mut m = Mesa { janela, arvore, eventos, cx: vcx };
+    let mut m = Mesa { janela, arvore, eventos, cx: vcx, _vez: None };
     m.esperar();
     m
 }
@@ -743,10 +758,29 @@ fn minimizada_para_a_atualizacao_e_restaurar_retoma(cx: &mut TestAppContext) {
 
 /// Guarda o clipboard do usuário (os formatos em memória global) e devolve tudo ao sair, mesmo com o teste falhando.
 mod clipboard {
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+
+    /// O `OpenClipboard` sem janela não separa as threads do mesmo processo: duas "abrem" juntas, e o `CloseClipboard` de
+    /// uma fecha o da outra no meio da leitura, que volta vazia ou com o caminho pela metade. Abrir um menu da árvore já
+    /// lê o clipboard, então todo teste com a árvore na tela pede a vez aqui: os que não conferem o que foi lido, juntos;
+    /// os que conferem o clipboard, sozinhos.
+    static VEZ: RwLock<()> = RwLock::new(());
+
+    pub type Junto = RwLockReadGuard<'static, ()>;
+    pub type Sozinho = RwLockWriteGuard<'static, ()>;
+
+    // Um teste que falhou com a vez na mão não derruba os seguintes.
+    pub fn junto() -> Junto {
+        VEZ.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn sozinho() -> Sozinho {
+        VEZ.write().unwrap_or_else(PoisonError::into_inner)
+    }
 
     pub struct Guarda(pub Vec<(u32, Vec<u8>)>);
 
@@ -819,7 +853,8 @@ mod clipboard {
     }
 
     impl Guarda {
-        pub fn new() -> Guarda {
+        /// Só quem usa o clipboard sozinho: com outro teste lendo junto, o do usuário podia ser guardado pela metade.
+        pub fn new(_vez: &Sozinho) -> Guarda {
             Guarda(ler())
         }
     }
@@ -834,36 +869,47 @@ mod clipboard {
 #[gpui_kit::test]
 fn copiar_recortar_e_colar_pelo_clipboard_de_arquivos(cx: &mut TestAppContext) {
     use orquestrador_core::platform;
-    let guarda = clipboard::Guarda::new();
+    // A vez sai depois da guarda: o clipboard do usuário volta ainda sem ninguém lendo junto.
+    let vez = clipboard::sozinho();
+    let guarda = clipboard::Guarda::new(&vez);
     let tmp = Tmp::new("clipboard");
     exemplo(&tmp.0);
-    let mut m = montar(cx, &tmp.0);
+    let mut m = montar_sozinho(cx, &tmp.0, &vez);
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let raiz = canon(&tmp.0);
     let no_clip = || platform::snapshot().paths.iter().map(|p| canon(p)).collect::<Vec<_>>();
+    // Na falha, só a contagem: os caminhos no clipboard podem ser do usuário, se ele copiou algo no meio do teste.
+    let so_tem = |rel: &str| {
+        let itens = no_clip();
+        assert!(itens == [raiz.join(rel)], "o clipboard devia ter só {rel}; tem {} item(ns) e não é esse", itens.len());
+    };
 
     // Copiar: o clipboard do Windows passa a ter o arquivo, e colar numa pasta duplica.
     m.clicar("README.md");
     m.tecla("ctrl-c");
     m.esperar();
-    assert_eq!(no_clip(), [raiz.join("README.md")]);
-    assert!(!platform::snapshot().cut);
+    so_tem("README.md");
+    assert!(!platform::snapshot().cut, "copiar: o clipboard ficou marcado como recorte");
     m.clicar("dados");
     m.tecla("ctrl-v");
     m.esperar();
-    assert!(tmp.0.join("dados/README.md").is_file() && tmp.0.join("README.md").is_file(), "copiar e colar");
-    assert_eq!(no_clip(), [raiz.join("README.md")], "colar uma cópia mantém o clipboard");
+    assert!(tmp.0.join("dados/README.md").is_file(), "copiar e colar: a cópia dados/README.md não apareceu");
+    assert!(tmp.0.join("README.md").is_file(), "copiar e colar: o original README.md sumiu");
+    // Colar uma cópia mantém o clipboard.
+    so_tem("README.md");
 
     // Recortar e colar: move, avisa a bancada e esvazia o clipboard.
     m.clicar("debug.log");
     m.tecla("ctrl-x");
     m.esperar();
-    assert!(platform::snapshot().cut);
+    assert!(platform::snapshot().cut, "recortar: o clipboard não ficou marcado como recorte");
     m.clicar("tests");
     m.tecla("ctrl-v");
     m.esperar();
-    assert!(tmp.0.join("tests/debug.log").is_file() && !tmp.0.join("debug.log").exists(), "recortar e colar move");
-    assert!(m.eventos().iter().any(|e| matches!(e, EventoArvore::Movidos(v) if v.iter().any(|x| x.from == "debug.log" && x.to == "tests/debug.log"))));
+    assert!(tmp.0.join("tests/debug.log").is_file(), "recortar e colar: tests/debug.log não apareceu");
+    assert!(!tmp.0.join("debug.log").exists(), "recortar e colar: debug.log continua na origem");
+    let avisou = m.eventos().iter().any(|e| matches!(e, EventoArvore::Movidos(v) if v.iter().any(|x| x.from == "debug.log" && x.to == "tests/debug.log")));
+    assert!(avisou, "recortar e colar: a bancada não foi avisada de que debug.log foi para tests/");
     assert!(no_clip().is_empty(), "o recorte colado sai do clipboard");
 
     // O conteúdo do usuário volta.
