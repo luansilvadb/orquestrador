@@ -1,8 +1,8 @@
 //! O texto de "Adicionar ao Chat": as violações escolhidas, enxutas e com o lugar de cada coisa, para a tela e o `xtask`.
 //! A rota não sugere o que fazer: dá a partida de cada pasta e o critério para julgar o depois (`partida.rs`).
 use super::caminho::sob;
-use super::partida::{arquivos_no_disco, Partida};
-use super::{Localidade, Modulo, Posicao};
+use super::partida::{Acompanhamento, Partida};
+use super::{Config, Localidade, Modulo, Posicao};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -14,18 +14,17 @@ Critério da coesão: resolvida quando os assuntos ficam em pastas próprias. Um
 Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.
 ";
 
-/// O texto de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz. As
+/// O texto de `violacoes` (uma, várias ou todas), na ordem dada. `projeto` é a pasta dele, cujo nome é o da raiz, e
+/// `config`, a da análise de onde elas vieram. As
 /// citações `arquivo:linha` são relativas ao módulo violado. Uma pasta dentro de outra que está no texto não repete as
 /// ligações que a de cima detalha: só diz quais são (`detalhadas_acima`).
 ///
-/// A partida sai do que o módulo traz e de uma listagem do projeto: conta os arquivos também das pastas excluídas e, na
-/// pasta que só viola a coesão, não diz os nomes externos. A exata é a de `Core::registrar_saude`.
-pub fn texto_para_chat<'a>(projeto: &Path, violacoes: impl IntoIterator<Item = &'a Modulo>) -> String {
+/// A partida é a de `Core::registrar_saude`, num registro que se descarta, e por isso analisa o projeto. Se a análise
+/// falhar, o texto sai sem ela.
+pub fn texto_para_chat<'a>(projeto: &Path, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>) -> String {
     let violacoes: Vec<&Modulo> = violacoes.into_iter().collect();
-    let arquivos = arquivos_no_disco(projeto);
-    let partida = |m: &&Modulo| Some(Partida::de(m, arquivos.as_ref()?.iter().filter(|a| sob(a, &m.caminho)).count()));
-    let partidas: Vec<Option<Partida>> = violacoes.iter().map(partida).collect();
-    montar(projeto, &violacoes, &partidas)
+    let medido = Acompanhamento::novo(projeto).registrar(config, violacoes.iter().copied());
+    medido.unwrap_or_else(|_| montar(projeto, &violacoes, &vec![None; violacoes.len()]))
 }
 
 /// O nome de um módulo no texto: o caminho, ou o nome da pasta do projeto para a raiz.

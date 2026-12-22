@@ -140,7 +140,7 @@ impl Leitor for Go {
                     continue;
                 }
                 // O de Go sempre sabe a pasta: não há pacote sem arquivo.
-                Resolucao::Pacote(_) | Resolucao::ProprioPacote(_) | Resolucao::Externa => continue,
+                Resolucao::Pacote(_) | Resolucao::Externa => continue,
             };
             let destino = projeto.indice::<Pacotes>().and_then(|p| p.0.get(alvo.trim_end_matches('/')));
             let declarado = destino.and_then(|d| d.nome.clone());

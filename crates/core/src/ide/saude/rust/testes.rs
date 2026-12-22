@@ -1057,7 +1057,7 @@ fn o_proprio_repositorio_nao_tem_dependencia_entre_crates_que_o_cargo_nao_declar
             println!("    isolados: {}", nomes(&c.isolados).join(", "));
         }
     }
-    println!("\n=== Adicionar ao Chat ===\n{}", texto_para_chat(raiz, &completa.violacoes));
+    println!("\n=== Adicionar ao Chat ===\n{}", texto_para_chat(raiz, &config(10), &completa.violacoes));
     println!("=== Copiar diagnóstico ===\n{}", completa.diagnostico.texto());
     println!("Análise completa: {} ms; segunda rodada: {} ms", tempo.as_millis(), tempo_da_segunda.as_millis());
     println!("{}", segunda.diagnostico.texto().lines().filter(|l| l.starts_with("Tempo") || l.contains("lidos")).collect::<Vec<_>>().join("\n"));

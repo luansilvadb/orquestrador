@@ -83,7 +83,7 @@ fn um_projeto_real() {
         for aresta in &julgado.arestas {
             let alvo = match &aresta.alvo {
                 Alvo::Arquivos(arquivos) => arquivos[0].clone(),
-                Alvo::Pacote(raiz) | Alvo::ProprioPacote(raiz) => juntar(raiz, "package.json"),
+                Alvo::Pacote(raiz) => juntar(raiz, "package.json"),
             };
             let (de, para) = (membro(&aresta.citacao.arquivo), membro(&alvo));
             if let (Some(de), Some(para)) = (de, para) {
@@ -121,7 +121,6 @@ fn um_projeto_real() {
             let (classe, detalhe) = match &resolucao {
                 Resolucao::Interna(alvo) => ("interna", alvo.as_str()),
                 Resolucao::Pacote(raiz) => ("pacote", raiz.as_str()),
-                Resolucao::ProprioPacote(raiz) => ("proprio", raiz.as_str()),
                 Resolucao::Externa => ("externa", ""),
                 Resolucao::NaoResolvida(motivo) => ("nao", motivo.as_ref()),
             };

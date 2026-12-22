@@ -321,7 +321,11 @@ impl Analisador {
             }
             arestas.extend(&julgado.arestas);
             let em_volta = julgado.arestas.iter().flat_map(Aresta::em_volta);
-            let pode_ter_o_alvo = |&(pasta, raiz): &(&str, &str)| com_codigo.get_or_init(pacotes_com_codigo).contains(&(leitor, pasta, raiz));
+            // Uma raiz que não é fronteira de pacote (a pasta sem `name` de um `link:`) não tem código "dela" por essa
+            // conta: a dúvida vale em todas as pastas.
+            let pode_ter_o_alvo = |&(pasta, raiz): &(&str, &str)| {
+                !com_pacote[leitor].contains(raiz) || com_codigo.get_or_init(pacotes_com_codigo).contains(&(leitor, pasta, raiz))
+            };
             em_duvida.extend(em_volta.filter(pode_ter_o_alvo).map(|(pasta, _)| pasta));
             diagnostico.ate_o_pacote += julgado.ate_o_pacote;
             diagnostico.chamadas_incertas += julgado.chamadas_incertas;

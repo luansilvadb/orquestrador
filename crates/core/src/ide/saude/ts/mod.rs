@@ -1,6 +1,7 @@
 //! O leitor de TypeScript e JavaScript. Depender é importar: `import`, `export … from`, `require()` e `import()`,
 //! resolvidos até um arquivo pelo `oxc_resolver` (ESM, CommonJS, `exports`, `tsconfig` e os pacotes do próprio projeto),
-//! e citar um arquivo com `new URL(…, import.meta.url)`. A leitura é do `tree-sitter`: comentário e string não são código.
+//! e citar um arquivo com `new URL(…, import.meta.url)` ou com um `path.resolve`/`join` a partir da pasta do arquivo, só
+//! de literais. A leitura é do `tree-sitter`: comentário e string não são código.
 //!
 //! **Até onde vai a garantia.** Não há o compilador nem a configuração do empacotador (`vite.config`, `webpack.config`): um
 //! apelido só dali vira import não resolvido, o que tira a coesão das pastas acima e não acusa nada. A exceção é o apelido
@@ -9,8 +10,9 @@
 //! topo de `resolucao`). Um tsconfig referenciado que não se lê só põe em dúvida a pasta dele, mesmo que cobrisse outra.
 //! O `import.meta.glob`, o `require.context` e o caminho não literal são dúvida, e o HTML e os componentes (`.vue`,
 //! `.svelte`…), que não se leem, tiram a coesão das pastas até a raiz. Não se veem `jest.mock`, as `/// <reference>` nem o
-//! caminho montado com `path.resolve(__dirname, …)`: a dependência que só passa por eles se perde. Na conascência, um nome
-//! que vem por um valor (`const g = f`) não tem destino certo, e um método sobre um valor não conta.
+//! caminho montado a partir de um apelido da pasta (`const dirname = import.meta.dirname`): a dependência que só passa
+//! por eles se perde. Na conascência, um nome que vem por um valor (`const g = f`) não tem destino certo, e um método
+//! sobre um valor não conta.
 mod fonte;
 mod manifesto;
 #[cfg(test)]
@@ -19,7 +21,7 @@ mod resolucao;
 #[cfg(test)]
 mod testes;
 
-use super::caminho::{nome_de, pasta_de};
+use super::caminho::{nome_de, pasta_de, sob};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
 use fonte::{Destino, Fonte, Tipo};
 use manifesto::Manifesto;
@@ -93,8 +95,9 @@ impl Leitor for Ts {
         Some(HashSet::new())
     }
 
+    /// Um `package.json` só com `type` ou `private` configura a pasta e não separa um pacote do outro: é preciso o `name`.
     fn define_pacote(&self, manifesto: &Preparado) -> bool {
-        matches!(manifesto.downcast_ref::<Manifesto>(), Some(Manifesto::Pacote(_)))
+        matches!(manifesto.downcast_ref::<Manifesto>(), Some(Manifesto::Pacote(p)) if p.nome.is_some())
     }
 
     fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao {
@@ -104,17 +107,17 @@ impl Leitor for Ts {
         indice.resolver(arquivo, tipo, especificador)
     }
 
-    fn ligacoes(&self, _arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
+    fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
         let Some(fonte) = lido.dados.as_ref().and_then(|d| d.downcast_ref::<Fonte>()) else { return Vec::new() };
         // Onde o alvo de um import está; o pacote, pela pasta dele.
         let lugar = |i: usize| match resolvidos.get(i)? {
             Resolucao::Interna(alvo) => Some(alvo.clone()),
-            Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) => Some(format!("{raiz}/")),
+            Resolucao::Pacote(raiz) => Some(format!("{raiz}/")),
             Resolucao::Externa | Resolucao::NaoResolvida(_) => None,
         };
-        // O alvo certo: quem importa o próprio pacote pelo nome não diz se ele cruza a fronteira da pasta.
+        // O alvo certo: de dentro da raiz de um pacote, importá-lo não diz se a ligação cruza a fronteira de uma pasta.
         let certo = |i: usize| match resolvidos.get(i)? {
-            Resolucao::ProprioPacote(_) => None,
+            Resolucao::Pacote(raiz) if sob(arquivo, raiz) => None,
             _ => lugar(i),
         };
         // O nome do alvo enquanto módulo; o de um pacote é o que o import escreve.
@@ -170,6 +173,8 @@ fn instalado(caminho: &str) -> bool {
 /// Como um arquivo se chama enquanto módulo: o nome sem a extensão de código. Um `index` é a pasta dele, e uma pasta só
 /// de fonte (`src`, `lib`) não diz nada: vale a de cima.
 fn modulo_de(alvo: &str) -> String {
+    // A pasta citada por um caminho vem com a barra.
+    let alvo = alvo.trim_end_matches('/');
     let nome = nome_de(alvo);
     let codigo = nome.rsplit_once('.').filter(|(_, e)| EXTENSOES.contains(e));
     let Some((sem, _)) = codigo else { return nome.to_string() };

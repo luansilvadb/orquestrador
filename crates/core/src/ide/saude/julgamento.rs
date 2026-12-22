@@ -70,22 +70,17 @@ impl Cena<'_> {
                 Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !self.pacotes.contains_key(&(pasta, leitor))) => {
                     Resolucao::NaoResolvida("a pasta importada não tem código".into())
                 }
-                Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) if !self.projeto.tem_pasta(&raiz) => {
-                    Resolucao::NaoResolvida("o alvo não existe no projeto".into())
-                }
-                Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) if self.excluido(&format!("{raiz}/")) => Resolucao::Externa,
+                Resolucao::Pacote(raiz) if !self.projeto.tem_pasta(&raiz) => Resolucao::NaoResolvida("o alvo não existe no projeto".into()),
+                Resolucao::Pacote(raiz) if self.excluido(&format!("{raiz}/")) => Resolucao::Externa,
                 outra => outra,
             };
             match &resolucao {
                 Resolucao::Externa => {}
                 Resolucao::NaoResolvida(motivo) => julgado.nao_resolvidos.push(NaoResolvido { citacao: citacao(), motivo: motivo.clone() }),
-                Resolucao::Pacote(raiz) | Resolucao::ProprioPacote(raiz) => {
+                Resolucao::Pacote(raiz) => {
                     julgado.ate_o_pacote += 1;
-                    // De um arquivo, o pacote é sempre o próprio ou sempre o de outro: a raiz basta para não repetir.
                     if citados.insert((true, raiz.clone())) {
-                        let proprio = matches!(resolucao, Resolucao::ProprioPacote(_));
-                        let alvo = if proprio { Alvo::ProprioPacote(raiz.clone()) } else { Alvo::Pacote(raiz.clone()) };
-                        julgado.arestas.push(Aresta { alvo, citacao: citacao() });
+                        julgado.arestas.push(Aresta { alvo: Alvo::Pacote(raiz.clone()), citacao: citacao() });
                     }
                 }
                 Resolucao::Interna(alvo) => {

@@ -1533,7 +1533,7 @@ fn o_pacote_sem_build_e_o_destino_do_acoplamento_do_nome_e_da_posicao() {
     assert_eq!(posicoes(d), [("lib.f", 4, "packages/app/src/main.ts", 3)]);
     // Sobe até a última pasta que não contém o pacote.
     assert_eq!(caminhos(&r), ["packages/app", "packages/app/src"]);
-    let texto = texto_para_chat(&t.0, [modulo(&r, "packages/app/src")]);
+    let texto = texto_para_chat(&t.0, &Config { limite: 0, ..Config::default() }, [modulo(&r, "packages/app/src")]);
     assert!(texto.contains("- packages/lib (outro pacote): main.ts:1\n"), "{texto}");
 }
 
@@ -1623,6 +1623,8 @@ fn pacote_que_nao_se_sabe_qual_e_continua_em_duvida() {
     // Dentro de um pacote solto com o mesmo nome, o `lib` pode ser ele.
     let solto = ("solto/package.json", r#"{"name":"lib"}"#);
     assert_eq!(caso("homonimo", "solto/a.ts", "import 'lib';\n", &[solto]), [do_projeto]);
+    let acima = [solto, ("solto/src/package.json", r#"{"type":"module"}"#)];
+    assert_eq!(caso("homonimo-acima", "solto/src/a.ts", "import 'lib';\n", &acima), [do_projeto]);
     // A versão declarada nomeia outro pacote, ou outra pasta.
     for (tag, versao) in [("outro-nome", "workspace:outro@*"), ("outra-pasta", "file:./nao-ha"), ("catalogo", "catalog:")] {
         let app = format!(r#"{{"name":"app","dependencies":{{"lib":"{versao}"}}}}"#);
@@ -1766,69 +1768,215 @@ fn glob_e_require_context_trazem_arquivos_por_um_padrao_que_nao_se_le() {
     assert_eq!(analisar(&t.0, &Config::default()).violacoes, Vec::new());
 }
 
-// O pacote de quem importa é o do `package.json` mais próximo acima dele, e não a pasta em que está.
+// O pacote de quem importa é o do `package.json` com `name` mais próximo acima dele, e não a pasta em que está.
+
+/// De que módulos a pasta depende, em ordem alfabética.
+fn externos<'a>(r: &'a Resultado, caminho: &str) -> Vec<&'a str> {
+    let dela = r.violacoes.iter().filter(|m| m.caminho == caminho).flat_map(|m| &m.acoplamento.dependencias);
+    let mut modulos: Vec<&str> = dela.map(|d| d.modulo.as_str()).collect();
+    modulos.sort_unstable();
+    modulos
+}
 
 #[test]
-fn pacote_aninhado_noutro_nao_importa_a_si_mesmo() {
-    // `lib` sem build, com um pacote de teste aninhado que a usa e uma pasta que só tem `"type"`.
+fn de_dentro_da_raiz_do_pacote_a_ligacao_com_ele_nao_conta() {
+    // `lib` sem build, com um pacote de teste aninhado em `server` que a usa, como no vite.
     let t = projeto(
         "aninhado",
         &[
             ("package.json", r#"{"workspaces":["packages/*"]}"#),
             ("packages/lib/package.json", r#"{"name":"lib","exports":{".":"./dist/index.js"}}"#),
             ("packages/lib/src/index.ts", "export function f(a, b, c, d) {}\n"),
-            ("packages/lib/test/t.spec.ts", ""),
-            ("packages/lib/test/fixtures/app/package.json", r#"{"name":"app"}"#),
-            ("packages/lib/test/fixtures/app/a.ts", "import { f } from 'lib';\nf(1, 2, 3, 4);\nimport './b';\n"),
-            ("packages/lib/test/fixtures/app/b.ts", ""),
-            ("packages/lib/test/fixtures/app/c.ts", "import './d';\n"),
-            ("packages/lib/test/fixtures/app/d.ts", ""),
-            ("packages/lib/test/fixtures/esm/package.json", r#"{"type":"module"}"#),
-            ("packages/lib/test/fixtures/esm/e.js", "import 'lib';\n"),
+            ("packages/lib/src/server/a.ts", "import '../../../base/b';\n"),
+            ("packages/lib/src/server/teste/package.json", r#"{"name":"teste"}"#),
+            ("packages/lib/src/server/teste/t.ts", "import { f } from 'lib';\nf(1, 2, 3, 4);\n"),
+            ("packages/base/b.ts", ""),
+            // De fora da `lib`, ela é um módulo externo como qualquer outro.
+            ("packages/app/package.json", r#"{"name":"app","dependencies":{"lib":"workspace:*"}}"#),
+            ("packages/app/main.ts", "import { f } from 'lib';\nf(1, 2, 3, 4);\n"),
         ],
     );
     let r = tudo(&t);
-    let app = "packages/lib/test/fixtures/app";
-    let d = dependencia(&r, app, "packages/lib");
+    // Estas pastas estão dentro da `lib`: o arquivo que se importa pode estar nelas.
+    assert_eq!(externos(&r, "packages/lib/src/server"), ["packages/base"]);
+    assert_eq!(externos(&r, "packages/lib/src"), ["packages/base"]);
+    assert_eq!(externos(&r, "packages/lib/src/server/teste"), [""; 0]);
+    let d = dependencia(&r, "packages/app", "packages/lib");
     assert_eq!((d.localidade, usos(d)), (Localidade::OutroPacote, vec![("f", 1)]));
-    assert_eq!(posicoes(d), [("lib.f", 4, "packages/lib/test/fixtures/app/a.ts", 2)]);
-    for de in ["packages/lib/test/fixtures/esm", "packages/lib/test/fixtures", "packages/lib/test"] {
-        dependencia(&r, de, "packages/lib");
-    }
-    // Para a própria `lib`, o que ela tem dentro não é de fora.
-    assert!(r.violacoes.iter().all(|m| m.acoplamento.dependencias.iter().all(|d| d.modulo != m.caminho)), "{:?}", r.violacoes);
+    assert_eq!(posicoes(d), [("lib.f", 4, "packages/app/main.ts", 2)]);
+    // Os nomes de `app` e de `a.ts`, e a chamada de `app`; a de dentro não se sabe se sai da pasta.
+    let d = &r.diagnostico;
+    assert_eq!((d.conascencia_de_nome.total, d.conascencia_de_posicao.total, d.chamadas_incertas), (2, 1, 1));
     // O arquivo de `lib` que se importa só pode estar onde há código dela.
-    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["packages/lib", "packages/lib/test"]);
-    assert!(modulo(&r, app).coesao.viola);
+    assert_eq!(d.coesao_nao_avaliada, ["packages/lib", "packages/lib/src", "packages/lib/src/server"]);
+    assert_eq!((d.nao_resolvidos.len(), ate_o_pacote(&r)), (0, "2".to_string()));
 }
 
 #[test]
-fn exemplos_de_um_pacote_na_raiz_do_projeto_dependem_dele() {
+fn o_pacote_da_raiz_do_projeto_envolve_tudo_e_nada_o_conta_como_de_fora() {
     let t = projeto(
         "na-raiz",
         &[
             ("package.json", r#"{"name":"lib","exports":"./dist/index.js","workspaces":["examples/*"]}"#),
             ("src/index.ts", "export function f(a, b, c, d) {}\n"),
-            // Este é o auto-import de verdade.
             ("src/x.ts", "import 'lib';\n"),
             ("examples/um/package.json", r#"{"name":"um","dependencies":{"lib":"workspace:*"}}"#),
             ("examples/um/main.ts", "import { f } from 'lib';\nimport './a';\nf(1, 2, 3, 4);\n"),
             ("examples/um/a.ts", ""),
             ("examples/um/c.ts", "import './d';\n"),
             ("examples/um/d.ts", ""),
-            ("examples/dois/package.json", r#"{"name":"dois","dependencies":{"lib":"file:../.."}}"#),
-            ("examples/dois/main.ts", "import 'lib';\n"),
         ],
     );
     let r = tudo(&t);
-    let d = dependencia(&r, "examples/um", "");
-    assert_eq!((d.localidade, usos(d)), (Localidade::OutroPacote, vec![("f", 1)]));
-    assert_eq!(posicoes(d), [("lib.f", 4, "examples/um/main.ts", 3)]);
-    dependencia(&r, "examples/dois", "");
-    assert_eq!(dependencia(&r, "examples", "").citacoes.len(), 2);
-    assert!(!caminhos(&r).contains(&"src"), "{:?}", r.violacoes);
-    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["", "src"]);
+    assert_eq!((externos(&r, "examples/um"), externos(&r, "examples"), externos(&r, "src")), (vec![], vec![], vec![]));
+    let d = &r.diagnostico;
+    assert_eq!((d.conascencia_de_posicao.total, d.chamadas_incertas, ate_o_pacote(&r)), (0, 1, "2".to_string()));
+    assert_eq!(d.coesao_nao_avaliada, ["", "src"]);
     assert!(modulo(&r, "examples/um").coesao.viola);
+}
+
+#[test]
+fn package_json_sem_name_nao_e_fronteira_de_pacote() {
+    let t = projeto(
+        "sem-name",
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/lib/package.json", r#"{"name":"lib","exports":"./dist/index.js"}"#),
+            ("packages/lib/src/package.json", r#"{"type":"module"}"#),
+            ("packages/lib/src/a.js", "import './c.js';\n"),
+            ("packages/lib/src/c.js", "import 'lib';\n"),
+            ("packages/lib/src/index.js", "import './d.js';\n"),
+            ("packages/lib/src/d.js", ""),
+            ("packages/lib/src/e/package.json", r#"{"private":true}"#),
+            ("packages/lib/src/e/x.js", "import '../d.js';\n"),
+        ],
+    );
+    let r = tudo(&t);
+    // `c.js` é da `lib`: o arquivo que ele importa pode ser qualquer um dela, o `index.js` inclusive.
+    assert!(!modulo(&r, "packages/lib/src/e").coesao.viola);
+    assert!(r.violacoes.iter().all(|m| !m.coesao.viola), "{:?}", r.violacoes);
+    assert_eq!(r.diagnostico.coesao_nao_avaliada, ["packages/lib", "packages/lib/src"]);
+    assert_eq!(dependencia(&r, "packages/lib/src/e", "packages/lib/src").localidade, Localidade::MesmoPacote);
+
+    // A pasta de um `link:` pode não ter `name`: de dentro dela a dúvida continua a valer.
+    let t = projeto(
+        "sem-name-no-link",
+        &[
+            ("package.json", r#"{"name":"raiz","dependencies":{"dep":"link:./dep"}}"#),
+            ("dep/package.json", r#"{"main":"dist/x.js"}"#),
+            ("dep/a.js", "import './b';\n"),
+            ("dep/b.js", ""),
+            ("dep/c.js", "import 'dep';\n"),
+            ("dep/d.js", "import './e';\n"),
+            ("dep/e.js", ""),
+        ],
+    );
+    let r = analisar(&t.0, &Config::default());
+    assert_eq!((r.violacoes, ate_o_pacote_de(&t)), (Vec::new(), "1".to_string()));
+}
+
+fn ate_o_pacote_de(t: &Tmp) -> String {
+    ate_o_pacote(&analisar(&t.0, &Config::default()))
+}
+
+// O caminho de arquivo montado por `path.resolve` ou `path.join` a partir da pasta do próprio arquivo.
+
+#[test]
+fn path_resolve_e_join_a_partir_da_pasta_do_arquivo_citam_o_que_ha() {
+    let r = resolver(&[
+        (
+            "app/vite.config.js",
+            "import path, { resolve as r } from 'path';\n\
+             import * as p from 'node:path';\n\
+             import url from 'node:url';\n\
+             const { join } = require('node:path');\n\
+             path.resolve(__dirname, 'src/main.js');\n\
+             path.join(import.meta.dirname, 'src', `dois.js`);\n\
+             r(fileURLToPath(new URL('.', import.meta.url)), './src/tres.js');\n\
+             join(url.fileURLToPath(new URL('./', import.meta.url)), '/src/quatro.js');\n\
+             p.join(__dirname, 'pasta', '../src/pasta');\n\
+             path.resolve(__dirname, 'src', '../src/cinco.js');\n\
+             // Não citam: não literal, outra base, caminho absoluto, o que não existe, pasta sem código, sem caminho, ou não é o `path`.\n\
+             path.resolve(__dirname, nome); path.resolve(__dirname, `${x}.js`); path.resolve(raiz, 'src/main.js'); path.resolve('src/main.js');\n\
+             path.resolve(__dirname, '/src/main.js'); path.join(__dirname, 'nao-ha.js'); path.join(__dirname, '../fora/x');\n\
+             path.join(__dirname, 'estilos'); path.resolve(__dirname); outro.join(__dirname, 'src/main.js'); resolve(__dirname, 'src/main.js');\n\
+             function f(__dirname) { return path.join(__dirname, 'src/main.js'); }\n\
+             function g(path) { return path.join(__dirname, 'src/main.js'); }\n\
+             // A pasta que contém quem a escreve é a base de outros caminhos.\n\
+             path.join(__dirname, '.'); path.resolve(__dirname, '..'); path.join(__dirname, 'src', '..');\n",
+        ),
+        ("raiz.js", ""),
+        (
+            "app/src/sub/base.js",
+            "const path = require('path');\npath.join(__dirname, '..');\npath.join(__dirname, '../../src/main.js');\n",
+        ),
+        ("app/src/main.js", ""),
+        ("app/src/dois.js", ""),
+        ("app/src/tres.js", ""),
+        ("app/src/quatro.js", ""),
+        ("app/src/cinco.js", ""),
+        ("app/src/pasta/x.js", ""),
+        ("app/estilos/a.css", ""),
+        // O `__dirname` declarado é a pasta do arquivo quando o valor diz que é.
+        (
+            "app/esm.mjs",
+            "import { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\n\
+             const __filename = fileURLToPath(import.meta.url);\nconst __dirname = dirname(__filename);\njoin(__dirname, 'src/main.js');\n",
+        ),
+        ("app/outro.js", "const path = require('path');\nconst __dirname = process.cwd();\npath.join(__dirname, 'src/main.js');\n"),
+        // O `require` que o arquivo declara não traz o `path`.
+        ("app/proprio.js", "function require() {}\nconst path = require('path');\npath.join(__dirname, 'src/main.js');\n"),
+    ]);
+    let esperados = ["app/src/main.js", "app/src/dois.js", "app/src/tres.js", "app/src/quatro.js", "app/src/pasta/", "app/src/cinco.js"];
+    assert_eq!(r.alvos("app/vite.config.js"), esperados);
+    // Um arquivo acima conta como qualquer outro; a pasta acima, não.
+    assert_eq!(r.alvos("app/src/sub/base.js"), ["app/src/main.js"]);
+    assert_eq!(r.alvos("app/esm.mjs"), ["app/src/main.js"]);
+    assert_eq!((r.alvos("app/outro.js"), r.alvos("app/proprio.js")), (vec![], vec![]));
+    // O que não é literal não vira dúvida, como uma string solta não vira.
+    assert_eq!(r.duvidas(), []);
+}
+
+#[test]
+fn o_caminho_montado_liga_o_que_parecia_solto() {
+    // Como o `playground/lib` do vite: cada config aponta a sua entrada de um jeito.
+    let t = projeto(
+        "caminho-montado",
+        &[
+            (
+                "lib/vite.a.config.js",
+                "import path from 'node:path';\nimport './comum';\nexport default { entry: path.resolve(import.meta.dirname, 'src/main.js') };\n",
+            ),
+            ("lib/comum.js", ""),
+            ("lib/vite.b.config.js", "new URL('src/estilo.js', import.meta.url);\n"),
+            ("lib/src/main.js", "import './estilo.js';\n"),
+            ("lib/src/estilo.js", ""),
+            // A pasta citada são os arquivos diretos dela.
+            ("app/x.js", "const path = require('path');\npath.join(__dirname, '../lib/src');\n"),
+        ],
+    );
+    let r = tudo(&t);
+    assert!(r.violacoes.iter().all(|m| !m.coesao.viola), "{:?}", r.violacoes);
+    assert_eq!(externos(&r, "app"), ["lib/src"]);
+    assert_eq!(usos(dependencia(&r, "app", "lib/src")), [("src", 1)]);
+}
+
+#[test]
+fn file_e_link_para_fora_vencem_o_pacote_daqui_de_mesmo_nome() {
+    for versao in ["file:../../../fora/lib", "link:../../../fora/lib", "file:C:/fora/lib", "link:~/lib", "../../../fora/lib"] {
+        let app = format!(r#"{{"name":"app","dependencies":{{"lib":"{versao}"}}}}"#);
+        let r = resolver(&[
+            ("package.json", r#"{"workspaces":["p/*"]}"#),
+            ("p/lib/package.json", r#"{"name":"lib","main":"index.js"}"#),
+            ("p/lib/index.js", ""),
+            ("p/app/package.json", &app),
+            ("p/app/a.js", "require('lib');\nimport 'lib/index.js';\n"),
+            // Uma pasta que só configura o tipo dos arquivos não muda o que o pacote declara.
+            ("p/app/src/package.json", r#"{"type":"module"}"#),
+            ("p/app/src/b.js", "import 'lib';\n"),
+        ]);
+        assert_eq!(r.externos(), ["lib", "lib/index.js", "lib"], "{versao}");
+    }
 }
 
 #[test]

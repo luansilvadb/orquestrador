@@ -3,10 +3,8 @@
 //! isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi ao chat e mede de novo quando
 //! pedido, no fim de cada lote.
 use super::caminho::sob;
-use super::leitura::carimbo;
 use super::texto::{montar, nome_do_modulo};
 use super::{prefixos, Analisador, Config, Modulo, Resultado};
-use crate::ide::search;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -17,9 +15,8 @@ use std::path::{Path, PathBuf};
 pub(super) struct Partida {
     /// O Ce.
     pub modulos_externos: usize,
-    /// Pares distintos (módulo externo, nome) da conascência de Nome. `None` quando não foi medido: o motor só junta os
-    /// nomes nas violações de acoplamento.
-    pub nomes_externos: Option<usize>,
+    /// Pares distintos (módulo externo, nome) da conascência de Nome.
+    pub nomes_externos: usize,
     /// Os arquivos de código sob a pasta que entram na análise: o mesmo escopo do Ce.
     pub arquivos: usize,
     /// O LCOM4, só quando a pasta viola a coesão.
@@ -27,31 +24,16 @@ pub(super) struct Partida {
 }
 
 impl Partida {
-    /// A partida como o módulo e a contagem de arquivos a dizem. Sem violar o acoplamento, os nomes só se sabem quando
-    /// não há módulo externo nenhum.
-    pub(super) fn de(m: &Modulo, arquivos: usize) -> Partida {
-        let a = &m.acoplamento;
-        Partida {
-            modulos_externos: a.valor,
-            nomes_externos: (a.viola || a.valor == 0).then(|| a.dependencias.iter().map(|d| d.nomes.len()).sum()),
-            arquivos,
-            grupos: m.coesao.viola.then_some(m.coesao.valor),
-        }
-    }
-
     pub(super) fn linha(&self) -> String {
-        let nomes = self.nomes_externos.map_or(String::new(), |n| format!("; nomes externos {n}"));
         let grupos = self.grupos.map_or(String::new(), |g| format!("; grupos {g}"));
-        format!("módulos externos {}{nomes}; arquivos {}{grupos}", self.modulos_externos, self.arquivos)
+        let (modulos, nomes, arquivos) = (self.modulos_externos, self.nomes_externos, self.arquivos);
+        format!("módulos externos {modulos}; nomes externos {nomes}; arquivos {arquivos}{grupos}")
     }
 }
 
-/// Os arquivos de código de `projeto` como uma análise sem pastas excluídas os vê. `None` quando não dá para listar.
-pub(super) fn arquivos_no_disco(projeto: &Path) -> Option<Vec<String>> {
-    let analisador = Analisador::novo(projeto);
-    let e_codigo = |rel: &str| analisador.leitor_de(rel).is_some_and(|l| !analisador.leitores[l].ignora(rel));
-    let listados = search::listar(projeto).ok()?;
-    Some(listados.into_iter().filter(|rel| e_codigo(rel) && carimbo(projeto, rel).is_some()).collect())
+/// O que numa configuração muda o que se mede, para saber se duas partidas se comparam.
+fn criterio(config: &Config) -> (usize, BTreeSet<String>) {
+    (config.limite, prefixos(&config.excluidas).into_iter().collect())
 }
 
 /// O que o "Adicionar ao Chat" registrou de um projeto, para comparar com o estado de depois.
@@ -87,6 +69,11 @@ impl Acompanhamento {
         // A pasta que passou a ser excluída sairia da comparação como se o trabalho a tivesse zerado.
         let excluidas = prefixos(&config.excluidas);
         self.partidas.retain(|pasta, _| !excluidas.iter().any(|e| format!("{pasta}/").starts_with(e.as_str())));
+        // Contra o que se mediu com outra configuração, a comparação mostraria uma queda que ninguém fez: as que já
+        // estavam são medidas de novo.
+        if criterio(config) != criterio(&self.config) {
+            self.partidas = self.partidas.keys().map(|pasta| (pasta.clone(), self.partida(&agora, pasta))).collect();
+        }
         self.partidas.extend(violacoes.iter().map(|m| m.caminho.clone()).zip(partidas.into_iter().flatten()));
         self.violacoes = violacoes_de(&agora, config.limite);
         self.config = config.clone();
@@ -114,10 +101,7 @@ impl Acompanhamento {
             }
             let depois = self.partida(&agora, pasta);
             let _ = write!(t, "{nome}: módulos externos {} → {}", antes.modulos_externos, depois.modulos_externos);
-            // Uma partida registrada vem de `medir`, que mede os nomes de toda pasta.
-            if let (Some(antes), Some(depois)) = (antes.nomes_externos, depois.nomes_externos) {
-                let _ = write!(t, "; nomes externos {antes} → {depois}");
-            }
+            let _ = write!(t, "; nomes externos {} → {}", antes.nomes_externos, depois.nomes_externos);
             let _ = write!(t, "; arquivos {} → {}", antes.arquivos, depois.arquivos);
             if let Some(grupos) = antes.grupos {
                 let _ = write!(t, "; grupos {grupos} → {}", grupos_agora(&agora, pasta));
@@ -149,8 +133,14 @@ impl Acompanhamento {
     fn partida(&self, agora: &Resultado, pasta: &str) -> Partida {
         let arquivos = self.analisador.codigo.keys().filter(|arquivo| sob(arquivo, pasta)).count();
         match agora.violacoes.iter().find(|m| m.caminho == pasta) {
-            Some(m) => Partida::de(m, arquivos),
-            None => Partida { modulos_externos: 0, nomes_externos: Some(0), arquivos, grupos: None },
+            // Com limite 0, quem depende de outra pasta viola o acoplamento e vem com os nomes.
+            Some(m) => Partida {
+                modulos_externos: m.acoplamento.valor,
+                nomes_externos: m.acoplamento.dependencias.iter().map(|d| d.nomes.len()).sum(),
+                arquivos,
+                grupos: m.coesao.viola.then_some(m.coesao.valor),
+            },
+            None => Partida { modulos_externos: 0, nomes_externos: 0, arquivos, grupos: None },
         }
     }
 
@@ -217,22 +207,12 @@ mod tests {
     fn os_quatro_numeros_de_cada_pasta_enviada() {
         let t = pequeno("partida");
         let (a, texto) = registrado(&t, &LIMITE_1);
-        let app = Partida { modulos_externos: 2, nomes_externos: Some(3), arquivos: 2, grupos: None };
+        let app = Partida { modulos_externos: 2, nomes_externos: 3, arquivos: 2, grupos: None };
         // Sem violar o acoplamento, os nomes também são medidos.
-        let loja = Partida { modulos_externos: 1, nomes_externos: Some(1), arquivos: 4, grupos: Some(2) };
+        let loja = Partida { modulos_externos: 1, nomes_externos: 1, arquivos: 4, grupos: Some(2) };
         assert_eq!(a.partidas, BTreeMap::from([("app".to_string(), app), ("loja".to_string(), loja)]));
         assert!(texto.contains("\napp\nPartida: módulos externos 2; nomes externos 3; arquivos 2\n"), "{texto}");
         assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 4; grupos 2\n"), "{texto}");
-    }
-
-    #[test]
-    fn sem_o_registro_o_texto_nao_inventa_os_nomes_que_nao_mediu() {
-        let t = pequeno("partida-sem-registro");
-        let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();
-        let texto = super::super::texto_para_chat(&t.0, &r.violacoes);
-        assert!(texto.contains("\napp\nPartida: módulos externos 2; nomes externos 3; arquivos 2\n"), "{texto}");
-        assert!(texto.contains("\nloja\nPartida: módulos externos 1; arquivos 4; grupos 2\n"), "{texto}");
-        assert!(texto.ends_with("Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.\n"), "{texto}");
     }
 
     #[test]
@@ -271,6 +251,32 @@ mod tests {
         }
         let solta = a.comparar().unwrap();
         assert!(solta.contains("loja: módulos externos 1 → 0; nomes externos 1 → 0; arquivos 4 → 2; grupos 2 → no máximo 1\n"), "{solta}");
+    }
+
+    #[test]
+    fn o_texto_do_chat_mede_como_o_registro() {
+        let t = pequeno("partida-texto");
+        write(&t.0, "loja/gerado/g.go", "package gerado\n");
+        let config = Config { limite: 1, excluidas: vec!["loja/gerado".into()] };
+        let (_, registro) = registrado(&t, &config);
+        let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
+        let texto = super::super::texto_para_chat(&t.0, &config, &r.violacoes);
+        // Sem a pasta excluída nos arquivos, e com os nomes da pasta que só viola a coesão.
+        assert!(texto.contains("\nloja\nPartida: módulos externos 1; nomes externos 1; arquivos 4; grupos 2\n"), "{texto}");
+        assert_eq!(texto, registro);
+        assert!(texto.ends_with("Quando o resultado de um lote trouxer a seção SAÚDE, compare com a partida.\n"), "{texto}");
+    }
+
+    #[test]
+    fn mudar_a_configuracao_refaz_a_partida_das_pastas_ja_enviadas() {
+        let t = pequeno("partida-config");
+        let (mut a, _) = registrado(&t, &LIMITE_1);
+        // Com `y` excluída, `app` depende de menos uma pasta sem que ninguém tenha mexido em nada.
+        let config = Config { limite: 1, excluidas: vec!["y".into()] };
+        let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
+        a.registrar(&config, r.violacoes.iter().filter(|m| m.caminho == "loja")).unwrap();
+        let texto = a.comparar().unwrap();
+        assert!(texto.starts_with("app: módulos externos 1 → 1; nomes externos 2 → 2; arquivos 2 → 2\n"), "{texto}");
     }
 
     #[test]

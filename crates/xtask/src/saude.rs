@@ -76,7 +76,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !r.linguagem_suportada {
         println!("Nenhum arquivo de linguagem suportada: não há o que julgar.");
     }
-    print!("{}", texto_para_chat(&pasta, &r.violacoes));
+    print!("{}", texto_para_chat(&pasta, &o.config, &r.violacoes));
     print!("\nDiagnóstico\n{}", r.diagnostico.texto());
     Ok(())
 }

@@ -16,21 +16,19 @@ pub(super) enum Alvo {
     /// origem, e estão todos diretamente na mesma pasta, que é o módulo de que se depende. Uma aresta só para o pacote
     /// inteiro faz a citação valer uma vez.
     Arquivos(Vec<String>),
-    /// Um pacote do projeto de que não se sabe o arquivo (`Resolucao::Pacote`): a raiz dele, que é o módulo de que se
-    /// depende. O alvo está em algum lugar sob ela.
+    /// Um pacote do projeto de que não se sabe o arquivo (`Resolucao::Pacote`): a raiz dele. O alvo está em algum lugar
+    /// sob ela.
     Pacote(String),
-    /// O pacote de quem importa (`Resolucao::ProprioPacote`): a raiz dele.
-    ProprioPacote(String),
 }
 
 impl Aresta {
-    /// De um pacote que está em volta de quem importa (o próprio, ou um em que o dele está aninhado) não se sabe o
-    /// arquivo. Dá as pastas entre a de origem e a raiz dele, cada uma com essa raiz: nas que têm código do pacote, o alvo
-    /// pode estar em qualquer filho, e a coesão fica em dúvida.
+    /// De um pacote em cuja raiz está quem importa (o dele, ou um em que o dele está aninhado) não se sabe o arquivo. Dá
+    /// as pastas entre a de origem e essa raiz, cada uma com ela: nas que têm código do pacote, o alvo pode estar em
+    /// qualquer filho, e a coesão fica em dúvida.
     pub(super) fn em_volta(&self) -> impl Iterator<Item = (&str, &str)> {
         let origem = self.citacao.arquivo.as_str();
         let raiz = match &self.alvo {
-            Alvo::Pacote(raiz) | Alvo::ProprioPacote(raiz) if sob(origem, raiz) => Some(raiz.as_str()),
+            Alvo::Pacote(raiz) if sob(origem, raiz) => Some(raiz.as_str()),
             _ => None,
         };
         raiz.into_iter().flat_map(move |raiz| {
@@ -59,9 +57,9 @@ pub(super) fn violacoes(arquivos: &[&str], arestas: &[&Aresta], implicitos: &[&[
         let (modulo, dentro, alvos): (&str, &str, &[String]) = match &aresta.alvo {
             // Os alvos estão todos na mesma pasta, então um responde por todos.
             Alvo::Arquivos(alvos) => (pasta_de(&alvos[0]), &alvos[0], alvos),
-            // De dentro do próprio pacote o alvo pode estar em qualquer lugar dele, até na pasta de quem importa: das
-            // pastas até a raiz não se sabe se é de fora nem qual filho (`em_duvida`), e acima dela não sai de um filho.
-            Alvo::ProprioPacote(raiz) => {
+            // De dentro da raiz do pacote o alvo pode estar em qualquer lugar dela, até na pasta de quem importa: para as
+            // pastas até ela não se sabe se é de fora nem qual filho (`em_volta`), e acima dela não sai de um filho.
+            Alvo::Pacote(raiz) if sob(origem, raiz) => {
                 participa.extend(ate_a_raiz(raiz));
                 continue;
             }
@@ -69,11 +67,6 @@ pub(super) fn violacoes(arquivos: &[&str], arestas: &[&Aresta], implicitos: &[&[
         };
         participa.extend(alvos.iter().flat_map(|alvo| ate_a_raiz(alvo)));
         for pasta in ate_a_raiz(pasta_de(origem)) {
-            // Um pacote em volta de quem importa (o dele está aninhado) não é de fora da própria raiz, e ali não se sabe
-            // que filho é o alvo (`em_duvida`); acima dela, não sai de um filho.
-            if pasta == dentro {
-                break;
-            }
             // A primeira pasta que contém os dois é a única onde a aresta une dois filhos diferentes; dali para cima ela não
             // sai de nenhuma.
             if sob(dentro, pasta) {

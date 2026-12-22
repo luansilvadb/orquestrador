@@ -16,6 +16,10 @@ pub(super) const CRATE: &str = "[package]\nname = \"p\"\n";
 pub(super) const GO_MOD: &str = "module ex.com/app\n";
 
 /// Com limite 0 todo módulo que depende de outro viola, e a conascência dele aparece.
+fn limite(limite: usize) -> Config {
+    Config { limite, ..Config::default() }
+}
+
 pub(super) fn tudo(t: &Tmp) -> Resultado {
     analisar(&t.0, &Config { limite: 0, ..Config::default() })
 }
@@ -412,7 +416,7 @@ fn outro_pacote_antes_depois_posicao_grau_e_caminho() {
         ]
     );
     // Em cada módulo externo, as linhas de Posição vêm antes da de Nome.
-    let texto = texto_para_chat(&t.0, [modulo(&r, "app/src/ui")]);
+    let texto = texto_para_chat(&t.0, &limite(0), [modulo(&r, "app/src/ui")]);
     assert!(
         texto.contains(
             "- lib/src/longe_posicao (outro pacote): mod.rs:11\n  \
@@ -536,7 +540,7 @@ const CRITERIO: &str = "\n\
 #[test]
 fn texto_para_o_chat_no_formato_exato() {
     let t = chat("chat");
-    let r = analisar(&t.0, &Config { limite: 1, ..Config::default() });
+    let r = analisar(&t.0, &limite(1));
     let esperado = "Saúde do código: 2 módulos com violação.\n\
                     \n\
                     crates/app/src/painel\n\
@@ -556,10 +560,10 @@ fn texto_para_o_chat_no_formato_exato() {
                     Coesão (LCOM4): 2 componentes, limite 1.\n\
                     - b.rs, a.rs\n\
                     - d.rs, c.rs\n";
-    assert_eq!(texto_para_chat(&t.0, &r.violacoes), format!("{esperado}{CRITERIO}"));
+    assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{esperado}{CRITERIO}"));
 
     // Uma violação escolhida sozinha.
-    let uma = texto_para_chat(&t.0, [modulo(&r, "crates/app/src/loja")]);
+    let uma = texto_para_chat(&t.0, &limite(1), [modulo(&r, "crates/app/src/loja")]);
     assert!(uma.starts_with("Saúde do código: 1 módulo com violação.\n\ncrates/app/src/loja\n"), "{uma}");
 }
 
@@ -614,9 +618,10 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                     - m/sub/perto (mesmo pacote): f.go:5\n\
                     \x20 Nome, grau 1: perto\n";
     let cabecalho = "Saúde do código: 3 módulos com violação.\n";
-    assert_eq!(texto_para_chat(&t.0, &r.violacoes), format!("{cabecalho}\n{de_m}\n{de_sub}\n{de_fundo}{CRITERIO}"));
+    assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{cabecalho}\n{de_m}\n{de_sub}\n{de_fundo}{CRITERIO}"));
     // A ordem das violações no texto não muda o que cada uma diz.
-    assert_eq!(texto_para_chat(&t.0, r.violacoes.iter().rev()), format!("{cabecalho}\n{de_fundo}\n{de_sub}\n{de_m}{CRITERIO}"));
+    let invertidas = texto_para_chat(&t.0, &limite(1), r.violacoes.iter().rev());
+    assert_eq!(invertidas, format!("{cabecalho}\n{de_fundo}\n{de_sub}\n{de_m}{CRITERIO}"));
 
     // Sozinha, a aninhada sai completa.
     let sozinha = "Saúde do código: 1 módulo com violação.\n\
@@ -630,7 +635,7 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                    \x20 Nome, grau 1: longe\n\
                    - m/irmao (mesmo pacote): fundo/f.go:4, s.go:5\n\
                    \x20 Nome, grau 1: irmao\n";
-    assert_eq!(texto_para_chat(&t.0, [modulo(&r, "m/sub")]), format!("{sozinha}{CRITERIO}"));
+    assert_eq!(texto_para_chat(&t.0, &limite(1), [modulo(&r, "m/sub")]), format!("{sozinha}{CRITERIO}"));
 }
 
 #[test]
@@ -638,7 +643,7 @@ fn pasta_de_cima_que_so_viola_a_coesao_nao_e_citada() {
     let t = aninhadas("aninhadas-coesao");
     let r = analisar(&t.0, &Config { limite: 2, ..Config::default() });
     assert!(!modulo(&r, "m").acoplamento.viola);
-    let texto = texto_para_chat(&t.0, &r.violacoes);
+    let texto = texto_para_chat(&t.0, &limite(2), &r.violacoes);
     // `m` não detalha ligação nenhuma: `m/sub` sai completa, e a de dentro dela cita só `m/sub`.
     assert!(texto.contains("\nm/sub\nPartida: módulos externos 3; nomes externos 3; arquivos 3\nAcoplamento eferente (Ce): 3 módulos externos, limite 2.\n- fora (mesmo pacote)"), "{texto}");
     assert!(texto.contains("limite 2.\nLigações detalhadas em m/sub: fora, m/irmao (2)\n- m/sub/perto ("), "{texto}");
@@ -650,6 +655,6 @@ fn a_raiz_aparece_com_o_nome_da_pasta_do_projeto() {
     let t = projeto("raiz", &[("go.mod", GO_MOD), ("app.go", "package app\nfunc F() {}\n"), ("cmd/c.go", "package main\nimport \"ex.com/app\"\nfunc main() { app.F() }\n")]);
     let r = tudo(&t);
     let pasta = t.0.file_name().unwrap().to_string_lossy().into_owned();
-    let texto = texto_para_chat(&t.0, [modulo(&r, "cmd")]);
+    let texto = texto_para_chat(&t.0, &limite(0), [modulo(&r, "cmd")]);
     assert!(texto.contains(&format!("- {pasta} (mesmo pacote): c.go:2\n  Nome, grau 1: F\n")), "{texto}");
 }

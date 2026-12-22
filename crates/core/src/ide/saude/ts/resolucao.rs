@@ -460,12 +460,13 @@ impl Indice {
             Tipo::NaoLiteral => return Resolucao::NaoResolvida(NAO_LITERAL.into()),
             Tipo::Padrao => return Resolucao::NaoResolvida(POR_PADRAO.into()),
             Tipo::Url => return self.citado_por_url(arquivo, especificador),
+            Tipo::Caminho => return self.citado_por_caminho(arquivo, especificador),
             _ => {}
         }
         // De outro lugar, o que é do projeto pode ser outro arquivo; o de fora continua de fora.
         if tipo == Tipo::RequireDeFora {
             return match self.resolver(arquivo, Tipo::Require, especificador) {
-                Resolucao::Interna(_) | Resolucao::Pacote(_) | Resolucao::ProprioPacote(_) => Resolucao::NaoResolvida(OUTRO_LUGAR.into()),
+                Resolucao::Interna(_) | Resolucao::Pacote(_) => Resolucao::NaoResolvida(OUTRO_LUGAR.into()),
                 outra => outra,
             };
         }
@@ -481,6 +482,10 @@ impl Indice {
         }
         if let Some(alvo) = self.arquivo_do_node(arquivo, especificador) {
             return Resolucao::Interna(alvo);
+        }
+        // Um `file:` ou `link:` para fora do projeto é o que o Node instala, mesmo com um pacote daqui de mesmo nome.
+        if nome.is_some_and(|nome| self.declarado_fora(arquivo, nome)) && !self.apelidado(arquivo, especificador) {
+            return Resolucao::Externa;
         }
         // Fora dos workspaces, a versão declarada é a do registro, mesmo com um pacote do projeto de mesmo nome. Só o
         // tsconfig, por um `paths` ou pelo `baseUrl` que leve a um arquivo daqui, vem antes.
@@ -541,6 +546,23 @@ impl Indice {
             Some(fonte) => Resolucao::Interna(fonte),
             None if !self.sistema.pasta(&alvo) && self.existe_como_modulo(&alvo) => Resolucao::NaoResolvida(URL_SEM_EXTENSAO.into()),
             None => Resolucao::Externa,
+        }
+    }
+
+    /// O arquivo ou a pasta de um `path.resolve`/`join` a partir da pasta de quem o escreve. Só o que existe é
+    /// dependência, sem busca de extensão nem de `index`: a pasta são os arquivos de código diretos dela, e a que não tem
+    /// nenhum é um caminho sem código do outro lado, não uma dúvida. A pasta que contém quem a escreve (a própria ou uma
+    /// acima) é a base de outros caminhos (a raiz de um servidor, a do repositório) e não diz que arquivos dela se usam.
+    fn citado_por_caminho(&self, arquivo: &str, caminho: &str) -> Resolucao {
+        let Some(alvo) = resolver_relativo(pasta_de(arquivo), caminho).filter(|alvo| !instalado(alvo)) else { return Resolucao::Externa };
+        if self.sistema.arquivo(&alvo) {
+            return Resolucao::Interna(alvo);
+        }
+        let de_codigo = |nome: &String| nome.rsplit_once('.').is_some_and(|(_, e)| EXTENSOES.contains(&e.to_ascii_lowercase().as_str()));
+        let na_pasta = self.sistema.listagem.as_ref().and_then(|l| l.pastas.get(&alvo));
+        match !sob(arquivo, &alvo) && na_pasta.is_some_and(|arquivos| arquivos.iter().any(de_codigo)) {
+            true => Resolucao::Interna(format!("{alvo}/")),
+            false => Resolucao::Externa,
         }
     }
 
@@ -617,7 +639,15 @@ impl Indice {
         })
     }
 
-    /// A pasta do `package.json` mais próximo acima do arquivo, que é o pacote dele.
+    /// Se a dependência declarada para quem importa é um caminho (`file:`, `link:`…) que sai do projeto.
+    fn declarado_fora(&self, arquivo: &str, nome: &str) -> bool {
+        self.declaracao(arquivo, nome).is_some_and(|(pasta, versao)| {
+            caminho_da_versao(versao).is_some_and(|alvo| alvo.starts_with('~') || resolver_relativo(pasta, alvo).is_none())
+        })
+    }
+
+    /// A pasta do `package.json` mais próximo acima do arquivo, com ou sem `name`: é o escopo do Node, onde estão o
+    /// `imports` e as dependências. A fronteira entre pacotes é outra (`define_pacote`).
     fn raiz_de<'a>(&self, arquivo: &'a str) -> Option<&'a str> {
         ate_a_raiz(pasta_de(arquivo)).find(|pasta| self.pacotes.contains_key(*pasta))
     }
@@ -678,7 +708,8 @@ impl Indice {
     fn raiz_do_pacote(&self, arquivo: &str, nome: &str) -> Option<&str> {
         let ligacao = |pasta: &str| self.sistema.ligacoes.get(&juntar(pasta, &format!("node_modules/{nome}")));
         let raiz = ate_a_raiz(pasta_de(arquivo)).find_map(ligacao)?;
-        let em_volta = ate_a_raiz(pasta_de(arquivo)).find(|p| self.pacotes.contains_key(*p));
+        // O pacote de quem importa: o `package.json` com `name` mais próximo acima (`define_pacote`).
+        let em_volta = ate_a_raiz(pasta_de(arquivo)).find(|p| self.pacotes.get(*p).is_some_and(|p| p.nome.is_some()));
         let homonimo = em_volta.is_some_and(|p| p != raiz && self.pacotes[p].nome.as_deref() == Some(nome));
         let outra_versao = self.declaracao(arquivo, nome).is_some_and(|(pasta, versao)| !pode_ser_dele(pasta, versao, raiz));
         (!homonimo && !outra_versao && self.pacotes.contains_key(raiz)).then_some(raiz.as_str())
@@ -699,7 +730,6 @@ impl Indice {
         };
         match self.paths_para_fora(sem_consulta(especificador), raiz) {
             Some(config) => duvida_do_tsconfig("casa com paths", config),
-            None if self.raiz_de(arquivo) == Some(raiz) => Resolucao::ProprioPacote(raiz.to_string()),
             None => Resolucao::Pacote(raiz.to_string()),
         }
     }
