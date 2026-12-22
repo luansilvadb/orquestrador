@@ -281,21 +281,144 @@ fn arquivo_em_varias_arvores_so_vale_o_alvo_que_nao_muda() {
 }
 
 #[test]
-fn variantes_de_cfg_so_sao_duvida_quando_mudam_o_arquivo() {
+fn variantes_de_cfg_so_sao_duvida_quando_mudam_a_pasta() {
     let r = resolver(&[
         ("Cargo.toml", "[package]\nname = \"a\"\n"),
         (
             "src/lib.rs",
             "#[cfg(windows)]\nmod junto {}\n#[cfg(unix)]\nmod junto {}\n\
              #[cfg(windows)]\n#[path = \"w.rs\"]\nmod sistema;\n#[cfg(unix)]\n#[path = \"u.rs\"]\nmod sistema;\n\
+             #[cfg(windows)]\n#[path = \"w/longe.rs\"]\nmod longe;\n#[cfg(unix)]\n#[path = \"u/longe.rs\"]\nmod longe;\n\
              mod usa;\n",
         ),
         ("src/w.rs", ""),
         ("src/u.rs", ""),
-        ("src/usa.rs", "fn f() {\n    crate::junto::f();\n    crate::sistema::f();\n}\n"),
+        ("src/w/longe.rs", ""),
+        ("src/u/longe.rs", ""),
+        ("src/usa.rs", "fn f() {\n    crate::junto::f();\n    crate::sistema::f();\n    crate::longe::f();\n}\n"),
     ]);
-    assert_eq!(r.alvos("src/usa.rs"), ["src/lib.rs"]);
-    assert_eq!(r.duvidas(), [("src/usa.rs", 3, "mais de um módulo com este nome")]);
+    assert_eq!(r.alvos("src/usa.rs"), ["src/", "src/lib.rs"]);
+    // Quem declara diz cada arquivo por extenso, e carrega os dois.
+    assert_eq!(r.alvos("src/lib.rs"), ["src/u.rs", "src/u/longe.rs", "src/w.rs", "src/w/longe.rs"]);
+    assert_eq!(r.duvidas(), [("src/usa.rs", 4, "mais de um módulo com este nome")]);
+}
+
+/// O `platform::os` do zellij: um arquivo por sistema, os dois na mesma pasta. A dependência sumia, e o `session` dele
+/// mostrava 7 áreas em vez de 8.
+#[test]
+fn modulo_com_um_arquivo_por_sistema_conta_para_a_pasta_deles() {
+    let sessao = "use crate::plataforma::so;\npub fn f() {\n    crate::plataforma::so::solta(1);\n    so::fundo::g();\n    crate::longe::f();\n}\n";
+    let arquivos = [
+        ("Cargo.toml", "[package]\nname = \"a\"\n"),
+        (
+            "src/lib.rs",
+            "mod plataforma;\nmod sessao;\n#[cfg_attr(windows, path = \"w/longe.rs\")]\n#[cfg_attr(not(windows), path = \"u/longe.rs\")]\nmod longe;\n",
+        ),
+        ("src/w/longe.rs", ""),
+        ("src/u/longe.rs", ""),
+        (
+            "src/plataforma/mod.rs",
+            "#[cfg_attr(windows, path = \"so/windows.rs\")]\n#[cfg_attr(not(windows), path = \"so/unix.rs\")]\npub mod so;\n",
+        ),
+        ("src/plataforma/so/windows.rs", "pub fn solta(_: u8) {}\npub mod fundo;\nmod dentro {\n    use super::*;\n    fn f() {\n        crate::plataforma::so::solta(1);\n    }\n}\n"),
+        ("src/plataforma/so/unix.rs", "pub fn solta(_: u8) {}\npub mod fundo;\n"),
+        ("src/plataforma/so/fundo.rs", ""),
+        ("src/sessao/mod.rs", sessao),
+    ];
+    let r = resolver(&arquivos);
+    assert_eq!(r.alvos("src/sessao/mod.rs"), ["src/plataforma/so/", "src/plataforma/so/fundo.rs"]);
+    assert_eq!(r.alvos("src/plataforma/mod.rs"), ["src/plataforma/so/"]);
+    // De dentro de uma das variantes é ela que está em uso, e não a pasta toda.
+    assert!(r.alvos("src/plataforma/so/windows.rs").is_empty(), "{:?}", r.alvos("src/plataforma/so/windows.rs"));
+    // Em pastas diferentes não se sabe qual conta, nem para quem cita nem para quem declara.
+    assert_eq!(
+        r.duvidas(),
+        [("src/lib.rs", 5, "o módulo tem um arquivo por `cfg`, em pastas diferentes"), ("src/sessao/mod.rs", 5, "mais de um módulo com este nome")]
+    );
+
+    let t = Tmp::new("orq-saude-rust", "por-sistema");
+    for (caminho, texto) in arquivos {
+        write(&t.0, caminho, texto);
+    }
+    let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+    let area = &modulo(&r, "src/sessao").acoplamento.areas[0];
+    assert_eq!((area.caminho.as_str(), area.dependencias[0].modulo.as_str()), ("src/plataforma", "src/plataforma/so"));
+    let nomes: Vec<&str> = area.dependencias[0].nomes.iter().map(|n| n.nome.as_str()).collect();
+    assert_eq!(nomes, ["g", "solta"]);
+}
+
+/// O `#[path] mod` do `xtask` do zellij e do `milo` do undici: o arquivo é código carregado de onde o caminho disser, e só
+/// aparecia se algo dele também fosse citado.
+#[test]
+fn path_escrito_e_codigo_carregado_da_pasta_do_arquivo() {
+    let arquivos = [
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("a/src/main.rs", "mod comum;\nmod pasta;\n#[path = \"../../b/codegen/gera.rs\"]\nmod gera;\nfn main() {}\n"),
+        // Num arquivo comum, o `#[path]` parte da pasta dele; dentro de um `mod` escrito ali, da pasta com o nome dos dois.
+        ("a/src/comum.rs", "#[path = \"ao_lado/x.rs\"]\nmod x;\nmod dentro {\n    #[path = \"y.rs\"]\n    mod y;\n}\n"),
+        ("a/src/ao_lado/x.rs", ""),
+        ("a/src/comum/dentro/y.rs", ""),
+        // Num `mod.rs`, a pasta dele já é a do módulo.
+        ("a/src/pasta/mod.rs", "#[path = \"../irma/x.rs\"]\nmod x;\nmod dentro {\n    #[path = \"y.rs\"]\n    mod y;\n    mod z;\n}\n"),
+        ("a/src/irma/x.rs", ""),
+        ("a/src/pasta/dentro/y.rs", ""),
+        ("a/src/pasta/dentro/z.rs", ""),
+        ("b/codegen/gera.rs", ""),
+        // Nenhuma crate o alcança, mas o `#[path]` do topo do arquivo parte sempre da pasta dele.
+        ("solto/x.rs", "#[path = \"../b/codegen/gera.rs\"]\nmod gera;\nmod sumido;\n"),
+    ];
+    let r = resolver(&arquivos);
+    assert_eq!(r.alvos("a/src/main.rs"), ["b/codegen/gera.rs"]);
+    assert_eq!(r.alvos("a/src/comum.rs"), ["a/src/ao_lado/x.rs", "a/src/comum/dentro/y.rs"]);
+    assert_eq!(r.alvos("a/src/pasta/mod.rs"), ["a/src/irma/x.rs", "a/src/pasta/dentro/y.rs"]);
+    assert_eq!(r.alvos("solto/x.rs"), ["b/codegen/gera.rs"]);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+
+    let t = Tmp::new("orq-saude-rust", "path-escrito");
+    for (caminho, texto) in arquivos {
+        write(&t.0, caminho, texto);
+    }
+    let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+    let areas = |pasta: &str| modulo(&r, pasta).acoplamento.areas.iter().map(|a| a.caminho.clone()).collect::<Vec<_>>();
+    assert_eq!(areas("a/src"), ["b"]);
+    assert_eq!(areas("a/src/pasta"), ["a/src/irma"]);
+}
+
+/// Os testes do zellij-server: com o `#[cfg(test)]` e o `#[path]` juntos, o `use super::*` de dentro deles não se seguia, e
+/// toda crate do projeto citada ali era dúvida.
+#[test]
+fn modulo_sob_cfg_com_path_e_um_arquivo_so() {
+    let r = resolver(&[
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n"),
+        ("a/src/lib.rs", "#[cfg(test)]\n#[path = \"u/t.rs\"]\nmod t;\n"),
+        ("a/src/u/t.rs", "mod n {\n    use super::*;\n    fn f() {\n        b::channels::unbounded();\n    }\n}\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", "pub mod channels;\n"),
+        ("b/src/channels.rs", "pub fn unbounded() {}\n"),
+    ]);
+    assert_eq!(r.alvos("a/src/u/t.rs"), ["b/src/channels.rs"]);
+    assert!(r.duvidas().is_empty(), "{:?}", r.duvidas());
+}
+
+/// O `render_tests` dos plugins do zellij: o `use *` de fora ao lado do `mod` fazia o caminho contar para a pasta de cima.
+#[test]
+fn modulo_sob_cfg_ao_lado_de_um_glob_de_fora_e_o_modulo() {
+    let usa = "#[cfg(test)]\nfn y() {\n    crate::apoio::letra();\n}\n#[cfg(test)]\nmod testes {\n    use crate::apoio;\n    fn z() {\n        apoio::letra();\n    }\n}\n";
+    for glob in ["use anyhow::*;", "use azulejo::prelude::*;"] {
+        let main = format!("mod barra;\n#[cfg(test)]\nmod apoio;\n{glob}\n#[cfg(test)]\nfn x() {{\n    apoio::letra();\n}}\nfn main() {{}}\n");
+        let r = resolver(&[
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n[dependencies]\nanyhow = \"1\"\nazulejo = { path = \"../azulejo\" }\n"),
+            ("a/src/main.rs", &main),
+            ("a/src/apoio/mod.rs", "pub fn letra() {}\n"),
+            ("a/src/barra/mod.rs", usa),
+            ("azulejo/Cargo.toml", "[package]\nname = \"azulejo\"\n[dependencies]\nserde = \"1\"\n"),
+            ("azulejo/src/lib.rs", "pub mod prelude;\n"),
+            ("azulejo/src/prelude.rs", "pub use serde::*;\n"),
+        ]);
+        assert_eq!(r.alvos("a/src/barra/mod.rs"), ["a/src/apoio/mod.rs"], "{glob}");
+        assert!(r.alvos("a/src/main.rs").contains(&"a/src/apoio/mod.rs"), "{glob}");
+        assert!(r.duvidas().is_empty(), "{glob}: {:?}", r.duvidas());
+    }
 }
 
 #[test]
@@ -495,12 +618,12 @@ fn nome_que_pode_ser_mais_de_uma_coisa_nao_aponta_para_nenhuma() {
         ("a/src/macros.rs", "macro_rules! m {\n    () => {\n        util::g();\n        extra::g();\n    };\n}\n"),
         (
             "a/src/pasta/mod.rs",
-            "mod util;\n#[cfg_attr(windows, path = \"w.rs\")]\nmod sys;\n#[cfg(windows)]\nmod junto {\n    pub mod x;\n}\n#[cfg(unix)]\n\
+            "mod util;\n#[cfg_attr(windows, path = \"w/sys.rs\")]\nmod sys;\n#[cfg(windows)]\nmod junto {\n    pub mod x;\n}\n#[cfg(unix)]\n\
              mod junto {\n    pub use crate::w as x;\n}\nfn f() {\n    sys::g();\n    junto::x::g();\n}\n",
         ),
         ("a/src/pasta/util.rs", ""),
         ("a/src/pasta/sys.rs", ""),
-        ("a/src/pasta/w.rs", ""),
+        ("a/src/pasta/w/sys.rs", ""),
         ("a/src/pasta/junto/x.rs", ""),
     ]);
     assert!(r.alvos("a/src/tipo.rs").is_empty());
@@ -519,6 +642,7 @@ fn nome_que_pode_ser_mais_de_uma_coisa_nao_aponta_para_nenhuma() {
             ("a/src/usa.rs", 6, "mais de um `use` com este nome"),
             ("a/src/globs.rs", 6, "mais de um `use` com este nome"),
             ("a/src/dentro.rs", 5, "um `use` dentro de macro pode trazer este nome"),
+            ("a/src/pasta/mod.rs", 3, "o módulo tem um arquivo por `cfg`, em pastas diferentes"),
             ("a/src/pasta/mod.rs", 13, "mais de um módulo com este nome"),
         ]
     );
@@ -809,7 +933,8 @@ fn glob_de_modulo_que_varia_com_o_cfg_nao_deixa_o_nome_cair_na_crate() {
         ("a/src/usa_junto.rs", &junto),
     ]));
     assert!(r.alvos("a/src/usa_sys.rs").is_empty());
-    assert_eq!(r.alvos("a/src/usa_um_so.rs"), ["a/src/um/real.rs"]);
+    // Sob `cfg`, mas com um arquivo só: o `use *` dele se segue.
+    assert_eq!(r.alvos("a/src/usa_um_so.rs"), ["a/src/um/real.rs", "a/src/um/util.rs"]);
     assert_eq!(r.alvos("a/src/usa_atributo.rs"), ["a/src/atr/real.rs"]);
     assert_eq!(r.alvos("a/src/usa_junto.rs"), ["a/src/lib.rs"]);
     assert_eq!(
@@ -817,7 +942,6 @@ fn glob_de_modulo_que_varia_com_o_cfg_nao_deixa_o_nome_cair_na_crate() {
         [
             ("a/src/usa_sys.rs", 1, "mais de um módulo com este nome"),
             ("a/src/usa_sys.rs", 3, OPACO),
-            ("a/src/usa_um_so.rs", 3, OPACO),
             ("a/src/usa_atributo.rs", 3, OPACO),
             ("a/src/usa_junto.rs", 3, OPACO),
         ]
@@ -1150,6 +1274,65 @@ fn include_str_so_liga_na_coesao_e_include_conta_no_acoplamento() {
     assert_eq!(caminhos(&r), ["a/src"]);
     assert_eq!(modulo(&r, "a/src").acoplamento.areas[0].caminho, "a/fora");
     assert_eq!(analisar(&t.0, &config).violacoes, r.violacoes);
+}
+
+/// Os `include!` do `zellij-utils`, que carregam o código gerado a partir da pasta do `Cargo.toml`: não se viam.
+#[test]
+fn include_a_partir_do_manifesto_e_codigo_carregado() {
+    let do_manifesto = |macro_: &str, resto: &str| format!("{macro_}!(concat!(\n    env!(\"CARGO_MANIFEST_DIR\"),\n    {resto}\n));\n");
+    let api = do_manifesto("include", "\"/assets/g.rs\"");
+    let pedacos = do_manifesto("include", "\"/assets\", \"/\", \"g.rs\",") + "include!(concat!(\"../assets/\", \"h.rs\"));\n";
+    let texto = format!("const A: &str = {}const B: &[u8] = {}", do_manifesto("include_str", "\"/assets/a.txt\""), do_manifesto("include_bytes", "\"/assets/b.bin\""));
+    let nao_se_sabe = concat!(
+        "include!(concat!(env!(\"OUT_DIR\"), \"/g.rs\"));\n",
+        "include!(gerado!());\n",
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), NOME));\n",
+        // Sem a barra, seria uma pasta irmã com o nome do pacote no começo.
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"assets/g.rs\"));\n",
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/sumido.rs\"));\n",
+        // O dado que não se sabe só deixa de ligar, e o de uma macro depende de quem a usa.
+        "const C: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/c\"));\n",
+        "macro_rules! traz {\n    ($x:tt) => { include!(concat!(env!(\"OUT_DIR\"), $x)); };\n}\n",
+    );
+    let arquivos = [
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("a/src/lib.rs", "mod api;\nmod pedacos;\nmod texto;\nmod nao_se_sabe;\n#[path = \"../../b/src/emprestado.rs\"]\nmod emprestado;\n"),
+        ("a/src/api/mod.rs", &api),
+        ("a/src/pedacos.rs", &pedacos),
+        ("a/src/texto.rs", &texto),
+        ("a/src/nao_se_sabe.rs", nao_se_sabe),
+        // Vale o pacote que compila o arquivo; sem árvore, o mais próximo acima dele.
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", ""),
+        ("b/src/emprestado.rs", &api),
+        ("b/src/solto.rs", &api),
+        ("b/assets/g.rs", ""),
+        ("a/assets/g.rs", ""),
+        ("a/assets/h.rs", ""),
+        ("a/assets/a.txt", ""),
+        ("a/assets/b.bin", ""),
+    ];
+    let r = resolver(&arquivos);
+    assert_eq!(r.alvos("a/src/api/mod.rs"), ["a/assets/g.rs"]);
+    assert_eq!(r.alvos("a/src/pedacos.rs"), ["a/assets/g.rs", "a/assets/h.rs"]);
+    assert_eq!(r.alvos("a/src/texto.rs"), ["a/assets/a.txt", "a/assets/b.bin"]);
+    assert_eq!(r.alvos("b/src/emprestado.rs"), ["a/assets/g.rs"]);
+    assert_eq!(r.alvos("b/src/solto.rs"), ["b/assets/g.rs"]);
+    let ao_compilar = "o caminho do `include!` só se sabe ao compilar";
+    let duvida = |linha, motivo| ("a/src/nao_se_sabe.rs", linha, motivo);
+    assert_eq!(
+        r.duvidas(),
+        [duvida(1, ao_compilar), duvida(2, ao_compilar), duvida(3, ao_compilar), duvida(4, ao_compilar), duvida(5, "o arquivo incluído não existe")]
+    );
+
+    // O código conta no acoplamento; o que se lê como dado, não.
+    let t = Tmp::new("orq-saude-rust", "manifesto");
+    for (caminho, texto) in [arquivos[0], ("a/src/lib.rs", "mod api;\nmod texto;\n"), arquivos[2], ("a/src/texto/mod.rs", &texto), ("a/assets/g.rs", ""), ("a/assets/a.txt", ""), ("a/assets/b.bin", "")] {
+        write(&t.0, caminho, texto);
+    }
+    let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+    assert_eq!(caminhos(&r), ["a/src", "a/src/api"]);
+    assert_eq!(modulo(&r, "a/src/api").acoplamento.areas[0].caminho, "a/assets");
 }
 
 #[test]

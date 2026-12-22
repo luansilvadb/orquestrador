@@ -33,6 +33,10 @@ impl<L: Leitor> Leitor for Espiao<L> {
         self.0.manifestos_referidos(projeto)
     }
 
+    fn teto_do_codigo(&self, caminho: &str) -> u64 {
+        self.0.teto_do_codigo(caminho)
+    }
+
     fn teto_do_manifesto(&self, caminho: &str) -> u64 {
         self.0.teto_do_manifesto(caminho)
     }

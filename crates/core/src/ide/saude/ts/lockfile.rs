@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 pub(super) const ARQUIVOS: [&str; 5] = ["yarn.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lock"];
 
-/// Lockfile de monorepo passa fácil do teto dos arquivos de código (1 MiB), e só se guardam os nomes dele.
+/// Lockfile de monorepo passa fácil do teto dos outros manifestos (1 MiB), e só se guardam os nomes dele.
 pub(super) const TETO: u64 = 32 * 1024 * 1024;
 
 /// Os nomes instalados segundo o lockfile de nome `arquivo`; vazio quando ele não se entende.

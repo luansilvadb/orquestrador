@@ -33,18 +33,19 @@ mod texto;
 mod ts;
 
 pub use conascencia::{Conascencia, Contagem, Dupla, Forma, Localidade, Nome, Par, Posicao};
-pub use diagnostico::{Diagnostico, NaoResolvido};
+pub use diagnostico::{Diagnostico, NaoResolvido, Pulado};
 pub(crate) use partida::Acompanhamento;
 pub use texto::texto_para_chat;
 
 use crate::ide::files;
-use crate::ide::search::{self, reason_text, SkipReason, Skipped};
+use crate::ide::search::{self, reason_text, SkipReason};
 use caminho::{alfabetica, ate_a_raiz, nome_de, pasta_de};
 use conascencia::Registro;
 use julgamento::{Cena, Julgado};
 use leitor::{Extraido, Leitor, Preparado, Projeto};
 use leitura::{carimbo, em_paralelo, ler, Carimbo};
 use medidas::Aresta;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -348,7 +349,7 @@ impl Analisador {
         };
         for (&(rel, _, leitor), julgado) in codigo.iter().zip(&julgados) {
             if let Some(motivo) = julgado.pulado {
-                diagnostico.pulados.push(Skipped { path: rel.to_string(), reason: motivo });
+                diagnostico.pulados.push(Pulado { arquivo: rel.to_string(), motivo: porque_nao_se_leu(motivo, self.leitores[leitor].teto_do_codigo(rel)) });
                 // Os imports dele são desconhecidos (um binário não tem nenhum).
                 if motivo != SkipReason::Binary {
                     em_duvida.extend(ate_a_raiz(pasta_de(rel)));
@@ -427,7 +428,7 @@ impl Analisador {
         diagnostico.coesao_nao_avaliada.sort_by(|a, b| alfabetica(a, b));
         diagnostico.pulados.extend(manifestos.iter().filter_map(|&(rel, _)| {
             let motivo = *self.manifestos[rel].leitura.as_ref().err()?;
-            Some(Skipped { path: rel.to_string(), reason: motivo })
+            Some(Pulado { arquivo: rel.to_string(), motivo: reason_text(motivo).into() })
         }));
         diagnostico.sem_leitor = self.sem_leitor(&arquivos);
         let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), diagnostico };
@@ -545,7 +546,10 @@ impl Analisador {
                     .filter(|&(i, l)| pedido.leitor.is_none() && e_dele(i, l.as_ref(), pedido.caminho))
                     .map(|(_, l)| l)
                     .collect();
-                let teto = donos.iter().map(|l| l.teto_do_manifesto(pedido.caminho)).fold(files::MAX_FILE, u64::max);
+                let teto = match pedido.leitor {
+                    Some(leitor) if !pedido.pagina => leitores[leitor].teto_do_codigo(pedido.caminho),
+                    _ => donos.iter().map(|l| l.teto_do_manifesto(pedido.caminho)).fold(files::MAX_FILE, u64::max),
+                };
                 let texto = ler(dir, &base, pedido.caminho, teto);
                 somar(&disco, inicio.elapsed());
                 let inicio = Instant::now();
@@ -649,6 +653,14 @@ impl Analisador {
 fn pagina_nao_lida(rel: &str, motivo: SkipReason) -> NaoResolvido {
     let citacao = Citacao { arquivo: rel.to_string(), linha: 0, coluna: 0, trecho: String::new() };
     NaoResolvido { citacao, motivo: format!("o HTML não se leu: {}", reason_text(motivo)).into() }
+}
+
+/// Por que um arquivo de código não se leu: o `teto` dele não é o da pesquisa, de quem é o texto dos outros motivos.
+fn porque_nao_se_leu(motivo: SkipReason, teto: u64) -> Cow<'static, str> {
+    match motivo {
+        SkipReason::TooLarge => format!("O arquivo passa de {} MiB.", teto >> 20).into(),
+        outro => reason_text(outro).into(),
+    }
 }
 
 /// As contagens por extensão, da maior à menor; no empate, na ordem das extensões.

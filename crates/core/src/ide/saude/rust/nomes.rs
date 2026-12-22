@@ -17,7 +17,7 @@
 //!
 //! Não se enumera, e é dúvida:
 //! - um `use *` do pacote (ou de uma crate que o alcance, ver abaixo) cujo caminho não chega com certeza a um módulo (por reexportação, em cadeia) ou que chega a um
-//!   que varia com o `cfg`: repetido, com `cfg_attr(path)` ou com `#[path]` sob `cfg`;
+//!   que varia com o `cfg`: repetido ou com `cfg_attr(path)`;
 //! - o que um `use` escrito numa macro traria (na invocação ou num `macro_rules!` do projeto) e o que um `include!`
 //!   declararia;
 //! - o que só se declara sob `cfg`, quando o nome também pode ser outra coisa.
@@ -28,6 +28,8 @@
 //! - um `use *` de biblioteca de fora (`std`, `core`, `alloc` e as dependências sem `path`) não põe em dúvida o que é
 //!   crate ou módulo do projeto;
 //! - um nome que no projeto não é de módulo, de crate nem de apelido não leva a arquivo nenhum, venha de onde vier;
+//! - um submódulo escrito sob `cfg` ao lado de um `use *` de fora: `modulo::…` é ele, que passa na frente do `use *`;
+//! - um módulo com um arquivo por sistema, todos na mesma pasta: não se sabe o arquivo, e a dependência é da pasta;
 //! - um `use *` de enum só traz variantes, que não são caminho para nada;
 //! - o nome de um atributo (`#[case::nome]`, do `rstest`) sem o primeiro pedaço à vista como módulo ou crate do projeto:
 //!   um `use *` que não se segue não o põe à vista, e o nome é de fora;
@@ -64,7 +66,8 @@
 //!   `f($t { x: 1 }, 2, 3, 4)`, `f({ $($c)* }, 2, 3, 4)`, `f(1, 2, 3, 4, $($a),*)`;
 //! - podem contar a mais nas descartadas o `Tipo::f` sem `impl` à vista (gerado por macro ou `derive`) e o `$f(…)` de um
 //!   `macro_rules!`.
-use super::arvore::Indice;
+use super::super::caminho::pasta_de;
+use super::arvore::{Indice, No};
 use super::fonte::{Caminho, Fim, Fonte, Uso, Vis};
 use std::collections::HashSet;
 
@@ -239,12 +242,17 @@ impl Indice {
         std::iter::once(no).chain(self.nos[no].variantes.iter().copied())
     }
 
-    /// O submódulo `nome`; `Err` quando as variantes dele (as de um `cfg`) estão em arquivos diferentes.
+    /// O submódulo `nome`; `Err` quando as variantes dele (as de um `cfg`) estão em pastas diferentes. Com um arquivo por
+    /// sistema na mesma pasta, vale por todas a primeira (`Indice::alvo_de`), se o `mod` é do mesmo módulo.
     fn filho(&self, no: usize, nome: &str) -> Option<Result<usize, &'static str>> {
         let mut filhos = self.variantes(no).filter_map(|v| self.nos[v].filhos.get(nome)).flatten();
         let primeiro = *filhos.next()?;
-        let um_arquivo = filhos.all(|&f| self.nos[f].arquivo == self.nos[primeiro].arquivo);
-        Some(if um_arquivo { Ok(primeiro) } else { Err("mais de um módulo com este nome") })
+        let No { arquivo, variantes, .. } = &self.nos[primeiro];
+        let equivale = |f: &usize| {
+            let outro = &self.nos[*f].arquivo;
+            outro == arquivo || variantes.contains(f) && pasta_de(outro) == pasta_de(arquivo)
+        };
+        Some(if filhos.all(equivale) { Ok(primeiro) } else { Err("mais de um módulo com este nome") })
     }
 
     /// O submódulo `nome`, quando o segmento só pode ser ele; `None` quando pode ser um item do módulo.
@@ -273,19 +281,20 @@ impl Indice {
                     // O `use` de dentro só não disputa onde a disputa seria de tipos.
                     fonte.escopos[u.escopo].dono == Some(bloco) && u.nome.as_deref() == Some(nome) && (tudo || !de_dentro(&u.caminho, nome))
                 })
-                || (tudo || sob_cfg) && (self.origem_oculta(fonte, bloco).is_some() || self.glob_pode_trazer(no, nome, sob_cfg, de, vistos))
+                || (tudo || sob_cfg) && (self.origem_oculta(fonte, bloco).is_some() || self.glob_pode_trazer(no, nome, tudo, sob_cfg, de, vistos))
         })
     }
 
     /// Se um `use *` do módulo pode levar a `de` algo que se chama `nome` e disputa com o submódulo: o que não é só módulo
-    /// ou, com `ate_modulo`, qualquer coisa.
-    fn glob_pode_trazer(&self, no: usize, nome: &str, ate_modulo: bool, de: &[usize], vistos: &mut Vistos) -> bool {
+    /// ou, com `ate_modulo`, qualquer coisa. Num `nome::…` (sem `tudo`), o que vem de fora não disputa, que o `mod` escrito
+    /// passa na frente dele: só um `use` do submódulo traz junto a função que venha de lá.
+    fn glob_pode_trazer(&self, no: usize, nome: &str, tudo: bool, ate_modulo: bool, de: &[usize], vistos: &mut Vistos) -> bool {
         let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         let bloco = self.nos[no].escopo;
         let mut quem = de.to_vec();
         quem.push(no);
         let origem = quem[0];
-        let usado = !ate_modulo && de.first().is_some_and(|&de| self.usa_como_caminho(de, nome));
+        let usado = !tudo || de.first().is_some_and(|&de| self.usa_como_caminho(de, nome));
         for (i, uso) in fonte.usos.iter().enumerate() {
             if uso.nome.is_some() || fonte.escopos[uso.escopo].dono != Some(bloco) || !de.iter().all(|&de| self.alcanca(&uso.vis, no, de)) {
                 continue;
@@ -454,7 +463,7 @@ impl Indice {
     /// Se um tipo ou um `use` (sob `cfg`, também um `use *`) disputa com o submódulo o que `nome::…` quer dizer. Um `use`
     /// de função não disputa.
     fn disputado(&self, no: usize, nome: &str, de: &[usize], vistos: &mut Vistos) -> bool {
-        if self.so_sob_cfg(no, self.nos[no].escopo, nome) && self.glob_pode_trazer(no, nome, true, de, vistos) {
+        if self.so_sob_cfg(no, self.nos[no].escopo, nome) && self.glob_pode_trazer(no, nome, false, true, de, vistos) {
             return true;
         }
         self.variantes(no).any(|no| {

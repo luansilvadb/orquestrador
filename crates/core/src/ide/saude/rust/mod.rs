@@ -1,8 +1,10 @@
 //! O leitor de Rust. Depender de um arquivo é citar o módulo dele: num `use` ou num caminho no meio do código, seguido
-//! pela árvore de módulos da crate e pelas dependências por caminho dos `Cargo.toml`; ou incluí-lo com `include!`. O
-//! `include_str!` e o `include_bytes!` leem dado: só ligam os dois arquivos na coesão. `mod x;` não é dependência, só monta
-//! a árvore: contando, todo `mod.rs` ligaria os irmãos. Um `pub use` não é seguido: a dependência para no módulo que
-//! reexporta.
+//! pela árvore de módulos da crate e pelas dependências por caminho dos `Cargo.toml`; ou carregá-lo de onde se escreve,
+//! com `include!` ou `#[path] mod x;`. O `include_str!` e o `include_bytes!` leem dado: só ligam os dois arquivos na
+//! coesão. O `mod x;` sem `#[path]` não é dependência, só monta a árvore: contando, todo `mod.rs` ligaria os irmãos. Um
+//! `pub use` não é seguido: a dependência para no módulo que reexporta.
+//!
+//! Um módulo com um arquivo por sistema (variantes de `cfg`) é a pasta deles, se é uma só; em pastas diferentes, é dúvida.
 //!
 //! Perder uma dependência é aceitável; inventar, não: a política de falhar fechado e os limites dela estão em `nomes`.
 mod arvore;
@@ -20,13 +22,14 @@ mod testes;
 
 use super::caminho::{pasta_de, resolver_relativo};
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
-use arvore::Indice;
-use fonte::{Caminho, Citado, Fonte, INCLUIDO, LIDO_COMO_TEXTO};
+use arvore::{um_alvo, Indice};
+use fonte::{Caminho, Citado, Fonte, DO_MANIFESTO, INCLUIDO, LIDO_COMO_TEXTO, MONTADO};
 use nomes::Alvo;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 const FORA_DA_ARVORE: &str = "o arquivo não está em nenhuma árvore de módulos";
+const INCLUI_O_QUE_NAO_SE_SABE: &str = "o caminho do `include!` só se sabe ao compilar";
 
 pub(super) struct Rust;
 
@@ -79,11 +82,7 @@ impl Leitor for Rust {
     fn resolver(&self, arquivo: &str, import: &ImportBruto, projeto: &Projeto) -> Resolucao {
         let incluido = [INCLUIDO, LIDO_COMO_TEXTO].iter().find_map(|forma| import.especificador.strip_prefix(forma));
         if let Some(incluido) = incluido {
-            return match resolver_relativo(pasta_de(arquivo), incluido) {
-                None => Resolucao::Externa,
-                Some(alvo) if projeto.tem_arquivo(&alvo) => Resolucao::Interna(alvo),
-                Some(_) => Resolucao::NaoResolvida("o arquivo incluído não existe".into()),
-            };
+            return resolver_incluido(arquivo, incluido, projeto);
         }
         // `extrair` e `indexar` são deste leitor: o resto sempre está lá.
         let Some(indice) = projeto.indice::<Indice>() else { return Resolucao::Externa };
@@ -92,13 +91,8 @@ impl Leitor for Rust {
         let Ok(bloco) = bloco.parse::<usize>() else { return Resolucao::Externa };
         let modulo = fonte.escopos[bloco].modulo;
         let nos = indice.nos_de(arquivo, modulo);
-        if let Some(nome) = resto.strip_prefix("mod ") {
-            // Sem árvore não há onde procurar, e `mod` não é dependência.
-            return if nos.is_empty() || indice.mod_com_arquivo(arquivo, bloco, nome) {
-                Resolucao::Externa
-            } else {
-                Resolucao::NaoResolvida("o `mod` não tem arquivo".into())
-            };
+        if let Some(i) = resto.strip_prefix("mod ").and_then(|i| i.parse().ok()) {
+            return resolver_mod(indice, arquivo, fonte, i, projeto);
         }
         let citado = Citado::de(resto);
         if nos.is_empty() {
@@ -118,16 +112,53 @@ impl Leitor for Rust {
         let mut alvos = BTreeSet::new();
         for &no in nos {
             alvos.insert(match indice.seguir(no, bloco, &citado.caminho, citado.fim, citado.de_use) {
-                Alvo::Modulo(alvo) | Alvo::Item(alvo) | Alvo::Oculto(alvo) | Alvo::Incerto(alvo) => Some(indice.nos[alvo].arquivo.as_str()),
+                Alvo::Modulo(alvo) | Alvo::Item(alvo) | Alvo::Oculto(alvo) | Alvo::Incerto(alvo) => Some(indice.alvo_de(alvo, no)),
                 Alvo::Externo => None,
                 Alvo::Duvida(motivo) => return Resolucao::NaoResolvida(motivo.into()),
             });
         }
-        match (alvos.len(), alvos.first()) {
-            (1, Some(&Some(alvo))) => Resolucao::Interna(alvo.to_string()),
+        match (alvos.len(), alvos.pop_first()) {
+            (1, Some(Some(alvo))) => Resolucao::Interna(alvo),
             (0, _) | (1, Some(None)) => Resolucao::Externa,
             _ => Resolucao::NaoResolvida("o arquivo está em mais de uma árvore de módulos, com alvos diferentes".into()),
         }
+    }
+}
+
+/// O arquivo de um `include!` ou irmão: parte da pasta de quem inclui ou da do `Cargo.toml` (`DO_MANIFESTO`).
+fn resolver_incluido(arquivo: &str, incluido: &str, projeto: &Projeto) -> Resolucao {
+    let alvo = match incluido.strip_prefix(DO_MANIFESTO) {
+        None if incluido == MONTADO => return Resolucao::NaoResolvida(INCLUI_O_QUE_NAO_SE_SABE.into()),
+        None => resolver_relativo(pasta_de(arquivo), incluido),
+        Some(resto) => {
+            let pasta = projeto.indice::<Indice>().and_then(|indice| indice.pasta_do_manifesto(arquivo, projeto));
+            // Sem a barra, o texto continua o nome da pasta do pacote.
+            let Some(pasta) = pasta.filter(|_| resto.starts_with(['/', '\\'])) else { return Resolucao::NaoResolvida(INCLUI_O_QUE_NAO_SE_SABE.into()) };
+            resolver_relativo(pasta, resto.trim_start_matches(['/', '\\']))
+        }
+    };
+    match alvo {
+        None => Resolucao::Externa,
+        Some(alvo) if projeto.tem_arquivo(&alvo) => Resolucao::Interna(alvo),
+        Some(_) => Resolucao::NaoResolvida("o arquivo incluído não existe".into()),
+    }
+}
+
+/// O `mod x;` na posição `i` de `Fonte::modulos`: só é dependência quando um atributo diz o arquivo.
+fn resolver_mod(indice: &Indice, arquivo: &str, fonte: &Fonte, i: usize, projeto: &Projeto) -> Resolucao {
+    let declaracao = &fonte.modulos[i];
+    let bloco = fonte.escopos[declaracao.escopo].modulo;
+    if indice.nos_de(arquivo, bloco).is_empty() {
+        // Sem árvore só se sabe de onde parte o `#[path]` escrito direto no arquivo: da pasta dele.
+        let escrito = declaracao.atributo.as_ref().filter(|_| bloco == 0);
+        let alvo = escrito.and_then(|caminho| resolver_relativo(pasta_de(arquivo), caminho)).filter(|alvo| projeto.tem_arquivo(alvo));
+        return alvo.map_or(Resolucao::Externa, Resolucao::Interna);
+    }
+    match indice.arquivos_do_mod(arquivo, i) {
+        None => Resolucao::NaoResolvida("o `mod` não tem arquivo".into()),
+        Some(_) if !declaracao.por_atributo() => Resolucao::Externa,
+        Some(achados) => um_alvo(achados.iter().map(String::as_str))
+            .map_or(Resolucao::NaoResolvida("o módulo tem um arquivo por `cfg`, em pastas diferentes".into()), Resolucao::Interna),
     }
 }
 

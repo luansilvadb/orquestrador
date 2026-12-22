@@ -263,8 +263,90 @@ thread_local! {
     });
 }
 
+/// A árvore de `texto`. Desde o Go 1.26 o `new` também aceita um valor (`new(500)`, `new(T(x))`), e a gramática só
+/// conhece o tipo: o erro tiraria os nomes e as chamadas do arquivo inteiro. Aí vale a árvore de uma cópia em que esses
+/// `new` são um identificador comum, do mesmo tamanho para as posições serem as de `texto`, se nela não sobrar erro. A
+/// cópia vem antes do texto porque a árvore é o caro: um arquivo grande só se analisa duas vezes se tiver outro erro.
 fn analisar(texto: &str) -> Option<Tree> {
+    let com_valor = news_com_valor(texto);
+    if !com_valor.is_empty() {
+        let mut copia = texto.as_bytes().to_vec();
+        for em in com_valor {
+            copia[em..em + 3].copy_from_slice(b"NEW");
+        }
+        let corrigida = arvore_de(&copia).filter(|a| !a.root_node().has_error());
+        if corrigida.is_some() {
+            return corrigida;
+        }
+    }
+    arvore_de(texto.as_bytes())
+}
+
+fn arvore_de(texto: &[u8]) -> Option<Tree> {
     PARSER.with_borrow_mut(|parser| parser.parse(texto, None))
+}
+
+/// O byte de cada `new` chamado com um valor, ou seja, com o que a gramática não aceita como tipo. Acha os `new(` nos
+/// tokens, e não na árvore com erro, em que o trecho errado pode ser o arquivo todo.
+fn news_com_valor(texto: &str) -> Vec<usize> {
+    let bytes = texto.as_bytes();
+    // O fim do que vai até `fim`, inclusive; sem ele, o do texto.
+    let ate = |de: usize, fim: &str| texto.get(de..).and_then(|resto| resto.find(fim)).map_or(bytes.len(), |n| de + n + fim.len());
+    let mut achados = Vec::new();
+    // Os parênteses abertos: o `new` de que cada um é, e se há outro `new(` dentro.
+    let mut abertos: Vec<(Option<usize>, bool)> = Vec::new();
+    // O token de antes: se é um ponto (`x.new` é um método) e, se é um `new`, onde ele começa.
+    let (mut ponto, mut novo) = (false, None);
+    let mut i = 0;
+    while i < bytes.len() {
+        let inicio = i;
+        let (era_ponto, era_novo) = (ponto, novo);
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b'/' if bytes[i..].starts_with(b"//") => {
+                i = ate(i, "\n");
+                continue;
+            }
+            b'/' if bytes[i..].starts_with(b"/*") => {
+                i = ate(i + 2, "*/");
+                continue;
+            }
+            b'`' => i = ate(i + 1, "`"),
+            aspa @ (b'"' | b'\'') => {
+                i += 1;
+                // Sem fim, a string acaba com a linha.
+                while i < bytes.len() && bytes[i] != aspa && bytes[i] != b'\n' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b if b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii() => {
+                i += bytes[i..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii()).count();
+            }
+            _ => i += 1,
+        }
+        ponto = bytes[inicio] == b'.';
+        novo = (!era_ponto && bytes.get(inicio..i) == Some(b"new")).then_some(inicio);
+        if bytes[inicio] == b'(' {
+            abertos.push((era_novo, false));
+        } else if let Some((deste, tem_outro)) = abertos.pop_if(|_| bytes[inicio] == b')') {
+            // O que tem outro `new(` dentro é um valor (`new(T{p: new(5)})`): só o mais interno se analisa, e nada se lê
+            // duas vezes, por mais fundo que seja.
+            achados.extend(deste.filter(|&em| tem_outro || !aceita_tipo(&texto[em..i])));
+            if let Some(de_fora) = abertos.last_mut().filter(|_| tem_outro || deste.is_some()) {
+                de_fora.1 = true;
+            }
+        }
+    }
+    achados
+}
+
+/// Se a gramática entende `chamada`, um `new(…)` inteiro.
+fn aceita_tipo(chamada: &str) -> bool {
+    arvore_de(format!("package p\nvar _ = {chamada}\n").as_bytes()).is_some_and(|a| !a.root_node().has_error())
 }
 
 /// Os caminhos importados e o nome escrito antes de cada um. As declarações `import` vêm antes de todas as outras, então
@@ -627,6 +709,57 @@ mod tests {
         let nao: Vec<(&str, &str)> = d.nao_resolvidos.iter().map(|n| (n.citacao.arquivo.as_str(), &*n.motivo)).collect();
         assert_eq!(nao, [("p/p.go", "pacote não encontrado")]);
         assert_eq!(d.coesao_nao_avaliada, ["", "p"]);
+    }
+
+    /// O `redactor_config_test.go` do `traefik`: um `new(500)` apagava os nomes e as chamadas do arquivo inteiro.
+    #[test]
+    fn new_com_um_valor_nao_apaga_o_que_o_arquivo_usa() {
+        let ui = "package ui\nimport \"ex.com/app/base\"\nfunc f() {\n\tp := new(500)\n\tq := new(base.Duracao(3)); base.Um(1, 2, 3, p)\n}\n";
+        let t = projeto("new-valor", &[("base/b.go", "package base\ntype Duracao int\nfunc Um(a, b, c int, d *int) {}\n"), ("ui/ui.go", ui)]);
+        let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+        assert!(r.diagnostico.com_erro_de_sintaxe.is_empty());
+        let ui = modulo(&r, "ui").acoplamento.dependencias().next().unwrap();
+        assert_eq!(ui.nomes.iter().map(|n| (n.nome.as_str(), n.usos)).collect::<Vec<_>>(), [("Duracao", 1), ("Um", 1)]);
+        assert_eq!(ui.posicoes.iter().map(|p| (p.funcao.as_str(), p.argumentos, p.linha, p.coluna)).collect::<Vec<_>>(), [("base.Um", 4, 5, 29)]);
+    }
+
+    #[test]
+    fn so_o_new_com_valor_e_trocado_e_os_de_tipo_seguem_lidos() {
+        let com_erro = |corpo: &str| Go.extrair("m.go", &format!("package m\nvar ação = {corpo}\n")).com_erro;
+        // No mesmo arquivo, os de tipo, que trocados dariam erro.
+        for tipo in ["new([]int)", "new(map[string]int)", "new(chan int)", "new(struct{ a int })", "new(func(int) string)", "new(*[2]a.T)", "new(a.T[int])"] {
+            assert!(!com_erro(&format!("f({tipo}, \"é\", new(500))")), "{tipo}");
+        }
+        for valor in [
+            "\"new(\"",
+            "`)`",
+            "')'",
+            "'\\''",
+            "\"\\\")\"",
+            "/* ) */ 5",
+            "-5",
+            "int64(42)",
+            "a.F(1)",
+            "a.b.c",
+            "T{p: new([]int), q: new(5)}",
+            "T{p: new([]int)}",
+            "[]byte(\"x\")",
+            "func() *int { return new(int) }()",
+        ] {
+            assert!(!com_erro(&format!("[]any{{new([]int), new({valor}), new(T)}}")), "{valor}");
+        }
+        assert!(!com_erro("new (// )\n\t5)"));
+        // O `new` dentro de texto ou de comentário e o de um método não são o da linguagem.
+        assert_eq!(news_com_valor("x.new(5); a(\"new(5)\", `new(5)`) // new(5)\n/* new(5) */ renew(5) new(5"), Vec::<usize>::new());
+        assert_eq!(news_com_valor("é new(5) + new(T) + new(T{new(int)})"), [3, 21]);
+    }
+
+    #[test]
+    fn arquivo_com_new_de_valor_e_outro_erro_segue_lido_como_esta() {
+        let texto = "package m\nfunc f() { g(new(500)) }\nfunc h( {\n";
+        let arvore = super::analisar(texto).unwrap();
+        assert!(arvore.root_node().has_error());
+        assert_eq!(arvore.root_node().to_sexp(), arvore_de(texto.as_bytes()).unwrap().root_node().to_sexp());
     }
 
     #[test]

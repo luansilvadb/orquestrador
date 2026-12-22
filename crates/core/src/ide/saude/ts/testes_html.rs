@@ -172,7 +172,7 @@ fn marcador_de_template_codigo_que_falta_e_import_nao_literal_sao_duvida() {
         ("./falta.js", falta),
         ("../../fora.js", falta),
         ("a", falta),
-        ("./falta2", "o arquivo importado não existe"),
+        ("./falta2", "o arquivo importado não está entre os analisados"),
     ];
     assert_eq!(motivos[..esperados.len()], esperados);
     let resto: Vec<&str> = motivos[esperados.len()..].iter().map(|m| m.0).collect();

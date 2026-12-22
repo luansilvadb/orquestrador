@@ -22,6 +22,7 @@ use super::manifesto::{Manifesto, Padroes};
 use oxc_resolver::{
     FileMetadata, FileSystem, ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery,
 };
+use regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -34,7 +35,7 @@ const RAIZ: &str = if cfg!(windows) { "C:\\__saude__" } else { "/__saude__" };
 const NAO_LITERAL: &str = "`import()`, `require()` ou `new URL` com um caminho que não é literal";
 const POR_PADRAO: &str = "`import.meta.glob` ou `require.context`: quem escolhe os arquivos é o padrão, que não se lê";
 const URL_SEM_EXTENSAO: &str = "o `new URL` cita um módulo sem a extensão";
-const RELATIVO: &str = "o arquivo importado não existe";
+const RELATIVO: &str = "o arquivo importado não está entre os analisados";
 const IMPORTS: &str = "o `imports` do package.json não leva a um arquivo";
 const DO_PROJETO: &str = "o pacote do projeto não leva a um arquivo (aponta para o build?)";
 const APELIDO: &str = "possível apelido do empacotador";
@@ -342,6 +343,26 @@ fn duvida_do_tsconfig(como: &str, config: &str) -> Resolucao {
     Resolucao::NaoResolvida(format!("{como} de {config}").into())
 }
 
+/// Se o `exclude` do tsconfig, ou na falta dele as pastas de saída, tira o arquivo: um padrão tira o que casa e tudo
+/// abaixo, e o `*` do `exclude` não pula o que começa por ponto.
+fn excluido(tsconfig: &TsConfig, arquivo: &str) -> bool {
+    let opcoes = &tsconfig.compiler_options;
+    let padroes: Vec<&PathBuf> = match &tsconfig.exclude {
+        Some(padroes) => padroes.iter().collect(),
+        None => [&opcoes.out_dir, &opcoes.declaration_dir].into_iter().flatten().collect(),
+    };
+    padroes.into_iter().any(|padrao| {
+        // Do que está escrito a partir de fora do projeto não se sabe o que casa.
+        let Some(padrao) = relativo(padrao) else { return true };
+        let partes = padrao.split('/').filter(|parte| !parte.is_empty()).map(|parte| match parte {
+            "**" => "(?:/[^/]+)*".to_string(),
+            nome => format!("/{}", regex::escape(nome).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")),
+        });
+        let regex = Regex::new(&format!("(?i)^{}(?:/|$)", partes.collect::<String>()));
+        regex.map_or(true, |regex| regex.is_match(&format!("/{arquivo}")))
+    })
+}
+
 impl Indice {
     pub(super) fn montar(projeto: &Projeto) -> Indice {
         let listagem = projeto.listagem();
@@ -645,7 +666,9 @@ impl Indice {
                 // O `paths` só se aplica ao que não é um caminho, e o pacote do projeto não precisa dele.
                 let apelido = !especificador.starts_with(['.', '/']) && !nome_de_pacote(especificador).is_some_and(|n| self.do_projeto(arquivo, n));
                 if let Some(duvida) = apelido.then(|| self.sem_cobertura(arquivo, especificador)).flatten() {
-                    return duvida;
+                    if !self.so_o_ponto_o_tira(arquivo, caminho, especificador) {
+                        return duvida;
+                    }
                 }
                 // Quem escreveu o `.d` pediu a declaração.
                 let pediu = especificador.ends_with(".d") || sem_declaracao(especificador).is_some();
@@ -676,6 +699,46 @@ impl Indice {
         }
         let caminho = relativo(aplicado.path()).map(|rel| self.sistema.real(&rel));
         Some(duvida_do_tsconfig(como, caminho.as_deref().unwrap_or("tsconfig.json")))
+    }
+
+    /// A única exceção à cobertura: o TypeScript que o tsconfig mais próximo listaria, não fosse uma pasta que começa por
+    /// ponto (`src/app/.well-known`). O `*` do `include` a pula, mas o empacotador compila o que está nela com os `paths`,
+    /// de onde o alvo tem de ter vindo. O nome de um módulo do Node é o do Node, e o que não se sabe continua dúvida.
+    fn so_o_ponto_o_tira(&self, arquivo: &str, alvo: &Path, especificador: &str) -> bool {
+        let especificador = sem_consulta(especificador);
+        let de_typescript = arquivo.rsplit_once('.').is_some_and(|(_, e)| ["ts", "tsx", "mts", "cts"].contains(&e));
+        if !de_typescript || self.embutido(especificador) {
+            return false;
+        }
+        let configs = ate_a_raiz(pasta_de(arquivo)).flat_map(|p| ["tsconfig.json", "jsconfig.json"].map(|nome| juntar(p, nome)));
+        let Some(config) = configs.into_iter().find(|c| self.sistema.arquivo(c)) else { return false };
+        // O que se aplicou pode ser um que o mais próximo referencia, e a base que falta pode ter um `exclude`.
+        let Some(tsconfig) = self.tsconfig_de(arquivo).filter(|t| t.path() == absoluto(&config) && t.diagnostics().is_empty()) else {
+            return false;
+        };
+        self.listaria_sem_o_ponto(&tsconfig, pasta_de(&config), arquivo)
+            && !excluido(&tsconfig, arquivo)
+            && self.veio_do_paths(&tsconfig, especificador, alvo)
+    }
+
+    /// Se o tsconfig de `pasta` listaria o arquivo com outra letra no lugar do ponto das pastas abaixo dela. A letra não
+    /// está em padrão nenhum: só a aceita o `*` ou o `?` que aceitaria o ponto.
+    fn listaria_sem_o_ponto(&self, tsconfig: &TsConfig, pasta: &str, arquivo: &str) -> bool {
+        let abaixo = arquivo[pasta.len()..].trim_start_matches('/');
+        let Some((pastas, nome)) = abaixo.rsplit_once('/') else { return false };
+        let sem_ponto = format!("/{pastas}").replace("/.", "/\u{e000}");
+        let listado = self.estrito.find_tsconfig(absoluto(&format!("{pasta}{sem_ponto}/{nome}")));
+        listado.ok().flatten().is_some_and(|t| t.path() == tsconfig.path())
+    }
+
+    /// Se foi um `paths` do tsconfig, e não o `baseUrl` dele nem outro caminho, que levou o especificador ao alvo.
+    fn veio_do_paths(&self, tsconfig: &TsConfig, especificador: &str, alvo: &Path) -> bool {
+        let mut so_paths = tsconfig.clone();
+        so_paths.compiler_options.base_url = None;
+        so_paths.resolve_path_alias_or_base_url(especificador).iter().filter_map(|c| relativo(c)).any(|candidato| {
+            let achado = self.sem_tsconfig[0].resolve(absoluto(""), &format!("./{candidato}"));
+            achado.is_ok_and(|achado| achado.path() == alvo)
+        })
     }
 
     /// O código do módulo que uma declaração só descreve: o arquivo ao lado, ou o `index` da pasta de mesmo nome.

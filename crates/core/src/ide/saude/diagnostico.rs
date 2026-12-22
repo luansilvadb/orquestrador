@@ -1,6 +1,5 @@
 //! O diagnóstico de uma análise, para quem mantém a rota: a tela e o relatório não o mostram.
 use super::{Citacao, Contagem};
-use crate::ide::search::{reason_text, Skipped};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -10,6 +9,13 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NaoResolvido {
     pub citacao: Citacao,
+    pub motivo: Cow<'static, str>,
+}
+
+/// Um arquivo que não pôde ser lido como texto, e por quê.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pulado {
+    pub arquivo: String,
     pub motivo: Cow<'static, str>,
 }
 
@@ -46,7 +52,7 @@ pub struct Diagnostico {
     /// Quantos arquivos há de cada extensão sem leitor, da mais numerosa à menos; "" é sem extensão.
     pub sem_leitor: Vec<(String, usize)>,
     /// Arquivos de código e manifestos que não puderam ser lidos como texto.
-    pub pulados: Vec<Skipped>,
+    pub pulados: Vec<Pulado>,
     /// Arquivos que a gramática não entendeu por inteiro: as chamadas que neles não se reconhecem não foram avaliadas.
     pub com_erro_de_sintaxe: Vec<String>,
     /// As áreas comuns ao projeto que ficaram fora da conta de acoplamento de alguma pasta, da mais usada à menos, cada uma
@@ -129,7 +135,7 @@ impl Diagnostico {
         }
         let _ = writeln!(t, "Arquivos pulados: {}", self.pulados.len());
         for p in &self.pulados {
-            let _ = writeln!(t, "  {}  ({})", p.path, reason_text(p.reason));
+            let _ = writeln!(t, "  {}  ({})", p.arquivo, p.motivo);
         }
         let _ = writeln!(t, "Arquivos que a gramática não reconheceu por inteiro: {}", self.com_erro_de_sintaxe.len());
         for arquivo in &self.com_erro_de_sintaxe {

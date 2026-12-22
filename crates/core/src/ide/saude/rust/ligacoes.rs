@@ -85,10 +85,6 @@ impl Arquivo<'_> {
         self.indice.nos_de(self.nome, self.fonte.escopos[bloco].modulo)
     }
 
-    fn arquivo_de(&self, no: usize) -> String {
-        self.indice.nos[no].arquivo.clone()
-    }
-
     /// Um uso por caminho escrito no código, do item em que ele termina; um `include!` usa o arquivo pelo nome.
     fn caminhos(&self, imports: &[ImportBruto], resolvidos: &[Resolucao], nomes: &mut Nomes) {
         for (import, resolucao) in imports.iter().zip(resolvidos) {
@@ -152,10 +148,10 @@ impl Arquivo<'_> {
     fn glob(&self, uso: &Uso) -> Option<Ligacao> {
         let mut ligacoes = self.nos(uso.escopo).iter().map(|&no| match self.indice.seguir(no, uso.escopo, &uso.caminho, Fim::Prefixo, true) {
             Alvo::Item(modulo) => match uso.caminho.segmentos.last().filter(|nome| self.indice.e_enum(modulo, nome)) {
-                Some(nome) => Some(Ligacao::Nome { alvo: self.arquivo_de(modulo), nome: nome.clone(), usos: 1 }),
-                None => Some(Ligacao::Curinga { alvo: self.arquivo_de(modulo) }),
+                Some(nome) => Some(Ligacao::Nome { alvo: self.indice.alvo_de(modulo, no), nome: nome.clone(), usos: 1 }),
+                None => Some(Ligacao::Curinga { alvo: self.indice.alvo_de(modulo, no) }),
             },
-            Alvo::Modulo(modulo) | Alvo::Oculto(modulo) | Alvo::Incerto(modulo) => Some(Ligacao::Curinga { alvo: self.arquivo_de(modulo) }),
+            Alvo::Modulo(modulo) | Alvo::Oculto(modulo) | Alvo::Incerto(modulo) => Some(Ligacao::Curinga { alvo: self.indice.alvo_de(modulo, no) }),
             Alvo::Externo | Alvo::Duvida(_) => None,
         });
         let primeira = ligacoes.next()??;
@@ -165,10 +161,10 @@ impl Arquivo<'_> {
     /// O destino do caminho, se é o mesmo em todas as árvores em que o arquivo está.
     fn destino(&self, bloco: usize, caminho: &Caminho, fim: Fim, de_use: bool) -> Option<Destino> {
         let mut destinos = self.nos(bloco).iter().map(|&no| match self.indice.seguir(no, bloco, caminho, fim, de_use) {
-            Alvo::Modulo(modulo) => Some(Destino { arquivo: self.arquivo_de(modulo), nome: self.indice.nos[modulo].nome.clone(), modulo: true }),
+            Alvo::Modulo(modulo) => Some(Destino { arquivo: self.indice.alvo_de(modulo, no), nome: self.indice.nos[modulo].nome.clone(), modulo: true }),
             Alvo::Item(modulo) => {
                 let (caminho, i) = self.item(no, bloco, caminho, de_use)?;
-                Some(Destino { arquivo: self.arquivo_de(modulo), nome: caminho.segmentos[i].clone(), modulo: false })
+                Some(Destino { arquivo: self.indice.alvo_de(modulo, no), nome: caminho.segmentos[i].clone(), modulo: false })
             }
             _ => None,
         });
@@ -239,12 +235,12 @@ impl Arquivo<'_> {
         let nome_de = |modulo: usize| &self.indice.nos[modulo].nome;
         match self.indice.seguir(no, bloco, &prefixo, Fim::Prefixo, de_use) {
             // Função livre ou construtor de tupla: o módulo tem de declarar o nome ou reexportá-lo.
-            Alvo::Modulo(modulo) if self.oferece(modulo, funcao) => Some((self.arquivo_de(modulo), format!("{}::{funcao}", nome_de(modulo)))),
+            Alvo::Modulo(modulo) if self.oferece(modulo, funcao) => Some((self.indice.alvo_de(modulo, no), format!("{}::{funcao}", nome_de(modulo)))),
             // `Tipo::funcao`: a função tem de estar num `impl` (ou ser a variante) no arquivo em que o tipo é definido.
             Alvo::Item(modulo) => {
                 let (prefixo, i) = self.item(no, bloco, &prefixo, de_use)?;
                 let tipo = prefixo.segmentos.get(i).filter(|tipo| i + 1 == prefixo.segmentos.len() && self.associa(modulo, tipo, funcao))?;
-                Some((self.arquivo_de(modulo), format!("{}::{tipo}::{funcao}", nome_de(modulo))))
+                Some((self.indice.alvo_de(modulo, no), format!("{}::{tipo}::{funcao}", nome_de(modulo))))
             }
             _ => None,
         }

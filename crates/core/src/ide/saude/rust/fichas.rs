@@ -2,7 +2,7 @@
 //! expande, e um arquivo que a gramática não entende por inteiro. As fichas são as folhas da árvore dele.
 use super::super::leitor::MUITOS_ARGUMENTOS;
 use super::chamado::{self, Peca};
-use super::fonte::{Bloco, Chamada, Coletor, Fim, Folha, Vis, GRUPOS_ANINHADOS, INCLUIDO, LIDO_COMO_TEXTO};
+use super::fonte::{Bloco, Chamada, Coletor, Fim, Folha, Vis, DO_MANIFESTO, GRUPOS_ANINHADOS, INCLUIDO, LIDO_COMO_TEXTO, MONTADO};
 use super::sintaxe;
 use tree_sitter::Node;
 
@@ -725,24 +725,72 @@ impl<'a> Leitura<'a, '_> {
         self.fim_da_macro = self.fim_da_macro.max(fim);
     }
 
-    /// `include!("…")` e as irmãs, com o caminho escrito por extenso: o montado (`concat!`, `env!`) não se sabe.
+    /// `include!(…)` e as irmãs. O caminho que não se sabe é dúvida no `include!`, que carrega código, e nada nas outras,
+    /// que só leem dado.
     fn inclusao(&mut self, forma: &str) {
         let abre = self.pos + 1;
-        if !matches!(self.ficha(abre), Some(Ficha::Sinal('(' | '[' | '{'))) {
+        if !self.abre_grupo(abre) {
             return;
         }
-        let Some(&(em, Ficha::Cadeia(arquivo))) = self.fichas.get(abre + 1) else { return };
-        let mut fecha = abre + 2;
-        if self.e_sinal(fecha, ',') {
-            fecha += 1;
-        }
-        if !matches!(self.ficha(fecha), Some(Ficha::Sinal(')' | ']' | '}'))) {
-            return;
-        }
+        let Some(&(em, _)) = self.fichas.get(abre + 1) else { return };
+        let caminho = self.caminho_escrito(abre);
         // Numa macro o caminho é relativo a quem a usa.
         if !self.em_macro() {
-            self.coletor.incluir(em, forma, arquivo);
+            match &caminho {
+                Some(arquivo) => self.coletor.incluir(em, forma, arquivo),
+                None if forma == INCLUIDO => self.coletor.incluir(em, forma, MONTADO),
+                None => {}
+            }
         }
-        self.pos = fecha + 1;
+        // O que não se entendeu ainda é lido como código.
+        if caminho.is_some() {
+            self.pos = self.fim_do_grupo(abre);
+        }
+    }
+
+    fn abre_grupo(&self, i: usize) -> bool {
+        matches!(self.ficha(i), Some(Ficha::Sinal('(' | '[' | '{')))
+    }
+
+    /// Se na ficha `i` começa um `nome!(`, com qualquer dos parênteses.
+    fn invoca(&self, i: usize, nome: &str) -> bool {
+        self.ficha(i) == Some(Ficha::Nome(nome)) && self.e_sinal(i + 1, '!') && self.abre_grupo(i + 2)
+    }
+
+    /// O caminho no grupo aberto em `abre`, quando ele se sabe: um pedaço só, ou um `concat!` de pedaços.
+    fn caminho_escrito(&self, abre: usize) -> Option<String> {
+        match self.invoca(abre + 1, "concat") {
+            true => self.so_um(abre, self.fim_do_grupo(abre + 3)).then(|| self.pedacos(abre + 3))?,
+            false => self.pedaco(abre + 1).filter(|&(_, depois)| self.so_um(abre, depois)).map(|(caminho, _)| caminho),
+        }
+    }
+
+    /// Se o argumento que acaba antes da ficha `depois` é o único do grupo aberto em `abre`.
+    fn so_um(&self, abre: usize, depois: usize) -> bool {
+        depois + usize::from(self.e_sinal(depois, ',')) + 1 == self.fim_do_grupo(abre)
+    }
+
+    /// Os pedaços do `concat!` cujo grupo abre em `abre`, juntos; `None` se há outra coisa entre eles.
+    fn pedacos(&self, abre: usize) -> Option<String> {
+        let fecha = self.fim_do_grupo(abre) - 1;
+        let (mut caminho, mut p) = (String::new(), abre + 1);
+        while p < fecha {
+            let (pedaco, depois) = self.pedaco(p)?;
+            if depois < fecha && !self.e_sinal(depois, ',') {
+                return None;
+            }
+            caminho.push_str(&pedaco);
+            p = depois + 1;
+        }
+        Some(caminho)
+    }
+
+    /// Um literal, ou o `env!("CARGO_MANIFEST_DIR")` (que fica como `DO_MANIFESTO`), na ficha `i`, e a ficha depois dele.
+    fn pedaco(&self, i: usize) -> Option<(String, usize)> {
+        if let Some(Ficha::Cadeia(literal)) = self.ficha(i) {
+            return Some((literal.to_string(), i + 1));
+        }
+        let do_manifesto = self.invoca(i, "env") && self.ficha(i + 3) == Some(Ficha::Cadeia("CARGO_MANIFEST_DIR")) && self.so_um(i + 2, i + 4);
+        do_manifesto.then(|| (DO_MANIFESTO.to_string(), self.fim_do_grupo(i + 2)))
     }
 }

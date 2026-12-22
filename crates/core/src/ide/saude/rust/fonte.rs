@@ -5,8 +5,9 @@
 //! o que as macros recebem. Os dois anotam aqui, no `Coletor`. Numa árvore sem erro, `escritos` passa de novo e anota o
 //! que só a conascência usa; numa com erro, `fichas` anota as chamadas que ainda reconhece.
 //!
-//! O especificador de cada import é `<escopo> <citado>`, `<escopo> mod <nome>`, `include <arquivo>` (o `include!`, que
-//! traz código) ou `texto <arquivo>` (o `include_str!` e o `include_bytes!`, que leem dado); o `<citado>` é o de `Citado`.
+//! O especificador de cada import é `<escopo> <citado>`, `<escopo> mod <posição em Fonte::modulos>`, `include <arquivo>`
+//! (o `include!`, que traz código) ou `texto <arquivo>` (o `include_str!` e o `include_bytes!`, que leem dado); o
+//! `<citado>` é o de `Citado`, e o `<arquivo>` pode partir de `DO_MANIFESTO` ou ser `MONTADO`.
 use super::super::leitor::{ImportBruto, Linhas};
 use super::{escritos, fichas, sintaxe};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,6 +16,10 @@ use std::fmt;
 /// Como começa o especificador de um `include!`, e o do que é lido como dado.
 pub(super) const INCLUIDO: &str = "include ";
 pub(super) const LIDO_COMO_TEXTO: &str = "texto ";
+/// Como começa o arquivo de um `include!` que parte do `env!("CARGO_MANIFEST_DIR")`, e não da pasta de quem inclui.
+pub(super) const DO_MANIFESTO: &str = "$CARGO_MANIFEST_DIR";
+/// O arquivo de um `include!` que só o compilador sabe (`OUT_DIR`, o que uma macro devolve).
+pub(super) const MONTADO: &str = "?";
 
 /// O quanto um grupo de `use` pode aninhar: bem além do que se escreve, e sem estourar a pilha num arquivo malfeito.
 pub(super) const GRUPOS_ANINHADOS: usize = 64;
@@ -124,6 +129,13 @@ pub(super) struct Declaracao {
     pub vis: Vis,
     /// Tem um `#[cfg(…)]`, que o leitor não avalia: pode não estar lá.
     pub cfg: bool,
+}
+
+impl Declaracao {
+    /// Se é um atributo que diz o arquivo, e não o nome do módulo.
+    pub(super) fn por_atributo(&self) -> bool {
+        self.atributo.is_some() || !self.condicionais.is_empty()
+    }
 }
 
 /// Um nome que um `use` (ou `extern crate`) traz para um bloco.
@@ -332,7 +344,7 @@ impl<'a> Coletor<'a> {
         let corpo = com_corpo.then(|| self.abrir(Bloco::Modulo));
         match corpo {
             Some(corpo) => self.escopo = corpo,
-            None => self.imports.push(self.linhas.import(em, format!("{escopo} mod {nome}"))),
+            None => self.imports.push(self.linhas.import(em, format!("{escopo} mod {}", self.fonte.modulos.len()))),
         }
         self.fonte.modulos.push(Declaracao { escopo, nome: nome.to_string(), corpo, atributo, condicionais, vis, cfg });
     }
@@ -415,8 +427,7 @@ impl<'a> Coletor<'a> {
         }
     }
 
-    /// O `include!` e as irmãs com o caminho escrito por extenso; `em` é o byte dele. `forma` é `INCLUIDO` ou
-    /// `LIDO_COMO_TEXTO`.
+    /// O `include!` e as irmãs; `em` é o byte do caminho e `forma`, `INCLUIDO` ou `LIDO_COMO_TEXTO`.
     pub(super) fn incluir(&mut self, em: usize, forma: &str, arquivo: &str) {
         self.imports.push(self.linhas.import(em, format!("{forma}{arquivo}")));
     }

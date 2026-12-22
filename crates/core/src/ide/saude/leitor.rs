@@ -56,6 +56,11 @@ impl<'a> Linhas<'a> {
     }
 }
 
+/// Até quantos bytes se lê um arquivo de código, se o leitor não disser outro (`Leitor::teto_do_codigo`). É mais que o teto
+/// do editor (`files::MAX_FILE`), que um teste grande ou um gerado passa: fora da análise, os imports dele somem sem a tela
+/// avisar.
+pub(crate) const TETO_DO_CODIGO: u64 = 4 * 1024 * 1024;
+
 /// A partir de quantos argumentos posicionais uma chamada é conascência de posição.
 pub(crate) const MUITOS_ARGUMENTOS: usize = 4;
 
@@ -140,8 +145,14 @@ pub(crate) trait Leitor: Send + Sync {
         self.manifestos().contains(&nome_de(caminho))
     }
 
-    /// Até quantos bytes se lê o manifesto `caminho`. O padrão é o teto dos arquivos de código; quem só tira nomes de um
-    /// arquivo que passa dele (um lockfile) sobrescreve.
+    /// Até quantos bytes se lê o arquivo de código `caminho`, sempre em MiB inteiros, como o diagnóstico o mostra. Sobrescreve
+    /// quem tem arquivos grandes que custam a ler e não dizem nada do projeto.
+    fn teto_do_codigo(&self, _caminho: &str) -> u64 {
+        TETO_DO_CODIGO
+    }
+
+    /// Até quantos bytes se lê o manifesto `caminho`. O padrão é o teto do editor; quem só tira nomes de um arquivo que
+    /// passa dele (um lockfile) sobrescreve.
     fn teto_do_manifesto(&self, _caminho: &str) -> u64 {
         files::MAX_FILE
     }

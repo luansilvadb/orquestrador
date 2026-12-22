@@ -7,8 +7,10 @@
 //! A travessia não é recursiva: código gerado aninha mais do que a pilha de uma thread aguenta.
 use super::super::caminho::{pasta_de, resolver_relativo, sob};
 use super::super::leitor::{ImportBruto, Linhas, MUITOS_ARGUMENTOS};
+use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 use tree_sitter::{Node, Parser, Tree};
 
 /// Como o import foi escrito, o que decide as condições de `exports` e se há caminho.
@@ -152,8 +154,39 @@ fn parser(gramatica: &tree_sitter::Language) -> Parser {
 /// `.ts`, `.mts` e `.cts` têm `<T>x`, que a gramática com JSX não lê; o resto, JavaScript inclusive, é TSX.
 fn analisar(caminho: &str, texto: &str) -> Option<Tree> {
     let extensao = caminho.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
-    let gramatica = if matches!(extensao.as_str(), "ts" | "mts" | "cts") { &TS } else { &TSX };
-    gramatica.with_borrow_mut(|parser| parser.parse(texto, None))
+    if matches!(extensao.as_str(), "ts" | "mts" | "cts") {
+        return TS.with_borrow_mut(|parser| parser.parse(texto, None));
+    }
+    TSX.with_borrow_mut(|parser| {
+        let arvore = parser.parse(texto, None)?;
+        let refeita = arvore.root_node().has_error().then(|| sem_e_comercial(parser, texto)).flatten();
+        Some(refeita.unwrap_or(arvore))
+    })
+}
+
+/// A árvore do texto com cada `&` de um atributo (`href="?x=1&y=2"`) trocado por uma letra. Ali o `&` solto é texto, mas a
+/// gramática o toma pelo começo de um `&amp;`, e o erro se espalha pela declaração em volta. A troca não muda posição
+/// nenhuma, e só vale se todo `&` trocado caiu mesmo num texto: num código (`a = "x" & b`), a árvore seria de outro
+/// programa.
+fn sem_e_comercial(parser: &mut Parser, texto: &str) -> Option<Tree> {
+    static ATRIBUTO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"=\s*(?:"[^"]*"|'[^']*')"#).expect("a expressão é fixa"));
+    let mut bytes = texto.as_bytes().to_vec();
+    let mut trocados = Vec::new();
+    for atributo in ATRIBUTO.find_iter(texto) {
+        trocados.extend(atributo.range().filter(|&i| bytes[i] == b'&'));
+    }
+    if trocados.is_empty() {
+        return None;
+    }
+    for &i in &trocados {
+        bytes[i] = b'_';
+    }
+    let arvore = parser.parse(&bytes, None)?;
+    let e_texto = |&i: &usize| {
+        let no = arvore.root_node().descendant_for_byte_range(i, i + 1);
+        no.is_some_and(|no| matches!(no.kind(), "string_fragment" | "jsx_text" | "comment" | "regex_pattern"))
+    };
+    trocados.iter().all(e_texto).then_some(arvore)
 }
 
 /// Os imports do arquivo, o que ele usa deles e se a gramática o entendeu por inteiro.
@@ -1543,13 +1576,18 @@ impl<'a> Usos<'a> {
             return;
         }
         let Some(i) = self.de_import(escopo, self.de_texto(no)) else { return };
-        let chamado = acima.last().is_some_and(|p| {
-            matches!(p.kind(), "call_expression" | "new_expression")
-                && p.child_by_field_name("function").or_else(|| p.child_by_field_name("constructor")).map(|f| f.id()) == Some(no.id())
+        // Chamado, construído ou estendido (`class A extends x`): do módulo inteiro, é o que ele exporta que se usa.
+        let usa_o_export = acima.last().is_some_and(|p| {
+            let campos: &[&str] = match p.kind() {
+                "call_expression" | "new_expression" => &["function", "constructor"],
+                "extends_clause" => &["value"],
+                _ => &[],
+            };
+            campos.iter().any(|campo| p.child_by_field_name(campo) == Some(no))
         });
         let declaracao = &mut self.d.declaracoes[i];
         let inteiro = matches!(declaracao.ligado, Ligado::Espaco(_) | Ligado::Modulo(_));
-        if suspeito || (inteiro && !chamado) {
+        if suspeito || (inteiro && !usa_o_export) {
             declaracao.solto = true;
         } else {
             declaracao.vezes += 1;

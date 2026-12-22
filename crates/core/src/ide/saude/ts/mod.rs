@@ -35,7 +35,7 @@ mod testes_html;
 
 use super::caminho::{nome_de, pasta_de, sob};
 use super::extensao;
-use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao};
+use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Preparado, Projeto, Resolucao, TETO_DO_CODIGO};
 use crate::ide::files;
 use fonte::{Destino, Fonte, Marca, Tipo};
 use manifesto::Manifesto;
@@ -46,6 +46,10 @@ use std::sync::Arc;
 pub(super) struct Ts;
 
 const EXTENSOES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// Até quantos bytes se lê um JavaScript. O que passa disso é quase sempre um pacote montado, como o Yarn que o projeto
+/// guarda em `.yarn/releases`: leva segundos para ler e não tem dentro nenhuma dependência do projeto.
+const TETO_DO_JS: u64 = 1024 * 1024;
 
 /// O que embute código ou um `<script src>` e não se lê. Os modelos de servidor (`ejs`, `pug`, `php`) ficam fora, porque o que citam
 /// são endereços, e o Markdown também, ou quase toda pasta com um README ficaria sem avaliação.
@@ -88,6 +92,13 @@ impl Leitor for Ts {
             return Vec::new();
         }
         Indice::montar(projeto).configs_alcancadas()
+    }
+
+    fn teto_do_codigo(&self, caminho: &str) -> u64 {
+        match extensao(caminho).as_str() {
+            "js" | "jsx" | "mjs" | "cjs" => TETO_DO_JS,
+            _ => TETO_DO_CODIGO,
+        }
     }
 
     fn teto_do_manifesto(&self, caminho: &str) -> u64 {

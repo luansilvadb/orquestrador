@@ -184,7 +184,7 @@ fn o_que_parece_do_projeto_e_nao_se_acha_fica_em_duvida() {
     ]);
     let motivos: Vec<(&str, &str)> = r.duvidas().into_iter().map(|(_, e, m)| (e, m)).collect();
     assert_eq!(motivos.len(), 7, "{motivos:?}");
-    assert_eq!(motivos[0], ("./nada", "o arquivo importado não existe"));
+    assert_eq!(motivos[0], ("./nada", "o arquivo importado não está entre os analisados"));
     assert_eq!(motivos[1].1, "possível apelido do empacotador");
     assert!(motivos[2..5].iter().all(|(_, m)| *m == NAO_DECLARADO), "{motivos:?}");
     assert!(motivos[5..].iter().all(|(_, m)| m.contains("não é literal")));
@@ -497,6 +497,20 @@ fn so_o_efeito_tem_o_nome_do_modulo() {
 }
 
 #[test]
+fn a_classe_que_estende_o_modulo_inteiro_usa_o_que_ele_exporta() {
+    let (nomes, curingas) = nomes_de("estende", "const Git = require('../base/git');\nclass Tela extends Git {}\n");
+    assert_eq!((nomes, curingas), (lista(&[("git", 1)]), 0));
+    // O mesmo nome de quando ele se chama ou se constrói, qualquer que seja o arquivo: um por módulo.
+    let t = tela("estende-e-chama", "const Git = require('../base/git');\nconst Outra = class extends Git {};\nnew Git();\nGit();\n");
+    write(&t.0, "src/ui/outra.ts", "import Base = require('../base/git');\nclass Outra extends Base {}\n");
+    let r = tudo(&t);
+    assert_eq!((usos(dependencia(&r, "src/ui", "src/base")), r.diagnostico.curingas_sem_nomes), (vec![("git", 4)], 0));
+    // Entregue a quem monta a classe, não se sabe o que se usa dele.
+    let (nomes, curingas) = nomes_de("mistura", "const Git = require('../base/git');\nclass Tela extends misturar(Git) {}\n");
+    assert_eq!((nomes, curingas), (Vec::new(), 1));
+}
+
+#[test]
 fn require_e_import_dinamico_nomeiam_pelo_que_se_faz_deles() {
     let (nomes, curingas) = nomes_de(
         "require",
@@ -670,6 +684,42 @@ fn declaracao_que_a_gramatica_nao_entende_nao_da_destino_certo() {
     assert_eq!(r.diagnostico.com_erro_de_sintaxe, ["ui/tela.ts"]);
     assert_eq!(posicoes(dependencia(&r, "ui", "base")), [("w.barra", 4, "ui/tela.ts", 3)]);
     assert_eq!((r.diagnostico.chamadas_incertas, usos(dependencia(&r, "ui", "base"))), (1, vec![("barra", 1)]));
+}
+
+#[test]
+fn e_comercial_solto_num_atributo_nao_apaga_as_chamadas_do_arquivo() {
+    let t = projeto(
+        "e-comercial",
+        &[
+            ("base/w.ts", "export function barra() {}\nexport const b = 1;\n"),
+            (
+                "ui/tela.tsx",
+                "import { barra, b } from '../base/w';\n\
+                 export function Tela() {\n\
+                 \x20 barra(1, 2, 3, 4);\n\
+                 \x20 // <a href=\"?c=1&d=2\">\n\
+                 \x20 return <a href=\"https://t.io/?x=1&b=2&amp;c=3&z\" title='a&b'>{barra(b & 1, 2, 3, 4)}</a>;\n\
+                 }\n",
+            ),
+        ],
+    );
+    let r = tudo(&t);
+    let d = dependencia(&r, "ui", "base");
+    assert_eq!(posicoes(d), [("w.barra", 4, "ui/tela.tsx", 3), ("w.barra", 4, "ui/tela.tsx", 5)]);
+    // O `b` do endereço é texto, e não o import.
+    assert_eq!((usos(d), r.diagnostico.chamadas_incertas), (vec![("barra", 2), ("b", 1)], 0));
+    assert_eq!(r.diagnostico.com_erro_de_sintaxe, Vec::<String>::new());
+}
+
+#[test]
+fn e_comercial_de_codigo_nao_vira_texto() {
+    // O `= '` do texto casa com a aspa seguinte, e no meio há um `&` de código: a árvore fica a que era, com o erro.
+    let texto = "import { barra } from '../base/w';\nexport const T = () => <p>x = 'y</p>;\nconst n = barra & 1;\nbarra('a', 2, 3, 4);\nlet x: = ;\n";
+    let t = projeto("e-de-codigo", &[("base/w.ts", "export function barra() {}\n"), ("ui/tela.tsx", texto)]);
+    let r = tudo(&t);
+    let d = dependencia(&r, "ui", "base");
+    assert_eq!((posicoes(d), usos(d)), (vec![("w.barra", 4, "ui/tela.tsx", 4)], vec![("barra", 2)]));
+    assert_eq!(r.diagnostico.com_erro_de_sintaxe, ["ui/tela.tsx"]);
 }
 
 #[test]
@@ -1101,7 +1151,7 @@ fn o_carregador_do_webpack_nao_esconde_o_arquivo() {
     ]);
     assert_eq!(r.alvos("a.js"), ["b.txt", "b.txt"]);
     assert_eq!(r.externos(), ["script-loader!jquery"]);
-    assert_eq!(r.duvidas(), [("a.js", "raw-loader!./nada", "o arquivo importado não existe")]);
+    assert_eq!(r.duvidas(), [("a.js", "raw-loader!./nada", "o arquivo importado não está entre os analisados")]);
 }
 
 #[test]
@@ -1187,6 +1237,119 @@ fn apelido_de_tsconfig_referenciado_vale_so_para_o_arquivo_coberto() {
     // Coberto, o apelido resolve.
     let dentro = app(r#""include":["src"]"#);
     ligada(&ponte("ref-coberto", "@app/core/c", &[SOLUCAO, ("tsconfig.app.json", &dentro)]), &Config::default());
+}
+
+/// O `tsconfig.json` com `@/*` levando a `src`, e o que mais se escrever nele.
+fn com_paths(resto: &str) -> String {
+    format!(r#"{{"compilerOptions":{{"paths":{{"@/*":["./src/*"]}}}}{resto}}}"#)
+}
+
+const ROTA: &str = "src/app/.well-known/x/route.ts";
+
+/// Os alvos e as dúvidas da `ROTA`, que importa `@/lib/flags`, sob o tsconfig dado.
+fn rota_sob(tsconfig: &str) -> (Vec<String>, usize) {
+    let r = resolver(&[("tsconfig.json", tsconfig), ("src/lib/flags.ts", ""), (ROTA, "import '@/lib/flags';\n")]);
+    (r.alvos(ROTA).iter().map(|a| a.to_string()).collect(), r.duvidas().len())
+}
+
+#[test]
+fn a_pasta_que_comeca_por_ponto_usa_os_paths_do_tsconfig_mais_proximo() {
+    // Nenhum `*` do `include` entra nela, e o que se exclui é outra coisa.
+    let filtros = [
+        "",
+        r#","include":["**/*.ts"],"exclude":["node_modules",".next","src/app/gerado","**/*.test.ts"]"#,
+        r#","include":["src"],"exclude":["src/app/.well","src/app/.well-known/y","well-known"]"#,
+        r#","include":["src/app/**/*"],"exclude":[]"#,
+    ];
+    for filtro in filtros {
+        assert_eq!(rota_sob(&com_paths(filtro)), (vec!["src/lib/flags.ts".to_string()], 0), "{filtro}");
+    }
+    // O destino que não existe continua dúvida, e o mais próximo vale mesmo quando só o de cima levaria a um arquivo.
+    let tsconfig = com_paths("");
+    let r = resolver(&[
+        ("tsconfig.json", &tsconfig),
+        ("src/lib/so-na-raiz.ts", ""),
+        (ROTA, "import '@/lib/nada';\n"),
+        ("web/tsconfig.json", &tsconfig),
+        ("web/src/lib/flags.ts", ""),
+        ("web/.oculta/a.tsx", "import '@/lib/flags';\nimport '@/lib/so-na-raiz';\n"),
+    ]);
+    assert_eq!((r.alvos(ROTA), r.alvos("web/.oculta/a.tsx")), (Vec::new(), vec!["web/src/lib/flags.ts"]));
+    let esperadas = [
+        (ROTA, "@/lib/nada", "casa com paths de tsconfig.json"),
+        ("web/.oculta/a.tsx", "@/lib/so-na-raiz", "casa com paths de web/tsconfig.json"),
+    ];
+    assert_eq!(r.duvidas(), esperadas);
+}
+
+#[test]
+fn a_pasta_que_comeca_por_ponto_e_excluida_continua_em_duvida() {
+    // Pela pasta de cima, por ela mesma, por um padrão que pega o ponto e, sem `exclude`, pela pasta de saída.
+    for exclude in ["src/app", "**/app", "src/app/.well-known", "src/app/.WELL-known/**/*", "**/.*", "**/*.well-known", "**/.well-*/**", "src/app/.well-known/x/*.ts"] {
+        assert_eq!(rota_sob(&com_paths(&format!(r#","exclude":["{exclude}"]"#))), (Vec::new(), 1), "{exclude}");
+    }
+    let saida = r#"{"compilerOptions":{"outDir":"src/app/.well-known","paths":{"@/*":["./src/*"]}}}"#;
+    assert_eq!(rota_sob(saida), (Vec::new(), 1));
+}
+
+#[test]
+fn a_excecao_do_ponto_nao_vale_quando_ha_outro_motivo() {
+    // O `include` e o `files` não chegam à pasta, e uma base que não se acha pode ter um `exclude`.
+    for resto in [r#","include":["src/lib"]"#, r#","include":["src/**/*.tsx"]"#, r#","files":["src/lib/flags.ts"]"#, r#","extends":"base-de-fora""#] {
+        assert_eq!(rota_sob(&com_paths(resto)), (Vec::new(), 1), "{resto}");
+    }
+    let tsconfig = com_paths(r#","include":["**/*"]"#);
+    let com_js = tsconfig.replace(r#""paths""#, r#""allowJs":true,"paths""#);
+    let importa = "import '@/lib/flags';\n";
+    // O JavaScript, com `allowJs` ou sem; o arquivo que começa por ponto, que não é uma pasta; e a pasta que o TypeScript
+    // também pula por ser de pacotes.
+    for (config, arquivo) in [(&tsconfig, ".oculta/a.js"), (&com_js, ".oculta/a.js"), (&tsconfig, "x/.a.ts"), (&tsconfig, ".oculta/bower_components/a.ts")] {
+        let r = resolver(&[("tsconfig.json", config), ("src/lib/flags.ts", ""), (arquivo, importa)]);
+        assert_eq!((r.alvos(arquivo), r.duvidas().len()), (Vec::new(), 1), "{arquivo}");
+    }
+    // Numa solução, o mais próximo não lista nada: quem listaria é o que ele referencia.
+    let r = resolver(&[SOLUCAO, ("tsconfig.app.json", &tsconfig), ("src/lib/flags.ts", ""), (ROTA, importa)]);
+    assert_eq!(r.duvidas(), [(ROTA, "@/lib/flags", "casa com paths de tsconfig.app.json")]);
+    // Sob o `web/tsconfig.json`, que não chega a ela, não vale o de cima, que chegaria.
+    let web = com_paths(r#","include":["src"]"#);
+    let r = resolver(&[("tsconfig.json", &tsconfig), ("web/tsconfig.json", &web), ("web/src/lib/flags.ts", ""), ("web/.oculta/a.ts", importa)]);
+    assert_eq!(r.duvidas(), [("web/.oculta/a.ts", "@/lib/flags", "casa com paths de web/tsconfig.json")]);
+}
+
+#[test]
+fn a_excecao_do_ponto_e_so_do_paths_e_nunca_de_um_modulo_do_node() {
+    let resolvido = |opcoes: &str, especificador: &str| {
+        let tsconfig = format!(r#"{{"compilerOptions":{{{opcoes}}}}}"#);
+        let importa = format!("import '{especificador}';\n");
+        let r = resolver(&[("tsconfig.json", &tsconfig), ("src/lib/flags.ts", ""), ("src/platform/crypto.ts", ""), ("src/path.ts", ""), (ROTA, &importa)]);
+        r.alvos(ROTA).iter().map(|a| a.to_string()).collect::<Vec<_>>()
+    };
+    // Do `baseUrl`, sozinho ou depois de um `paths` que casa e não acha.
+    assert_eq!(resolvido(r#""baseUrl":"src""#, "lib/flags"), Vec::<String>::new());
+    assert_eq!(resolvido(r#""baseUrl":"src","paths":{"*":["./nada/*"]}"#, "lib/flags"), Vec::<String>::new());
+    assert_eq!(resolvido(r#""baseUrl":"src","paths":{"lib/*":[]}"#, "lib/flags"), Vec::<String>::new());
+    // Com um `baseUrl` ao lado, o que veio do `paths` vale.
+    assert_eq!(resolvido(r#""baseUrl":"src","paths":{"@/*":["./*"]}"#, "@/lib/flags"), ["src/lib/flags.ts"]);
+    // O nome é o do Node, ainda que um `paths` o leve a um arquivo daqui.
+    assert_eq!(resolvido(r#""paths":{"crypto":["./src/platform/crypto.ts"]}"#, "crypto"), Vec::<String>::new());
+    assert_eq!(resolvido(r#""paths":{"*":["./src/*"]}"#, "path"), Vec::<String>::new());
+}
+
+#[test]
+fn o_modulo_do_node_num_script_fora_do_include_nao_vira_dependencia() {
+    // O caso do social-app, e o mesmo pelo `baseUrl`: sem `allowJs`, nenhum `include` lista o `.js`.
+    let casos = [
+        ("crypto", "src/platform/crypto.ts", r#"{"compilerOptions":{"paths":{"crypto":["./src/platform/crypto.ts"]}},"include":["src"]}"#),
+        ("crypto", "src/platform/crypto.ts", r#"{"compilerOptions":{"paths":{"crypto":["./src/platform/crypto.ts"]}},"exclude":["dist"]}"#),
+        ("path", "src/platform/path.ts", r#"{"compilerOptions":{"baseUrl":"src/platform"},"include":["src"]}"#),
+        ("path", "src/platform/path.ts", r#"{"compilerOptions":{"baseUrl":"src/platform"}}"#),
+    ];
+    for (i, (nome, alvo, tsconfig)) in casos.into_iter().enumerate() {
+        let script = format!("const x = require('{nome}');\nx.join();\n");
+        let t = projeto(&format!("do-node-{i}"), &[("tsconfig.json", tsconfig), ("scripts/bundle.js", &script), (alvo, "export function join() {}\n")]);
+        let r = analisar(&t.0, &Config { limite: 0, ..Config::default() });
+        assert_eq!((r.diagnostico.dependencias_resolvidas, r.violacoes), (0, Vec::new()), "{tsconfig}");
+    }
 }
 
 #[test]

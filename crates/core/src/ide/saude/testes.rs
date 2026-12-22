@@ -1,6 +1,6 @@
 //! Testes do motor com um leitor falso, sem depender de linguagem nenhuma, e do incremental. Os do leitor de Go ficam
 //! com ele.
-use super::leitor::{ImportBruto, Linhas, Resolucao};
+use super::leitor::{ImportBruto, Linhas, Resolucao, TETO_DO_CODIGO};
 use super::*;
 use crate::ide::files;
 use crate::testutil::{commit_all, git, identity, write, Tmp};
@@ -406,14 +406,70 @@ fn arquivo_pulado_deixa_a_coesao_em_duvida_e_binario_nao() {
     write(&t.0, "m/bin.f", b"usa x\0\0");
     let r = medir(&t.0, 10);
     assert!(modulo(&r, "m").coesao.viola);
-    assert_eq!(r.diagnostico.pulados, [Skipped { path: "m/bin.f".into(), reason: SkipReason::Binary }]);
+    assert_eq!(r.diagnostico.pulados, [Pulado { arquivo: "m/bin.f".into(), motivo: "É um arquivo binário.".into() }]);
 
-    write(&t.0, "m/grande.f", vec![b'a'; (files::MAX_FILE + 1) as usize]);
+    write(&t.0, "m/grande.f", vec![b'a'; (TETO_DO_CODIGO + 1) as usize]);
     write(&t.0, "m/latin.f", b"usa \xFF\n");
     let r = medir(&t.0, 10);
     assert!(r.violacoes.is_empty(), "o arquivo que não se leu pode ligar os dois grupos");
-    let motivos: Vec<(&str, SkipReason)> = r.diagnostico.pulados.iter().map(|p| (p.path.as_str(), p.reason)).collect();
-    assert_eq!(motivos, [("m/bin.f", SkipReason::Binary), ("m/grande.f", SkipReason::TooLarge), ("m/latin.f", SkipReason::NotUtf8)]);
+    let pulados = "\nArquivos pulados: 3\n  m/bin.f  (É um arquivo binário.)\n  m/grande.f  (O arquivo passa de 4 MiB.)\n  \
+                   m/latin.f  (Não é um arquivo UTF-8.)\n";
+    let texto = r.diagnostico.texto();
+    assert!(texto.contains(pulados), "{texto}");
+}
+
+/// Os dois `kubernetes_test.go` do `traefik`, de 1,1 e 2,1 MB: o editor não os abre, e a dependência que só eles têm conta.
+#[test]
+fn arquivo_de_codigo_maior_que_o_teto_do_editor_e_lido() {
+    let t = projeto("grande", &[("lib/x.f", &[])]);
+    for (caminho, tamanho) in [("m/teste.f", files::MAX_FILE + 1), ("n/no_teto.f", TETO_DO_CODIGO)] {
+        let mut texto = "usa lib/x.f\n".to_string();
+        texto.extend(std::iter::repeat_n('a', tamanho as usize - texto.len()));
+        write(&t.0, caminho, texto);
+    }
+    let r = medir(&t.0, 0);
+    assert!(r.diagnostico.pulados.is_empty(), "{:?}", r.diagnostico.pulados);
+    assert_eq!(caminhos(&r), ["m", "n"]);
+}
+
+/// O `yarn-4.19.0.cjs` do `actual`, de 3,5 MiB: em JavaScript, o que passa de 1 MiB é um pacote montado, caro de ler e sem
+/// nada do projeto. Nas outras linguagens, o arquivo do mesmo tamanho é lido, e a dependência dele conta.
+#[test]
+fn o_teto_do_javascript_e_menor_que_o_das_outras_linguagens() {
+    let t = projeto("teto-por-linguagem", &[]);
+    let grande = |inicio: &str, tamanho: usize| format!("{inicio}//{}\n", "a".repeat(tamanho - inicio.len() - 3));
+    write(&t.0, "go.mod", "module m\n");
+    write(&t.0, "Cargo.toml", "[package]\nname = \"m\"\n");
+    write(&t.0, "lib/x.go", "package lib\n");
+    write(&t.0, "lib/x.ts", "export const x = 1;\n");
+    write(&t.0, "src/x.rs", "pub struct X;\n");
+    write(&t.0, "go/a.go", grande("package a\n\nimport _ \"m/lib\"\n", 1_100_000));
+    write(&t.0, "src/lib.rs", grande("mod x;\nuse x::X;\n", 1_100_000));
+    for (pasta, extensao) in ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "CJS"].iter().enumerate() {
+        write(&t.0, &format!("p{pasta}/a.{extensao}"), grande("import '../lib/x';\n", 1_100_000));
+    }
+    write(&t.0, "no-teto/a.cjs", grande("import '../lib/x';\n", 1_048_576));
+
+    let d = analisar(&t.0, &Config::default()).diagnostico;
+    let pulados: Vec<(&str, &str)> = d.pulados.iter().map(|p| (p.arquivo.as_str(), p.motivo.as_ref())).collect();
+    let passa = "O arquivo passa de 1 MiB.";
+    let esperados = [("p4/a.js", passa), ("p5/a.jsx", passa), ("p6/a.mjs", passa), ("p7/a.cjs", passa), ("p8/a.CJS", passa)];
+    assert_eq!(pulados, esperados);
+    assert!(d.nao_resolvidos.is_empty(), "{:?}", d.nao_resolvidos);
+    // O `.go`, o `.rs`, os quatro de TypeScript e o `.cjs` que não passa do teto.
+    assert_eq!(d.dependencias_resolvidas, 7);
+}
+
+/// O teto maior é só do código: o do manifesto e o da página seguem o do editor, e o diagnóstico diz o de cada um.
+#[test]
+fn o_manifesto_e_o_html_seguem_com_o_teto_do_editor() {
+    let t = projeto("teto-dos-outros", &[]);
+    write(&t.0, "a.ts", "export const a = 1;\n");
+    write(&t.0, "go.mod", vec![b'a'; (files::MAX_FILE + 1) as usize]);
+    write(&t.0, "grande.html", vec![b'a'; (files::MAX_FILE + 1) as usize]);
+    let texto = analisar(&t.0, &Config::default()).diagnostico.texto();
+    assert!(texto.contains("\n  go.mod  (O arquivo passa de 1 MiB.)\n"), "{texto}");
+    assert!(texto.contains("\n  grande.html  (o HTML não se leu: O arquivo passa de 1 MiB.)\n"), "{texto}");
 }
 
 #[test]

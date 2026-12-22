@@ -5,7 +5,7 @@ use super::super::leitor::Projeto;
 use super::fonte::{Declaracao, Fonte, Vis};
 use super::manifesto::{Dependencia, Manifesto, Pacote, FAMILIAS};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// Módulos um dentro do outro além disto não são seguidos: ninguém escreve, e a pilha agradece.
@@ -37,8 +37,8 @@ pub(super) struct Indice {
     pub crates: Vec<Crate>,
     /// Os nós de cada arquivo, pelo bloco que abre o módulo.
     de: HashMap<String, HashMap<usize, Vec<usize>>>,
-    /// Os `mod x;` que acharam arquivo em alguma árvore: (arquivo, bloco, nome).
-    mods_com_arquivo: HashSet<(String, usize, String)>,
+    /// Os arquivos que cada `mod x;` achou, somadas as árvores: por arquivo e posição em `Fonte::modulos`.
+    arquivos_dos_mods: HashMap<(String, usize), BTreeSet<String>>,
     /// Os nomes pelos quais alguma crate do projeto é chamada no código.
     pub nomes_de_crate: HashSet<String>,
     /// Os nomes pelos quais um caminho pode chegar a um módulo ou crate do projeto: os deles e os apelidos de `use`. Um
@@ -72,7 +72,7 @@ pub(super) struct No {
     pub variantes: Vec<usize>,
     /// Pode não existir onde o nome é usado: o `mod` tem um `#[cfg(…)]`, ou está num bloco de dentro (função, macro).
     pub cfg: bool,
-    /// O arquivo dele depende de como se compila (`cfg_attr(path)`, ou `#[path]` sob `cfg`): um `use *` não o enumera.
+    /// O arquivo dele depende de como se compila (`cfg_attr(path)`): um `use *` não o enumera.
     pub opaco: bool,
 }
 
@@ -99,6 +99,8 @@ pub(super) struct Crate {
     pub de_fora: HashSet<String>,
     /// O número do pacote dela.
     pub pacote: usize,
+    /// A pasta do `Cargo.toml` dele.
+    pub pasta: String,
     /// Os pacotes que um nome saído da lib deste pacote pode alcançar (`alcances`).
     pub alcance: Arc<HashSet<usize>>,
 }
@@ -138,8 +140,12 @@ impl Indice {
         let mut vencidas: HashSet<u32> = mudados.iter().filter_map(|arquivo| Some(self.fontes.get(*arquivo)?.0)).collect();
         // O `mod x;` que fecha um ciclo acha o arquivo sem virar nó: quem o escreve, mesmo sem mudar, pode ganhar ou
         // perder o arquivo com a árvore igual.
-        let outros_mods = self.mods_com_arquivo.symmetric_difference(&antes.mods_com_arquivo);
-        vencidas.extend(outros_mods.filter_map(|(arquivo, ..)| Some(self.fontes.get(arquivo)?.0)));
+        let outros_mods = |um: &Indice, outro: &Indice| -> Vec<u32> {
+            let mudou = um.arquivos_dos_mods.iter().filter(|(chave, achados)| outro.arquivos_dos_mods.get(*chave) != Some(*achados));
+            mudou.filter_map(|((arquivo, _), _)| Some(self.fontes.get(arquivo)?.0)).collect()
+        };
+        vencidas.extend(outros_mods(self, antes));
+        vencidas.extend(outros_mods(antes, self));
         if mudados.iter().any(|arquivo| self.associadas_de(arquivo) != antes.associadas_de(arquivo)) {
             vencidas.insert(GLOBAIS);
         }
@@ -200,8 +206,30 @@ impl Indice {
         traits.get(funcao).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn mod_com_arquivo(&self, arquivo: &str, bloco: usize, nome: &str) -> bool {
-        self.mods_com_arquivo.contains(&(arquivo.to_string(), bloco, nome.to_string()))
+    /// Os arquivos que o `mod x;` na posição `i` de `arquivo` achou; `None` se nenhum.
+    pub(super) fn arquivos_do_mod(&self, arquivo: &str, i: usize) -> Option<&BTreeSet<String>> {
+        self.arquivos_dos_mods.get(&(arquivo.to_string(), i))
+    }
+
+    /// O alvo que é depender do módulo `no` a partir de `de`: o arquivo dele ou, quando ele tem um por sistema, a pasta.
+    /// De dentro de uma das variantes, é ela que está em uso.
+    pub(super) fn alvo_de(&self, no: usize, de: usize) -> String {
+        let variantes = &self.nos[no].variantes;
+        let em_uso = std::iter::successors(Some(de), |&acima| self.nos[acima].pai).find(|acima| variantes.contains(acima));
+        let pasta = || um_alvo(variantes.iter().map(|&v| self.nos[v].arquivo.as_str()));
+        em_uso.is_none().then(pasta).flatten().unwrap_or_else(|| self.nos[em_uso.unwrap_or(no)].arquivo.clone())
+    }
+
+    /// O `CARGO_MANIFEST_DIR` com que `arquivo` se compila: a pasta do pacote que o carrega ou, fora de toda árvore, a do
+    /// mais próximo acima dele. `None` quando não há um só.
+    pub(super) fn pasta_do_manifesto<'a>(&'a self, arquivo: &'a str, projeto: &Projeto) -> Option<&'a str> {
+        let nos = self.de.get(arquivo).into_iter().flat_map(HashMap::values).flatten();
+        let pastas: BTreeSet<&str> = nos.map(|&no| self.crates[self.nos[no].krate].pasta.as_str()).collect();
+        if pastas.is_empty() {
+            let de_pacote: HashSet<&str> = projeto.manifestos::<Manifesto>().filter(|(_, m)| m.pacote.is_some()).map(|(c, _)| pasta_de(c)).collect();
+            return ate_a_raiz(pasta_de(arquivo)).find(|pasta| de_pacote.contains(pasta));
+        }
+        pastas.first().copied().filter(|_| pastas.len() == 1)
     }
 
     /// Há algum módulo com este nome, em qualquer árvore?
@@ -222,17 +250,17 @@ impl Indice {
         let filho = self.novo(Some(pai), self.nos[pai].krate, arquivo, escopo, declaracao.vis.clone());
         self.nos[filho].nome = declaracao.nome.clone();
         self.nos[filho].cfg = declaracao.cfg || declaracao.escopo != self.nos[pai].escopo;
-        self.nos[filho].opaco = !declaracao.condicionais.is_empty() || declaracao.cfg && declaracao.atributo.is_some();
+        self.nos[filho].opaco = !declaracao.condicionais.is_empty();
         self.nos[pai].filhos.entry(declaracao.nome.clone()).or_default().push(filho);
         filho
     }
 
-    /// A árvore da crate que começa em `arquivo`.
-    fn plantar(&mut self, arquivo: String, projeto: &Projeto) -> usize {
+    /// A árvore da crate que começa em `arquivo`, do pacote de `pasta`.
+    fn plantar(&mut self, arquivo: String, pasta: &str, projeto: &Projeto) -> usize {
         let krate = self.crates.len();
         let raiz = self.novo(None, krate, arquivo, 0, Vis::Publica);
-        let (pacote, alcance) = (0, Arc::default());
-        self.crates.push(Crate { raiz, externas: HashMap::new(), exportadas: HashSet::new(), de_fora: HashSet::new(), pacote, alcance });
+        let (pacote, pasta, alcance) = (0, pasta.to_string(), Arc::default());
+        self.crates.push(Crate { raiz, externas: HashMap::new(), exportadas: HashSet::new(), de_fora: HashSet::new(), pacote, pasta, alcance });
         self.descer(raiz, true, &mut Vec::new(), projeto);
         krate
     }
@@ -262,7 +290,7 @@ impl Indice {
             return;
         }
         let bloco = self.nos[no].escopo;
-        for declaracao in fonte.modulos.iter().filter(|d| fonte.escopos[d.escopo].modulo == bloco) {
+        for (i, declaracao) in fonte.modulos.iter().enumerate().filter(|(_, d)| fonte.escopos[d.escopo].modulo == bloco) {
             let nome = &declaracao.nome;
             let atributo = declaracao.atributo.as_ref().map(|a| resolver_relativo(atributo_em, a));
             match declaracao.corpo {
@@ -284,7 +312,7 @@ impl Indice {
                     let condicionais = declaracao.condicionais.iter().map(|c| (resolver_relativo(atributo_em, c), true));
                     let achados = candidatos.into_iter().find_map(existe).into_iter().chain(condicionais.filter_map(existe));
                     for (alvo, mod_rs) in achados {
-                        self.mods_com_arquivo.insert((self.nos[no].arquivo.clone(), declaracao.escopo, nome.clone()));
+                        self.arquivos_dos_mods.entry((self.nos[no].arquivo.clone(), i)).or_default().insert(alvo.clone());
                         if acima.contains(&alvo) {
                             continue;
                         }
@@ -303,6 +331,20 @@ impl Indice {
     }
 }
 
+/// O alvo comum a todos os `arquivos`: o próprio, se é um só, ou a pasta deles, com "/" no fim. `None` quando estão em
+/// pastas diferentes.
+pub(super) fn um_alvo<'a>(mut arquivos: impl Iterator<Item = &'a str>) -> Option<String> {
+    let primeiro = arquivos.next()?;
+    let (mut um_so, pasta) = (true, pasta_de(primeiro));
+    for arquivo in arquivos {
+        um_so &= arquivo == primeiro;
+        if pasta_de(arquivo) != pasta {
+            return None;
+        }
+    }
+    Some(if um_so { primeiro.to_string() } else { format!("{pasta}/") })
+}
+
 pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> Indice {
     let manifestos: BTreeMap<&str, &Manifesto> = projeto.manifestos::<Manifesto>().map(|(caminho, m)| (pasta_de(caminho), m)).collect();
     let mut arquivos: Vec<String> = fontes.keys().cloned().collect();
@@ -319,7 +361,7 @@ pub(super) fn montar(fontes: HashMap<String, Arc<Fonte>>, projeto: &Projeto) -> 
     for (&pasta, manifesto) in &manifestos {
         let Some(pacote) = &manifesto.pacote else { continue };
         for (arquivo, tipo) in raizes(pasta, pacote, &arquivos, projeto) {
-            let krate = indice.plantar(arquivo, projeto);
+            let krate = indice.plantar(arquivo, pasta, projeto);
             let raiz = indice.crates[krate].raiz;
             indice.nos[raiz].nome = pacote.nome_da_lib.clone();
             if tipo == Tipo::Lib {
