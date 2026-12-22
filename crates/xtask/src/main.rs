@@ -4,13 +4,14 @@ mod despejar;
 mod hooks_testes;
 mod limpar;
 mod medir;
+mod publicar;
 mod release;
 mod saude;
 
 use std::path::{Path, PathBuf};
 
 const AJUDA: &str = "uso: cargo xtask <comando>
-  release <subcomando> ...  regras do fluxo de release (sem argumentos lista os subcomandos)
+  release <subcomando> ...  publicar uma versão e as regras da release (sem argumentos lista os subcomandos)
   limpar-target             cargo clean se target passar do teto (ORQUESTRADOR_TARGET_MAX_GB, padrão 30)
   medir [opções]            medição de desempenho do orquestrador
   medir saude <pasta> ...   tempo e memória do motor da rota Saúde numa pasta

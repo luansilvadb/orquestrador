@@ -230,13 +230,14 @@ pub fn verify_body(body: &str, notes: &str) -> R<String> {
 
 // ---------------------------------------------------------------- comandos
 
-const USO: &str = "comandos: check-versions [X.Y.Z], check-notes X.Y.Z [anterior], verify-manifest X.Y.Z latest.json arquivo.sig [notas.md], release-body X.Y.Z corpo.md, verify-body corpo.md notas.md";
+const USO: &str = "comandos: publicar X.Y.Z [--sem-testes] [--ensaio], check-versions [X.Y.Z], check-notes X.Y.Z [anterior], verify-manifest X.Y.Z latest.json arquivo.sig [notas.md], release-body X.Y.Z corpo.md, verify-body corpo.md notas.md";
 
 pub fn run(root: &Path, args: &[String]) -> R<String> {
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
     let arg = |i: usize| args.get(i).map(String::as_str);
     let precisa = |n: usize| if args.len() > n { Ok(()) } else { Err(USO.to_string()) };
     match arg(0) {
+        Some("publicar") => crate::publicar::run(root, &args[1..]),
         Some("check-versions") => {
             let v = manifest_versions(root)?;
             let expected = match arg(1) {
@@ -281,4 +282,4 @@ pub fn run(root: &Path, args: &[String]) -> R<String> {
 
 #[cfg(test)]
 #[path = "release_testes.rs"]
-mod testes;
+pub(crate) mod testes;

@@ -28,11 +28,66 @@ Remove-Item -Recurse -Force $Saida -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $palco | Out-Null
 
 if (-not $SemBuild) {
+    # Os caminhos deste PC não vão dentro do exe: Cargo, perfil e projeto viram prefixos neutros. Quando mais de um casa, o
+    # rustc fica com o último, por isso vão do mais curto ao mais longo.
+    $casaCargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $trocas = @(
+        @{ De = $env:USERPROFILE; Para = '/perfil' }
+        @{ De = $casaCargo; Para = '/cargo' }
+        @{ De = $raiz; Para = '/projeto' }
+    ) | Sort-Object { $_.De.Length }
+    $remapear = $trocas | ForEach-Object { "--remap-path-prefix=$($_.De)=$($_.Para)" }
+
+    # O remap não alcança o código C, e o `assert` do tree-sitter leva o `__FILE__`: o cl.exe corta o prefixo com
+    # /d1trimfile, lido da variável _CL_. Nele vence o primeiro que casa, então vão do mais longo ao mais curto.
+    $clAntes = $env:_CL_
+    $cortar = $trocas[($trocas.Count - 1)..0] | ForEach-Object { "`"/d1trimfile:$($_.De.Replace('/', '\').TrimEnd('\'))`"" }
+    $env:_CL_ = (@($env:_CL_) + $cortar) -join ' '
+
+    # A compilação não vê a chave: os build scripts das dependências rodam com este ambiente.
+    $chaveNoAmbiente = $env:ORQ_CHAVE_ASSINATURA
+    $env:ORQ_CHAVE_ASSINATURA = $null
     $env:ORQ_VERSAO = $Versao
-    cargo build --release --locked -p orquestrador-app --bin $Origem
-    Remove-Item env:ORQ_VERSAO
+    $flagsAntes = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        # O Cargo lê as flags de uma fonte só (variável, `[target.…]` com ou sem `cfg`, `build.rustflags`, arquivo
+        # incluído). Em vez de repetir a escolha aqui, pergunta a ele: o build.rs de um pacote vazio, compilado desta mesma
+        # pasta, recebe as que valem. Os remaps somam a elas em CARGO_ENCODED_RUSTFLAGS, que separa por 0x1F, então caminho
+        # com espaço passa inteiro.
+        $sonda = Join-Path $palco 'sonda'
+        New-Item -ItemType Directory -Force (Join-Path $sonda 'src') | Out-Null
+        Set-Content (Join-Path $sonda 'Cargo.toml') "[package]`nname = 'sonda'`nversion = '0.0.0'`nedition = '2021'`n[workspace]"
+        Set-Content (Join-Path $sonda 'src\lib.rs') ''
+        Set-Content (Join-Path $sonda 'build.rs') 'fn main() { std::fs::write("flags", std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap()).unwrap(); }'
+        cargo build --quiet --manifest-path (Join-Path $sonda 'Cargo.toml') --target-dir (Join-Path $sonda 'target')
+        $atuais = "$(Get-Content -Raw (Join-Path $sonda 'flags'))" -split [char]0x1f
+        $env:CARGO_ENCODED_RUSTFLAGS = (@($atuais | Where-Object { $_ }) + $remapear) -join [char]0x1f
+        cargo build --release --locked -p orquestrador-app --bin $Origem
+    } finally {
+        # Só o app é distribuído: o assinador, abaixo, compila com as flags de sempre.
+        $env:ORQ_VERSAO = $null
+        $env:ORQ_CHAVE_ASSINATURA = $chaveNoAmbiente
+        $env:CARGO_ENCODED_RUSTFLAGS = $flagsAntes
+        $env:_CL_ = $clAntes
+    }
 }
-Copy-Item (Join-Path $alvo "release\$Origem.exe") (Join-Path $palco "$Binario.exe")
+$doPacote = Join-Path $palco "$Binario.exe"
+Copy-Item (Join-Path $alvo "release\$Origem.exe") $doPacote
+
+# O exe distribuído não leva o caminho do perfil de quem compilou: nem com `\` nem com `/`, em bytes simples ou em UTF-16
+# (que pode começar em byte par ou ímpar), sem diferenciar maiúsculas.
+$perfil = "$env:USERPROFILE".TrimEnd('\', '/')
+if (-not $perfil) { throw 'USERPROFILE vazio: não há como conferir se o exe leva o caminho do perfil.' }
+$bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $doPacote).ProviderPath)
+$leituras = [Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+foreach ($procurado in $perfil.Replace('/', '\'), $perfil.Replace('\', '/')) {
+    foreach ($leitura in $leituras) {
+        $i = $leitura.IndexOf($procurado, [StringComparison]::OrdinalIgnoreCase)
+        if ($i -lt 0) { continue }
+        $trecho = $leitura.Substring($i, [Math]::Min(160, $leitura.Length - $i)) -replace '[\p{C}\uFFFD].*', ''
+        throw "O $Binario.exe leva o caminho do perfil do usuário: $trecho. Veja pelo trecho qual parte o embutiu e troque o caminho na compilação."
+    }
+}
 
 # O modelo inclui os hooks por caminho absoluto.
 $hooks = Join-Path $aqui 'hooks.nsh'
@@ -70,10 +125,22 @@ $nome = "${Produto}_${Versao}_x64-setup.exe"
 if ($exe.Name -cne $nome) { $exe = Rename-Item $exe.FullName $nome -PassThru }
 if (-not $Url) { $Url = "https://github.com/luansilvadb/orquestrador/releases/download/v$Versao/$nome" }
 
-# Target próprio do workspace do assinador, fora do CARGO_TARGET_DIR: o cache da release guarda cada workspace separado.
+# Target próprio do workspace do assinador, fora do CARGO_TARGET_DIR: o `release publicar` e o e2e.ps1 o procuram aí.
 $alvoAssinador = Join-Path $aqui 'assinador\target'
 $assinador = Join-Path $alvoAssinador 'release\orquestrador-assinador.exe'
 cargo build --release --locked --manifest-path (Join-Path $aqui 'assinador\Cargo.toml') --target-dir $alvoAssinador
-& $assinador assinar $Chave $exe.FullName $Versao
+# O assinador recebe a chave na linha de comando: quando ela veio como conteúdo, vai por um arquivo temporário, para o
+# conteúdo nunca aparecer lá.
+$temporaria = $null
+try {
+    if (-not [IO.File]::Exists([IO.Path]::Combine($PWD.ProviderPath, $Chave))) {
+        $temporaria = Join-Path ([IO.Path]::GetTempPath()) "orq-chave-$([guid]::NewGuid().ToString('N'))"
+        Set-Content -NoNewline -LiteralPath $temporaria -Value $Chave
+        $Chave = $temporaria
+    }
+    & $assinador assinar $Chave $exe.FullName $Versao
+} finally {
+    if ($temporaria) { Remove-Item -LiteralPath $temporaria -Force -ErrorAction SilentlyContinue }
+}
 & $assinador manifesto $Versao $Url "$($exe.FullName).sig" $Notas (Join-Path $Saida 'latest.json')
 Write-Host "Pronto: $($exe.FullName), .sig e latest.json em $Saida"

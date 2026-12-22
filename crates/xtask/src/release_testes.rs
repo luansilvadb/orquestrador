@@ -10,7 +10,7 @@ fn section(title: &str, words: &str) -> String {
     format!("## {title}\n\n{words}\n")
 }
 
-fn valid_notes(version: &str, previous: &str) -> String {
+pub(crate) fn valid_notes(version: &str, previous: &str) -> String {
     let cmp = format!("Comparado com v{previous}, o app agora faz isso e aquilo, com a mesma base de dados e a mesma configuração do usuário.");
     [
         format!("# Orquestrador v{version}"),
@@ -35,38 +35,6 @@ fn erro<T: std::fmt::Debug>(r: R<T>) -> String {
 
 fn contem(s: &str, re: &str) -> bool {
     regex::Regex::new(re).unwrap().is_match(s)
-}
-
-// ---------------------------------------------------------------- workflow
-
-#[test]
-fn workflow_so_pede_contents_write_e_so_publica_no_ultimo_passo_depois_de_conferir_o_rascunho() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let texto = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
-    let wf: serde_yaml::Value = serde_yaml::from_str(&texto).unwrap();
-    let permissoes = wf["permissions"].as_mapping().unwrap();
-    assert_eq!(permissoes.len(), 1);
-    assert_eq!(wf["permissions"]["contents"].as_str(), Some("write"));
-    assert!(!texto.contains("wait-ci"));
-
-    let steps = wf["jobs"]["release"]["steps"].as_sequence().unwrap();
-    let runs: Vec<&str> = steps.iter().map(|s| s["run"].as_str().unwrap_or("")).collect();
-    let ultimo = runs.len() - 1;
-    let publica = regex::Regex::new(r"--draft=false|--latest").unwrap();
-    let publicacoes: Vec<usize> = (0..runs.len()).filter(|&i| publica.is_match(runs[i])).collect();
-    assert_eq!(publicacoes, [ultimo]);
-    let cmd = runs[ultimo].find("gh release edit").unwrap();
-    assert!(runs[ultimo][cmd..].contains("--draft=false --latest"));
-
-    let conferencia = [
-        "verify-manifest",
-        "orquestrador-assinador.exe verificar",
-        "orquestrador-compat-tauri.exe verificar",
-        "verify-body",
-    ];
-    let conferencias: Vec<usize> = (0..runs.len()).filter(|&i| conferencia.iter().all(|c| runs[i].contains(c))).collect();
-    assert_eq!(conferencias.len(), 1);
-    assert!(conferencias[0] < ultimo);
 }
 
 // ---------------------------------------------------------------- notas, versões e manifesto
