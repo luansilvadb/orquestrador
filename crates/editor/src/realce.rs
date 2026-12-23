@@ -835,7 +835,7 @@ impl Realce {
                 cx.background_executor().timer(ESPERA).await;
             }
             let d = cx.background_executor().spawn(async move { dobras(&texto.to_string()) }).await;
-            *dobras_rc.borrow_mut() = d.clone();
+            dobras_rc.borrow_mut().clone_from(&d);
             let _ = ent.update(cx, |s, cx| s.apply_highlighter_fold_candidates(d, cx));
         }));
     }

@@ -10,6 +10,7 @@ use gpui_kit::TestSupportExt;
 use orquestrador_core::core::projects::ProjectSnapshot;
 use orquestrador_editor::AreaEditor;
 use orquestrador_ui::avisos::{self, Aviso};
+use std::fmt::Write;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Escopo {
@@ -131,10 +132,10 @@ pub(crate) fn texto_do_trabalho(t: &ProjectSnapshot) -> String {
         s.push_str("O orquestrador aberto será encerrado. ");
     }
     if t.executors_running > 0 {
-        s.push_str(&format!("{} executores em execução serão encerrados. ", t.executors_running));
+        let _ = write!(s, "{} executores em execução serão encerrados. ", t.executors_running);
     }
     if t.executors_queued > 0 {
-        s.push_str(&format!("{} executores na fila serão removidos. ", t.executors_queued));
+        let _ = write!(s, "{} executores na fila serão removidos. ", t.executors_queued);
     }
     s.push_str("Os shells deste projeto também serão fechados.");
     s

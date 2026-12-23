@@ -212,7 +212,7 @@ impl TelaGit {
                         d.pendente = None;
                         d.aberto = Some(h.clone());
                         d.detalhe = this.detalhes.get(&h).cloned();
-                        d.erro = erro.clone();
+                        d.erro.clone_from(&erro);
                     }
                 }
                 cx.notify();

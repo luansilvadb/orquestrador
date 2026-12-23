@@ -559,7 +559,7 @@ impl Bancada {
                 t.editor.update(cx, |ed, cx| ed.abrir_arquivo(caminho, op, window, cx));
             }
             EventoGit::Estado(estado) => {
-                t.estado_git = estado.clone();
+                t.estado_git.clone_from(estado);
                 let arquivos = match estado {
                     Some(Estado::Repo { status }) => Some(status.files.as_slice()),
                     _ => None,
@@ -599,7 +599,7 @@ impl Bancada {
         match e {
             EventoEditor::AbaAtiva(alvo) => {
                 if let Some(t) = self.telas_de_mut(p) {
-                    t.alvo = alvo.clone();
+                    t.alvo.clone_from(alvo);
                     let aberto = alvo.as_ref().and_then(|a| a.caminho()).map(str::to_string);
                     t.arvore.update(cx, |a, cx| a.definir_aberto(aberto, cx));
                     let sel = alvo.as_ref().and_then(para_git);

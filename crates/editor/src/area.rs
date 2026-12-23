@@ -2514,7 +2514,7 @@ impl AreaEditor {
 
     pub(crate) fn ler_pasta_migalha(&mut self, pasta: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.migalha.as_mut() {
-            s.pasta = pasta.clone();
+            s.pasta.clone_from(&pasta);
             s.leitura = None;
         }
         let raiz = PathBuf::from(&self.projeto);

@@ -5,6 +5,7 @@
 use crate::ide::git;
 use crate::proc;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -195,7 +196,7 @@ fn lista<'a>(agora: &Foto, paths: impl Iterator<Item = &'a String>) -> String {
     let (mostrados, resto) = cortar(&paths);
     let mut out: String = mostrados.iter().map(|p| linha(agora, p)).collect();
     if resto > 0 {
-        out += &format!("(… e mais {resto} arquivos; rode git status para ver todos)\n");
+        let _ = writeln!(out, "(… e mais {resto} arquivos; rode git status para ver todos)");
     }
     out
 }
@@ -257,7 +258,7 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
     let antes = match inicio {
         Git::Repo(antes) => antes,
         Git::Sem(motivo) => {
-            out += &format!("git status agora (sem a foto do começo do lote: {motivo}):\n");
+            let _ = writeln!(out, "git status agora (sem a foto do começo do lote: {motivo}):");
             return out + &lista(depois, depois.sujos.keys());
         }
     };
@@ -275,10 +276,10 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
     let intocados = |de_antes: bool| depois.sujos.keys().filter(|p| !do_lote.contains(*p) && anterior.sujos.contains_key(*p) == de_antes).count();
     let (pendentes, anteriores) = (intocados(true), intocados(false));
     if pendentes > 0 {
-        out += &format!("pendentes de antes da sessão, intocados: {}\n", arquivos(pendentes));
+        let _ = writeln!(out, "pendentes de antes da sessão, intocados: {}", arquivos(pendentes));
     }
     if anteriores > 0 {
-        out += &format!("alterados antes deste lote, nesta sessão, intocados: {}\n", arquivos(anteriores));
+        let _ = writeln!(out, "alterados antes deste lote, nesta sessão, intocados: {}", arquivos(anteriores));
     }
     if let Some(fora) = fora {
         out += fora;
@@ -289,10 +290,10 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
         let indice: Vec<&String> = diferentes(&antes.indice, &depois.indice).into_iter().collect();
         if !indice.is_empty() {
             let nomes: Vec<&str> = cortar(&indice).0.iter().map(|p| p.as_str()).collect();
-            out += &format!("índice: mudou durante o lote em {}\n", nomes.join(", "));
+            let _ = writeln!(out, "índice: mudou durante o lote em {}", nomes.join(", "));
         }
     } else {
-        out += &format!("HEAD: mudou durante o lote, de {} para {}\n", curto(&antes.head), curto(&depois.head));
+        let _ = writeln!(out, "HEAD: mudou durante o lote, de {} para {}", curto(&antes.head), curto(&depois.head));
     }
     let remotos: Vec<String> = diferentes(&antes.remotos, &depois.remotos)
         .into_iter()
@@ -303,7 +304,7 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
         })
         .collect();
     if !remotos.is_empty() {
-        out += &format!("remotos: mudaram durante o lote: {}\n", remotos.join(", "));
+        let _ = writeln!(out, "remotos: mudaram durante o lote: {}", remotos.join(", "));
     }
     out
 }

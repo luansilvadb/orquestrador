@@ -334,7 +334,7 @@ impl Terminais {
                     p.executores.remove(i);
                     self.largar_vista(&k, true);
                 } else {
-                    p.executores[i].estado = estado.clone();
+                    p.executores[i].estado.clone_from(&estado);
                     p.executores[i].escolha = escolha();
                     if estado == "running" {
                         if let Some(v) = self.vistas.get(&k) {
@@ -436,7 +436,7 @@ impl Terminais {
                     let v = this.vista(&k, true, raiz.clone(), cx);
                     v.update(cx, |v, cx| {
                         v.vivo = false;
-                        v.raiz = raiz.clone();
+                        v.raiz.clone_from(&raiz);
                         v.trocar_motor(motor, cx);
                     });
                     this.abrir_form(projeto.clone(), Sobre::Inicio, window, cx);
@@ -589,7 +589,7 @@ impl Terminais {
     }
 
     fn escolher_aba(&mut self, projeto: &Option<String>, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.projeto(projeto).aba = id.clone();
+        self.projeto(projeto).aba.clone_from(&id);
         if id == ORCHESTRATOR {
             self.focar(&chave(projeto.as_deref(), ORCHESTRATOR), window, cx);
         }
@@ -649,7 +649,7 @@ impl Terminais {
         let p = self.projeto(&projeto);
         let n = menor_livre(|n| p.shells.iter().any(|s| s.n == n));
         p.shells.push(Shell { id: id.clone(), n, programa, cwd: cwd.filter(|c| !c.is_empty()) });
-        p.shell_ativa = id.clone();
+        p.shell_ativa.clone_from(&id);
         // A aba nova entra na área visível da faixa.
         let ultima = p.shells.len() - 1;
         self.faixa_shells.rolagem().scroll_to_item(ultima);
@@ -688,7 +688,7 @@ impl Terminais {
                 let existe = this.projeto(&projeto).shells.iter().any(|s| s.id == id);
                 match r {
                     Ok(programa) if existe => {
-                        this.ultimo_programa = programa.clone();
+                        this.ultimo_programa.clone_from(&programa);
                         if let Some(s) = this.projeto(&projeto).shells.iter_mut().find(|s| s.id == id) {
                             s.programa = programa;
                         }
@@ -753,7 +753,7 @@ impl Terminais {
     }
 
     pub(crate) fn selecionar_shell(&mut self, projeto: &Option<String>, id: String, cx: &mut Context<Self>) {
-        self.projeto(projeto).shell_ativa = id.clone();
+        self.projeto(projeto).shell_ativa.clone_from(&id);
         self.pedir_foco(&chave(projeto.as_deref(), &id), cx);
         if let Some(i) = self.projeto(projeto).shells.iter().position(|s| s.id == id) {
             self.faixa_shells.rolagem().scroll_to_item(i);

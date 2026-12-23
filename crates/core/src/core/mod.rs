@@ -26,6 +26,7 @@ use crate::publicar::publicar;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -149,8 +150,8 @@ pub fn format_result(items: &[(String, Outcome)], secoes: &str) -> String {
 fn corpo_do_resultado(items: &[(String, Outcome)], secoes: &str) -> String {
     let mut out = String::new();
     for (i, (title, outcome)) in items.iter().enumerate() {
-        out += &format!("--- EXECUTOR {}/{} ---\n{title}\n{}\n", i + 1, items.len(), outcome.text.trim_end());
-        out += &format!("executor_exit: {}{}\n", outcome.exit, if outcome.ok { "" } else { " (FALHOU)" });
+        let _ = writeln!(out, "--- EXECUTOR {}/{} ---\n{title}\n{}", i + 1, items.len(), outcome.text.trim_end());
+        let _ = writeln!(out, "executor_exit: {}{}", outcome.exit, if outcome.ok { "" } else { " (FALHOU)" });
     }
     out += secoes;
     out
@@ -342,7 +343,7 @@ impl Fechamento {
         let depois = Arc::new(foto::fotografar(dir, git_prazo));
         self.validacao = rodada.secao;
         if let Some(nomes) = foto::alterados_entre(&self.depois, &depois) {
-            self.validacao += &format!("a validação alterou arquivos: {nomes}\n");
+            let _ = writeln!(self.validacao, "a validação alterou arquivos: {nomes}");
         }
         self.depois = depois;
         rodada.falhou
@@ -1282,7 +1283,7 @@ impl Core {
                 None => "(sem as fotos do Git, não se sabe o que o corretor alterou)".into(),
             };
             let relato = relato("corretor", &fim);
-            fechamento.correcao += &format!("tentativa {}/{TENTATIVAS}:\n{relato}\n{mudou}\n", fechamento.tentativas);
+            let _ = writeln!(fechamento.correcao, "tentativa {}/{TENTATIVAS}:\n{relato}\n{mudou}", fechamento.tentativas);
             fechamento.depois = depois;
             // Um corretor que não mexeu em nada deixa a validação como estava.
             let falhou = mexeu && fechamento.validar(dir, &logs, core.git_prazo);
@@ -1331,7 +1332,7 @@ impl Core {
             let depois = Arc::new(foto::fotografar(dir, core.git_prazo));
             let mut secao = format!("--- REVISÃO ---\n{}\n", relato("revisor", &fim));
             if let Some(mudou) = foto::alteracoes(&fechamento.depois, &depois) {
-                secao += &format!("REVISÃO INVÁLIDA: o revisor alterou {mudou}\n");
+                let _ = writeln!(secao, "REVISÃO INVÁLIDA: o revisor alterou {mudou}");
             }
             let text = format_result(&fechamento.items, &(fechamento.secoes() + &secao));
             let Some(mut inner) = core.lock_na_epoca(guarda.epoch) else { return };

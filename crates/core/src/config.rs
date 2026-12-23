@@ -214,7 +214,7 @@ impl CacheModelosCodex {
         };
         let mut estado = self.0.lock().unwrap();
         if !resultado.is_empty() {
-            estado.cache = resultado.clone();
+            estado.cache.clone_from(&resultado);
         }
         *consulta.resultado.lock().unwrap() = Some(resultado.clone());
         estado.em_consulta = None;

@@ -3,6 +3,7 @@
 //! tenha mexido: o app não separa com segurança as linhas de antes das da sessão, e a resposta diz quais ficaram.
 use crate::core::foto::{self, Git};
 use crate::proc;
+use std::fmt::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -34,10 +35,10 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
     }
     let mut nota = String::new();
     if !pendentes.is_empty() {
-        nota += &format!("não incluídos, pendentes de antes da sessão e mexidos nela: {}\n", foto::resumo(pendentes.iter()));
+        let _ = writeln!(nota, "não incluídos, pendentes de antes da sessão e mexidos nela: {}", foto::resumo(pendentes.iter()));
     }
     if !pastas.is_empty() {
-        nota += &format!("não incluídos, repositórios dentro do projeto: {}\n", foto::resumo(pastas.iter()));
+        let _ = writeln!(nota, "não incluídos, repositórios dentro do projeto: {}", foto::resumo(pastas.iter()));
     }
     if incluir.is_empty() {
         return Err(format!("Nada desta sessão para commitar.\n{nota}").trim_end().to_string());

@@ -2,6 +2,7 @@
 //! sugere, detectados de novo a cada lote, sem nada guardado. Rodam em sequência na pasta do projeto, cada um com prazo,
 //! e o primeiro que falha não impede os outros.
 use crate::{platform, proc};
+use std::fmt::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -86,13 +87,13 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
                     proc::FalhaPrazo::Aguardar(e) | proc::FalhaPrazo::Ler(e) => format!("não pôde ser acompanhado: {e}"),
                 };
                 falhou = true;
-                out += &format!("FALHOU {comando} ({motivo})\n");
+                let _ = writeln!(out, "FALHOU {comando} ({motivo})");
                 continue;
             }
         };
         let tempo = duracao(inicio.elapsed());
         if saida.status.success() && !saida.estourou {
-            out += &format!("ok {comando} ({tempo})\n");
+            let _ = writeln!(out, "ok {comando} ({tempo})");
             continue;
         }
         falhou = true;
@@ -104,16 +105,16 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
         };
         let mut fim: Vec<&str> = texto.trim_end().lines().rev().take(ULTIMAS).collect();
         fim.reverse();
-        out += &format!("FALHOU {comando} ({motivo}); últimas {} linhas:\n", fim.len());
+        let _ = writeln!(out, "FALHOU {comando} ({motivo}); últimas {} linhas:", fim.len());
         for l in fim {
             out += l;
             out += "\n";
         }
         let log = logs.join(nome_do_log(i + 1, comando));
-        match pasta.as_ref().map_err(|e| e.to_string()).and_then(|()| std::fs::write(&log, texto.as_bytes()).map_err(|e| e.to_string())) {
-            Ok(()) => out += &format!("(saída completa em {})\n", log.display()),
-            Err(e) => out += &format!("(a saída completa não pôde ser gravada em {}: {e})\n", log.display()),
-        }
+        let _ = match pasta.as_ref().map_err(|e| e.to_string()).and_then(|()| std::fs::write(&log, texto.as_bytes()).map_err(|e| e.to_string())) {
+            Ok(()) => writeln!(out, "(saída completa em {})", log.display()),
+            Err(e) => writeln!(out, "(a saída completa não pôde ser gravada em {}: {e})", log.display()),
+        };
     }
     Rodada { secao: out, falhou }
 }

@@ -1,6 +1,7 @@
 //! Funções puras do Preview: os títulos do sumário e das âncoras, a busca (sem caixa e sem acento), as notas de rodapé
 //! e a fonte que o Preview desenha (HTML em linha e `<details>` convertidos para o que o `TextView` sabe desenhar).
 use std::cell::RefCell;
+use std::fmt::Write;
 use std::ops::Range;
 
 /// Início do marcador de HTML em linha convertido para código em linha: `\u{E000}tag\u{E001}conteúdo`.
@@ -378,7 +379,7 @@ fn detalhes(linhas: &[&str], i: usize) -> Option<Detalhes> {
         .unwrap_or_else(|| (String::new(), corpo.to_string()));
     let resumo = if resumo.is_empty() { "Detalhes".to_string() } else { resumo };
     let mut texto = String::from("> [!detalhes]\n");
-    texto.push_str(&format!("> **{}**\n>\n", resumo.replace('\n', " ")));
+    let _ = writeln!(texto, "> **{}**\n>", resumo.replace('\n', " "));
     let mut cerca = false;
     for l in resto.trim_matches('\n').split('\n') {
         let l = l.trim_end_matches('\r');

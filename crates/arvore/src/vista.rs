@@ -758,7 +758,7 @@ impl Explorador {
         } else {
             vec![linha.chave.clone()]
         };
-        self.selecao = alvos.clone();
+        self.selecao.clone_from(&alvos);
         self.cursor = Some(linha.chave.clone());
         let itens = self.menu_item(&alvos);
         self.abrir_menu(itens, posicao, window, cx);

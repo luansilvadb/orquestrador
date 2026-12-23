@@ -381,7 +381,7 @@ impl Bancada {
             .px(px(4.))
             .h_full()
             .min_w_0()
-            .abas(abas.collect::<Vec<_>>())
+            .abas(abas)
             .ativa(self.ativa.clone())
             .estilo_arrastada(|s| s.opacity(0.8))
             .ao_mover(cx.listener(|this, m: &MoverAba, _, _| this.mover_aba(m.de, m.para)))

@@ -463,7 +463,7 @@ impl VisaoMidia {
         self.fechar_janela_pip(cx);
         self.nome = tipos::nome_de(&caminho).into();
         self.tipo = tipos::midia_de(&caminho);
-        self.caminho = caminho.clone();
+        self.caminho.clone_from(&caminho);
         self.corpo = match self.tipo {
             None => Corpo::NaoMidia,
             Some(TipoMidia::Imagem) => {

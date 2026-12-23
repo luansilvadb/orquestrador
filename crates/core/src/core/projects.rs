@@ -171,6 +171,8 @@ impl Projects {
     }
 
     pub fn has_running(&self) -> bool {
+        // Copiados antes: percorrer direto seguraria o lock do registro enquanto se espera o de cada Core.
+        #[allow(clippy::needless_collect)]
         let cores: Vec<Core> = self.registry().entries.iter()
             .map(|entry| entry.core.clone()).collect();
         cores.into_iter().any(|core| core.has_running().unwrap_or(true))

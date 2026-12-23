@@ -4,6 +4,7 @@ use orquestrador_core::ide::files::juntar_rel;
 use orquestrador_core::ide::search::{self, FileMatches, Match, SkipReason};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 use std::rc::Rc;
 
 /// Mesmo limite do backend: com mais linhas casadas, só as primeiras aparecem e a lista avisa.
@@ -208,7 +209,7 @@ pub fn texto_bloco(caminho: &str, ocorrencias: &[Ocorrencia]) -> String {
     }
     let mut out = caminho.to_string();
     for (l, t) in linhas {
-        out.push_str(&format!("\n  {l}: {}", t.trim_start()));
+        let _ = write!(out, "\n  {l}: {}", t.trim_start());
     }
     out
 }

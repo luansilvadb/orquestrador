@@ -1438,7 +1438,7 @@ impl TelaGit {
             let mut antes = self.itens_lista.borrow_mut();
             if *antes != *itens {
                 self.lista.splice(0..antes.len(), n);
-                *antes = (*itens).clone();
+                antes.clone_from(&itens);
             }
         }
         // (arquivos, marcados) de cada lado, contados uma vez por quadro: por linha seria quadrático.
