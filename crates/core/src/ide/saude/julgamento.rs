@@ -149,42 +149,29 @@ impl Cena<'_> {
             let alvo = ponto.lugar.split("::").next().unwrap_or(&ponto.lugar);
             existe(&self.projeto, alvo) && !self.excluido(alvo)
         };
+        let achado = |alvo: &str, forma: Forma| {
+            let destino = cruza(alvo)?;
+            let localidade = localidade(self.leitores, self.com_pacote, rel, &destino);
+            Some(Conascencia { par: Par::orientado(origem, destino), localidade, forma })
+        };
         for ligacao in ledor.ligacoes(rel, extraido, resolucoes, &self.projeto) {
-            let (destino, forma) = match ligacao {
-                Ligacao::Nome { alvo, nome, usos } => (cruza(&alvo), Forma::Nome(Nome { nome, usos })),
+            match ligacao {
+                Ligacao::Nome { alvo, nome, usos } => julgado.achados.extend(achado(&alvo, Forma::Nome(Nome { nome, usos }))),
                 Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna } => {
-                    (cruza(&alvo), Forma::Posicao(Posicao { funcao, argumentos, arquivo: rel.to_string(), linha, coluna }))
+                    let posicao = Posicao { funcao, argumentos, arquivo: rel.to_string(), linha, coluna };
+                    julgado.achados.extend(achado(&alvo, Forma::Posicao(posicao)));
                 }
                 // Sem destino certo não há um lado da fronteira para olhar: basta o nome poder vir do outro, ou não se
                 // saber de onde vem, para ela contar, e o que se descartou não sumir.
                 Ligacao::ChamadaIncerta { alvos } => {
                     julgado.chamadas_incertas += usize::from(alvos.is_none_or(|alvos| alvos.iter().any(|alvo| cruza(alvo).is_some())));
-                    continue;
                 }
-                Ligacao::Curinga { alvo } => {
-                    julgado.curingas += usize::from(cruza(&alvo).is_some());
-                    continue;
-                }
-                Ligacao::Usado(ponto) => {
-                    if na_analise(&ponto) {
-                        julgado.usados.push(ponto);
-                    }
-                    continue;
-                }
-                Ligacao::Tudo(ponto) => {
-                    if na_analise(&ponto) {
-                        julgado.abertos.push(ponto);
-                    }
-                    continue;
-                }
-                Ligacao::Oferta(oferta) => {
-                    julgado.ofertas.push(Oferta { de: oferta.de.filter(na_analise), ..oferta });
-                    continue;
-                }
-            };
-            let Some(destino) = destino else { continue };
-            let localidade = localidade(self.leitores, self.com_pacote, rel, &destino);
-            julgado.achados.push(Conascencia { par: Par::orientado(origem, destino), localidade, forma });
+                Ligacao::Curinga { alvo } => julgado.curingas += usize::from(cruza(&alvo).is_some()),
+                Ligacao::Usado(ponto) if na_analise(&ponto) => julgado.usados.push(ponto),
+                Ligacao::Tudo(ponto) if na_analise(&ponto) => julgado.abertos.push(ponto),
+                Ligacao::Usado(_) | Ligacao::Tudo(_) => {}
+                Ligacao::Oferta(oferta) => julgado.ofertas.push(Oferta { de: oferta.de.filter(na_analise), ..oferta }),
+            }
         }
         julgado.usados.sort_unstable();
         julgado.usados.dedup();

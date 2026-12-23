@@ -145,6 +145,20 @@ impl EstadoDoc {
         self.situacao = None;
         self.erro_gravacao = None;
     }
+
+    /// O texto da faixa de avisos no alto da aba, e se nele há um erro. O erro de leitura entra quando ainda há o texto de
+    /// antes; sem ele, quem o diz é a nota no lugar do editor.
+    fn notas(&self) -> Option<(String, bool)> {
+        let de_leitura = match &self.situacao {
+            Some(Situacao::Erro(e)) => Some(e.as_str()),
+            _ => None,
+        };
+        let erros: Vec<&str> = de_leitura.into_iter().chain(self.erro_gravacao.as_deref()).collect();
+        let somente_leitura = self.doc.as_ref().is_some_and(|d| d.buffer.read_only());
+        let mut notas = Vec::from_iter(somente_leitura.then_some("Arquivo não está em UTF-8; somente leitura."));
+        notas.extend(&erros);
+        (!notas.is_empty()).then(|| (notas.join(" "), !erros.is_empty()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2271,36 +2285,29 @@ impl AreaEditor {
         let Some(doc_id) = aba.alvo.doc_id().map(str::to_string) else {
             return nota("Sem visualização para esta aba.", false, window, cx).into_any_element();
         };
-        let erro = match self.docs.get(&doc_id).and_then(|e| e.situacao.clone()) {
+        let estado = self.docs.get(&doc_id);
+        let erro = match estado.and_then(|e| e.situacao.as_ref()) {
             Some(Situacao::Binario) => return nota("Arquivo binário: não há texto para mostrar aqui.", false, window, cx).into_any_element(),
             Some(Situacao::Grande) => return nota("Arquivo grande demais para mostrar aqui.", false, window, cx).into_any_element(),
-            Some(Situacao::Erro(e)) => Some(e),
+            Some(Situacao::Erro(e)) => Some(e.clone()),
             None => None,
         };
-        let Some(d) = self.doc(&doc_id) else {
+        let Some((e, d)) = estado.and_then(|e| Some((e, e.doc.as_ref()?))) else {
             return match erro {
                 Some(e) => nota_de_erro(&e, doc_id, window, cx).into_any_element(),
                 None => nota("Lendo o arquivo…", false, window, cx).into_any_element(),
             };
         };
+        let mudou_no_disco = d.sujo() && e.disco.is_some();
+        let col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .children(e.notas().map(|(texto, perigo)| faixa_de_notas(texto, perigo)))
+            .children(mudou_no_disco.then(|| faixa_do_disco(&doc_id, cx)));
         let markdown = matches!(&aba.alvo, Alvo::File { path, .. } if eh_markdown(path));
-        let previa = markdown && aba.view == Some(Vista::Preview);
-        let mut notas: Vec<String> = Vec::new();
-        if d.buffer.read_only() {
-            notas.push("Arquivo não está em UTF-8; somente leitura.".into());
-        }
-        notas.extend(erro.clone());
-        let nao_gravado = self.docs.get(&doc_id).and_then(|e| e.erro_gravacao.as_ref());
-        notas.extend(nao_gravado.cloned());
-        let editor = d.editor.clone();
-        let mut col = div().flex().flex_col().flex_1().min_h_0();
-        if !notas.is_empty() {
-            col = col.child(faixa_de_notas(notas.join(" "), erro.is_some() || nao_gravado.is_some()));
-        }
-        if d.sujo() && self.docs.get(&doc_id).is_some_and(|e| e.disco.is_some()) {
-            col = col.child(faixa_do_disco(&doc_id, cx));
-        }
-        if previa {
+        if markdown && aba.view == Some(Vista::Preview) {
             let p = self.previa_de(&aba.id, cx);
             // `previa_de` pede `&mut self`: o documento é buscado de novo para emprestar o texto.
             if let Some(d) = self.doc(&doc_id) {
@@ -2308,7 +2315,7 @@ impl AreaEditor {
             }
             return col.child(p).into_any_element();
         }
-        col.child(self.editor_da_aba(&doc_id, editor, cx)).into_any_element()
+        col.child(self.editor_da_aba(&doc_id, d.editor.clone(), cx)).into_any_element()
     }
 
     /// O editor de texto da aba, com os comandos dele, e o que se desenha por cima: o minimapa, as marcas do Git e a barra de
@@ -2616,6 +2623,57 @@ fn grupo_vazio(g: Grupo, cx: &mut Context<AreaEditor>) -> impl IntoElement {
         .test_support()
 }
 
+/// A área sem projeto e sem aba: o duplo clique abre um arquivo novo.
+fn inicio(cx: &mut Context<AreaEditor>) -> impl IntoElement {
+    div()
+        .id("inicio")
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|a, ev: &ClickEvent, window, cx| {
+            if ev.click_count() == 2 {
+                a.novo_arquivo(window, cx);
+            }
+        }))
+        .child(marca_dagua())
+}
+
+/// Entre os dois grupos: arrastar muda a largura deles.
+fn divisor_de_grupos(cx: &mut Context<AreaEditor>) -> impl IntoElement {
+    div()
+        .id("divisor-grupos")
+        .w(px(4.))
+        .flex_none()
+        .h_full()
+        .cursor_col_resize()
+        .hover(|s| s.bg(cor::hairline()))
+        .on_mouse_down(MouseButton::Left, cx.listener(|a, ev: &MouseDownEvent, _, cx| {
+            a.arrasto_divisor = Some((f32::from(ev.position.x), a.proporcao, a.largura));
+            cx.notify();
+        }))
+}
+
+/// O aviso no alto da área, com o botão que o fecha.
+fn faixa_de_aviso(texto: String, cx: &mut Context<AreaEditor>) -> gpui::Div {
+    let fechar = widgets::acao("fechar-aviso", orquestrador_ui::recursos::icone::FECHAR, true).on_click(cx.listener(|a, _, _, cx| {
+        a.aviso = None;
+        cx.notify();
+    }));
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(28.))
+        .px(px(12.))
+        .py(px(4.))
+        .border_b_1()
+        .border_color(cor::hairline())
+        .child(div().min_w_0().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(texto))
+        .child(div().ml_auto().child(fechar))
+}
+
 /// A faixa de avisos no alto da aba.
 fn faixa_de_notas(texto: String, perigo: bool) -> gpui::Div {
     div()
@@ -2733,42 +2791,20 @@ impl Render for AreaEditor {
         let grupos: Vec<Grupo> = self.ws.groups.iter().map(|g| g.id).collect();
         let mut linha = div().id("grupos").relative().flex().flex_1().min_h_0().h_full();
         if mostrar_inicio {
-            let ent = cx.entity().downgrade();
-            linha = linha.child(
-                div()
-                    .id("inicio")
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .on_click(move |ev: &ClickEvent, window, cx| {
-                        if ev.click_count() == 2 {
-                            let _ = ent.update(cx, |a, cx| a.novo_arquivo(window, cx));
-                        }
-                    })
-                    .child(marca_dagua()),
-            );
+            linha = linha.child(inicio(cx));
         } else {
             // O detalhe depende de todas as abas do workspace: um só para os dois grupos.
             let caminhos: Vec<&str> = self.ws.abas().filter_map(|t| t.alvo.caminho()).collect();
             let det = detalhes(&caminhos);
             for (i, g) in grupos.iter().enumerate() {
                 if i == 1 {
-                    linha = linha.child(
-                        div()
-                            .id("divisor-grupos")
-                            .w(px(4.))
-                            .flex_none()
-                            .h_full()
-                            .cursor_col_resize()
-                            .hover(|s| s.bg(cor::hairline()))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|a, ev: &MouseDownEvent, _, cx| {
-                                a.arrasto_divisor = Some((f32::from(ev.position.x), a.proporcao, a.largura));
-                                cx.notify();
-                            })),
-                    );
+                    linha = linha.child(divisor_de_grupos(cx));
                 }
-                let fr = if dois { if i == 0 { self.proporcao } else { 1. - self.proporcao } } else { 1. };
+                let fr = match i {
+                    _ if !dois => 1.,
+                    0 => self.proporcao,
+                    _ => 1. - self.proporcao,
+                };
                 let el = self.grupo(*g, &det, window, cx);
                 linha = linha.child(div().flex().min_w_0().min_h_0().h_full().flex_grow(1.).flex_shrink(1.).flex_basis(gpui::relative(fr)).child(el));
             }
@@ -2815,23 +2851,7 @@ impl Render for AreaEditor {
             .absolute()
             .size_full(),
         );
-        let aviso = self.aviso.clone().map(|(t, _)| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(8.))
-                .min_h(px(28.))
-                .px(px(12.))
-                .py(px(4.))
-                .border_b_1()
-                .border_color(cor::hairline())
-                .child(div().min_w_0().text_size(tema::TEXTO_LABEL).text_color(cor::text_secondary()).child(t))
-                .child(div().ml_auto().child(orquestrador_ui::widgets::acao("fechar-aviso", orquestrador_ui::recursos::icone::FECHAR, true).on_click(cx.listener(|a, _, _, cx| {
-                    a.aviso = None;
-                    cx.notify();
-                }))))
-        });
+        let aviso = self.aviso.clone().map(|(texto, _)| faixa_de_aviso(texto, cx));
         let pergunta = self.modal_pergunta(window, cx);
         let comparacao = self.modal_comparacao(window, cx);
         let ir_para = self.painel_ir_para(cx);

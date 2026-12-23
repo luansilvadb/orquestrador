@@ -661,8 +661,14 @@ impl Explorador {
         self.reler(abertas, cx);
     }
 
-    /// Depois de uma ação em lote: tira o que saiu (`gone`), leva a seleção para onde os itens foram e relê as pastas.
+    /// Depois de uma ação em lote: tira o que saiu, leva a seleção para onde os itens foram e relê as pastas.
     fn assentar(&mut self, dirs: Vec<String>, saiu: &[String], movidos: &[Moved], cx: &mut Context<Self>) {
+        self.retirar(saiu, movidos);
+        self.reler(dirs, cx);
+    }
+
+    /// Tira da árvore e da seleção o que saiu. A seleção acompanha os `movidos`.
+    fn retirar(&mut self, saiu: &[String], movidos: &[Moved]) {
         for p in saiu {
             self.arvore.tirar(p);
         }
@@ -673,7 +679,6 @@ impl Explorador {
             .map(|p| modelo::remapear(p, movidos))
             .filter(|p| saiu.iter().all(|g| resto_sob(g, p).is_none()))
             .collect();
-        self.reler(dirs, cx);
     }
 
     // ---------- seleção e clique ----------
@@ -943,10 +948,12 @@ impl Explorador {
         self.aviso(Aviso::sucesso(titulo, 2000), cx);
     }
 
-    /// Primeiro destino que já tem aba aberta: mover ou colar ali criaria dois documentos no mesmo caminho.
-    fn colisao(&self, alvos: &[String]) -> Option<String> {
-        alvos
+    /// O primeiro dos `itens` que em `dir` cairia numa aba aberta: mover ou colar ali criaria dois documentos no mesmo
+    /// caminho.
+    fn colisao(&self, itens: &[String], dir: &str) -> Option<String> {
+        itens
             .iter()
+            .map(|item| juntar(dir, nome_arquivo(item)))
             .find(|t| self.abas.iter().any(|p| resto_sob(t, p).is_some()))
             .map(|t| format!("Feche a aba aberta em “{t}” antes de mover ou colar aqui."))
     }
@@ -962,10 +969,8 @@ impl Explorador {
         if snap.cut {
             let origens: Vec<String> =
                 snap.paths.iter().filter_map(|p| relativo_a(&projeto, &p.to_string_lossy())).collect();
-            let alvos: Vec<String> = origens.iter().map(|s| juntar(&dir, nome_arquivo(s))).collect();
-            if let Some(e) = self.colisao(&alvos) {
-                self.relatar(e, cx);
-                return;
+            if let Some(e) = self.colisao(&origens, &dir) {
+                return self.relatar(e, cx);
             }
         }
         let d = dir.clone();
@@ -979,27 +984,17 @@ impl Explorador {
                 (r, snap.cut)
             },
             move |this, (lote, recorte), cx| {
-                let mut movidos = Vec::new();
-                if recorte {
-                    for m in &lote.done {
-                        if let Some(de) = relativo_a(&projeto, &m.from) {
-                            movidos.push(Moved { from: de, to: m.to.clone() });
-                        }
-                    }
-                }
-                if !movidos.is_empty() {
-                    cx.emit(EventoArvore::Movidos(movidos.clone()));
-                }
+                // Do que veio de fora do projeto, e da cópia, nada saiu daqui.
+                let daqui = |m: Moved| Some(Moved { from: relativo_a(&projeto, &m.from)?, to: m.to });
+                let movidos: Vec<Moved> = if recorte { lote.done.into_iter().filter_map(daqui).collect() } else { Vec::new() };
                 let saiu: Vec<String> = movidos.iter().map(|m| m.from.clone()).collect();
-                this.selecao.retain(|p| saiu.iter().all(|m| resto_sob(m, p).is_none()));
-                for p in &saiu {
-                    this.arvore.tirar(p);
+                if !movidos.is_empty() {
+                    cx.emit(EventoArvore::Movidos(movidos));
                 }
-                this.mudou();
+                this.retirar(&saiu, &[]);
                 this.reler_tudo(cx);
                 if let Some(e) = lote.error {
-                    this.relatar(e, cx);
-                    return;
+                    return this.relatar(e, cx);
                 }
                 if !dir.is_empty() {
                     this.abrir_pasta(dir.clone(), cx);
@@ -1016,10 +1011,8 @@ impl Explorador {
             return;
         }
         let movendo: Vec<String> = caminhos.into_iter().filter(|p| dividir(p).0 != dest).collect();
-        let alvos: Vec<String> = movendo.iter().map(|p| juntar(&dest, nome_arquivo(p))).collect();
-        if let Some(e) = self.colisao(&alvos) {
-            self.relatar(e, cx);
-            return;
+        if let Some(e) = self.colisao(&movendo, &dest) {
+            return self.relatar(e, cx);
         }
         let (m, d) = (movendo.clone(), dest.clone());
         self.em_segundo_plano(

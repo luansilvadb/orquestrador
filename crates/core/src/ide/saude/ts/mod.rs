@@ -196,35 +196,20 @@ impl Leitor for Ts {
 
     fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], _projeto: &Projeto) -> Vec<Ligacao> {
         let Some(fonte) = lido.dados.as_ref().and_then(|d| d.downcast_ref::<Fonte>()) else { return Vec::new() };
-        // Onde o alvo de um import está; o pacote, pela pasta dele.
-        let lugar = |i: usize| match resolvidos.get(i)? {
-            Resolucao::Interna(alvo) => (!self.so_liga(arquivo, lido.imports.get(i)?, alvo)).then(|| alvo.clone()),
-            Resolucao::Pacote(raiz) => Some(format!("{raiz}/")),
-            Resolucao::Externa | Resolucao::CitadaDeDentro(_) | Resolucao::NaoResolvida(_) | Resolucao::RecursoAusente(_) => None,
-        };
-        // O alvo certo: de dentro da raiz de um pacote, importá-lo não diz se a ligação cruza a fronteira de uma pasta.
-        let certo = |i: usize| match resolvidos.get(i)? {
-            Resolucao::Pacote(raiz) if sob(arquivo, raiz) => None,
-            _ => lugar(i),
-        };
-        // O nome do alvo enquanto módulo; o de um pacote é o que o import escreve.
-        let modulo = |i: usize, alvo: &str| match resolvidos.get(i) {
-            Some(Resolucao::Pacote(_)) => modulo_de(sem_consulta(Tipo::decodificar(&lido.imports[i].especificador).1)),
-            _ => modulo_de(alvo),
-        };
+        let destinos = Destinos { arquivo, imports: &lido.imports, resolvidos };
         let mut ligacoes = Vec::new();
         for uso in &fonte.nomes {
-            let Some(alvo) = certo(uso.import) else { continue };
+            let Some(alvo) = destinos.certo(uso.import) else { continue };
             let usado = |dentro: &[String]| Ponto { lugar: alvo.clone(), caminho: uso.nome.iter().chain(dentro).cloned().collect() };
             match uso.dentro.as_slice() {
                 [] => ligacoes.push(Ligacao::Usado(usado(&[]))),
                 dentro => ligacoes.extend(dentro.iter().map(|d| Ligacao::Usado(usado(d)))),
             }
-            let nome = uso.nome.clone().unwrap_or_else(|| modulo(uso.import, &alvo));
+            let nome = uso.nome.clone().unwrap_or_else(|| destinos.modulo(uso.import, &alvo));
             ligacoes.push(Ligacao::Nome { alvo, nome, usos: uso.vezes });
         }
         for Exportado { nome, de } in &fonte.exportados {
-            let de = de.as_ref().and_then(|(i, caminho)| Some(Ponto { lugar: certo(*i)?, caminho: caminho.clone() }));
+            let de = de.as_ref().and_then(|(i, caminho)| Some(Ponto { lugar: destinos.certo(*i)?, caminho: caminho.clone() }));
             // Um `export *` do que não é do projeto não dá nome nenhum que se conheça.
             if nome.is_some() || de.is_some() {
                 // O `export *` não leva o `default`.
@@ -232,36 +217,70 @@ impl Leitor for Ts {
                 ligacoes.push(Ligacao::Oferta(Oferta { lugar: arquivo.to_string(), nome: nome.clone(), de, aberta }));
             }
         }
-        ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: certo(i)? })));
+        ligacoes.extend(fonte.curingas.iter().filter_map(|&i| Some(Ligacao::Curinga { alvo: destinos.certo(i)? })));
         // Um import pode ter mais de um uso sem nome. Eles vêm em ordem.
         let mut abertos = fonte.curingas.clone();
         abertos.dedup();
-        ligacoes.extend(abertos.into_iter().filter_map(|i| Some(Ligacao::Tudo(Ponto::tudo(certo(i)?)))));
-        // A chamada que passa por estes imports sem um destino certo; o que não se resolveu pode levar a qualquer lugar.
-        let incerta = |imports: &[usize]| {
-            if imports.iter().any(|&i| matches!(resolvidos.get(i), Some(Resolucao::NaoResolvida(_)))) {
-                return Some(Ligacao::ChamadaIncerta { alvos: None });
-            }
-            let alvos: Vec<String> = imports.iter().filter_map(|&i| lugar(i)).collect();
-            (!alvos.is_empty()).then_some(Ligacao::ChamadaIncerta { alvos: Some(alvos) })
-        };
-        for Chamada { destino, argumentos, linha, coluna } in &fonte.chamadas {
-            ligacoes.extend(match destino {
-                Destino::Incerto(imports) => incerta(imports),
-                Destino::Certo { import, nome } => match certo(*import) {
-                    None => incerta(&[*import]),
-                    Some(alvo) => {
-                        let modulo = modulo(*import, &alvo);
-                        let funcao = match nome {
-                            Some(nome) => format!("{modulo}.{nome}"),
-                            None => modulo,
-                        };
-                        Some(Ligacao::Chamada { alvo, funcao, argumentos: *argumentos, linha: *linha, coluna: *coluna })
-                    }
-                },
-            });
-        }
+        ligacoes.extend(abertos.into_iter().filter_map(|i| Some(Ligacao::Tudo(Ponto::tudo(destinos.certo(i)?)))));
+        ligacoes.extend(fonte.chamadas.iter().filter_map(|chamada| destinos.chamada(chamada)));
         ligacoes
+    }
+}
+
+/// Para onde foram os imports de um arquivo, cada um pela posição.
+struct Destinos<'a> {
+    arquivo: &'a str,
+    imports: &'a [ImportBruto],
+    resolvidos: &'a [Resolucao],
+}
+
+impl Destinos<'_> {
+    /// Onde o alvo de um import está; o pacote, pela pasta dele.
+    fn lugar(&self, i: usize) -> Option<String> {
+        match self.resolvidos.get(i)? {
+            Resolucao::Interna(alvo) => (!Ts.so_liga(self.arquivo, self.imports.get(i)?, alvo)).then(|| alvo.clone()),
+            Resolucao::Pacote(raiz) => Some(format!("{raiz}/")),
+            Resolucao::Externa | Resolucao::CitadaDeDentro(_) | Resolucao::NaoResolvida(_) | Resolucao::RecursoAusente(_) => None,
+        }
+    }
+
+    /// O alvo certo: de dentro da raiz de um pacote, importá-lo não diz se a ligação cruza a fronteira de uma pasta.
+    fn certo(&self, i: usize) -> Option<String> {
+        match self.resolvidos.get(i)? {
+            Resolucao::Pacote(raiz) if sob(self.arquivo, raiz) => None,
+            _ => self.lugar(i),
+        }
+    }
+
+    /// O nome do alvo enquanto módulo; o de um pacote é o que o import escreve.
+    fn modulo(&self, i: usize, alvo: &str) -> String {
+        match self.resolvidos.get(i) {
+            Some(Resolucao::Pacote(_)) => modulo_de(sem_consulta(Tipo::decodificar(&self.imports[i].especificador).1)),
+            _ => modulo_de(alvo),
+        }
+    }
+
+    fn chamada(&self, Chamada { destino, argumentos, linha, coluna }: &Chamada) -> Option<Ligacao> {
+        let (import, nome) = match destino {
+            Destino::Incerto(imports) => return self.incerta(imports),
+            Destino::Certo { import, nome } => (*import, nome),
+        };
+        let Some(alvo) = self.certo(import) else { return self.incerta(&[import]) };
+        let modulo = self.modulo(import, &alvo);
+        let funcao = match nome {
+            Some(nome) => format!("{modulo}.{nome}"),
+            None => modulo,
+        };
+        Some(Ligacao::Chamada { alvo, funcao, argumentos: *argumentos, linha: *linha, coluna: *coluna })
+    }
+
+    /// A chamada que passa por estes imports sem um destino certo; o que não se resolveu pode levar a qualquer lugar.
+    fn incerta(&self, imports: &[usize]) -> Option<Ligacao> {
+        if imports.iter().any(|&i| matches!(self.resolvidos.get(i), Some(Resolucao::NaoResolvida(_)))) {
+            return Some(Ligacao::ChamadaIncerta { alvos: None });
+        }
+        let alvos: Vec<String> = imports.iter().filter_map(|&i| self.lugar(i)).collect();
+        (!alvos.is_empty()).then_some(Ligacao::ChamadaIncerta { alvos: Some(alvos) })
     }
 }
 

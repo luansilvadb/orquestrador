@@ -87,7 +87,6 @@ pub(super) fn usos_de(fonte: &Fonte, mut bloco: usize, nome: &str) -> Vec<usize>
 pub(super) fn de(indice: &Indice, nome: &str, fonte: &Fonte, imports: &[ImportBruto], resolvidos: &[Resolucao]) -> Vec<Ligacao> {
     let arquivo = Arquivo { indice, nome, fonte };
     let mut usados = Usados::default();
-    let mut ligacoes = Vec::new();
     // Aonde leva cada `use`, na ordem deles.
     let fim = |uso: &Uso| if uso.nome.is_none() { Fim::Prefixo } else { Fim::Use };
     let destinos: Vec<Option<Destino>> =
@@ -95,35 +94,8 @@ pub(super) fn de(indice: &Indice, nome: &str, fonte: &Fonte, imports: &[ImportBr
     let pontos: Vec<Option<Ponto>> = (0..destinos.len()).map(|i| arquivo.ponto(i, &destinos, SALTOS)).collect();
     arquivo.caminhos(imports, resolvidos, &pontos, &mut usados);
     arquivo.usos(&destinos, &mut usados);
-    for (uso, ponto) in fonte.usos.iter().zip(&pontos).filter(|(u, _)| u.nome.is_none() && !u.de_macro) {
-        let ligacao = arquivo.glob(uso);
-        if let Some(Ligacao::Nome { alvo, nome, .. }) = ligacao {
-            usados.nomes.entry((alvo, nome)).or_insert(1);
-            continue;
-        }
-        // Para a medida crua, o caminho escrito, que ela segue pelos repasses; sem ele, o arquivo do módulo.
-        let do_modulo = match &ligacao {
-            Some(Ligacao::Curinga { alvo }) => Some(Ponto { lugar: alvo.clone(), caminho: Vec::new() }),
-            _ => None,
-        };
-        if let Some(mut ponto) = ponto.clone().or(do_modulo) {
-            ponto.caminho.push(TUDO.to_string());
-            ligacoes.push(Ligacao::Tudo(ponto));
-        }
-        ligacoes.extend(ligacao);
-    }
-    // O que só um repasse liga ao módulo não chegou acima. Do módulo inteiro, `usos` já disse se conta.
-    for (uso, ponto) in fonte.usos.iter().zip(&pontos) {
-        let Some(mut ponto) = ponto.clone().filter(|p| !p.caminho.is_empty()) else { continue };
-        // Aberto por um `use *`, pode ser um enum, que é um nome, ou um módulo, que não dá nenhum: quem o segue diz.
-        if uso.nome.is_none() {
-            ponto.caminho.push(TUDO.to_string());
-        }
-        usados.pontos.insert(ponto);
-    }
-    for (bloco, caminho) in &fonte.anonimos {
-        usados.pontos.extend(arquivo.por_um_repasse(*bloco, caminho, |i| pontos[i].clone()));
-    }
+    let mut ligacoes = arquivo.globs(&pontos, &mut usados);
+    arquivo.repasses(&pontos, &mut usados);
     ligacoes.extend(usados.nomes.into_iter().map(|((alvo, nome), usos)| Ligacao::Nome { alvo, nome, usos }));
     ligacoes.extend(usados.pontos.into_iter().map(Ligacao::Usado));
     ligacoes.extend(arquivo.ofertas(pontos).into_iter().map(Ligacao::Oferta));
@@ -277,6 +249,45 @@ impl Arquivo<'_> {
         match self.indice.escrito_em(no) {
             dentro if dentro.is_empty() => arquivo.to_string(),
             dentro => format!("{arquivo}::{dentro}"),
+        }
+    }
+
+    /// O que os `use *` trazem. O de um enum é um nome a mais nos `usados`; os outros, que não dão nome, saem à parte.
+    fn globs(&self, pontos: &[Option<Ponto>], usados: &mut Usados) -> Vec<Ligacao> {
+        let mut ligacoes = Vec::new();
+        for (uso, ponto) in self.fonte.usos.iter().zip(pontos).filter(|(u, _)| u.nome.is_none() && !u.de_macro) {
+            let ligacao = self.glob(uso);
+            if let Some(Ligacao::Nome { alvo, nome, .. }) = ligacao {
+                usados.nomes.entry((alvo, nome)).or_insert(1);
+                continue;
+            }
+            // Para a medida crua, o caminho escrito, que ela segue pelos repasses; sem ele, o arquivo do módulo.
+            let do_modulo = match &ligacao {
+                Some(Ligacao::Curinga { alvo }) => Some(Ponto { lugar: alvo.clone(), caminho: Vec::new() }),
+                _ => None,
+            };
+            if let Some(mut ponto) = ponto.clone().or(do_modulo) {
+                ponto.caminho.push(TUDO.to_string());
+                ligacoes.push(Ligacao::Tudo(ponto));
+            }
+            ligacoes.extend(ligacao);
+        }
+        ligacoes
+    }
+
+    /// Para a medida crua, o que só um repasse liga ao módulo: `caminhos` e `usos` não chegam lá.
+    fn repasses(&self, pontos: &[Option<Ponto>], usados: &mut Usados) {
+        // Do módulo inteiro, `usos` já disse se conta.
+        for (uso, ponto) in self.fonte.usos.iter().zip(pontos) {
+            let Some(mut ponto) = ponto.clone().filter(|p| !p.caminho.is_empty()) else { continue };
+            // Aberto por um `use *`, pode ser um enum, que é um nome, ou um módulo, que não dá nenhum: quem o segue diz.
+            if uso.nome.is_none() {
+                ponto.caminho.push(TUDO.to_string());
+            }
+            usados.pontos.insert(ponto);
+        }
+        for (bloco, caminho) in &self.fonte.anonimos {
+            usados.pontos.extend(self.por_um_repasse(*bloco, caminho, |i| pontos[i].clone()));
         }
     }
 
