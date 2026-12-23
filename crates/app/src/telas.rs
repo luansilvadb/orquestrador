@@ -15,7 +15,6 @@ use orquestrador_midia::{EventoMidia, VisaoMidia};
 use orquestrador_pesquisa::{EventoPesquisa, TelaPesquisa};
 use orquestrador_saude::{EventoSaude, TelaSaude};
 use orquestrador_ui::avisos::{self, Aviso};
-use orquestrador_ui::caminhos::mesmo_caminho;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -673,7 +672,7 @@ impl Bancada {
             match c {
                 Conteudo::Diff(w) => {
                     if let Some(v) = w.upgrade() {
-                        let sujo = t.editor.read(cx).nao_salvos().iter().any(|s| mesmo_caminho(s, caminho));
+                        let sujo = t.editor.read(cx).caminho_nao_salvo(caminho);
                         v.update(cx, |v, cx| v.definir_rascunho(sujo, cx));
                     }
                 }

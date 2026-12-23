@@ -652,6 +652,23 @@ fn rascunho_de_conflito_marca_sujo_recupera_e_descarta(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn caminho_nao_salvo_inclui_conflito_e_ignora_nome_de_rascunho(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("caminho-nao-salvo");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_alvo(Alvo::Conflict { path: "src/c.ts".into() }, FIXA, w, cx));
+    com(cx, j, &a, |a, _, cx| a.definir_rascunho_conflito("src/c.ts", "<<<<<<< a\n", "resolvido\n", "r1", cx));
+    assert!(cx.read(|cx| a.read(cx).caminho_nao_salvo("SRC/C.ts")));
+    assert!(!cx.read(|cx| a.read(cx).arquivo_nao_salvo("src/c.ts")));
+    assert!(!cx.read(|cx| a.read(cx).caminho_nao_salvo("src/a.ts")));
+
+    com(cx, j, &a, |a, w, cx| a.novo_arquivo(w, cx));
+    let rascunho = cx.read(|cx| a.read(cx).editor_de("")).expect("editor do rascunho");
+    digitar(cx, j, &rascunho, "novo");
+    assert!(nao_salvos(cx, &a).iter().any(|s| s == "Sem título-1"));
+    assert!(!cx.read(|cx| a.read(cx).caminho_nao_salvo("Sem título-1")));
+}
+
+#[gpui_kit::test]
 fn remapear_leva_rascunho_de_conflito(cx: &mut TestAppContext) {
     let tmp = Tmp::new("remapear-conflito");
     let (j, a) = montar(cx, &tmp.raiz(), Rc::default());

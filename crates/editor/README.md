@@ -26,6 +26,7 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 | `fechar(Escopo, w, cx)`, `reabrir_fechada`, `dividir(id)`, `unir_grupos`, `ativar(id)` | Operações de aba. |
 | `remapear(de, para, cx)`, `remover(&[caminhos], cx)` | Depois de renomear/mover e de excluir. |
 | `nao_salvos()`, `descartar_tudo(w, cx)` | Guarda do fechamento da janela. |
+| `caminho_nao_salvo(caminho)` | Há edição não salva na aba de arquivo ou no rascunho da aba de conflito. A bancada usa para bloquear o descarte no diff. |
 | `arquivo_nao_salvo(caminho)` | Há edição não salva na aba de arquivo (o rascunho da aba de conflito não conta): a bancada usa para segurar a gravação da resolução. |
 | `caminhos_abertos()`, `texto_selecionado(cx)`, `atualizar(w, cx)`, `gravar_recuperacao(cx)` | `openPaths`, `selectedText`, `refresh`, `flushRecovery`. |
 | `definir_projeto`, `definir_ativo`, `definir_layout` | Projeto ativo, tela visível (liga a consulta ao disco de 2,5 s), layout opaco da bancada. |

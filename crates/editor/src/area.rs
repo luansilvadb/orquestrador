@@ -1531,8 +1531,14 @@ impl AreaEditor {
         self.abas_sujas().iter().map(|a| a.caminho().map_or_else(|| nome_de(a), str::to_string)).collect()
     }
 
-    /// Há alteração não salva na aba de arquivo de `caminho` (sem diferença de caixa). O rascunho da aba de conflito não
-    /// conta aqui; em [`Self::nao_salvos`] ele entra.
+    /// Há alteração não salva em `caminho` na aba de arquivo ou no rascunho da aba de conflito.
+    /// Rascunhos sem arquivo não têm caminho.
+    pub fn caminho_nao_salvo(&self, caminho: &str) -> bool {
+        self.abas_sujas().iter().any(|a| a.caminho().is_some_and(|p| mesmo_caminho(p, caminho)))
+    }
+
+    /// Há alteração não salva na aba de arquivo de `caminho` (sem diferença de caixa).
+    /// Para incluir o rascunho da aba de conflito, use [`Self::caminho_nao_salvo`].
     pub fn arquivo_nao_salvo(&self, caminho: &str) -> bool {
         self.docs.values().filter_map(|e| e.doc.as_ref()).any(|d| d.sujo() && mesmo_caminho(&d.buffer.path, caminho))
     }

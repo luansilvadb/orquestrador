@@ -199,6 +199,14 @@ impl Evento {
         }
     }
 
+    /// Acrescenta os limites ao evento, substituindo os da mesma pasta ou função.
+    fn limites(&mut self, limites: &Limites) {
+        self.pastas.extend(limites.pastas.iter().map(|(pasta, &numeros)| (pasta.clone(), numeros)));
+        for (lugar, &valor) in &limites.funcoes {
+            self.funcao(lugar, valor);
+        }
+    }
+
     fn vazio(&self) -> bool {
         self.pastas.is_empty() && self.funcoes.is_empty()
     }
@@ -359,14 +367,12 @@ impl Referencia {
         if let (Some(base), Some(cabeca)) = (&base, &cabeca) {
             // O commit da base pode já não existir, se a história foi reescrita.
             let mudadas = mudaram_de_lugar(dados, &limites, historico, base).or_else(|_| mudaram_de_lugar(dados, &limites, historico, cabeca))?;
-            mudadas.funcoes.iter().for_each(|(lugar, &valor)| evento.funcao(lugar, valor));
-            evento.pastas.extend(mudadas.pastas);
+            evento.limites(&mudadas);
         }
         limites.aplicar(&evento, &dados.excluidas);
-        for (lugar, valor) in self.voltaram(dados, &limites, historico, &cabeca, &noutra)? {
-            evento.funcao(&lugar, valor);
-            limites.funcoes.insert(lugar, valor);
-        }
+        let voltaram = self.voltaram(dados, &limites, historico, &cabeca, &noutra)?;
+        evento.limites(&voltaram);
+        limites.aplicar(&evento, &dados.excluidas);
 
         let das_novas = limites.das_novas(dados);
         let Achado { pioras, melhores } = comparar(dados, &limites, &das_novas);
@@ -438,8 +444,7 @@ impl Referencia {
     fn resumir(&mut self, limites: &Limites, medida: &Medida, cabeca: &Option<String>, noutra: &BTreeSet<String>) {
         let Some(eventos) = self.eventos.as_mut().filter(|e| e.len() > EVENTOS && noutra.is_empty()) else { return };
         let mut resumo = Evento::novo(Tipo::Inicio, cabeca, medida);
-        resumo.pastas.clone_from(&limites.pastas);
-        limites.funcoes.iter().for_each(|(lugar, &valor)| resumo.funcao(lugar, valor));
+        resumo.limites(limites);
         // Excluída agora não é o mesmo que excluída desde o começo (`voltaram`): se alguma já esteve dentro, um evento
         // vazio antes do resumo guarda quais não estiveram.
         let fora = sempre_fora(eventos.iter());
@@ -491,7 +496,7 @@ impl Referencia {
     /// entra, mesmo que a pasta dela tenha saído e voltado.
     fn voltaram(
         &self, dados: &Dados, limites: &Limites, historico: &Historico, cabeca: &Option<String>, noutra: &BTreeSet<String>,
-    ) -> Result<Vec<(Lugar, usize)>, String> {
+    ) -> Result<Limites, String> {
         let eventos: Vec<&Evento> = self.daqui(noutra).collect();
         // Por quantos eventos, do primeiro em diante, o arquivo esteve fora: o último deles diz em que commit as procurar.
         let mut fora: BTreeMap<usize, Vec<&Peso>> = BTreeMap::new();
@@ -501,7 +506,7 @@ impl Referencia {
                 fora.entry(quantos).or_default().push(f);
             }
         }
-        let mut voltaram = Vec::new();
+        let mut voltaram = Limites::default();
         for (quantos, mut funcoes) in fora {
             let ultimo = eventos[quantos - 1];
             match (&ultimo.commit, cabeca) {
@@ -518,7 +523,7 @@ impl Referencia {
                 _ if quantos < eventos.len() => funcoes.clear(),
                 _ => {}
             }
-            voltaram.extend(funcoes.into_iter().map(|f| (f.lugar.clone(), f.valor)));
+            voltaram.funcoes.extend(funcoes.into_iter().map(|f| (f.lugar.clone(), f.valor)));
         }
         Ok(voltaram)
     }
