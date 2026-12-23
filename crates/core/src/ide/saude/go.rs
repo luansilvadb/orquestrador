@@ -128,85 +128,32 @@ impl Leitor for Go {
 
     fn ligacoes(&self, arquivo: &str, lido: &Extraido, resolvidos: &[Resolucao], projeto: &Projeto) -> Vec<Ligacao> {
         let Some(fonte) = lido.dados.as_ref().and_then(|d| d.downcast_ref::<GoFonte>()) else { return Vec::new() };
+        let pacote_em = |pasta: &str| projeto.indice::<Pacotes>().and_then(|p| p.0.get(pasta));
         let mut ligacoes = Vec::new();
         for ((import, apelido), resolucao) in lido.imports.iter().zip(&fonte.apelidos).zip(resolvidos) {
             let ultimo = import.especificador.rsplit('/').next().unwrap_or(&import.especificador);
-            // As chamadas longas por um qualificador que pode ser o deste import, sem se saber para onde.
-            let longas = |qualificador: &str| {
-                let longa = |u: &&Uso| u.qualificador == qualificador && (u.argumentos >= MUITOS_ARGUMENTOS || u.receptor);
-                let quantas = fonte.usos.iter().filter(longa).count();
-                std::iter::repeat_n(Ligacao::ChamadaIncerta { alvos: None }, quantas)
-            };
-            let alvo = match resolucao {
-                Resolucao::Interna(alvo) => alvo,
-                // Com ponto e sem pacote, a chamada solta que não é daqui nem da linguagem pode ser dele.
-                Resolucao::NaoResolvida(_) if apelido.as_deref() == Some(".") => {
-                    let daqui = projeto.indice::<Pacotes>().and_then(|p| p.0.get(pasta_de(arquivo)));
-                    let dele = fonte.soltas.iter().filter(|nome| {
-                        !PREDECLARADAS.contains(&nome.as_str()) && !daqui.is_some_and(|p| p.funcoes.contains(*nome))
-                    });
-                    ligacoes.extend(dele.map(|_| Ligacao::ChamadaIncerta { alvos: None }));
-                    continue;
-                }
-                Resolucao::NaoResolvida(_) => {
-                    ligacoes.extend(longas(apelido.as_deref().unwrap_or(ultimo)));
-                    continue;
-                }
-                // O de Go sempre sabe a pasta: não há pacote sem arquivo, nem pasta citada de dentro, nem página.
-                Resolucao::Pacote(_) | Resolucao::CitadaDeDentro(_) | Resolucao::RecursoAusente(_) | Resolucao::Externa => continue,
-            };
-            let destino = projeto.indice::<Pacotes>().and_then(|p| p.0.get(alvo.trim_end_matches('/')));
-            let declarado = destino.and_then(|d| d.nome.clone());
-            let pacote = declarado.clone().unwrap_or_else(|| ultimo.to_string());
-            let usado = |nome: Option<&String>| Ligacao::Usado(Ponto { lugar: alvo.clone(), caminho: nome.into_iter().cloned().collect() });
-            match apelido.as_deref() {
-                Some(".") => {
-                    ligacoes.push(Ligacao::Curinga { alvo: alvo.clone() });
-                    ligacoes.push(Ligacao::Tudo(Ponto::tudo(alvo.clone())));
-                    let dele = fonte.soltas.iter().filter(|nome| destino.is_some_and(|d| d.funcoes.contains(*nome)));
-                    // Nem a expressão de método `T.M(x, …)` de um tipo dele.
-                    let de_tipo = fonte.usos.iter().filter(|u| {
-                        u.argumentos >= MUITOS_ARGUMENTOS && !u.encoberto && destino.is_some_and(|d| d.tipos.contains(&u.qualificador))
-                    });
-                    let quantas = dele.count() + de_tipo.count();
-                    ligacoes.extend(std::iter::repeat_n(Ligacao::ChamadaIncerta { alvos: Some(vec![alvo.clone()]) }, quantas));
-                }
+            match (resolucao, apelido.as_deref()) {
+                (Resolucao::Interna(alvo), Some(".")) => ligacoes.extend(fonte.com_ponto(alvo, pacote_em(alvo.trim_end_matches('/')))),
                 // Não usa nome nenhum, só faz o pacote se registrar: a dependência conta, e renomeá-lo não mexe aqui.
-                Some("_") => {}
-                apelido => {
+                (Resolucao::Interna(_), Some("_")) => {}
+                (Resolucao::Interna(alvo), apelido) => {
+                    let destino = pacote_em(alvo.trim_end_matches('/'));
+                    let declarado = destino.and_then(|d| d.nome.as_deref());
                     // Sem apelido, o nome no código é o do `package`, que nem sempre é o fim do caminho.
-                    let Some(qualificador) = apelido.map(str::to_string).or_else(|| declarado.clone()) else {
-                        ligacoes.extend(longas(ultimo));
-                        continue;
-                    };
-                    // Só o pacote é citado quando se leu tudo e nada se escreve pelo nome dele.
-                    let mut so_citado = fonte.por_inteiro;
-                    for uso in fonte.usos.iter().filter(|u| u.qualificador == qualificador) {
-                        let longa = uso.argumentos >= MUITOS_ARGUMENTOS;
-                        so_citado = false;
-                        let incerta = || Ligacao::ChamadaIncerta { alvos: Some(vec![alvo.clone()]) };
-                        // `x.T.M(v, …)` leva o receptor entre os argumentos, e não há função do pacote que a diga: não tem
-                        // destino certo. Se `T` não é tipo, é o método de um valor, que não conta.
-                        if uso.receptor && destino.is_some_and(|d| d.tipos.contains(&uso.nome)) {
-                            ligacoes.push(incerta());
-                        }
-                        if uso.encoberto || !fonte.por_inteiro {
-                            ligacoes.extend(longa.then(incerta));
-                            continue;
-                        }
-                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome: uso.nome.clone(), usos: 1 });
-                        ligacoes.push(usado(Some(&uso.nome)));
-                        if longa {
-                            let funcao = format!("{pacote}.{}", uso.nome);
-                            let Uso { argumentos, linha, coluna, .. } = *uso;
-                            ligacoes.push(Ligacao::Chamada { alvo: alvo.clone(), funcao, argumentos, linha, coluna });
-                        }
-                    }
-                    if so_citado {
-                        ligacoes.push(Ligacao::Nome { alvo: alvo.clone(), nome: pacote.clone(), usos: 1 });
-                        ligacoes.push(usado(None));
-                    }
+                    ligacoes.extend(match apelido.or(declarado) {
+                        Some(qualificador) => fonte.pelo_nome(alvo, qualificador, declarado.unwrap_or(ultimo), destino),
+                        None => incertas(fonte.longas(ultimo), None),
+                    });
                 }
+                // Com ponto e sem pacote, a chamada solta que não é daqui nem da linguagem pode ser dele.
+                (Resolucao::NaoResolvida(_), Some(".")) => {
+                    let daqui = pacote_em(pasta_de(arquivo));
+                    let conhecida = |nome: &String| PREDECLARADAS.contains(&nome.as_str()) || daqui.is_some_and(|p| p.funcoes.contains(nome));
+                    ligacoes.extend(incertas(fonte.soltas.iter().filter(|nome| !conhecida(nome)).count(), None));
+                }
+                (Resolucao::NaoResolvida(_), apelido) => ligacoes.extend(incertas(fonte.longas(apelido.unwrap_or(ultimo)), None)),
+                // O de Go sempre sabe a pasta: não há pacote sem arquivo, nem pasta citada de dentro, nem página.
+                (Resolucao::Pacote(_) | Resolucao::CitadaDeDentro(_) | Resolucao::RecursoAusente(_) | Resolucao::Externa, _) => {}
             }
         }
         ligacoes
@@ -246,6 +193,67 @@ impl Leitor for Go {
     fn pacote_implicito(&self) -> bool {
         true
     }
+}
+
+impl GoFonte {
+    /// Quantas chamadas longas há por um qualificador que pode ser o de um import, sem se saber para onde.
+    fn longas(&self, qualificador: &str) -> usize {
+        self.usos.iter().filter(|u| u.qualificador == qualificador && (u.longa() || u.receptor)).count()
+    }
+
+    /// O que se usa de um pacote importado com ponto, cujos nomes se escrevem sem qualificador.
+    fn com_ponto(&self, alvo: &str, pacote: Option<&Pacote>) -> Vec<Ligacao> {
+        let dele = self.soltas.iter().filter(|nome| pacote.is_some_and(|p| p.funcoes.contains(*nome)));
+        // Nem a expressão de método `T.M(x, …)` de um tipo dele.
+        let de_tipo = self.usos.iter().filter(|u| u.longa() && !u.encoberto && pacote.is_some_and(|p| p.tipos.contains(&u.qualificador)));
+        let mut ligacoes = vec![Ligacao::Curinga { alvo: alvo.to_string() }, Ligacao::Tudo(Ponto::tudo(alvo.to_string()))];
+        ligacoes.extend(incertas(dele.count() + de_tipo.count(), Some(alvo)));
+        ligacoes
+    }
+
+    /// O que se usa de um pacote pelo `qualificador`, o apelido dele neste arquivo ou o próprio `nome`.
+    fn pelo_nome(&self, alvo: &str, qualificador: &str, nome: &str, pacote: Option<&Pacote>) -> Vec<Ligacao> {
+        let citado = |nome: &str, caminho: Vec<String>| {
+            let usado = Ligacao::Usado(Ponto { lugar: alvo.to_string(), caminho });
+            [Ligacao::Nome { alvo: alvo.to_string(), nome: nome.to_string(), usos: 1 }, usado]
+        };
+        let mut usos = self.usos.iter().filter(|u| u.qualificador == qualificador).peekable();
+        // Só o pacote é citado quando se leu tudo e nada se escreve pelo nome dele.
+        if self.por_inteiro && usos.peek().is_none() {
+            return citado(nome, Vec::new()).into();
+        }
+        let mut ligacoes = Vec::new();
+        for uso in usos {
+            // `x.T.M(v, …)` leva o receptor entre os argumentos, e não há função do pacote que a diga: não tem destino
+            // certo. Se `T` não é tipo, é o método de um valor, que não conta.
+            if uso.receptor && pacote.is_some_and(|p| p.tipos.contains(&uso.nome)) {
+                ligacoes.extend(incertas(1, Some(alvo)));
+            }
+            if uso.encoberto || !self.por_inteiro {
+                ligacoes.extend(incertas(usize::from(uso.longa()), Some(alvo)));
+                continue;
+            }
+            ligacoes.extend(citado(&uso.nome, vec![uso.nome.clone()]));
+            if uso.longa() {
+                let funcao = format!("{nome}.{}", uso.nome);
+                let Uso { argumentos, linha, coluna, .. } = *uso;
+                ligacoes.push(Ligacao::Chamada { alvo: alvo.to_string(), funcao, argumentos, linha, coluna });
+            }
+        }
+        ligacoes
+    }
+}
+
+impl Uso {
+    /// É a função de uma chamada com muitos argumentos.
+    fn longa(&self) -> bool {
+        self.argumentos >= MUITOS_ARGUMENTOS
+    }
+}
+
+/// `quantas` chamadas sem destino certo, que podem ir para `alvo`; sem ele, para qualquer lugar.
+fn incertas(quantas: usize, alvo: Option<&str>) -> Vec<Ligacao> {
+    vec![Ligacao::ChamadaIncerta { alvos: alvo.map(|alvo| vec![alvo.to_string()]) }; quantas]
 }
 
 /// Se a ferramenta do Go ignora o que está em `pasta`.

@@ -428,6 +428,38 @@ fn diff_navega_e_troca_o_modo(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| v.read(cx).atual()), Some(0));
 }
 
+/// O texto ao lado do caminho e os botões, em cada situação; `passo` anda antes de conferir.
+#[gpui_kit::test]
+fn a_barra_do_diff_diz_onde_se_esta_e_so_oferece_o_que_vale(cx: &mut TestAppContext) {
+    const TODOS: [&str; 9] = [
+        "anterior", "proximo", "abrir-bloco", "preparar-bloco", "tirar-bloco", "descartar-bloco", "preparar-arquivo", "modo", "descartar-arquivo",
+    ];
+    let indice = |lado, caminho: &str| Alvo::Diff { lado, caminho: caminho.into() };
+    let commit = Alvo::Commit { hash: "4b2e8d0a1c3f5e7b9d2a4c6e8f0b1d3a5c7e9f11".into(), caminho: "src/lib/utils.ts".into() };
+    let do_bloco = ["anterior", "proximo", "abrir-bloco", "preparar-bloco", "descartar-bloco", "modo", "descartar-arquivo"];
+    let casos: [(Alvo, i32, &str, &[&str]); 7] = [
+        (indice(Lado::Alteracoes, "src/sem-quebra.ts"), 0, "bloco 1 de 3", &do_bloco),
+        (indice(Lado::Alteracoes, "src/sem-quebra.ts"), 1, "bloco 2 de 3", &do_bloco),
+        (indice(Lado::Preparadas, "src/App.tsx"), 0, "bloco 1 de 1", &["anterior", "proximo", "abrir-bloco", "tirar-bloco", "modo"]),
+        (indice(Lado::Alteracoes, "docs/rascunho-painel.md"), 0, "arquivo novo, não rastreado", &["preparar-arquivo", "descartar-arquivo"]),
+        // Binário: sem blocos a contar, e a aba mostra uma nota no lugar da barra.
+        (indice(Lado::Alteracoes, "assets/logo.png"), 0, "alterações", &[]),
+        (indice(Lado::Preparadas, "assets/logo.png"), 0, "preparadas", &[]),
+        (commit, 0, "commit 4b2e8d0 · somente leitura", &["anterior", "proximo", "modo"]),
+    ];
+    for (alvo, passo, texto, botoes) in casos {
+        let fonte: Fonte = Arc::new(Simulado::default());
+        let (j, v) = montar_vista(cx, move |w, cx| VisaoDiff::new(fonte, GuardaGit::new(), alvo, w, cx));
+        v.update(cx, |v, cx| v.passo(passo, cx));
+        assert_eq!(cx.read(|cx| v.read(cx).contador()), texto);
+        na_janela(cx, j, |w, cx| {
+            w.render_frame(cx);
+            let vistos: Vec<&str> = TODOS.into_iter().filter(|id| w.try_find(*id).is_some()).collect();
+            assert_eq!(vistos, botoes, "{texto}");
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn diff_f8_rola_a_unidade_ao_terco(cx: &mut TestAppContext) {
     let s = Arc::new(Simulado::default());

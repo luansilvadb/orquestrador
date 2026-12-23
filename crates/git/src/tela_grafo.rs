@@ -536,8 +536,40 @@ impl TelaGit {
 
     // ---- Seção ----
 
+    /// O divisor, com a seção aberta, e a seção.
     pub(crate) fn secao_grafo(&self, s: &Status, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let aberta = !self.recolhido.grafo;
+        let secao = div().flex().flex_col().flex_none().min_h_0().child(self.cabecalho_grafo(s, aberta, window, cx));
+        if !aberta {
+            return vec![secao.into_any_element()];
+        }
+        let secao = match self.altura_grafo {
+            Some(h) => secao.h(px(h)),
+            None => secao.flex_1().flex_basis(px(0.)).min_h(px(GRAFO_MIN)),
+        };
+        let medidas = self.medidas.clone();
+        let lista = div()
+            .id("lista-grafo")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.grafo_rolagem)
+            .child(self.lista_grafo(s, cx))
+            .child(comum::medir(move |b, _, _| {
+                let (l, _) = medidas.get();
+                medidas.set((l, f32::from(b.size.height) + LINHA));
+            }));
+        let secao = secao.child(
+            div().relative().flex().flex_col().flex_1().min_h_0().child(lista).child(barra::lista_vertical(&self.grafo_rolagem)),
+        );
+        vec![self.divisor_grafo(cx), secao.into_any_element()]
+    }
+
+    /// O título, que recolhe a seção, e as ações do remoto.
+    fn cabecalho_grafo(&self, s: &Status, aberta: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let travado = self.ocupado.is_some();
         let rodando = match self.ocupado {
             Some(Ocupado::Remoto(r)) => Some(r),
@@ -564,7 +596,7 @@ impl TelaGit {
                     cx.notify();
                 }))
         };
-        let cabecalho = div()
+        div()
             .flex()
             .flex_none()
             .items_center()
@@ -583,74 +615,41 @@ impl TelaGit {
                     this.grafo_carimbo = None;
                     this.talvez_carregar(cx);
                 })),
-            );
-        let mut secao = div()
-            .flex()
-            .flex_col()
+            )
+    }
+
+    /// Muda a altura do grafo, pelo mouse ou pelas setas.
+    fn divisor_grafo(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("divisor-grafo")
+            .h(px(4.))
             .flex_none()
-            .min_h_0()
-            .child(cabecalho);
-        if aberta {
-            secao = match self.altura_grafo {
-                Some(h) => secao.h(px(h)),
-                None => secao.flex_1().flex_basis(px(0.)).min_h(px(GRAFO_MIN)),
-            };
-            let medidas = self.medidas.clone();
-            let lista = div()
-                .id("lista-grafo")
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.grafo_rolagem)
-                .child(self.lista_grafo(s, cx))
-                .child(comum::medir(move |b, _, _| {
-                    let (l, _) = medidas.get();
-                    medidas.set((l, f32::from(b.size.height) + LINHA));
-                }));
-            secao = secao.child(
-                div().relative().flex().flex_col().flex_1().min_h_0().child(lista).child(barra::lista_vertical(&self.grafo_rolagem)),
-            );
-        }
-        let mut v = Vec::new();
-        if aberta {
-            v.push(
-                div()
-                    .id("divisor-grafo")
-                    .h(px(4.))
-                    .flex_none()
-                    .cursor_row_resize()
-                    .hover(|d| d.bg(cor::hairline()))
-                    .tooltip_texto("Arrastar para redimensionar (setas do teclado também)")
-                    .track_focus(&self.foco_divisor)
-                    .focus(|d| d.bg(cor::text_tertiary()))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui_kit::MouseDownEvent, w, cx| {
-                        let (lista, grafo) = this.medidas.get();
-                        let inicio = this.altura_grafo.unwrap_or(grafo);
-                        this.arrasto = Some((f32::from(e.position.y), inicio, maximo_grafo(lista, inicio)));
-                        w.focus(&this.foco_divisor, cx);
-                        cx.notify();
-                    }))
-                    // Setas para cima e para baixo andam de 16 em 16, entre os mínimos dos dois lados.
-                    .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                        let passo = match e.keystroke.key.as_str() {
-                            "up" => 16.,
-                            "down" => -16.,
-                            _ => return,
-                        };
-                        cx.stop_propagation();
-                        let (lista, grafo) = this.medidas.get();
-                        let atual = this.altura_grafo.unwrap_or(grafo);
-                        this.altura_grafo = Some(limitar_grafo(atual + passo, maximo_grafo(lista, atual)));
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        v.push(secao.into_any_element());
-        v
+            .cursor_row_resize()
+            .hover(|d| d.bg(cor::hairline()))
+            .tooltip_texto("Arrastar para redimensionar (setas do teclado também)")
+            .track_focus(&self.foco_divisor)
+            .focus(|d| d.bg(cor::text_tertiary()))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui_kit::MouseDownEvent, w, cx| {
+                let (lista, grafo) = this.medidas.get();
+                let inicio = this.altura_grafo.unwrap_or(grafo);
+                this.arrasto = Some((f32::from(e.position.y), inicio, maximo_grafo(lista, inicio)));
+                w.focus(&this.foco_divisor, cx);
+                cx.notify();
+            }))
+            // Setas para cima e para baixo andam de 16 em 16, entre os mínimos dos dois lados.
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+                let passo = match e.keystroke.key.as_str() {
+                    "up" => 16.,
+                    "down" => -16.,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                let (lista, grafo) = this.medidas.get();
+                let atual = this.altura_grafo.unwrap_or(grafo);
+                this.altura_grafo = Some(limitar_grafo(atual + passo, maximo_grafo(lista, atual)));
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn lista_grafo(&self, s: &Status, cx: &mut Context<Self>) -> AnyElement {

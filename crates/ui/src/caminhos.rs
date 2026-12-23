@@ -90,47 +90,35 @@ pub enum TipoCopia {
     Navegacao,
 }
 
-/// Texto copiado por cada ação, com o separador do projeto. Navegação traz `(linha, coluna)`; sem elas, `None`.
+/// A pasta do projeto sem as barras do fim. A raiz de uma unidade (`D:\`) mantém a dela: sem a barra, `D:` vira o
+/// diretório atual da unidade.
+fn raiz_do_projeto(projeto: &str) -> &str {
+    let sem_barras = sem_barras_finais(projeto);
+    if sem_barras.is_empty() || sem_barras.ends_with(':') {
+        projeto
+    } else {
+        sem_barras
+    }
+}
+
+/// Texto copiado por cada ação, com o separador do projeto. Navegação traz `(linha, coluna)`; sem elas, e na raiz do
+/// projeto (`""`), `None`.
 pub fn texto_caminho(tipo: TipoCopia, caminho: &str, projeto: &str, cursor: Option<(u64, u64)>) -> Option<String> {
     let absoluto = eh_absoluto(caminho);
+    let raiz = caminho.is_empty();
     let sep = if projeto.contains('\\') || (absoluto && caminho.contains('\\')) { '\\' } else { '/' };
     let trocar = |s: &str| s.chars().map(|c| if eh_barra(c) { sep } else { c }).collect::<String>();
-    if absoluto {
-        let abs = trocar(caminho);
-        return match tipo {
-            TipoCopia::Relativo => relativo_a(projeto, &abs).map(|r| trocar(&r)),
-            TipoCopia::Absoluto => Some(abs),
-            TipoCopia::Navegacao => cursor.map(|(l, c)| format!("{abs}:{l}:{c}")),
-        };
-    }
-    if caminho.is_empty() {
-        return match tipo {
-            TipoCopia::Relativo => Some(".".into()),
-            TipoCopia::Absoluto => {
-                let b = projeto.as_bytes();
-                // Raiz de unidade (`D:\`) mantém a barra: sem ela, `D:` vira o diretório atual da unidade.
-                let raiz_unidade = b.len() >= 3
-                    && b[0].is_ascii_alphabetic()
-                    && b[1] == b':'
-                    && projeto[2..].chars().all(eh_barra);
-                if raiz_unidade {
-                    Some(projeto.to_string())
-                } else {
-                    let s = sem_barras_finais(projeto);
-                    Some(if s.is_empty() { projeto.to_string() } else { s.to_string() })
-                }
-            }
-            TipoCopia::Navegacao => None,
-        };
-    }
-    let relativo = caminho.replace('/', &sep.to_string());
-    if tipo == TipoCopia::Relativo {
-        return Some(relativo);
-    }
-    let abs = format!("{}{sep}{relativo}", sem_barras_finais(projeto));
+    let completo = || match absoluto {
+        true => trocar(caminho),
+        false if raiz => raiz_do_projeto(projeto).to_string(),
+        false => format!("{}{sep}{}", sem_barras_finais(projeto), trocar(caminho)),
+    };
     match tipo {
-        TipoCopia::Absoluto => Some(abs),
-        _ => cursor.map(|(l, c)| format!("{abs}:{l}:{c}")),
+        TipoCopia::Relativo if absoluto => relativo_a(projeto, caminho).map(|r| trocar(&r)),
+        TipoCopia::Relativo if raiz => Some(".".into()),
+        TipoCopia::Relativo => Some(trocar(caminho)),
+        TipoCopia::Absoluto => Some(completo()),
+        TipoCopia::Navegacao => cursor.filter(|_| !raiz).map(|(l, c)| format!("{}:{l}:{c}", completo())),
     }
 }
 

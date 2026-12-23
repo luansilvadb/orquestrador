@@ -7,6 +7,7 @@ use crate::comparar::{self, BlocoPatch, TipoUnidade};
 use crate::comum::{self, acao, botao, Alvo};
 use crate::fonte::{Diff, Fonte, HunkRef, ReviewDiff};
 use crate::guarda::GuardaGit;
+use gpui_kit::TestSupportExt as _;
 use orquestrador_ui::sondagem::Sondagem;
 use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::button::ButtonVariant;
@@ -494,31 +495,77 @@ impl VisaoDiff {
             }))
     }
 
+    /// O que a barra diz da comparação, ao lado do caminho.
+    pub(crate) fn contador(&self) -> String {
+        if let Alvo::Commit { hash, .. } = &self.alvo {
+            return format!("commit {} · somente leitura", comum::curto(hash));
+        }
+        match self.atual() {
+            _ if self.nao_rastreado() => "arquivo novo, não rastreado".into(),
+            Some(c) => format!("bloco {} de {}", c + 1, self.total_unidades()),
+            None if self.staged() => "preparadas".into(),
+            None => "alterações".into(),
+        }
+    }
+
+    /// Ir à unidade anterior e à seguinte à `c`, de `n`.
+    fn acoes_passo(&self, c: usize, n: usize, cx: &mut Context<Self>) -> [Stateful<Div>; 2] {
+        let (anterior, proximo) = match self.alvo {
+            Alvo::Commit { .. } => ("Mudança anterior (Shift+F8)", "Próxima mudança (F8)"),
+            _ => ("Bloco anterior (Shift+F8)", "Próximo bloco (F8)"),
+        };
+        [
+            acao("anterior", "icons/chevron-up.svg", c > 0)
+                .tooltip_texto(anterior)
+                .on_click(cx.listener(|this, _, _, cx| this.passo(-1, cx))),
+            acao("proximo", "icons/chevron-down.svg", c + 1 < n)
+                .tooltip_texto(proximo)
+                .on_click(cx.listener(|this, _, _, cx| this.passo(1, cx))),
+        ]
+    }
+
+    /// Abrir o bloco `c` de `n` no arquivo.
+    fn acao_abrir(&self, c: usize, n: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let linha = self.mostrado.as_ref().and_then(|m| m.estado.borrow().modelo.unidades.get(c).map(|u| u.linha)).unwrap_or(1);
+        let caminho = self.alvo.caminho().to_string();
+        acao("abrir-bloco", "icons/file-text.svg", true)
+            .tooltip_texto(format!("Abrir o bloco {} de {n} no arquivo", c + 1))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(EventoDiff::AbrirLinha { caminho: caminho.clone(), linha })))
+    }
+
+    /// Trocar entre lado a lado e unificado.
+    fn acao_modo(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (icone, dica) = match self.modo() {
+            Modo::LadoALado => ("icons/rows-2.svg", "Unificado"),
+            Modo::Unificado => ("icons/columns-2.svg", "Lado a lado"),
+        };
+        acao("modo", icone, true).tooltip_texto(dica).on_click(cx.listener(|this, _, _, cx| this.alternar_modo(cx)))
+    }
+
+    /// Descartar o arquivo inteiro. Rascunho aberto dele desliga o botão, e a dica diz por quê.
+    fn acao_descartar_arquivo(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        acao("descartar-arquivo", "icons/undo-2.svg", self.pode_descartar())
+            .tooltip_texto(if self.rascunho { RASCUNHO_DICA } else { "Descartar todas as alterações deste arquivo" })
+            .on_click(cx.listener(|this, _, w, cx| {
+                if this.pode_descartar() {
+                    this.descartar_arquivo(w, cx)
+                }
+            }))
+    }
+
     fn barra(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let caminho = self.alvo.caminho().to_string();
-        let staged = self.staged();
-        let commit = match &self.alvo {
-            Alvo::Commit { hash, .. } => Some(comum::curto(hash).to_string()),
-            _ => None,
-        };
-        let n = self.total_unidades();
-        let cur = self.atual();
+        let do_commit = matches!(self.alvo, Alvo::Commit { .. });
+        // Só o que ainda não está preparado se prepara por inteiro e se descarta.
+        let alteracoes = !do_commit && !self.staged();
         let novo = self.mostrado.as_ref().is_some_and(|m| m.estado.borrow().modelo.arquivo_novo);
-        let nao_rastreado = self.nao_rastreado();
-        let unidade = if commit.is_some() { "Mudança" } else { "Bloco" };
-        let contador = match (&commit, n, cur) {
-            (Some(h), _, _) => format!("commit {h} · somente leitura"),
-            (None, _, _) if nao_rastreado => "arquivo novo, não rastreado".into(),
-            (None, 0, _) => (if staged { "preparadas" } else { "alterações" }).into(),
-            (None, n, Some(c)) => format!("bloco {} de {n}", c + 1),
-            _ => String::new(),
-        };
-        let rotulo = |t: &str| div().flex_none().whitespace_nowrap().text_size(px(11.)).text_color(cor::text_tertiary()).child(t.to_string());
-        let barra = div()
+        let n = self.total_unidades();
+        let rotulo = |t: String| div().flex_none().whitespace_nowrap().text_size(px(11.)).text_color(cor::text_tertiary()).child(t);
+        div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if commit.is_some() { 6. } else { 2. }))
+            .gap(px(if do_commit { 6. } else { 2. }))
             .h(px(28.))
             .px(px(8.))
             .overflow_hidden()
@@ -536,59 +583,26 @@ impl VisaoDiff {
                     .text_size(tema::TEXTO_LABEL)
                     .text_color(cor::text_tertiary())
                     .tooltip_texto(caminho.clone())
-                    .child(caminho.clone()),
+                    .child(caminho),
             )
-            .child(rotulo(&contador))
-            .when(commit.is_some() && n > 0, |d| d.child(rotulo(&format!("mudança {} de {n}", cur.unwrap_or(0) + 1))));
-        let barra = barra.when(n > 0, |d| {
-            let c = cur.unwrap_or(0);
-            d.child(
-                acao("anterior", "icons/chevron-up.svg", c > 0)
-                    .tooltip_texto(format!("{unidade} anterior (Shift+F8)"))
-                    .on_click(cx.listener(|this, _, _, cx| this.passo(-1, cx))),
-            )
-            .child(
-                acao("proximo", "icons/chevron-down.svg", c + 1 < n)
-                    .tooltip_texto(if commit.is_some() { "Próxima mudança (F8)" } else { "Próximo bloco (F8)" })
-                    .on_click(cx.listener(|this, _, _, cx| this.passo(1, cx))),
-            )
-        });
-        let tem_bloco = commit.is_none() && !nao_rastreado && n > 0;
-        let barra = barra.when(tem_bloco, |d| {
-            let c = cur.unwrap_or(0);
-            let linha = self.mostrado.as_ref().and_then(|m| m.estado.borrow().modelo.unidades.get(c).map(|u| u.linha)).unwrap_or(1);
-            let caminho2 = caminho.clone();
-            let d = d.child(
-                acao("abrir-bloco", "icons/file-text.svg", true)
-                    .tooltip_texto(format!("Abrir o bloco {} de {n} no arquivo", c + 1))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(EventoDiff::AbrirLinha { caminho: caminho2.clone(), linha }))),
-            );
-            let d = d.child(self.acao_preparo(false, c, n, cx));
-            d.when(!staged, |d| d.child(self.acao_descartar(false, c, n, cx)))
-        });
-        barra
-            .when(nao_rastreado && !staged, |d| {
-                d.child(botao("preparar-arquivo", "Preparar arquivo", self.livre()).on_click(cx.listener(|this, _, w, cx| this.preparar_arquivo(w, cx))))
+            .child(rotulo(self.contador()))
+            .when_some(self.atual(), |d, c| {
+                let d = d
+                    .when(do_commit, |d| d.child(rotulo(format!("mudança {} de {n}", c + 1))))
+                    .children(self.acoes_passo(c, n, cx).map(|a| a.test_support()));
+                if do_commit {
+                    return d;
+                }
+                d.child(self.acao_abrir(c, n, cx).test_support())
+                    .child(self.acao_preparo(false, c, n, cx).test_support())
+                    .when(alteracoes, |d| d.child(self.acao_descartar(false, c, n, cx).test_support()))
             })
-            .when(!novo && self.mostrado.is_some(), |d| {
-                let split = self.lado;
-                d.child(
-                    acao("modo", if split { "icons/rows-2.svg" } else { "icons/columns-2.svg" }, true)
-                        .tooltip_texto(if split { "Unificado" } else { "Lado a lado" })
-                        .on_click(cx.listener(|this, _, _, cx| this.alternar_modo(cx))),
-                )
+            .when(alteracoes && self.nao_rastreado(), |d| {
+                let preparar = botao("preparar-arquivo", "Preparar arquivo", self.livre());
+                d.child(preparar.on_click(cx.listener(|this, _, w, cx| this.preparar_arquivo(w, cx))).test_support())
             })
-            .when(commit.is_none() && !staged, |d| {
-                d.child(
-                    acao("descartar-arquivo", "icons/undo-2.svg", self.pode_descartar())
-                        .tooltip_texto(if self.rascunho { RASCUNHO_DICA } else { "Descartar todas as alterações deste arquivo" })
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if this.pode_descartar() {
-                                this.descartar_arquivo(w, cx)
-                            }
-                        })),
-                )
-            })
+            .when(!novo && self.mostrado.is_some(), |d| d.child(self.acao_modo(cx).test_support()))
+            .when(alteracoes, |d| d.child(self.acao_descartar_arquivo(cx).test_support()))
     }
 
     /// Divisor do lado a lado: 8 px de pegada no vão, linha de 1 px; com o ponteiro parado 300 ms ou arrastando, 4 px azuis.

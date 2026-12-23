@@ -522,12 +522,19 @@ impl<'a> Declaracoes<'a> {
         }
     }
 
-    /// Os nomes que um padrão de declaração dá (`a`, `{ b: c, ...d }`, `[e]`).
-    fn declarar_padrao(&mut self, escopo: usize, padrao: Node, ligado: &Ligado) {
-        let mut falta = vec![padrao];
+    /// Um nome daqui, que não vem de import. Sem nome (`export default class {}`), não há o que declarar.
+    fn declarar_local(&mut self, escopo: usize, nome: Option<Node>) {
+        if let Some(nome) = nome {
+            self.declarar(escopo, nome, Ligado::Local);
+        }
+    }
+
+    /// Os nomes, daqui, que um padrão de declaração dá (`a`, `{ b: c, ...d }`, `[e]`).
+    fn declarar_padrao(&mut self, escopo: usize, padrao: Option<Node>) {
+        let mut falta = Vec::from_iter(padrao);
         while let Some(no) = falta.pop() {
             match no.kind() {
-                "identifier" | "shorthand_property_identifier_pattern" => self.declarar(escopo, no, ligado.clone()),
+                "identifier" | "shorthand_property_identifier_pattern" => self.declarar(escopo, no, Ligado::Local),
                 "pair_pattern" => falta.extend(no.child_by_field_name("value")),
                 "assignment_pattern" | "object_assignment_pattern" => falta.extend(no.child_by_field_name("left")),
                 "object_pattern" | "array_pattern" | "rest_pattern" => {
@@ -563,34 +570,22 @@ impl<'a> Declaracoes<'a> {
         match no.kind() {
             // O nome da declaração é do escopo de fora; os parâmetros, do de dentro.
             "function_declaration" | "generator_function_declaration" | "function_signature" => {
-                if let Some(nome) = nome {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
+                self.declarar_local(atual, nome);
                 self.novo_escopo(no, pilha, true);
             }
             "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "type_alias_declaration" => {
-                if let Some(nome) = nome {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
+                self.declarar_local(atual, nome);
                 self.novo_escopo(no, pilha, false);
             }
-            "enum_declaration" | "type_parameter" | "mapped_type_clause" => {
-                if let Some(nome) = nome {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
-            }
+            "enum_declaration" | "type_parameter" | "mapped_type_clause" => self.declarar_local(atual, nome),
             // O nome de uma expressão só vale dentro dela.
             "function_expression" | "generator_function" | "class" => {
                 let dentro = self.novo_escopo(no, pilha, true);
-                if let Some(nome) = nome {
-                    self.declarar(dentro, nome, Ligado::Local);
-                }
+                self.declarar_local(dentro, nome);
             }
             "arrow_function" => {
                 let dentro = self.novo_escopo(no, pilha, true);
-                if let Some(parametro) = no.child_by_field_name("parameter") {
-                    self.declarar_padrao(dentro, parametro, &Ligado::Local);
-                }
+                self.declarar_padrao(dentro, no.child_by_field_name("parameter"));
             }
             "method_definition" | "method_signature" | "function_type" | "constructor_type" | "call_signature" | "construct_signature" | "abstract_method_signature" => {
                 self.novo_escopo(no, pilha, true);
@@ -602,36 +597,24 @@ impl<'a> Declaracoes<'a> {
                 let dentro = self.novo_escopo(no, pilha, false);
                 if let (Some(tipo), Some(esquerda)) = (no.child_by_field_name("kind"), no.child_by_field_name("left")) {
                     let onde = if self.de_texto(tipo) == "var" { self.escopos[dentro].funcao } else { dentro };
-                    self.declarar_padrao(onde, esquerda, &Ligado::Local);
+                    self.declarar_padrao(onde, Some(esquerda));
                 }
             }
             "catch_clause" => {
                 let dentro = self.novo_escopo(no, pilha, false);
-                if let Some(parametro) = no.child_by_field_name("parameter") {
-                    self.declarar_padrao(dentro, parametro, &Ligado::Local);
-                }
+                self.declarar_padrao(dentro, no.child_by_field_name("parameter"));
             }
             "internal_module" | "module" => {
-                if let Some(nome) = nome.filter(|n| n.kind() == "identifier") {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
+                self.declarar_local(atual, nome.filter(|n| n.kind() == "identifier"));
                 self.novo_escopo(no, pilha, true);
             }
-            "required_parameter" | "optional_parameter" => {
-                if let Some(padrao) = no.child_by_field_name("pattern") {
-                    self.declarar_padrao(atual, padrao, &Ligado::Local);
-                }
-            }
-            "infer_type" | "import_alias" => {
-                if let Some(nome) = no.named_child(0) {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
-            }
+            "required_parameter" | "optional_parameter" => self.declarar_padrao(atual, no.child_by_field_name("pattern")),
+            "infer_type" | "import_alias" => self.declarar_local(atual, no.named_child(0)),
             "variable_declarator" => {
                 let de_var = acima.last().is_some_and(|p| p.kind() == "variable_declaration");
                 let onde = if de_var { self.escopos[atual].funcao } else { atual };
                 if let Some(padrao) = nome {
-                    self.declarar_padrao(onde, padrao, &Ligado::Local);
+                    self.declarar_padrao(onde, Some(padrao));
                     self.guardar_require(onde, atual, padrao, no.child_by_field_name("value"));
                     self.guardar_constante(onde, atual, padrao, no, acima.last());
                 }
