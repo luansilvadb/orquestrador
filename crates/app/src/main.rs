@@ -51,12 +51,8 @@ fn main() {
                     instancia::Instancia::Principal(guarda) => Some(guarda),
                 }
             };
-            // Só depois da instância única: aplicar uma atualização encerra tudo o que roda na pasta do app, e uma
-            // segunda instância derrubaria a primeira.
-            let unica = guarda.as_ref().is_some_and(instancia::Guarda::unica);
-            velopack::VelopackApp::build().set_auto_apply_on_startup(unica).run();
+            atualizacao::iniciar(guarda.as_ref().is_some_and(instancia::Guarda::unica));
             migracao::executar();
-            atualizacao::buscar_em_segundo_plano();
             let paths = orquestrador_core::open_paths::extract_paths(&args, &cwd);
             abrir_janela(paths, guarda.is_some());
         }

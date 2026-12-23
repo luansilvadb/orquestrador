@@ -459,6 +459,29 @@ fn portao_na_fase_clis_mostra_as_linhas_sem_tentar_de_novo(cx: &mut TestAppConte
     assert!(shells(cx, &t).is_empty());
 }
 
+/// Só a falha da instalação oferece o instalador: a da busca costuma passar sozinha.
+#[gpui_kit::test]
+fn portao_da_atualizacao_mostra_a_barra_e_os_botoes_de_cada_falha(cx: &mut TestAppContext) {
+    use super::portao::{Abertura, Portao};
+    use crate::atualizacao::{Falha, Fase};
+    let tmp = Tmp::new("gpui-term", "atualizacao");
+    let (janela, b) = montar(cx, &tmp);
+    let abertura = cx.update(|cx| b.read(cx).terminais.read(cx).abertura.clone());
+    let mut visiveis = |estado: Portao| {
+        abertura.update(cx, |a: &mut Abertura, cx| a.chegou(estado, cx));
+        desenhar(cx, janela);
+        cx.update_window(janela.into(), |_, window, _| {
+            ["portao-progresso", "portao-tentar", "portao-instalador"].map(|id| window.try_find(id).is_some())
+        })
+        .expect("janela")
+    };
+    assert_eq!(visiveis(Portao::Atualizacao(Fase::Verificando)), [false, false, false]);
+    assert_eq!(visiveis(Portao::Atualizacao(Fase::Baixando { versao: "0.8.0".into(), porcento: 25 })), [true, false, false]);
+    assert_eq!(visiveis(Portao::Desatualizado(Falha::Busca("sem rede".into()))), [false, true, false]);
+    assert_eq!(visiveis(Portao::Desatualizado(Falha::Instalacao("em uso".into()))), [false, true, true]);
+    assert!(!abertura.read_with(cx, |a, _| a.pronto()), "o uso segue bloqueado");
+}
+
 #[gpui_kit::test]
 fn update_que_falhou_vira_notificacao_depois_do_continuar(cx: &mut TestAppContext) {
     use super::portao::{Abertura, Portao};

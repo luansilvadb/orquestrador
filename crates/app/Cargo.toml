@@ -25,6 +25,8 @@ alacritty_terminal = "0.26"
 rusty-leveldb = "4.0.2"
 # Instalação e atualização (atualizacao.rs). O `publicar.ps1` lê a versão desta linha e usa o `vpk` da mesma.
 velopack = "=1.2.161"
+# A mesma do `velopack`, só para ler os erros de rede dele.
+ureq = "3"
 # Os menus do Explorer (atualizacao.rs).
 windows-registry = "0.6"
 # A hora local da última leitura do uso (uso/cartao.rs); a mesma versão do orquestrador-git.

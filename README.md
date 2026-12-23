@@ -7,13 +7,13 @@ App nativo para Windows (Rust e GPUI) que põe CLIs de IA para trabalhar sobre a
 ## Instalar
 
 1. Baixe o instalador `OrquestradorApp-win-Setup.exe` na [página da última release](https://github.com/luansilvadb/orquestrador/releases/latest) e execute-o. A instalação é por usuário, sem administrador.
-2. Abra o app. Ele instala ou atualiza os CLIs `claude` e `codex`. Quando há uma versão nova do app, ele a baixa em segundo plano e a aplica na abertura seguinte.
+2. Abra o app. Ele confere a versão e, quando há uma nova, a baixa, instala e reabre sozinho; depois instala ou atualiza os CLIs `claude` e `codex`. Se a atualização falhar, o uso fica bloqueado até ela dar certo.
 3. Na primeira vez de cada CLI, faça o login pedido no terminal dele.
 
 Requisitos:
 
 - Windows 10 ou 11, 64 bits.
-- Internet na abertura, para preparar os CLIs.
+- Internet na abertura, para conferir o app e os CLIs.
 - Conta no Claude e no ChatGPT para autenticar os CLIs. O app instala e atualiza os dois; a autenticação fica com você.
 - Git (recomendado). Sem ele, o app abre a pasta, mas sem os recursos de Git.
 

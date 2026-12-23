@@ -1,5 +1,6 @@
-//! O portão de abertura: no instalado, antes de liberar o uso, os dois CLIs são garantidos (`clis::garantir_todos`), com
-//! o andamento na tela (porte de update.rs e da tela `Screen` do App.tsx). O build de desenvolvimento libera direto.
+//! O portão de abertura: no instalado, antes de liberar o uso, o app se atualiza (`crate::atualizacao`) e os dois CLIs
+//! são garantidos (`clis::garantir_todos`), com o andamento na tela (porte de update.rs e da tela `Screen` do App.tsx).
+//! O build de desenvolvimento libera direto.
 use orquestrador_ui::widgets::{self as ui, suave, Variante};
 use crate::tema::{self, cor};
 use gpui_kit::TestSupportExt;
@@ -7,25 +8,30 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, size, App, Bounds, FontWeight, Hsla, MouseButton, PathBuilder,
     Pixels, Point, Window,
 };
+use crate::atualizacao::{self, Falha, Fase};
 use crate::estado::AvisosDispensados;
 use orquestrador_core::clis::{Andamento, Aviso, Cli, Passo};
 use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Portao {
+    Atualizacao(Fase),
+    /// A atualização falhou: o uso não segue na versão antiga.
+    Desatualizado(Falha),
     Clis { claude: Andamento, codex: Andamento },
     Pronto,
+    /// Os CLIs não ficaram prontos.
     Falhou(String),
     /// Os CLIs estão prontos, mas algo não bloqueante falhou; o uso espera o "Continuar".
     Aviso(Vec<Aviso>),
 }
 
-/// Como a rodada começa: os dois CLIs ainda por conferir.
-const CONFERINDO: Portao = Portao::Clis { claude: Andamento::INICIO, codex: Andamento::INICIO };
+/// Como a rodada começa: a versão do app ainda por conferir.
+const CONFERINDO: Portao = Portao::Atualizacao(Fase::Verificando);
 
 impl Portao {
     pub fn inicial() -> Portao {
-        // `test` também: um `cargo test --release` não pode atualizar os CLIs de quem roda os testes.
+        // `test` também: um `cargo test --release` não pode atualizar o app nem os CLIs de quem roda os testes.
         if cfg!(debug_assertions) || cfg!(test) {
             Portao::Pronto
         } else {
@@ -53,6 +59,16 @@ pub fn linha_do_cli(nome: &str, a: &Andamento) -> String {
 /// O texto de status e as linhas dos CLIs.
 pub fn textos(p: &Portao) -> (String, Vec<String>) {
     let (status, linhas): (&str, _) = match p {
+        Portao::Atualizacao(Fase::Verificando) => ("Verificando se há uma versão nova…", vec![]),
+        Portao::Atualizacao(Fase::Baixando { versao, porcento }) => {
+            return (format!("Baixando a versão {versao}… {porcento}%"), vec![]);
+        }
+        Portao::Atualizacao(Fase::Instalando { versao }) => {
+            return (format!("Instalando a versão {versao}. O app reabre sozinho."), vec![]);
+        }
+        Portao::Desatualizado(_) => {
+            ("Não foi possível atualizar. O uso fica bloqueado até a atualização dar certo.", vec![])
+        }
         Portao::Clis { claude, codex } => {
             ("Preparando os CLIs…", vec![linha_do_cli("Claude Code", claude), linha_do_cli("Codex", codex)])
         }
@@ -63,23 +79,29 @@ pub fn textos(p: &Portao) -> (String, Vec<String>) {
     (status.to_string(), linhas)
 }
 
-/// A rodada dos CLIs numa thread; o andamento chega por `avisar`, e o fim traz os caminhos ou o erro.
+/// A rodada numa thread: a atualização e depois os CLIs; o andamento chega por `avisar`, e o fim traz os caminhos ou o
+/// erro. Com versão nova, o processo termina nela.
 /// `dispensados` são os avisos já dispensados, que não voltam.
 pub fn garantir(avisar: async_channel::Sender<Portao>, exes: orquestrador_core::agents::cli::Exes, dispensados: AvisosDispensados) {
     std::thread::spawn(move || {
         let progresso = avisar.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            atualizacao::rodada(|f| {
+                let _ = progresso.try_send(Portao::Atualizacao(f));
+            })
+            .map_err(Portao::Desatualizado)?;
             orquestrador_core::clis::garantir_todos(&orquestrador_core::clis::Real, |claude, codex| {
                 let _ = progresso.try_send(Portao::Clis { claude, codex });
             })
+            .map_err(Portao::Falhou)
         }));
         let fim = match r {
             Ok(Ok(g)) => {
                 exes.set(g.caminhos);
                 fim_com_avisos(g.avisos, &dispensados)
             }
-            Ok(Err(msg)) => Portao::Falhou(msg),
-            Err(_) => Portao::Falhou("A verificação dos CLIs parou inesperadamente.".into()),
+            Ok(Err(falha)) => falha,
+            Err(_) => Portao::Falhou("A verificação parou inesperadamente.".into()),
         };
         let _ = avisar.try_send(fim);
     });
@@ -126,11 +148,14 @@ pub(super) fn quadro(id: &'static str, tom: Hsla, texto: String) -> impl IntoEle
         .child(texto)
 }
 
-/// Um botão primário centralizado.
-fn botao_central(id: &'static str, rotulo: &'static str, acao: impl Fn(&mut Window, &mut App) + 'static) -> impl IntoElement {
-    div().flex().justify_center().child(
-        ui::botao(id, rotulo, Variante::Primario, false).on_click(move |_, window, cx| acao(window, cx)).test_support(),
-    )
+/// Um botão da tela, com a ação do clique.
+fn botao(id: &'static str, rotulo: &'static str, variante: Variante, acao: impl Fn(&mut Window, &mut App) + 'static) -> impl IntoElement {
+    ui::botao(id, rotulo, variante, false).on_click(move |_, window, cx| acao(window, cx)).test_support()
+}
+
+/// A linha centralizada dos botões.
+fn botoes() -> gpui_kit::Div {
+    div().flex().justify_center().gap(px(8.))
 }
 
 /// A tela do portão sobre tudo, menos os controles da janela; `tentar` refaz a rodada depois de uma falha e
@@ -145,7 +170,13 @@ pub fn tela(
     let janela = window.viewport_size();
     let (status, linhas) = textos(p);
     let falha = match p {
-        Portao::Falhou(m) => Some(m.clone()),
+        Portao::Falhou(m) | Portao::Desatualizado(Falha::Busca(m) | Falha::Instalacao(m)) => Some(m.clone()),
+        _ => None,
+    };
+    // A instalação pode falhar sempre: o instalador é a saída de quem ficaria preso aqui.
+    let instalador = matches!(p, Portao::Desatualizado(Falha::Instalacao(_)));
+    let barra = match p {
+        Portao::Atualizacao(Fase::Baixando { porcento, .. }) => Some(f32::from(*porcento) / 100.),
         _ => None,
     };
     // Só os dispensáveis; os de `update` viram notificação depois do "Continuar".
@@ -197,11 +228,30 @@ pub fn tela(
                         .test_support(),
                 ),
         )
+        .when_some(barra, |d, f| {
+            d.child(
+                div()
+                    .id("portao-progresso")
+                    .h(px(4.))
+                    .w_full()
+                    .rounded(px(2.))
+                    .bg(cor::hairline())
+                    .child(div().h_full().w(gpui_kit::relative(f)).rounded(px(2.)).bg(cor::signal_warning()))
+                    .test_support(),
+            )
+        })
         .when_some(falha, |d, m| {
-            d.child(quadro("portao-erro", cor::signal_error(), m)).child(botao_central("portao-tentar", "Tentar novamente", tentar))
+            d.child(quadro("portao-erro", cor::signal_error(), m)).child(
+                botoes().child(botao("portao-tentar", "Tentar novamente", Variante::Primario, tentar)).when(instalador, |d| {
+                    d.child(botao("portao-instalador", "Baixar instalador", Variante::Padrao, |_, _| {
+                        let _ = orquestrador_core::platform::open_url(atualizacao::INSTALADOR);
+                    }))
+                }),
+            )
         })
         .when_some(aviso, |d, m| {
-            d.child(quadro("portao-aviso", cor::signal_warning(), m)).child(botao_central("portao-continuar", "Continuar", continuar))
+            d.child(quadro("portao-aviso", cor::signal_warning(), m))
+                .child(botoes().child(botao("portao-continuar", "Continuar", Variante::Primario, continuar)))
         });
     deferred(
         anchored().position(point(px(0.), px(0.))).child(
@@ -401,7 +451,7 @@ impl Abertura {
 
     /// "Tentar novamente": só depois de uma falha.
     pub fn tentar(&mut self, cx: &mut gpui_kit::Context<Self>) {
-        if matches!(self.estado, Portao::Falhou(_)) {
+        if matches!(self.estado, Portao::Falhou(_) | Portao::Desatualizado(_)) {
             self.estado = CONFERINDO;
             self.rodar(cx);
             cx.notify();
@@ -455,6 +505,16 @@ mod testes {
         let (status, linhas) = textos(&p);
         assert_eq!(status, "Preparando os CLIs…");
         assert_eq!(linhas, vec!["Claude Code 2.1.325: atualizando…", "Codex: instalando…"]);
+    }
+
+    #[test]
+    fn fases_da_atualizacao() {
+        let t = |f| textos(&Portao::Atualizacao(f)).0;
+        assert_eq!(t(Fase::Verificando), "Verificando se há uma versão nova…");
+        assert_eq!(t(Fase::Baixando { versao: "0.8.0".into(), porcento: 25 }), "Baixando a versão 0.8.0… 25%");
+        assert_eq!(t(Fase::Instalando { versao: "0.8.0".into() }), "Instalando a versão 0.8.0. O app reabre sozinho.");
+        let falha = textos(&Portao::Desatualizado(Falha::Busca("x".into()))).0;
+        assert!(falha.starts_with("Não foi possível atualizar"), "{falha}");
     }
 
     #[test]
