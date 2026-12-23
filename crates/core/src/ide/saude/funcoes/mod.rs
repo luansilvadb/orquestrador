@@ -57,11 +57,12 @@ impl Funcoes {
     }
 }
 
-/// O texto de uma função, para saber se ela mudou e se é outra com o nome trocado. Comentário, espaço e vírgula não contam:
-/// formatar não é mudar.
+/// O texto de uma função, para saber se ela mudou, se ficou mais simples e se é outra com o nome trocado. Comentário, espaço
+/// e vírgula não contam: formatar não é mudar.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Corpo {
     pub chave: String,
+    pub complexidade: u32,
     pub texto: u64,
     /// Os pares de fichas seguidas, em ordem e sem repetir.
     pares: Vec<u64>,
@@ -195,7 +196,7 @@ impl Gramatica {
         let mut percurso = Percurso::novo(self, texto, true);
         percurso.percorrer(raiz);
         let corpos = percurso.achado.funcoes.into_iter().zip(percurso.textos);
-        corpos.filter(|(f, _)| !f.de_teste).map(|(f, t)| t.corpo(f.chave)).collect()
+        corpos.filter(|(f, _)| !f.de_teste).map(|(f, t)| t.corpo(f)).collect()
     }
 
     /// Quantas vezes o arquivo usa cada um de `nomes` como função, fora dos testes: chamando, ou passando adiante.
@@ -231,10 +232,10 @@ impl Texto {
         self.anterior = ficha;
     }
 
-    fn corpo(mut self, chave: String) -> Corpo {
+    fn corpo(mut self, funcao: Funcao) -> Corpo {
         self.pares.sort_unstable();
         self.pares.dedup();
-        Corpo { chave, texto: self.texto, pares: self.pares }
+        Corpo { complexidade: funcao.complexidade(), chave: funcao.chave, texto: self.texto, pares: self.pares }
     }
 }
 

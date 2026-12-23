@@ -488,7 +488,7 @@ fn nova_com(caso: &Caso, mut por_import: impl FnMut(usize)) -> Coesao {
     let em_duvida = HashSet::new();
     let grafo = medidas::grafo(&arquivos, &codigo, &refs, &implicitos, &paginas, &em_duvida);
     por_import(grafo.grupos_por_import("m").expect("sem dúvida"));
-    let modulos = medidas::violacoes(&grafo, Some(0), &mut Diagnostico::default()).0;
+    let modulos = medidas::violacoes(&grafo, &[], Some(0), &mut Diagnostico::default()).0;
     modulos.into_iter().find(|m| m.caminho == "m").expect("`m` depende de fora").coesao
 }
 

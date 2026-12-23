@@ -5,7 +5,11 @@ use crate::testutil::{commit_all, git, identity, write, Tmp};
 
 /// Uma função Rust de complexidade 35; `versao` só muda um número do corpo.
 fn grande(nome: &str, versao: usize) -> String {
-    let ramos: String = (0..34).map(|i| format!("    if a == {i} {{ return {i} + {versao}; }}\n")).collect();
+    com_ramos(nome, 34, versao)
+}
+
+fn com_ramos(nome: &str, ramos: usize, versao: usize) -> String {
+    let ramos: String = (0..ramos).map(|i| format!("    if a == {i} {{ return {i} + {versao}; }}\n")).collect();
     format!("fn {nome}(a: usize) -> usize {{\n{ramos}    a\n}}\n")
 }
 
@@ -57,7 +61,7 @@ fn so_conta_o_commit_que_mudou_o_corpo() {
     let m = cruzar_com(&mut historico, &t, 100).unwrap();
     assert_eq!(m.commits, 5);
     let f = Quente {
-        arquivo: "a.rs".into(), linha: 2, nome: "f".into(), complexidade: 35, mudancas: 3, nasceu: Nascimento::Em(dia(&t, "HEAD")),
+        arquivo: "a.rs".into(), linha: 2, nome: "f".into(), complexidade: 35, mudancas: 3, simplificada: None, nasceu: Nascimento::Em(dia(&t, "HEAD")),
     };
     assert_eq!((m.funcoes.as_slice(), f.conta()), (&[f.clone()][..], 105));
     // O corte só escolhe; e duas mudanças não bastam, por mais complexa que ela seja.
@@ -69,6 +73,43 @@ fn so_conta_o_commit_que_mudou_o_corpo() {
     // Só o commit novo é lido, e a conta anda.
     commit_all(&t.0, "muda mais");
     assert_eq!(cruzar_com(&mut historico, &t, 100).unwrap().funcoes[0].mudancas, 4);
+}
+
+/// A função corrigida sai da lista, e só volta se tornar a mudar tanto quanto as outras.
+#[test]
+fn simplificar_recomeca_a_conta() {
+    let t = repositorio("hist-simplifica");
+    let mut historico = Historico::novo(&t.0);
+    let mut gravar = |ramos: usize, versao: usize| {
+        write(&t.0, "a.rs", com_ramos("f", ramos, versao));
+        commit_all(&t.0, "versão");
+        let m = cruzar_com(&mut historico, &t, 1).unwrap();
+        (m.funcoes.first().map(|f| (f.complexidade, f.mudancas, f.simplificada.is_some())), m.simplificadas)
+    };
+    for versao in 0..=2 {
+        gravar(34, versao);
+    }
+    assert_eq!(gravar(34, 3), (Some((35, 3, false)), 0));
+    // Três decisões de 35 são menos de um décimo: é uma mudança como as outras.
+    assert_eq!(gravar(31, 3), (Some((32, 4, false)), 0));
+    assert_eq!(gravar(24, 3), (None, 1), "simplificada, ainda complexa");
+    // Crescer de novo não desfaz a simplificação, e conta como mudança.
+    assert_eq!(gravar(26, 3), (None, 1));
+    assert_eq!(gravar(26, 4), (None, 1));
+    assert_eq!(gravar(26, 5), (Some((27, 3, true)), 0), "voltou a mudar");
+    // Só no disco: a correção já vale, sem esperar o commit.
+    write(&t.0, "a.rs", com_ramos("f", 20, 5));
+    let m = cruzar_com(&mut historico, &t, 1).unwrap();
+    assert_eq!((m.funcoes.len(), m.simplificadas), (0, 1));
+    // Desfeita no disco, a função volta.
+    write(&t.0, "a.rs", com_ramos("f", 26, 5));
+    assert_eq!(cruzar_com(&mut historico, &t, 1).unwrap().funcoes.len(), 1);
+    // Simplificada ao trocar de nome e de arquivo: segue sendo ela.
+    std::fs::remove_file(t.0.join("a.rs")).unwrap();
+    write(&t.0, "b.rs", com_ramos("g", 22, 5));
+    commit_all(&t.0, "muda de lugar e simplifica");
+    let m = cruzar_com(&mut historico, &t, 1).unwrap();
+    assert_eq!((m.funcoes.len(), m.simplificadas), (0, 1));
 }
 
 #[test]
@@ -189,7 +230,7 @@ fn a_pasta_dentro_do_repositorio_ve_os_caminhos_dela() {
 #[test]
 fn as_funcoes_entram_na_pasta_delas_e_as_outras_pastas_vem_depois() {
     let funcao = |arquivo: &str, complexidade| Quente {
-        arquivo: arquivo.into(), linha: 1, nome: "f".into(), complexidade, mudancas: 5, nasceu: Nascimento::Em("01/01/2026".into()),
+        arquivo: arquivo.into(), linha: 1, nome: "f".into(), complexidade, mudancas: 5, simplificada: None, nasceu: Nascimento::Em("01/01/2026".into()),
     };
     let violacoes = [Modulo { funcoes: Vec::new(), ..Modulo::so_com("a", funcao("a/x.rs", 1)) }];
     let modulos = com_funcoes(&violacoes, &[funcao("b/y.rs", 40), funcao("a/x.rs", 30), funcao("a/sub/z.rs", 20), funcao("b/w.rs", 15)]);

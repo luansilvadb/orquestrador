@@ -492,6 +492,7 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
                     \x20 src\n\
                     Pastas com grupos não mostrados, por nome em comum: 0\n\
                     Pastas com grupos não mostrados, por grupo sem marca: 0\n\
+                    Pastas que montam o projeto, não mostradas pelas áreas: 0\n\
                     HTML lidos: 0\n\
                     HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão): 0\n\
                     Arquivos que deixam pastas sem coesão: 0\n\

@@ -1,21 +1,36 @@
-//! Os limites que ninguém escolheu: saem do próprio projeto, para a lista do que já existe ter de `ITENS_MINIMOS` a
-//! `ITENS_MAXIMOS` pastas. Eles só escolhem o que se mostra; a pasta com dois ou mais grupos aparece sempre, por mais que a
-//! lista já tenha.
+//! Os limites que ninguém escolheu: saem do próprio projeto. Eles só escolhem o que se mostra; a pasta com dois ou mais
+//! grupos aparece sempre. O de áreas mostra só a pasta que destoa das outras: quando nenhuma destoa, nenhuma aparece, e
+//! corrigir uma não chama a seguinte para o lugar dela.
 use super::{COMPLEXIDADE_MINIMA, MUDANCAS_MINIMAS};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
-pub(super) const ITENS_MINIMOS: usize = 5;
+/// Quantas pastas o limite de áreas deixa passar, no máximo.
+pub(super) const PASTAS_PELAS_AREAS: usize = 5;
 pub(super) const ITENS_MAXIMOS: usize = 10;
 
 /// O menor corte que diz algo: a conta de uma função com os dois mínimos.
 pub(super) const CORTE_MINIMO: usize = COMPLEXIDADE_MINIMA as usize * MUDANCAS_MINIMAS;
 
-/// O menor limite de áreas que não passa de `ITENS_MINIMOS` pastas; o resto do espaço é das funções. `areas` são as de cada
-/// pasta. No empate a lista fica mais curta: mostrar só algumas das pastas iguais seria escolher por acaso.
+/// O limite de áreas: passa dele a pasta que destoa das outras (`cerca`), e não mais que `PASTAS_PELAS_AREAS`; o resto do
+/// espaço é das funções. `areas` são as de cada pasta. No empate a lista fica mais curta: mostrar só algumas das pastas
+/// iguais seria escolher por acaso.
 pub(super) fn limite(mut areas: Vec<usize>) -> usize {
     areas.sort_unstable_by_key(|&n| Reverse(n));
-    areas.get(ITENS_MINIMOS).copied().unwrap_or_default().max(1)
+    let Some(&primeira_de_fora) = areas.get(PASTAS_PELAS_AREAS) else { return 1 };
+    primeira_de_fora.max(cerca(&areas)).max(1)
+}
+
+/// O maior número que ainda é comum entre os de `areas`, da maior à menor: a cerca de Tukey, o terceiro quartil mais uma vez
+/// e meia a distância entre ele e o primeiro.
+fn cerca(areas: &[usize]) -> usize {
+    // Em quartos, para não arredondar no meio da conta.
+    let quartil = |de_cima: usize| {
+        let (i, resto) = (de_cima * (areas.len() - 1) / 4, de_cima * (areas.len() - 1) % 4);
+        areas[i] * (4 - resto) + areas.get(i + 1).unwrap_or(&0) * resto
+    };
+    let (terceiro, primeiro) = (quartil(1), quartil(3));
+    (2 * terceiro + 3 * (terceiro - primeiro)) / 8
 }
 
 /// O menor corte com que a lista não passa de `ITENS_MAXIMOS` pastas. `contas` são as das funções, cada uma com a pasta, e
@@ -39,9 +54,14 @@ mod testes {
     use super::*;
 
     #[test]
-    fn o_limite_deixa_cinco_pastas_acima() {
-        assert_eq!(limite(vec![1, 9, 8, 7, 6, 5, 4, 3]), 4, "passam 9, 8, 7, 6 e 5");
-        assert_eq!(limite(vec![9, 3, 3, 3, 3, 3, 3]), 3, "empatadas no corte, nenhuma delas entra");
+    fn o_limite_so_deixa_passar_a_pasta_que_destoa() {
+        assert_eq!(limite(vec![9, 3, 3, 3, 3, 3, 3]), 3, "só a de 9 destoa");
+        assert_eq!(limite(vec![1, 9, 8, 7, 6, 5, 4, 3]), 12, "espalhadas por igual, nenhuma destoa");
+        // Quartis 3 e 1: até 6 é comum. Corrigida a de 8, nenhuma toma o lugar dela.
+        let comuns = [[3; 5], [2; 5], [1; 5]].concat();
+        assert_eq!(limite([vec![8, 6], comuns.clone()].concat()), 6);
+        assert_eq!(limite([vec![6, 6], comuns.clone()].concat()), 6);
+        assert_eq!(limite([vec![20, 19, 18, 17, 16, 15, 14], comuns.repeat(3)].concat()), 15, "destoam sete, e passam cinco");
         assert_eq!(limite(vec![4, 2]), 1, "com poucas pastas, todas as que dependem de mais de uma área");
         assert_eq!(limite(Vec::new()), 1);
     }

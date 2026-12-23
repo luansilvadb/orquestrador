@@ -58,6 +58,8 @@ pub struct Diagnostico {
     /// As áreas comuns ao projeto que ficaram fora da conta de acoplamento de alguma pasta, da mais usada à menos, cada uma
     /// com a porcentagem das pastas com dependência de fora que a usam.
     pub areas_comuns: Vec<(String, usize)>,
+    /// As pastas que montam o projeto e passariam do limite de áreas, cada uma com quantas usa: não aparecem por isso.
+    pub montam: Vec<(String, usize)>,
     /// Trios (pasta de origem, módulo de destino, nome) que cruzam fronteira, no projeto inteiro.
     pub conascencia_de_nome: Contagem,
     /// Chamadas com muitos argumentos posicionais que cruzam fronteira, no projeto inteiro.
@@ -84,67 +86,35 @@ fn ou_raiz(pasta: &str) -> &str {
     }
 }
 
+/// Põe em `t` uma lista do diagnóstico: a contagem, e cada item recuado abaixo dela.
+fn lista(t: &mut String, titulo: &str, quantos: usize, itens: impl Iterator<Item = String>) {
+    // `writeln!` numa `String` não falha.
+    let _ = writeln!(t, "{titulo}: {quantos}");
+    for item in itens {
+        let _ = writeln!(t, "  {item}");
+    }
+}
+
+/// Quantos arquivos há ao todo, somadas as extensões.
+fn arquivos(por_extensao: &[(String, usize)]) -> usize {
+    por_extensao.iter().map(|(_, n)| n).sum()
+}
+
 impl Diagnostico {
     /// O texto de "Copiar diagnóstico": uma informação por linha, e os itens de cada lista recuados abaixo da contagem.
     pub fn texto(&self) -> String {
         let mut t = String::new();
-        // `writeln!` numa `String` não falha.
         let _ = writeln!(t, "Arquivos analisados: {}", self.arquivos_analisados);
         let _ = writeln!(t, "Arquivos lidos nesta rodada: {}", self.arquivos_lidos);
         let _ = writeln!(t, "Dependências resolvidas: {}", self.dependencias_resolvidas);
         let _ = writeln!(t, "Imports resolvidos só até o pacote (sem build): {}", self.ate_o_pacote);
-        let _ = writeln!(t, "Imports internos não resolvidos: {}", self.nao_resolvidos.len());
-        for n in &self.nao_resolvidos {
-            let _ = writeln!(t, "  {}:{}  {}  ({})", n.citacao.arquivo, n.citacao.linha, n.citacao.trecho, n.motivo);
-        }
-        let _ = writeln!(t, "Pastas com coesão não avaliada: {}", self.coesao_nao_avaliada.len());
-        for pasta in &self.coesao_nao_avaliada {
-            let nome = ou_raiz(pasta);
-            let motivo = self.citadas_de_dentro.get(pasta).map_or(String::new(), |c| {
-                format!("  (um arquivo de dentro dela a cita por um caminho, e não se sabe o que usa: {}:{})", c.arquivo, c.linha)
-            });
-            let _ = writeln!(t, "  {nome}{motivo}");
-        }
-        let caladas = [("por nome em comum", &self.caladas_pelo_nome), ("por grupo sem marca", &self.caladas_sem_marca)];
-        for (porque, pastas) in caladas {
-            let _ = writeln!(t, "Pastas com grupos não mostrados, {porque}: {}", pastas.len());
-            for pasta in pastas {
-                let _ = writeln!(t, "  {}", ou_raiz(pasta));
-            }
-        }
-        let _ = writeln!(t, "HTML lidos: {}", self.paginas_lidas);
-        let em_duvida: BTreeSet<&str> = self.paginas_em_duvida.iter().map(|n| n.citacao.arquivo.as_str()).collect();
-        let _ = writeln!(t, "HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão): {}", em_duvida.len());
-        for NaoResolvido { citacao: c, motivo } in &self.paginas_em_duvida {
-            let _ = match c.linha {
-                0 => writeln!(t, "  {}  ({motivo})", c.arquivo),
-                linha => writeln!(t, "  {}:{linha}  {}  ({motivo})", c.arquivo, c.trecho),
-            };
-        }
-        let _ = writeln!(t, "Arquivos que deixam pastas sem coesão: {}", self.citam_sem_ler.iter().map(|(_, n)| n).sum::<usize>());
-        for (extensao, n) in &self.citam_sem_ler {
-            let _ = writeln!(t, "  arquivo que pode citar código e não é lido: .{extensao} ({n})");
-        }
-        let _ = writeln!(t, "Arquivos sem leitor: {}", self.sem_leitor.iter().map(|(_, n)| n).sum::<usize>());
-        for (extensao, n) in &self.sem_leitor {
-            if extensao.is_empty() {
-                let _ = writeln!(t, "  (sem extensão): {n}");
-            } else {
-                let _ = writeln!(t, "  .{extensao}: {n}");
-            }
-        }
-        let _ = writeln!(t, "Arquivos pulados: {}", self.pulados.len());
-        for p in &self.pulados {
-            let _ = writeln!(t, "  {}  ({})", p.arquivo, p.motivo);
-        }
-        let _ = writeln!(t, "Arquivos que a gramática não reconheceu por inteiro: {}", self.com_erro_de_sintaxe.len());
-        for arquivo in &self.com_erro_de_sintaxe {
-            let _ = writeln!(t, "  {arquivo}");
-        }
-        let _ = writeln!(t, "Áreas comuns ao projeto, fora da conta do acoplamento: {}", self.areas_comuns.len());
-        for (area, porcentagem) in &self.areas_comuns {
-            let _ = writeln!(t, "  {}  (usada por {porcentagem}% das pastas)", ou_raiz(area));
-        }
+        let nao_resolvidos = self.nao_resolvidos.iter();
+        let nao_resolvidos = nao_resolvidos.map(|NaoResolvido { citacao: c, motivo }| format!("{}:{}  {}  ({motivo})", c.arquivo, c.linha, c.trecho));
+        lista(&mut t, "Imports internos não resolvidos", self.nao_resolvidos.len(), nao_resolvidos);
+        self.pastas(&mut t);
+        self.arquivos_de_fora(&mut t);
+        let comuns = self.areas_comuns.iter().map(|(area, porcentagem)| format!("{}  (usada por {porcentagem}% das pastas)", ou_raiz(area)));
+        lista(&mut t, "Áreas comuns ao projeto, fora da conta do acoplamento", self.areas_comuns.len(), comuns);
         let nome = self.conascencia_de_nome;
         let _ = writeln!(t, "Conascência de nome: {} ({} fora das pastas mostradas)", nome.total, nome.fora_das_violacoes);
         let posicao = self.conascencia_de_posicao;
@@ -156,5 +126,43 @@ impl Diagnostico {
             let _ = writeln!(t, "Tempo de {fase}: {} ms", tempo.as_millis());
         }
         t
+    }
+
+    /// As pastas que não aparecem na tela por algum motivo que não é o limite.
+    fn pastas(&self, t: &mut String) {
+        let sem_coesao = self.coesao_nao_avaliada.iter().map(|pasta| {
+            let motivo = self.citadas_de_dentro.get(pasta).map_or(String::new(), |c| {
+                format!("  (um arquivo de dentro dela a cita por um caminho, e não se sabe o que usa: {}:{})", c.arquivo, c.linha)
+            });
+            format!("{}{motivo}", ou_raiz(pasta))
+        });
+        lista(t, "Pastas com coesão não avaliada", self.coesao_nao_avaliada.len(), sem_coesao);
+        for (porque, pastas) in [("por nome em comum", &self.caladas_pelo_nome), ("por grupo sem marca", &self.caladas_sem_marca)] {
+            let titulo = format!("Pastas com grupos não mostrados, {porque}");
+            lista(t, &titulo, pastas.len(), pastas.iter().map(|pasta| ou_raiz(pasta).to_string()));
+        }
+        let montam = self.montam.iter().map(|(pasta, areas)| format!("{pasta} ({areas})"));
+        lista(t, "Pastas que montam o projeto, não mostradas pelas áreas", self.montam.len(), montam);
+    }
+
+    /// Os arquivos que não foram lidos por inteiro, ou que deixam dúvida.
+    fn arquivos_de_fora(&self, t: &mut String) {
+        let _ = writeln!(t, "HTML lidos: {}", self.paginas_lidas);
+        let em_duvida: BTreeSet<&str> = self.paginas_em_duvida.iter().map(|n| n.citacao.arquivo.as_str()).collect();
+        let citacoes = self.paginas_em_duvida.iter().map(|NaoResolvido { citacao: c, motivo }| match c.linha {
+            0 => format!("{}  ({motivo})", c.arquivo),
+            linha => format!("{}:{linha}  {}  ({motivo})", c.arquivo, c.trecho),
+        });
+        lista(t, "HTML em dúvida (a pasta de cada um e as de cima ficam sem coesão)", em_duvida.len(), citacoes);
+        let citam = self.citam_sem_ler.iter().map(|(extensao, n)| format!("arquivo que pode citar código e não é lido: .{extensao} ({n})"));
+        lista(t, "Arquivos que deixam pastas sem coesão", arquivos(&self.citam_sem_ler), citam);
+        let sem_leitor = self.sem_leitor.iter().map(|(extensao, n)| match extensao.as_str() {
+            "" => format!("(sem extensão): {n}"),
+            _ => format!(".{extensao}: {n}"),
+        });
+        lista(t, "Arquivos sem leitor", arquivos(&self.sem_leitor), sem_leitor);
+        lista(t, "Arquivos pulados", self.pulados.len(), self.pulados.iter().map(|p| format!("{}  ({})", p.arquivo, p.motivo)));
+        let com_erro = self.com_erro_de_sintaxe.iter().cloned();
+        lista(t, "Arquivos que a gramática não reconheceu por inteiro", self.com_erro_de_sintaxe.len(), com_erro);
     }
 }

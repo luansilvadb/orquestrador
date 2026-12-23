@@ -6,6 +6,10 @@
 //! o texto se parece com o de uma que sumiu no mesmo commit; por isso mudá-la de lugar não zera a conta. Quando nenhuma se
 //! parece, foi ali que ela nasceu.
 //!
+//! Simplificar a função paga o que as mudanças de antes custaram: a conta recomeça dali, e ela só volta à lista se tornar a
+//! mudar. Sem isso, a própria correção seria mais uma mudança, e a função corrigida subiria na lista. Vale também para o
+//! que está só no disco.
+//!
 //! O que cada commit fez é guardado: um commit não muda, e a rodada seguinte só lê os novos. Merges não contam, porque o
 //! que trazem já está nos commits deles.
 use super::calibragem;
@@ -41,6 +45,10 @@ const POR_BUSCA: usize = 64;
 /// Quantas vezes se segue uma função de um lugar para outro atrás do nascimento: bem mais do que acontece.
 const LUGARES: usize = 64;
 
+/// Que parte da complexidade um commit tem de tirar para ser uma simplificação: um `ALIVIO` avos. Tirar um `if` de uma
+/// função de 34 acontece em qualquer mudança, e não a resolve.
+const ALIVIO: u32 = 10;
+
 const SEGUNDOS_DO_DIA: u64 = 86_400;
 
 /// Uma função complexa e que muda.
@@ -52,8 +60,10 @@ pub struct Quente {
     /// `Tipo::nome`.
     pub nome: String,
     pub complexidade: u32,
-    /// Em quantos commits dos últimos `DIAS` ela mudou.
+    /// Em quantos commits dos últimos `DIAS` ela mudou, desde a última simplificação.
     pub mudancas: usize,
+    /// O dia da última simplificação, como dd/mm/aaaa, se houve uma nos últimos `DIAS`.
+    pub simplificada: Option<String>,
     pub nasceu: Nascimento,
 }
 
@@ -61,6 +71,12 @@ impl Quente {
     /// O número que se compara com o corte (`Config::corte`).
     pub fn conta(&self) -> usize {
         self.complexidade as usize * self.mudancas
+    }
+
+    /// Quando nasceu e, se foi simplificada, quando.
+    pub fn datas(&self) -> String {
+        let simplificada = self.simplificada.as_ref().map_or(String::new(), |data| format!(", simplificada em {data}"));
+        format!("{}{simplificada}", self.nasceu.texto())
     }
 }
 
@@ -88,6 +104,8 @@ pub struct Mudancas {
     pub commits: usize,
     /// Da maior conta à menor; no empate, pelo caminho e pela linha.
     pub funcoes: Vec<Quente>,
+    /// Quantas ainda são complexas e mudaram bastante, mas foram simplificadas e não voltaram a mudar tanto.
+    pub simplificadas: usize,
 }
 
 /// Por que não há histórico para contar.
@@ -120,7 +138,10 @@ impl SemHistorico {
 /// O que o diagnóstico diz desta conta. `complexas` é quantas funções passam da complexidade, mudem ou não.
 pub fn diagnostico_das_funcoes(complexas: usize, cruzamento: Result<&Mudancas, &SemHistorico>) -> String {
     let historico = match cruzamento {
-        Ok(m) => format!("Commits nos últimos {DIAS} dias: {}\nFunções que passam do limite: {}\n", m.commits, m.funcoes.len()),
+        Ok(m) => format!(
+            "Commits nos últimos {DIAS} dias: {}\nFunções que passam do limite: {}\nFunções simplificadas, com a conta recomeçada: {}\n",
+            m.commits, m.funcoes.len(), m.simplificadas
+        ),
         Err(motivo) => format!("Histórico do Git não lido: {}\n", motivo.texto()),
     };
     format!("Funções de complexidade {COMPLEXIDADE_MINIMA} ou mais, mudem ou não: {complexas}\n{historico}")
@@ -175,9 +196,26 @@ struct Commit {
 /// De onde veio uma função que um commit não deixou igual.
 #[derive(Clone, Debug, PartialEq)]
 enum Vinda {
-    Mudou,
+    Mudou(Mudanca),
     Nasceu,
-    De { lugar: Lugar, mudou: bool },
+    /// Só mudou de lugar quando não há `mudanca`.
+    De { lugar: Lugar, mudanca: Option<Mudanca> },
+}
+
+/// O que um commit fez a uma função que saiu dele diferente.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mudanca {
+    Simplificou,
+    Outra,
+}
+
+impl Mudanca {
+    /// `None` se os dois textos são o mesmo.
+    fn entre(antes: &Corpo, depois: &Corpo) -> Option<Mudanca> {
+        let tirou = antes.complexidade.saturating_sub(depois.complexidade);
+        let simplificou = tirou > 0 && tirou * ALIVIO >= antes.complexidade;
+        (antes.texto != depois.texto).then_some(if simplificou { Mudanca::Simplificou } else { Mudanca::Outra })
+    }
 }
 
 /// Um arquivo depois de um commit.
@@ -262,8 +300,8 @@ impl Historico {
             return Ok((*corte, resposta.clone()));
         }
         self.atualizar(&pedido.cabeca, desde)?;
-        let (corte, funcoes) = self.quentes(complexas, &pedido.corte)?;
-        let resposta = Mudancas { commits: self.janela.as_ref().map_or(0, |j| j.commits.len()), funcoes };
+        let (corte, funcoes, simplificadas) = self.quentes(complexas, &pedido.corte)?;
+        let resposta = Mudancas { commits: self.janela.as_ref().map_or(0, |j| j.commits.len()), funcoes, simplificadas };
         self.anterior = Some((pedido, corte, resposta.clone()));
         Ok((corte, resposta))
     }
@@ -313,21 +351,24 @@ impl Historico {
         Ok(())
     }
 
-    /// O corte usado e as funções que chegam a ele.
-    fn quentes(&mut self, complexas: &[Complexa], corte: &Corte) -> Result<(usize, Vec<Quente>), SemHistorico> {
-        let Some(janela) = &self.janela else { return Ok((calibragem::CORTE_MINIMO, Vec::new())) };
+    /// O corte usado, as funções que chegam a ele e quantas não chegam só porque foram simplificadas.
+    fn quentes(&mut self, complexas: &[Complexa], corte: &Corte) -> Result<(usize, Vec<Quente>, usize), SemHistorico> {
+        let Some(janela) = &self.janela else { return Ok((calibragem::CORTE_MINIMO, Vec::new(), 0)) };
         let no_disco = self.no_disco(complexas)?;
         let mut achadas: Vec<(&Complexa, Vivida)> = Vec::new();
+        let mut simplificadas = 0;
         for c in complexas {
-            // O que está só no disco ainda não é mudança, mas pode já ter dado outro lugar à função.
+            // O que está só no disco ainda não é mudança, mas pode já ter dado outro lugar à função, ou a ter simplificado.
             let gravada = viver((c.arquivo.clone(), c.chave.clone()), [(&no_disco, "")]);
             if gravada.nasceu.is_some() {
                 continue;
             }
             let commits = janela.commits.iter().filter_map(|c| Some((self.feitos.get(&c.id)?, c.data.as_str())));
             let vivida = viver(gravada.lugar, commits);
-            if vivida.mudancas >= MUDANCAS_MINIMAS {
+            if gravada.simplificada.is_none() && vivida.mudancas >= MUDANCAS_MINIMAS {
                 achadas.push((c, vivida));
+            } else if vivida.todas >= MUDANCAS_MINIMAS {
+                simplificadas += 1;
             }
         }
         let conta = |(c, vivida): &(&Complexa, Vivida)| c.complexidade as usize * vivida.mudancas;
@@ -355,11 +396,12 @@ impl Historico {
                 nome: nome_da_chave(&c.chave),
                 complexidade: c.complexidade,
                 mudancas: vivida.mudancas,
+                simplificada: vivida.simplificada,
                 nasceu,
             });
         }
         quentes.sort_by(|a, b| b.conta().cmp(&a.conta()).then_with(|| (&a.arquivo, a.linha).cmp(&(&b.arquivo, b.linha))));
-        Ok((corte, quentes))
+        Ok((corte, quentes, simplificadas))
     }
 
     /// O que o disco tem de diferente do último commit, como se fosse um commit; vazio quando nenhuma das `complexas` está
@@ -473,31 +515,53 @@ impl Historico {
 struct Vivida {
     /// Onde ela estava antes deles, ou onde nasceu.
     lugar: Lugar,
+    /// Em quantos deles ela mudou, e em quantos depois da última simplificação.
+    todas: usize,
     mudancas: usize,
+    /// A data da última simplificação.
+    simplificada: Option<String>,
     /// A data do commit em que nasceu, se foi num deles.
     nasceu: Option<String>,
 }
 
-/// Segue a função que está em `lugar` pelos `commits`, cada um com a data, do mais novo ao mais velho.
-fn viver<'a>(mut lugar: Lugar, commits: impl IntoIterator<Item = (&'a Feito, &'a str)>) -> Vivida {
-    let mut mudancas = 0;
-    for (feito, data) in commits {
-        let Some(tocado) = feito.get(&lugar.0) else { continue };
-        match tocado.funcoes.get(&lugar.1) {
-            Some(Vinda::Nasceu) => return Vivida { lugar, mudancas, nasceu: Some(data.to_string()) },
-            Some(Vinda::De { lugar: de, mudou }) => {
-                mudancas += usize::from(*mudou);
-                lugar = de.clone();
-            }
-            ficou => {
-                mudancas += usize::from(ficou.is_some());
-                if let Some(antes) = &tocado.antes {
-                    lugar.0.clone_from(antes);
-                }
-            }
+impl Vivida {
+    fn somar(&mut self, mudanca: Mudanca, data: &str) {
+        self.todas += 1;
+        // Dali para trás, já está pago.
+        if self.simplificada.is_some() {
+            return;
+        }
+        match mudanca {
+            Mudanca::Simplificou => self.simplificada = Some(data.to_string()),
+            Mudanca::Outra => self.mudancas += 1,
         }
     }
-    Vivida { lugar, mudancas, nasceu: None }
+}
+
+/// Segue a função que está em `lugar` pelos `commits`, cada um com a data, do mais novo ao mais velho.
+fn viver<'a>(lugar: Lugar, commits: impl IntoIterator<Item = (&'a Feito, &'a str)>) -> Vivida {
+    let mut vivida = Vivida { lugar, todas: 0, mudancas: 0, simplificada: None, nasceu: None };
+    for (feito, data) in commits {
+        let Some(tocado) = feito.get(&vivida.lugar.0) else { continue };
+        let (mudanca, de) = match tocado.funcoes.get(&vivida.lugar.1) {
+            Some(Vinda::Nasceu) => {
+                vivida.nasceu = Some(data.to_string());
+                break;
+            }
+            Some(Vinda::De { lugar, mudanca }) => (*mudanca, Some(lugar.clone())),
+            Some(Vinda::Mudou(mudanca)) => (Some(*mudanca), None),
+            None => (None, None),
+        };
+        if let Some(mudanca) = mudanca {
+            vivida.somar(mudanca, data);
+        }
+        match (de, &tocado.antes) {
+            (Some(lugar), _) => vivida.lugar = lugar,
+            (None, Some(antes)) => vivida.lugar.0.clone_from(antes),
+            (None, None) => {}
+        }
+    }
+    vivida
 }
 
 /// O que um commit fez às funções dos arquivos em `pares`.
@@ -519,10 +583,7 @@ fn feito(pares: &[Par], corpos: &Corpos) -> Feito {
         for corpo in ha {
             match onde_havia.get(&corpo.chave) {
                 None => novas.push((depois.caminho.as_str(), corpo)),
-                Some(&i) if havia[i].texto != corpo.texto => {
-                    tocado.funcoes.insert(corpo.chave.clone(), Vinda::Mudou);
-                }
-                Some(_) => {}
+                Some(&i) => tocado.funcoes.extend(Mudanca::entre(&havia[i], corpo).map(|m| (corpo.chave.clone(), Vinda::Mudou(m)))),
             }
         }
         feito.insert(depois.caminho.clone(), tocado);
@@ -530,7 +591,7 @@ fn feito(pares: &[Par], corpos: &Corpos) -> Feito {
     for (caminho, nova) in novas {
         let vinda = origem(nova, &sumidas).map_or(Vinda::Nasceu, |(de, velha)| Vinda::De {
             lugar: (de.to_string(), velha.chave.clone()),
-            mudou: velha.texto != nova.texto,
+            mudanca: Mudanca::entre(velha, nova),
         });
         if let Some(tocado) = feito.get_mut(caminho) {
             tocado.funcoes.insert(nova.chave.clone(), vinda);

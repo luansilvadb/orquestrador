@@ -215,17 +215,34 @@ pub(super) fn grafo<'a>(
     Grafo { pastas, participa, externos, unioes, juntos, das_paginas, de_pagina, contam: que_contam(codigo), em_duvida }
 }
 
+/// As pastas que montam o projeto: a de um pacote de que nada fora dele depende (um aplicativo) e o `src` dele. Ligar as
+/// partes é o papel delas, e o que muda ali não chega a mais ninguém: o acoplamento não as mostra.
+fn que_montam(grafo: &Grafo, pacotes: &[HashSet<&str>]) -> HashSet<String> {
+    let mut usadas: HashSet<&str> = HashSet::new();
+    for (&pasta, destinos) in &grafo.externos {
+        for &destino in destinos.keys() {
+            usadas.extend(ate_a_raiz(destino).take_while(|&acima| acima != pasta && !sob(pasta, acima)));
+        }
+    }
+    // A raiz contém tudo: não há fora dela.
+    let de_ninguem = pacotes.iter().flatten().filter(|p| !p.is_empty() && !usadas.contains(*p));
+    de_ninguem.flat_map(|p| [p.to_string(), format!("{p}/src")]).collect()
+}
+
 /// Os módulos a mostrar: os que passam do limite, do que depende de mais áreas ao que depende de menos; depois os que só
 /// têm os grupos, pelo número deles; no empate, o caminho. As que o nome dos itens deixa de mostrar pelos grupos vão ao
-/// `diagnostico`. Sem `limite`, ele sai do próprio projeto (`calibragem`); o usado vem junto.
-pub(super) fn violacoes(grafo: &Grafo, limite: Option<usize>, diagnostico: &mut Diagnostico) -> (Vec<Modulo>, usize) {
+/// `diagnostico`. Sem `limite`, ele sai do próprio projeto (`calibragem`), e as que montam o projeto (`que_montam`, pelas
+/// pastas de `pacotes`) só aparecem pelos grupos; o usado vem junto.
+pub(super) fn violacoes(grafo: &Grafo, pacotes: &[HashSet<&str>], limite: Option<usize>, diagnostico: &mut Diagnostico) -> (Vec<Modulo>, usize) {
     // O comum se sabe do projeto inteiro, antes de medir cada pasta.
     let comuns = acoplamento::comuns(&grafo.externos);
     diagnostico.areas_comuns = comuns.iter().map(|(&area, comum)| (area.to_string(), comum.porcentagem)).collect();
     diagnostico.areas_comuns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| alfabetica(&a.0, &b.0)));
 
+    let montam = if limite.is_none() { que_montam(grafo, pacotes) } else { HashSet::new() };
     let limite = limite.unwrap_or_else(|| {
-        calibragem::limite(grafo.externos.iter().map(|(pasta, externos)| acoplamento::quantas(pasta, externos, &comuns)).collect())
+        let medidas = grafo.externos.iter().filter(|(pasta, _)| !montam.contains(**pasta));
+        calibragem::limite(medidas.map(|(pasta, externos)| acoplamento::quantas(pasta, externos, &comuns)).collect())
     });
     let nenhum = HashMap::new();
     let mut modulos = Vec::new();
@@ -245,7 +262,11 @@ pub(super) fn violacoes(grafo: &Grafo, limite: Option<usize>, diagnostico: &mut 
         if externos.len() <= limite && !coesao.viola {
             continue;
         }
-        let acoplamento = acoplamento::medir(caminho, externos, &comuns, limite);
+        let mut acoplamento = acoplamento::medir(caminho, externos, &comuns, limite);
+        if acoplamento.viola && montam.contains(caminho) {
+            diagnostico.montam.push((caminho.to_string(), acoplamento.valor));
+            acoplamento.viola = false;
+        }
         if !acoplamento.viola && !coesao.viola {
             continue;
         }

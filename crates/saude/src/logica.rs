@@ -59,7 +59,7 @@ pub fn frase_funcoes(quantas: usize) -> String {
 }
 
 pub fn porque_funcoes(corte: usize) -> String {
-    format!("Conta os commits que mudaram a função. O limite é {corte} e sai do próprio projeto.")
+    format!("Conta os commits que mudaram a função desde a última simplificação. O limite é {corte} e sai do próprio projeto.")
 }
 
 /// O que se sabe da complexidade × mudança: ela chega depois do resto, porque lê o histórico do Git.
@@ -107,13 +107,18 @@ pub fn vazia(limite: usize, nao_avaliadas: usize, cruzamento: &Cruzamento) -> Ve
                 1 => "1 commit".to_string(),
                 n => format!("{n} commits"),
             };
-            format!("{FUNCOES}: nenhuma função passou do limite de {corte} em {DIAS} dias ({commits}).")
+            let simplificadas = match m.simplificadas {
+                0 => String::new(),
+                1 => " 1 foi simplificada e a conta dela recomeçou.".to_string(),
+                n => format!(" {n} foram simplificadas e a conta delas recomeçou."),
+            };
+            format!("{FUNCOES}: nenhuma função passou do limite de {corte} em {DIAS} dias ({commits}).{simplificadas}")
         }
         outro => outro.pendencia().unwrap_or_default(),
     };
     vec![
         "Nada passou dos limites no que foi verificado.".into(),
-        format!("Dependências: nenhuma pasta usa mais de {}.", areas(limite)),
+        format!("Dependências: nenhuma pasta destoa das outras; o comum no projeto vai até {}.", areas(limite)),
         grupos,
         funcoes,
         "Não verifica testes, desempenho nem erros de lógica.".into(),
@@ -289,10 +294,13 @@ pub fn funcoes(m: &Modulo) -> Vec<Linha> {
     let linha = |f: &Quente| Linha {
         nome: f.nome.clone(),
         conta: format!("{} × {} = {}", f.complexidade, f.mudancas, f.conta()),
-        origem: format!("{}:{}{ENTRE_NUMEROS}{}", nome_arquivo(&f.arquivo), f.linha, f.nasceu.texto()),
+        origem: format!("{}:{}{ENTRE_NUMEROS}{}", nome_arquivo(&f.arquivo), f.linha, f.datas()),
         arquivo: f.arquivo.clone(),
         linha: f.linha,
-        dica: format!("Complexidade {}, mudou em {} commits nos últimos {DIAS} dias", f.complexidade, f.mudancas),
+        dica: match f.simplificada {
+            None => format!("Complexidade {}, mudou em {} commits nos últimos {DIAS} dias", f.complexidade, f.mudancas),
+            Some(_) => format!("Complexidade {}, mudou em {} commits desde que foi simplificada", f.complexidade, f.mudancas),
+        },
     };
     m.funcoes.iter().map(linha).collect()
 }
@@ -429,7 +437,7 @@ mod testes {
     }
 
     fn quente(arquivo: &str, nome: &str, complexidade: u32, mudancas: usize) -> Quente {
-        Quente { arquivo: arquivo.into(), linha: 7, nome: nome.into(), complexidade, mudancas, nasceu: Nascimento::Em("21/12/2026".into()) }
+        Quente { arquivo: arquivo.into(), linha: 7, nome: nome.into(), complexidade, mudancas, simplificada: None, nasceu: Nascimento::Em("21/12/2026".into()) }
     }
 
     fn resultado(violacoes: Vec<Modulo>, linguagem_suportada: bool) -> Resultado {
@@ -496,31 +504,34 @@ mod testes {
         let mut m = modulo("src", 0, 0);
         m.funcoes = vec![quente("src/saude/mod.rs", "Analisador::rodar", 27, 13)];
         m.funcoes.push(Quente { nasceu: Nascimento::AntesDe("01/02/2026".into()), ..quente("src/b.rs", "g", 15, 7) });
+        m.funcoes.push(Quente { simplificada: Some("22/12/2026".into()), ..quente("src/c.rs", "h", 15, 3) });
         let linhas = funcoes(&m);
         assert_eq!((linhas[0].nome.as_str(), linhas[0].conta.as_str()), ("Analisador::rodar", "27 × 13 = 351"));
         assert_eq!(linhas[0].origem, "mod.rs:7 · nasceu em 21/12/2026");
         assert_eq!(linhas[0].dica, "Complexidade 27, mudou em 13 commits nos últimos 30 dias");
         assert_eq!((linhas[0].arquivo.as_str(), linhas[0].linha), ("src/saude/mod.rs", 7), "o clique abre ali");
         assert_eq!(linhas[1].origem, "b.rs:7 · já existia em 01/02/2026", "o histórico não chega ao nascimento");
+        assert_eq!(linhas[2].origem, "c.rs:7 · nasceu em 21/12/2026, simplificada em 22/12/2026");
+        assert_eq!(linhas[2].dica, "Complexidade 15, mudou em 3 commits desde que foi simplificada");
     }
 
     #[test]
     fn a_lista_vazia_diz_o_que_se_verificou_e_o_que_nao() {
-        let feito = Cruzamento::Feito(100, Mudancas { commits: 123, funcoes: Vec::new() });
+        let feito = Cruzamento::Feito(100, Mudancas { commits: 123, funcoes: Vec::new(), simplificadas: 0 });
         assert_eq!(
             vazia(10, 23, &feito),
             [
                 "Nada passou dos limites no que foi verificado.",
-                "Dependências: nenhuma pasta usa mais de 10 áreas.",
+                "Dependências: nenhuma pasta destoa das outras; o comum no projeto vai até 10 áreas.",
                 "Grupos: nenhum encontrado; 23 pastas não puderam ser avaliadas.",
                 "Complexidade × mudança: nenhuma função passou do limite de 100 em 30 dias (123 commits).",
                 "Não verifica testes, desempenho nem erros de lógica.",
             ]
         );
-        let linhas = vazia(1, 1, &Cruzamento::Feito(50, Mudancas { commits: 1, funcoes: Vec::new() }));
-        assert_eq!(linhas[1], "Dependências: nenhuma pasta usa mais de 1 área.");
+        let linhas = vazia(1, 1, &Cruzamento::Feito(50, Mudancas { commits: 1, funcoes: Vec::new(), simplificadas: 2 }));
+        assert_eq!(linhas[1], "Dependências: nenhuma pasta destoa das outras; o comum no projeto vai até 1 área.");
         assert_eq!(linhas[2], "Grupos: nenhum encontrado; 1 pasta não pôde ser avaliada.");
-        assert!(linhas[3].contains("limite de 50 em 30 dias (1 commit)."), "{}", linhas[3]);
+        assert!(linhas[3].ends_with("limite de 50 em 30 dias (1 commit). 2 foram simplificadas e a conta delas recomeçou."), "{}", linhas[3]);
         assert_eq!(vazia(1, 0, &feito)[2], "Grupos: nenhum encontrado.");
         assert!(vazia(1, 0, &Cruzamento::Feito(100, Mudancas::default()))[3].contains("(nenhum commit)"));
     }
@@ -556,7 +567,7 @@ mod testes {
         assert_eq!((ACOPLAMENTO, COESAO, FUNCOES), ("Acoplamento", "Coesão", "Complexidade × mudança"));
         assert_eq!(
             porque_funcoes(100),
-            "Conta os commits que mudaram a função. O limite é 100 e sai do próprio projeto."
+            "Conta os commits que mudaram a função desde a última simplificação. O limite é 100 e sai do próprio projeto."
         );
         assert_eq!(
             PORQUE_ACOPLAMENTO,

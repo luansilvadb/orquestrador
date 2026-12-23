@@ -154,11 +154,11 @@ fn funcoes(m: &Modulo) -> String {
     if m.funcoes.is_empty() {
         return String::new();
     }
-    let mut t = format!("Complexidade × mudança, em {DIAS} dias: {}.\n", quantos(m.funcoes.len(), "função", "funções"));
+    let mut t = format!("Complexidade × mudança, em {DIAS} dias, desde a última simplificação: {}.\n", quantos(m.funcoes.len(), "função", "funções"));
     for f in &m.funcoes {
         // Elas estão diretamente na pasta: o nome do arquivo basta.
         let (nome, arquivo, linha) = (&f.nome, nome_de(&f.arquivo), f.linha);
-        let _ = writeln!(t, "- {nome} ({arquivo}:{linha}): {} × {} = {}; {}", f.complexidade, f.mudancas, f.conta(), f.nasceu.texto());
+        let _ = writeln!(t, "- {nome} ({arquivo}:{linha}): {} × {} = {}; {}", f.complexidade, f.mudancas, f.conta(), f.datas());
     }
     t
 }

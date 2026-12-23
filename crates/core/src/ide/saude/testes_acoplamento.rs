@@ -305,7 +305,7 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
             .collect();
         let refs: Vec<&Aresta> = arestas.iter().collect();
         let mut diagnostico = Diagnostico::default();
-        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &refs, &[], &[], &Default::default()), Some(0), &mut diagnostico).0;
+        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &refs, &[], &[], &Default::default()), &[], Some(0), &mut diagnostico).0;
 
         let mut todas_as_comuns = BTreeMap::new();
         for (&pasta, destinos) in &por_pasta {
@@ -438,4 +438,42 @@ fn o_diagnostico_diz_as_comuns_e_a_conascencia_delas_fica_fora_das_violacoes() {
     assert!(texto.contains("\nÁreas comuns ao projeto, fora da conta do acoplamento: 1\n  comum  (usada por 100% das pastas)\n"), "{texto}");
     // Treze pares de Nome no projeto; os seis que não aparecem são os de `comum`.
     assert_eq!(r.diagnostico.conascencia_de_nome, Contagem { total: 13, fora_das_violacoes: 6 });
+}
+
+/// O aplicativo, de que nenhum outro pacote depende, usa todas as partes: é o papel dele, e não aparece. A biblioteca que
+/// faz o mesmo aparece, porque o que muda nela chega a quem a usa.
+#[test]
+fn a_pasta_que_monta_o_projeto_nao_aparece_pelas_areas() {
+    let partes = ["a", "b", "c", "d", "e", "f"];
+    let pacote = |nome: &str, usa: &[&str]| {
+        let usa: String = usa.iter().map(|d| format!("{d} = {{ path = \"../{d}\" }}\n")).collect();
+        format!("[package]\nname = \"{nome}\"\n[dependencies]\n{usa}")
+    };
+    let usa_todas: String = partes.iter().map(|p| format!("use {p}::F;\n")).collect();
+    let mut arquivos = vec![("Cargo.toml".to_string(), "[workspace]\nmembers = [\"crates/*\"]\n".to_string())];
+    for parte in partes {
+        arquivos.push((format!("crates/{parte}/Cargo.toml"), pacote(parte, &[])));
+        arquivos.push((format!("crates/{parte}/src/lib.rs"), "pub struct F;\n".to_string()));
+    }
+    // Pastas comuns, para haver com o que comparar.
+    for i in 0..6 {
+        arquivos.push((format!("crates/n{i}/Cargo.toml"), pacote(&format!("n{i}"), &["a"])));
+        arquivos.push((format!("crates/n{i}/src/lib.rs"), "use a::F;\n".to_string()));
+    }
+    arquivos.push(("crates/app/Cargo.toml".to_string(), pacote("app", &partes)));
+    arquivos.push(("crates/app/src/main.rs".to_string(), usa_todas.clone()));
+    arquivos.push(("crates/nucleo/Cargo.toml".to_string(), pacote("nucleo", &partes)));
+    arquivos.push(("crates/nucleo/src/lib.rs".to_string(), usa_todas + "pub struct N;\n"));
+    arquivos.push(("crates/usa/Cargo.toml".to_string(), pacote("usa", &["nucleo"])));
+    arquivos.push(("crates/usa/src/lib.rs".to_string(), "use nucleo::N;\n".to_string()));
+    let arquivos: Vec<(&str, &str)> = arquivos.iter().map(|(c, t)| (c.as_str(), t.as_str())).collect();
+    let t = projeto("monta", &arquivos);
+
+    let r = Analisador::novo(&t.0).analisar_calibrado(&[], |_, _| {}).unwrap();
+    assert_eq!(caminhos(&r), ["crates/nucleo", "crates/nucleo/src"]);
+    let montam: Vec<&str> = r.diagnostico.montam.iter().map(|(pasta, _)| pasta.as_str()).collect();
+    assert_eq!(montam, ["crates/app", "crates/app/src"], "o diagnóstico diz o que ficou de fora");
+    // Com um limite pedido, aparece tudo o que passa dele.
+    let r = analisar(&t.0, &Config { limite: 4, ..Config::default() });
+    assert_eq!(caminhos(&r), ["crates/app", "crates/app/src", "crates/nucleo", "crates/nucleo/src"]);
 }

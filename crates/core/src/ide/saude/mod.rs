@@ -423,7 +423,7 @@ impl Analisador {
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
         let grafo = medidas::grafo(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida);
-        let (mut violacoes, limite_usado) = medidas::violacoes(&grafo, limite, &mut diagnostico);
+        let (mut violacoes, limite_usado) = medidas::violacoes(&grafo, &com_pacote, limite, &mut diagnostico);
         let cruas = com_cruas.then(|| Arc::new(cru::medir(&grafo, de_codigo.iter().copied().zip(&julgamentos.codigo))));
         let medidas = relogio.fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
