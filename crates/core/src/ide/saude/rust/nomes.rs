@@ -279,7 +279,7 @@ impl Indice {
             fonte.itens.iter().any(|i| i.dono == bloco && i.nome == nome && (tudo || i.tipo))
                 || fonte.usos.iter().any(|u| {
                     // O `use` de dentro só não disputa onde a disputa seria de tipos.
-                    fonte.escopos[u.escopo].dono == Some(bloco) && u.nome.as_deref() == Some(nome) && (tudo || !de_dentro(&u.caminho, nome))
+                    fonte.vale_em(u, bloco) && u.nome.as_deref() == Some(nome) && (tudo || !de_dentro(&u.caminho, nome))
                 })
                 || (tudo || sob_cfg) && (self.origem_oculta(fonte, bloco).is_some() || self.glob_pode_trazer(no, nome, tudo, sob_cfg, de, vistos))
         })
@@ -291,40 +291,33 @@ impl Indice {
     fn glob_pode_trazer(&self, no: usize, nome: &str, tudo: bool, ate_modulo: bool, de: &[usize], vistos: &mut Vistos) -> bool {
         let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         let bloco = self.nos[no].escopo;
-        let mut quem = de.to_vec();
-        quem.push(no);
-        let origem = quem[0];
-        let usado = !tudo || de.first().is_some_and(|&de| self.usa_como_caminho(de, nome));
-        for (i, uso) in fonte.usos.iter().enumerate() {
-            if uso.nome.is_some() || fonte.escopos[uso.escopo].dono != Some(bloco) || !de.iter().all(|&de| self.alcanca(&uso.vis, no, de)) {
-                continue;
-            }
+        let quem = [de, &[no]].concat();
+        let de_fora_disputa = tudo && !de.first().is_some_and(|&de| self.usa_como_caminho(de, nome));
+        let globs = fonte.usos.iter().enumerate().filter(|(_, uso)| uso.nome.is_none() && fonte.vale_em(uso, bloco));
+        globs.filter(|(_, uso)| self.todos_alcancam(&uso.vis, no, de)).any(|(i, uso)| {
             // Já em seguimento, ou fundo demais: não se confere, então pode.
             if vistos.len() >= SALTOS || vistos.contains(&(no, i)) {
                 return true;
             }
             vistos.push((no, i));
-            let alheio = !self.alcanca_o_pacote(self.de_onde(no, uso, vistos), origem);
-            let pode = match self.destino(no, uso, vistos) {
-                Destino::Modulo(modulo) => {
-                    let mut trazido = Trazido::default();
-                    self.membro(modulo, &mut Busca::de(nome, Fim::Use).de_novo(alheio), &quem, vistos, &mut trazido);
-                    if alheio {
-                        trazido = trazido.de_outra_crate();
-                    }
-                    let disputa = trazido.alvo.is_some_and(|alvo| ate_modulo || !matches!(alvo, Alvo::Modulo(_)));
-                    trazido.de_fora && !usado || trazido.opaco.is_some() || disputa
-                }
-                Destino::DeFora => !usado,
-                Destino::Opaco if alheio => !usado,
-                Destino::Variantes | Destino::Opaco => true,
-            };
+            let trazido = self.dado_pelo_glob(no, uso, nome, &quem, vistos);
             vistos.pop();
-            if pode {
-                return true;
-            }
+            let disputa = trazido.alvo.is_some_and(|alvo| ate_modulo || !matches!(alvo, Alvo::Modulo(_)));
+            disputa || trazido.opaco.is_some() || trazido.de_fora && de_fora_disputa
+        })
+    }
+
+    /// O que um `use *` de `no` pode dar a `quem` pelo nome, seja módulo, item ou variante de enum.
+    fn dado_pelo_glob(&self, no: usize, uso: &Uso, nome: &str, quem: &[usize], vistos: &mut Vistos) -> Trazido {
+        let alheio = !self.alcanca_o_pacote(self.de_onde(no, uso, vistos), quem[0]);
+        let mut trazido = Trazido::default();
+        match self.destino(no, uso, vistos) {
+            Destino::Modulo(modulo) => self.membro(modulo, &mut Busca::de(nome, Fim::Use).de_novo(alheio), quem, vistos, &mut trazido),
+            Destino::Variantes => trazido.alvo = Some(Alvo::Item(no)),
+            Destino::DeFora => trazido.de_fora = true,
+            Destino::Opaco => trazido.duvidar(GLOB_OPACO),
         }
-        false
+        if alheio { trazido.de_outra_crate() } else { trazido }
     }
 
     /// Se o módulo `no` escreve `nome::…` no código.
@@ -352,7 +345,7 @@ impl Indice {
             && self.origem_oculta(fonte, bloco).is_none()
             && itens().next().is_some()
             && itens().all(|i| !i.tipo)
-            && !fonte.usos.iter().any(|u| fonte.escopos[u.escopo].dono == Some(bloco) && u.nome.as_deref().is_none_or(|n| n == nome))
+            && !fonte.usos.iter().any(|u| fonte.vale_em(u, bloco) && u.nome.as_deref().is_none_or(|n| n == nome))
     }
 
     /// Se o que `dono` declara com `vis` se vê de `de`, com certeza.
@@ -364,6 +357,11 @@ impl Indice {
             Vis::Em(caminho) => self.limite(dono, caminho),
         };
         ate.is_some_and(|ate| self.dentro(de, ate))
+    }
+
+    /// Se todos os de `quem` veem, com certeza, o que `dono` declara com `vis`.
+    fn todos_alcancam(&self, vis: &Vis, dono: usize, quem: &[usize]) -> bool {
+        quem.iter().all(|&de| self.alcanca(vis, dono, de))
     }
 
     /// Se `no` é `ate` ou está dentro dele.
@@ -399,7 +397,7 @@ impl Indice {
         let (mut vistas, mut escondidas) = (false, false);
         for variante in self.variantes(no) {
             for &filho in self.nos[variante].filhos.get(nome).into_iter().flatten() {
-                if de.iter().all(|&de| self.alcanca(&self.nos[filho].vis, variante, de)) {
+                if self.todos_alcancam(&self.nos[filho].vis, variante, de) {
                     vistas = true;
                 } else {
                     escondidas = true;
@@ -568,7 +566,7 @@ impl Indice {
         for (i, uso) in fonte.usos.iter().enumerate() {
             // O `use` de uma macro vale no bloco em volta dela.
             let aqui = uso.escopo == bloco || uso.de_macro && dono.is_some() && fonte.escopos[uso.escopo].dono == dono;
-            if uso.nome.is_some() || !aqui || !quem.iter().all(|&de| self.alcanca(&uso.vis, no, de)) || vistos.contains(&(no, i)) {
+            if uso.nome.is_some() || !aqui || !self.todos_alcancam(&uso.vis, no, quem) || vistos.contains(&(no, i)) {
                 continue;
             }
             // Um `use nome::*` não dá outro `nome` a um caminho: o do próprio `use` ficaria ambíguo (E0659).
@@ -680,7 +678,7 @@ impl Indice {
         }
         let Some(fonte) = self.fonte(&self.nos[modulo].arquivo) else { return };
         let (bloco, nome, fim) = (self.nos[modulo].escopo, busca.nome, busca.fim);
-        let visivel = |vis: &Vis| quem.iter().all(|&de| self.alcanca(vis, modulo, de));
+        let visivel = |vis: &Vis| self.todos_alcancam(vis, modulo, quem);
         let submodulo = self.filho(modulo, nome).is_some();
         let visto = match submodulo.then(|| self.visao(modulo, nome, quem)) {
             Some(Visao::Toda) => Some(self.pelo_submodulo(modulo, nome, fim, quem, vistos)),
@@ -708,7 +706,7 @@ impl Indice {
         if ocupado {
             return;
         }
-        if fonte.usos.iter().any(|u| u.de_macro && fonte.escopos[u.escopo].dono == Some(bloco) && u.nome.as_deref() == Some(nome) && visivel(&u.vis)) {
+        if fonte.usos.iter().any(|u| u.de_macro && fonte.vale_em(u, bloco) && u.nome.as_deref() == Some(nome) && visivel(&u.vis)) {
             trazido.duvidar(USE_DE_MACRO);
         }
         self.por_glob(modulo, bloco, busca, quem, vistos, trazido);

@@ -183,11 +183,15 @@ impl Documento {
         self.trocar_texto(&t, window, cx);
     }
 
-    /// O disco tem o mesmo texto com outro fim de linha ou outro somente leitura: a base e o editor acompanham, o rascunho
-    /// fica.
-    pub fn adotar_disco(&mut self, texto: String, read_only: bool, cx: &mut App) {
+    /// O disco tem o mesmo texto, talvez com outro fim de linha (a gravação compara byte a byte) ou outro somente leitura: a
+    /// base e o editor acompanham, o rascunho fica. Devolve se algo mudou.
+    pub fn adotar_disco(&mut self, texto: String, read_only: bool, cx: &mut App) -> bool {
+        if self.buffer.raw() == texto && self.buffer.read_only() == read_only {
+            return false;
+        }
         self.buffer.adotar_disco(texto, read_only);
         self.editor.update(cx, |s, cx| s.set_readonly(read_only, cx));
+        true
     }
 
     /// Caminho mudou (renomear, salvar como): troca a linguagem.

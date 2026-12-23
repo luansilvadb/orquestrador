@@ -111,6 +111,17 @@ enum Situacao {
     Grande,
 }
 
+impl Situacao {
+    /// O arquivo lido, se é texto que se mostra; senão, por que não.
+    fn do_lido(r: Result<files::Content, String>) -> Result<files::Content, Situacao> {
+        match r.map_err(Situacao::Erro)? {
+            f if f.binary => Err(Situacao::Binario),
+            f if f.too_large => Err(Situacao::Grande),
+            f => Ok(f),
+        }
+    }
+}
+
 /// Versão do disco diferente de um rascunho sujo: a tela oferece comparar, nunca troca sozinha.
 #[derive(Clone, Debug, PartialEq)]
 struct VersaoDisco {
@@ -1203,8 +1214,8 @@ impl AreaEditor {
         .detach();
     }
 
-    /// O disco respondeu `r` sobre `lido` (`raw_antes` era a base quando a leitura começou). Sem documento, abre; limpo,
-    /// troca o texto; sujo e diferente, oferece comparar.
+    /// O disco respondeu `r` sobre `lido` (`raw_antes` era a base quando a leitura começou). Se a resposta ainda vale e é
+    /// texto, a aba sem documento o abre, e a que já tem o confronta.
     pub(super) fn aplicar_leitura(
         &mut self, doc_id: &str, (lido, r): (&str, Result<files::Content, String>), raw_antes: Option<String>,
         revelar: Option<(u64, u64)>, window: &mut Window, cx: &mut Context<Self>,
@@ -1220,10 +1231,9 @@ impl AreaEditor {
         if e.gravando.is_some() || e.doc.as_ref().map(|d| d.buffer.raw()) != raw_antes.as_deref() {
             return;
         }
-        let f = match r {
-            Ok(f) if !f.binary && !f.too_large => f,
-            r => {
-                let s = r.map_or_else(Situacao::Erro, |f| if f.binary { Situacao::Binario } else { Situacao::Grande });
+        let f = match Situacao::do_lido(r) {
+            Ok(f) => f,
+            Err(s) => {
                 if e.disco.take().is_some() || e.situacao.as_ref() != Some(&s) {
                     e.situacao = Some(s);
                     cx.notify();
@@ -1234,20 +1244,23 @@ impl AreaEditor {
         if e.situacao.take().is_some() {
             cx.notify();
         }
-        let Some(d) = e.doc.as_mut() else {
-            self.instalar_documento(Buffer::do_disco(doc_id, &caminho, f.text, f.bom, f.read_only), window, cx);
-            if let (Some((l, col)), Some(d)) = (revelar, self.doc(doc_id)) {
-                d.revelar(l, col, window, cx);
-            }
-            return cx.notify();
-        };
+        if e.doc.is_some() {
+            return self.confrontar_disco(doc_id, f, window, cx);
+        }
+        self.instalar_documento(Buffer::do_disco(doc_id, &caminho, f.text, f.bom, f.read_only), window, cx);
+        if let (Some((l, col)), Some(d)) = (revelar, self.doc(doc_id)) {
+            d.revelar(l, col, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// O disco tem o texto `f` e a aba já tem documento. Com o mesmo texto, o rascunho e o erro de gravação ficam; limpo,
+    /// troca o texto; sujo e diferente, oferece comparar.
+    fn confrontar_disco(&mut self, doc_id: &str, f: files::Content, window: &mut Window, cx: &mut Context<Self>) {
+        let e = self.estado(doc_id);
+        let Some(d) = e.doc.as_mut() else { return };
         if d.buffer.mesmo_texto(&f.text, f.bom) {
-            // A base acompanha o fim de linha do disco (a gravação compara byte a byte) e o somente leitura dele. O rascunho
-            // e o erro de gravação ficam.
-            let adotou = d.buffer.raw() != f.text || d.buffer.read_only() != f.read_only;
-            if adotou {
-                d.adotar_disco(f.text, f.read_only, cx);
-            }
+            let adotou = d.adotar_disco(f.text, f.read_only, cx);
             if e.disco.take().is_some() || adotou {
                 cx.notify();
             }

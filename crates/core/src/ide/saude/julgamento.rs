@@ -64,6 +64,17 @@ impl Cena<'_> {
         excluido(self.excluidas, caminho)
     }
 
+    /// Se o alvo existe no projeto e não está numa pasta excluída.
+    fn na_analise(&self, alvo: &str) -> bool {
+        existe(&self.projeto, alvo) && !self.excluido(alvo)
+    }
+
+    /// O módulo de um alvo que está na análise e do outro lado da fronteira da pasta `origem`.
+    fn do_outro_lado(&self, origem: &str, alvo: &str) -> Option<String> {
+        let destino = alvo.strip_suffix('/').unwrap_or_else(|| pasta_de(alvo));
+        (destino != origem && self.na_analise(alvo)).then(|| destino.to_string())
+    }
+
     /// O que vale, nesta análise, da resolução que o leitor deu: ele não sabe das pastas excluídas nem do que existe.
     fn conferir(&self, resolucao: Resolucao, leitor: usize) -> Resolucao {
         match resolucao {
@@ -140,15 +151,8 @@ impl Cena<'_> {
         let ledor = self.leitores[leitor].as_ref();
         ledor.consultas();
         let origem = pasta_de(rel);
-        // O módulo de um alvo que está na análise e do outro lado da fronteira do arquivo.
-        let cruza = |alvo: &str| {
-            let destino = alvo.strip_suffix('/').unwrap_or_else(|| pasta_de(alvo));
-            (existe(&self.projeto, alvo) && !self.excluido(alvo) && destino != origem).then(|| destino.to_string())
-        };
-        let na_analise = |ponto: &Ponto| {
-            let alvo = ponto.lugar.split("::").next().unwrap_or(&ponto.lugar);
-            existe(&self.projeto, alvo) && !self.excluido(alvo)
-        };
+        let cruza = |alvo: &str| self.do_outro_lado(origem, alvo);
+        let na_analise = |ponto: &Ponto| self.na_analise(ponto.lugar.split("::").next().unwrap_or(&ponto.lugar));
         let achado = |alvo: &str, forma: Forma| {
             let destino = cruza(alvo)?;
             let localidade = localidade(self.leitores, self.com_pacote, rel, &destino);

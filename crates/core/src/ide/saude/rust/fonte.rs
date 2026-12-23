@@ -59,6 +59,13 @@ pub(super) struct Fonte {
     pub com_erro: bool,
 }
 
+impl Fonte {
+    /// Se o nome que o `use` traz vale em `bloco`: está escrito nele, ou numa macro dentro dele (`Escopo::dono`).
+    pub(super) fn vale_em(&self, uso: &Uso, bloco: usize) -> bool {
+        self.escopos[uso.escopo].dono == Some(bloco)
+    }
+}
+
 /// Uma chamada com muitos argumentos posicionais, como está escrita.
 pub(super) struct Chamada {
     pub escopo: usize,

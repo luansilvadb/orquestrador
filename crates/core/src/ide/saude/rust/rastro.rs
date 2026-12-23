@@ -212,7 +212,7 @@ impl<'a> Busca<'a, '_> {
                 self.passa(no);
                 achado = true;
             }
-            let repassa = |u: &&Uso| u.nome.as_deref() == Some(nome) && fonte.escopos[u.escopo].dono == Some(bloco) && indice.alcanca(&u.vis, no, de);
+            let repassa = |u: &&Uso| u.nome.as_deref() == Some(nome) && fonte.vale_em(u, bloco) && indice.alcanca(&u.vis, no, de);
             for uso in fonte.usos.iter().filter(repassa) {
                 self.passa(no);
                 achado = true;
@@ -227,7 +227,7 @@ impl<'a> Busca<'a, '_> {
             for &no in &variantes {
                 let Some(arquivo) = self.arquivo(no) else { continue };
                 let (fonte, bloco, de) = (arquivo.fonte, indice.nos[no].escopo, self.de);
-                let curinga = |u: &&Uso| u.nome.is_none() && fonte.escopos[u.escopo].dono == Some(bloco) && indice.alcanca(&u.vis, no, de);
+                let curinga = |u: &&Uso| u.nome.is_none() && fonte.vale_em(u, bloco) && indice.alcanca(&u.vis, no, de);
                 for uso in fonte.usos.iter().filter(curinga) {
                     match self.pelo_glob(&arquivo, no, uso, nome) {
                         Trouxe::Sim => {
