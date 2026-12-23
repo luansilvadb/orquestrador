@@ -1,12 +1,25 @@
-# Publica a versão X.Y.Z: confere, testa, compila, empacota com o Velopack, faz o push da main e sobe a release no GitHub.
-# Uso: ./publicar.ps1 0.7.0 (PowerShell 7). Pede `gh` logado e `vpk` 1.2.161, a mesma versão do crate `velopack`
-# (`dotnet tool install -g vpk --version 1.2.161`).
-param([Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Versao)
+# Publica a versão seguinte à da última tag: confere, testa, compila, empacota com o Velopack, faz o push da main e
+# sobe a release no GitHub.
+# Uso: ./publicar.ps1 [patch|minor|major] (PowerShell 7; o padrão é `patch`). Pede .NET SDK 8 ou mais novo e `gh`
+# logado; o `vpk`, o próprio script baixa para `target/`, na versão do crate `velopack`.
+param([ValidateSet('patch', 'minor', 'major')][string]$Parte = 'patch')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location $PSScriptRoot
 
 if ((git branch --show-current) -ne 'main' -or (git status --porcelain)) { throw 'Publique da main, sem mudanças pendentes.' }
+
+git fetch --tags
+# A de maior versão: com duas tags no mesmo commit, o `git describe` pode devolver a errada.
+$ultima = git for-each-ref --count=1 --sort=-v:refname --format='%(refname:short)' 'refs/tags/v*'
+$x, $y, $z = [int[]]$ultima.TrimStart('v').Split('.')
+$versao = @{ patch = "$x.$y.$($z + 1)"; minor = "$x.$($y + 1).0"; major = "$($x + 1).0.0" }[$Parte]
+Write-Host "Última versão: $ultima. Nova: v$versao."
+
+# O `vpk` é o do projeto, na versão do crate `velopack`: o global fica como está.
+$velopack = (Select-String '^velopack = "=(.+)"' crates/app/Cargo.toml).Matches.Groups[1].Value
+$vpk = "target/vpk-$velopack/vpk.exe"
+if (-not (Test-Path $vpk)) { dotnet tool install vpk --version $velopack --tool-path (Split-Path $vpk) }
 
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -20,14 +33,12 @@ cargo build --release --locked -p orquestrador-app `
 $saida = 'target/publicar'
 Remove-Item -Recurse -Force $saida -ErrorAction Ignore
 $null = New-Item -ItemType Directory "$saida/app"
-git fetch --tags
-$ultima = git describe --tags --abbrev=0
 git log "$ultima..HEAD" --no-merges --format='- %s' --output="$saida/notas.md"
 
 Copy-Item target/release/orquestrador.exe "$saida/app"
-vpk pack -u OrquestradorApp -v $Versao -p "$saida/app" -e orquestrador.exe -o "$saida/pacote" --packTitle Orquestrador `
+& $vpk pack -u OrquestradorApp -v $versao -p "$saida/app" -e orquestrador.exe -o "$saida/pacote" --packTitle Orquestrador `
     --packAuthors luansilvadb -i crates/app/empacotamento/icon.ico --releaseNotes "$saida/notas.md" --noPortable
 
 git push origin main
-vpk upload github -o "$saida/pacote" --repoUrl https://github.com/luansilvadb/orquestrador --token (gh auth token) --publish `
-    --tag "v$Versao" --releaseName "Orquestrador v$Versao" --targetCommitish (git rev-parse HEAD)
+& $vpk upload github -o "$saida/pacote" --repoUrl https://github.com/luansilvadb/orquestrador --token (gh auth token) --publish `
+    --tag "v$versao" --releaseName "Orquestrador v$versao" --targetCommitish (git rev-parse HEAD)

@@ -42,7 +42,9 @@ cargo test --workspace
 ## Publicar uma versão
 
 ```powershell
-./publicar.ps1 0.7.0
+./publicar.ps1          # patch (padrão): sobe o Z de vX.Y.Z
+./publicar.ps1 minor    # sobe o Y e zera o Z
+./publicar.ps1 major    # sobe o X e zera o Y e o Z
 ```
 
-Pede PowerShell 7, `gh` logado e `vpk` 1.2.161 (`dotnet tool install -g vpk --version 1.2.161`). A versão tem de ser maior que a última, e as notas da release são os títulos dos commits desde a última tag. Uma falha no meio do envio deixa um rascunho no GitHub: apague-o antes de rodar de novo.
+Pede PowerShell 7, .NET SDK 8 ou mais novo e `gh` logado (o `vpk` o script baixa sozinho). As notas da release são os títulos dos commits desde a última tag. Uma falha no meio do envio deixa um rascunho no GitHub: apague-o antes de rodar de novo.
