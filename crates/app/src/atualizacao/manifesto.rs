@@ -1,6 +1,5 @@
-//! O `latest.json` e a assinatura, com as regras do `tauri-plugin-updater` 2.14 (o mesmo `minisign-verify`):
-//! plataforma `windows-x86_64-nsis` ou `windows-x86_64`, versão só maior e `version:` assinada igual à anunciada.
-use base64::{engine::general_purpose::STANDARD, Engine};
+//! O `latest.json`: plataforma `windows-x86_64-nsis` ou `windows-x86_64`, e versão só maior. O instalador não é conferido
+//! por assinatura: vale o que está na release do GitHub, por HTTPS. O campo `signature`, se vier, é ignorado.
 use semver::Version;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -12,7 +11,6 @@ pub const ALVOS: [&str; 2] = ["windows-x86_64-nsis", "windows-x86_64"];
 pub struct Lancamento {
     pub versao: Version,
     pub url: String,
-    pub assinatura: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -21,14 +19,11 @@ pub enum Erro {
     Formato(String),
     /// Versão superior sem entrada para o Windows.
     SemPlataforma,
-    /// Assinatura inválida, de outra chave ou de outra versão.
-    Assinatura(String),
 }
 
 #[derive(Deserialize)]
 struct Entrada {
     url: String,
-    signature: String,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +32,6 @@ struct Bruto {
     version: String,
     platforms: Option<HashMap<String, Entrada>>,
     url: Option<String>,
-    signature: Option<String>,
 }
 
 fn versao(s: &str) -> Result<Version, Erro> {
@@ -51,52 +45,21 @@ pub fn ler(json: &str, atual: &str) -> Result<Option<Lancamento>, Erro> {
     if v <= versao(atual)? {
         return Ok(None);
     }
-    let (url, assinatura) = match b.platforms {
-        Some(mut p) => {
-            let e = ALVOS.iter().find_map(|a| p.remove(*a)).ok_or(Erro::SemPlataforma)?;
-            (e.url, e.signature)
-        }
-        None => match (b.url, b.signature) {
-            (Some(u), Some(s)) => (u, s),
-            _ => return Err(Erro::Formato("sem `platforms` nem `url`/`signature`".into())),
-        },
+    let url = match b.platforms {
+        Some(mut p) => ALVOS.iter().find_map(|a| p.remove(*a)).ok_or(Erro::SemPlataforma)?.url,
+        None => b.url.ok_or_else(|| Erro::Formato("sem `platforms` nem `url`".into()))?,
     };
-    Ok(Some(Lancamento { versao: v, url, assinatura }))
-}
-
-fn b64_texto(s: &str) -> Result<String, Erro> {
-    let bytes = STANDARD.decode(s.trim()).map_err(|e| Erro::Assinatura(format!("base64: {e}")))?;
-    String::from_utf8(bytes).map_err(|_| Erro::Assinatura("base64 não é texto".into()))
-}
-
-/// Confere `dados` contra a assinatura com a chave pública (ambas em base64, como no `tauri.conf.json`) e exige a
-/// versão assinada igual à anunciada (`requireSignedVersion`).
-pub fn verificar(dados: &[u8], assinatura: &str, pubkey: &str, anunciada: &Version) -> Result<(), Erro> {
-    let pk = minisign_verify::PublicKey::decode(&b64_texto(pubkey)?).map_err(|e| Erro::Assinatura(e.to_string()))?;
-    let sig = minisign_verify::Signature::decode(&b64_texto(assinatura)?).map_err(|e| Erro::Assinatura(e.to_string()))?;
-    pk.verify(dados, &sig, true).map_err(|e| Erro::Assinatura(e.to_string()))?;
-    let assinada = sig.trusted_comment().split('\t').find_map(|c| c.strip_prefix("version:"));
-    match assinada.map(versao) {
-        Some(Ok(v)) if &v == anunciada => Ok(()),
-        Some(_) => Err(Erro::Assinatura(format!("versão assinada {} difere da anunciada {anunciada}", assinada.unwrap()))),
-        None => Err(Erro::Assinatura("assinatura sem versão".into())),
-    }
+    Ok(Some(Lancamento { versao: v, url }))
 }
 
 #[cfg(test)]
 mod testes {
     use super::*;
 
-    // Par minisign gerado só para estes testes (senha vazia); a assinatura cobre `DADOS` com `version:0.2.0`.
-    const PUB: &str = include_str!("teste/chave.pub");
-    const SIG: &str = include_str!("teste/dados.sig");
-    const SIG_OUTRA_VERSAO: &str = include_str!("teste/dados-0.1.0.sig");
-    const DADOS: &[u8] = include_bytes!("teste/dados.bin");
-
     fn manifesto(versao: &str, plataforma: &str) -> String {
         serde_json::json!({
             "version": versao, "notes": "n", "pub_date": "2026-11-15T00:00:00Z",
-            "platforms": { plataforma: { "url": "https://x/Orquestrador_0.2.0_x64-setup.exe", "signature": SIG.trim() } }
+            "platforms": { plataforma: { "url": "https://x/Orquestrador_0.2.0_x64-setup.exe" } }
         })
         .to_string()
     }
@@ -120,17 +83,16 @@ mod testes {
 
     #[test]
     fn manifesto_dinamico_tambem_vale() {
-        let j = serde_json::json!({ "version": "0.2.0", "url": "https://x/a.exe", "signature": "s" }).to_string();
+        let j = serde_json::json!({ "version": "0.2.0", "url": "https://x/a.exe" }).to_string();
         assert_eq!(ler(&j, "0.1.48").unwrap().unwrap().url, "https://x/a.exe");
     }
 
     #[test]
-    fn assinatura_confere_e_amarra_a_versao() {
-        let v = Version::parse("0.2.0").unwrap();
-        assert_eq!(verificar(DADOS, SIG, PUB, &v), Ok(()));
-        assert!(matches!(verificar(b"outro", SIG, PUB, &v), Err(Erro::Assinatura(_))), "dados trocados");
-        assert!(matches!(verificar(DADOS, SIG, PUB, &Version::parse("0.3.0").unwrap()), Err(Erro::Assinatura(_))));
-        assert!(matches!(verificar(DADOS, SIG_OUTRA_VERSAO, PUB, &v), Err(Erro::Assinatura(_))), "assinatura antiga reaproveitada");
-        assert!(matches!(verificar(DADOS, SIG, super::super::PUBKEY_OFICIAL, &v), Err(Erro::Assinatura(_))), "outra chave");
+    fn com_assinatura_ou_sem_e_o_mesmo_lancamento() {
+        let com = serde_json::json!({
+            "version": "0.2.0",
+            "platforms": { "windows-x86_64": { "url": "https://x/Orquestrador_0.2.0_x64-setup.exe", "signature": "qualquer" } }
+        });
+        assert_eq!(ler(&com.to_string(), "0.1.48"), ler(&manifesto("0.2.0", "windows-x86_64"), "0.1.48"));
     }
 }

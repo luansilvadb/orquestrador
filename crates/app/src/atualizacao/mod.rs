@@ -1,23 +1,17 @@
 //! Atualização na abertura (porte do updater do 0.1.48 sem o `tauri-plugin-updater`): consulta o `latest.json`
-//! da última release estável, baixa a versão superior, valida a assinatura, instala em silêncio e o instalador reabre
-//! o app. Em dia, o portão segue para os CLIs. O canal, a chave e a versão podem ser trocados na compilação
-//! (`ORQ_ATUALIZACAO_URL`, `ORQ_ATUALIZACAO_CHAVE`, `ORQ_VERSAO`), só para o teste de ponta a ponta.
+//! da última release estável, baixa a versão superior, instala em silêncio e o instalador reabre o app. Em dia, o portão
+//! segue para os CLIs. O canal e a versão podem ser trocados na compilação (`ORQ_ATUALIZACAO_URL`, `ORQ_VERSAO`), só para
+//! o teste de ponta a ponta.
 pub mod manifesto;
 
 use std::io::Read;
 use std::time::Duration;
 
 pub const URL_OFICIAL: &str = "https://github.com/luansilvadb/orquestrador/releases/latest/download/latest.json";
-/// A chave do updater do 0.1.48 (`empacotamento/compat-tauri/updater-0.1.48.json`).
-pub const PUBKEY_OFICIAL: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJCQkRCMUY4N0Q1NUIzNTUKUldSVnMxVjkrTEc5SzFhUU1pR004UE8yUVI3VTAwQnBLaHkrNVVVUDYyVGovZGNaT0cvTmVHSkgK";
 
 pub const URL: &str = match option_env!("ORQ_ATUALIZACAO_URL") {
     Some(u) => u,
     None => URL_OFICIAL,
-};
-pub const PUBKEY: &str = match option_env!("ORQ_ATUALIZACAO_CHAVE") {
-    Some(k) => k,
-    None => PUBKEY_OFICIAL,
 };
 pub const VERSAO: &str = match option_env!("ORQ_VERSAO") {
     Some(v) => v,
@@ -48,7 +42,6 @@ pub fn rodada(mut avisar: impl FnMut(Fase)) -> Result<(), String> {
     let Some(l) = lancamento else { return Ok(()) };
     let versao = l.versao.to_string();
     let dados = baixar(&l.url, |baixado, total| avisar(Fase::Baixando { versao: versao.clone(), baixado, total }))
-        .and_then(|d| manifesto::verificar(&d, &l.assinatura, PUBKEY, &l.versao).map(|_| d).map_err(explicar_manifesto))
         .map_err(|e| format!("Não foi possível baixar a atualização {versao}: {e}."))?;
     avisar(Fase::Instalando { versao: versao.clone() });
     instalar(&versao, &dados).map_err(|e| format!("Não foi possível instalar a atualização {versao}: {e}."))?;
@@ -117,7 +110,6 @@ fn explicar_rede(e: ureq::Error, consulta: bool) -> String {
 
 fn explicar_manifesto(e: manifesto::Erro) -> String {
     match e {
-        manifesto::Erro::Assinatura(_) => "a assinatura da atualização não confere, então ela foi recusada".into(),
         manifesto::Erro::SemPlataforma => "a versão publicada não tem instalador para Windows".into(),
         manifesto::Erro::Formato(d) => format!("o manifesto da versão é inválido ({d})"),
     }
@@ -128,22 +120,16 @@ mod testes {
     use super::*;
 
     #[test]
-    fn canal_e_chave_sao_os_do_tauri() {
-        use base64::Engine;
+    fn canal_e_o_do_tauri() {
         assert_eq!(URL, URL_OFICIAL, "o build de teste não troca o canal");
-        assert_eq!(PUBKEY, PUBKEY_OFICIAL);
-        // O mesmo canal, a mesma chave e as regras do updater do 0.1.48.
+        // O mesmo canal e as regras do updater do 0.1.48.
         let c: serde_json::Value =
             serde_json::from_str(include_str!("../../empacotamento/compat-tauri/updater-0.1.48.json")).unwrap();
         let u = &c["updater"];
         assert_eq!(u["endpoints"], serde_json::json!([URL_OFICIAL]), "só a última release publicada");
-        assert_eq!(u["pubkey"], PUBKEY_OFICIAL);
         assert_eq!(c["identifier"], "dev.luansilvadb.orquestrador");
-        assert_eq!(u["requireSignedVersion"], true);
         assert_eq!(u["allowDowngrades"], false);
         assert_eq!(u["windows"]["installMode"], "quiet");
-        let chave = base64::engine::general_purpose::STANDARD.decode(PUBKEY_OFICIAL).unwrap();
-        assert!(String::from_utf8(chave).unwrap().starts_with("untrusted comment: minisign public key: "));
     }
 
     #[test]
@@ -151,7 +137,7 @@ mod testes {
         assert_eq!(explicar_rede(ureq::Error::StatusCode(404), true), "nenhuma versão estável publicada foi encontrada");
         assert_eq!(explicar_rede(ureq::Error::StatusCode(404), false), "o servidor recusou o download (HTTP 404)");
         assert_eq!(explicar_rede(ureq::Error::HostNotFound, true), "sem conexão com o GitHub");
-        assert!(explicar_manifesto(manifesto::Erro::Assinatura("x".into())).contains("assinatura"));
+        assert_eq!(explicar_manifesto(manifesto::Erro::SemPlataforma), "a versão publicada não tem instalador para Windows");
     }
 
     /// Servidor local de uma resposta por conexão, para a rodada sem rede.
@@ -181,5 +167,18 @@ mod testes {
         assert_eq!(avisos.last(), Some(&(600 * 1024, Some(600 * 1024))));
         assert!(avisos.len() >= 3, "{avisos:?}");
         assert_eq!(baixar(&end, |_, _| {}).unwrap_err(), "o servidor recusou o download (HTTP 500)");
+    }
+    /// Sem assinatura, é isto que impede de instalar um arquivo pela metade: a conexão que cai no meio é erro.
+    #[test]
+    fn download_cortado_e_recusado() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let end = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = std::io::Read::read(&mut s, &mut [0u8; 4096]);
+            let _ = std::io::Write::write_all(&mut s, b"HTTP/1.1 200 X\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nmetade");
+        });
+        let e = baixar(&end, |_, _| {}).unwrap_err();
+        assert!(e.starts_with("falha de rede ("), "{e}");
     }
 }
