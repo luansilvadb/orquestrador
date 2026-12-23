@@ -305,7 +305,7 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
             .collect();
         let refs: Vec<&Aresta> = arestas.iter().collect();
         let mut diagnostico = Diagnostico::default();
-        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &refs, &[], &[], &Default::default()), 0, &mut diagnostico);
+        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &refs, &[], &[], &Default::default()), Some(0), &mut diagnostico).0;
 
         let mut todas_as_comuns = BTreeMap::new();
         for (&pasta, destinos) in &por_pasta {

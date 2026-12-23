@@ -2,7 +2,7 @@
 //! `xtask`. A rota não julga nem diz o que fazer: dá os números e a partida de cada pasta (`partida.rs`).
 use super::caminho::{nome_de, sob};
 use super::partida::{Acompanhamento, Partida};
-use super::{Config, Dependencia, Localidade, Modulo, Posicao, DIAS};
+use super::{Config, Dependencia, Localidade, Medido, Modulo, Posicao, DIAS};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -69,6 +69,7 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
             let _ = writeln!(t, "Partida: {}", partida.linha());
             t.extend(partida.linha_das_funcoes().map(|linha| format!("Partida das funções: {linha}\n")));
         }
+        t.push_str(&pioras(m));
         let a = &m.acoplamento;
         if a.viola {
             let _ = writeln!(t, "Acoplamento eferente (Ce): {}.", quantos(a.valor, "área", "áreas"));
@@ -124,6 +125,23 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
             let comuns: Vec<String> = a.comuns.iter().map(|area| nome(area)).collect();
             let _ = writeln!(t, "Comuns ao projeto, fora da conta de áreas: {}", comuns.join(", "));
         }
+    }
+    t
+}
+
+/// O que passou da referência, um por linha; vazio quando nada passou.
+fn pioras(m: &Modulo) -> String {
+    if m.pioras.is_empty() {
+        return String::new();
+    }
+    let mut t = String::from("Piorou desde a referência (o melhor valor que cada item já teve):\n");
+    for piora in &m.pioras {
+        let onde = match &piora.medido {
+            Medido::Funcao { arquivo, linha, .. } => format!("complexidade de {} ({}:{linha})", piora.titulo(), nome_de(arquivo)),
+            _ => piora.titulo().to_lowercase(),
+        };
+        let porque = piora.porque().map_or(String::new(), |porque| format!(" ({porque})"));
+        let _ = writeln!(t, "- {onde}: {}{porque}", piora.numeros());
     }
     t
 }

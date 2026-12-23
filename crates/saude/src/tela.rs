@@ -1,6 +1,7 @@
 //! A tela Saúde: cabeçalho com "Adicionar tudo ao Chat" e a configuração, a lista das pastas com as medidas delas e o
 //! detalhe de uma. A análise roda no motor do core, fora da thread da interface, a cada rodada da sondagem, e só com a
-//! rota aberta. A complexidade × mudança vem depois e à parte (`cruzar`): ela lê o histórico do Git, e o resto não espera.
+//! rota aberta. A comparação com a referência e a complexidade × mudança vêm depois e à parte (`cruzar`): elas usam o Git, e
+//! o resto não espera.
 use crate::logica::{self, Ajustes, Cruzamento, Estado, PreferenciaSaude, Recusa};
 use gpui_kit::base::{ObservedTextElement, TestTextExt};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -9,7 +10,10 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
     Stateful, Task, TestSupportExt, WeakEntity, Window,
 };
-use orquestrador_core::ide::saude::{com_funcoes, diagnostico_das_funcoes, Analisador, Config, Historico, Modulo, Mudancas, Resultado, SemHistorico};
+use orquestrador_core::ide::saude::{
+    com_funcoes, com_pioras, diagnostico_das_funcoes, Analisador, Comparacao, Config, Historico, Medida as MedidaCrua, Modulo, Mudancas, Piora, Referencia,
+    Resultado, SemHistorico,
+};
 use orquestrador_ui::avisos::{self, Aviso};
 use orquestrador_ui::estado;
 use orquestrador_ui::icones_arquivo::icone_arquivo;
@@ -25,6 +29,7 @@ mod icones {
     pub const CHAT: &str = "icons/message-square-plus.svg";
     pub const CONFIGURAR: &str = "icons/sliders-horizontal.svg";
     pub const SETA: &str = "icons/chevron-right.svg";
+    pub const ABERTO: &str = "icons/chevron-down.svg";
     pub const VOLTAR: &str = "icons/chevron-left.svg";
     pub const MENOS: &str = "icons/minus.svg";
     pub const MAIS: &str = "icons/plus.svg";
@@ -52,14 +57,24 @@ pub struct TelaSaude {
     /// Fica fora daqui enquanto uma rodada o usa; guarda o estado entre elas.
     analisador: Option<Analisador>,
     resultado: Option<Rc<Resultado>>,
-    /// A configuração com que `resultado` foi feito (os `ajustes` podem já ser outros).
+    /// A configuração com que `resultado` foi feito (os `ajustes` podem já ser outros), com os limites que valeram.
     config: Config,
+    /// O que a análise mediu para a referência.
+    medida: MedidaCrua,
+    /// As pastas de terceiros que há no projeto (`logica::de_terceiros`).
+    terceiros: Vec<String>,
     /// Como o `analisador`: fica fora daqui enquanto uma leitura o usa.
     historico: Option<Historico>,
-    /// A leitura do histórico em curso; uma por vez.
+    /// Como o `historico`.
+    referencia: Option<Referencia>,
+    /// A comparação e a leitura do histórico em curso; uma por vez.
     leitura: Option<Task<()>>,
+    /// `None` até a primeira comparação.
+    comparacao: Option<Comparacao>,
+    /// O que a pessoa aceitou e a referência ainda não sabe.
+    aceites: Vec<Piora>,
     cruzamento: Cruzamento,
-    /// As pastas à vista: as de `resultado` com as funções de `cruzamento`.
+    /// As pastas à vista: as de `resultado` com as funções de `cruzamento` e o que piorou.
     modulos: Vec<Modulo>,
     /// Há um "Adicionar ao Chat" em andamento.
     enviando: bool,
@@ -72,6 +87,8 @@ pub struct TelaSaude {
     /// A última pasta clicada na lista.
     marcada: Option<String>,
     config_aberta: bool,
+    /// A parte do ⚙ com os limites.
+    avancado: bool,
     sobre_config: Gatilho,
     /// Nasce quando a rota abre pela primeira vez e vive enquanto o projeto é o ativo.
     sondagem: Option<Sondagem>,
@@ -101,8 +118,13 @@ impl TelaSaude {
             analisador: None,
             resultado: None,
             config: Config::default(),
+            medida: MedidaCrua::default(),
+            terceiros: Vec::new(),
             historico: None,
+            referencia: None,
             leitura: None,
+            comparacao: None,
+            aceites: Vec::new(),
             cruzamento: Cruzamento::default(),
             modulos: Vec::new(),
             enviando: false,
@@ -112,6 +134,7 @@ impl TelaSaude {
             expandidos: HashSet::new(),
             marcada: None,
             config_aberta: false,
+            avancado: false,
             sobre_config: Gatilho::default(),
             sondagem: None,
             rota_aberta: false,
@@ -175,7 +198,10 @@ impl TelaSaude {
         self.analisador = None;
         self.resultado = None;
         self.historico = None;
+        self.referencia = None;
         self.leitura = None;
+        self.comparacao = None;
+        // Os `aceites` ficam: os que a referência ainda não levou valem quando o projeto voltar.
         self.cruzamento = Cruzamento::default();
         self.modulos.clear();
         self.erro = None;
@@ -184,6 +210,7 @@ impl TelaSaude {
         self.expandidos.clear();
         self.marcada = None;
         self.config_aberta = false;
+        self.avancado = false;
         self.rota_aberta = false;
         cx.notify();
     }
@@ -194,11 +221,12 @@ impl TelaSaude {
             return Task::ready(());
         }
         let mut analisador = self.analisador.take().unwrap_or_else(|| Analisador::novo(self.raiz.clone()));
-        let config = self.ajustes.config();
-        let usada = config.clone();
+        self.terceiros = logica::de_terceiros(&self.raiz);
+        let (limite, excluidas) = (self.ajustes.areas, self.ajustes.fora(&self.terceiros));
+        let usadas = excluidas.clone();
         let (envio, recebo) = async_channel::unbounded();
         let analise = cx.background_spawn(async move {
-            let resultado = analisador.analisar(&config, |feitos, total| {
+            let resultado = analisador.analisar_com_medida(limite, &excluidas, |feitos, total| {
                 let _ = envio.try_send((feitos, total));
             });
             drop(envio);
@@ -215,7 +243,7 @@ impl TelaSaude {
                 }
             }
             let (analisador, resultado) = analise.await;
-            let _ = this.update(cx, |this, cx| this.receber(analisador, usada, resultado, cx));
+            let _ = this.update(cx, |this, cx| this.receber(analisador, usadas, resultado, cx));
         })
     }
 
@@ -227,11 +255,13 @@ impl TelaSaude {
         }
     }
 
-    fn receber(&mut self, analisador: Analisador, config: Config, resposta: Result<Resultado, String>, cx: &mut Context<Self>) {
+    fn receber(&mut self, analisador: Analisador, excluidas: Vec<String>, resposta: Result<(Resultado, MedidaCrua), String>, cx: &mut Context<Self>) {
         self.analisador = Some(analisador);
         self.andamento = None;
         match resposta {
-            Ok(novo) => {
+            Ok((novo, medida)) => {
+                // O corte das funções só se sabe com o histórico; até lá vale o da leitura anterior.
+                let config = Config { limite: novo.limite, corte: self.ajustes.conta.unwrap_or(self.config.corte), excluidas };
                 let igual = self.erro.is_none()
                     // Mudam a mensagem no lugar da lista: a vazia diz o limite e quantas pastas não se avaliaram, e sem código
                     // as excluídas dizem por quê.
@@ -245,6 +275,7 @@ impl TelaSaude {
                 // Sempre o mais novo, pelo diagnóstico; a tela só redesenha quando muda o que ela mostra.
                 self.resultado = Some(Rc::new(novo));
                 self.config = config;
+                self.medida = medida;
                 let mudaram = self.juntar(cx);
                 self.cruzar(cx);
                 if igual && !mudaram {
@@ -261,31 +292,82 @@ impl TelaSaude {
         cx.notify();
     }
 
-    /// Lê no Git quanto mudaram as funções complexas da última análise. Com uma leitura em curso não começa outra: a
-    /// rodada seguinte pede de novo. Sem commit nem mudança nelas, a resposta é a que já havia.
+    /// Compara a última análise com a referência e, depois, lê no Git quanto mudaram as funções complexas dela, o que na
+    /// primeira vez demora. Com uma leitura em curso não começa outra: a rodada seguinte pede de novo. Sem commit nem mudança,
+    /// as respostas são as que já havia.
     fn cruzar(&mut self, cx: &mut Context<Self>) {
         let Some(resultado) = self.resultado.clone().filter(|_| self.leitura.is_none()) else { return };
-        let mut historico = self.historico.take().unwrap_or_else(|| Historico::novo(self.raiz.clone()));
-        let (complexas, corte) = (resultado.complexas.clone(), self.config.corte);
-        let leitura = cx.background_spawn(async move {
-            let resposta = historico.cruzar(&complexas, corte);
-            (historico, resposta)
+        let historico = self.historico.take().unwrap_or_else(|| Historico::novo(self.raiz.clone()));
+        let mut referencia = self.referencia.take().unwrap_or_else(|| {
+            let dados = estado::pasta(cx).map(|pasta| pasta.join("saude"));
+            Referencia::nova(self.raiz.clone(), dados.as_deref())
+        });
+        let (medida, aceites) = (self.medida.clone(), self.aceites.clone());
+        let (complexas, corte) = (resultado.complexas.clone(), self.ajustes.conta);
+        let mostradas = resultado.violacoes.iter().map(|m| m.caminho.clone()).collect();
+        let comparacao = cx.background_spawn(async move {
+            let mut comparacao = referencia.comparar(&medida, &historico);
+            if !aceites.is_empty() {
+                // O que não foi ao disco fica na memória, e a comparação diz por quê.
+                for piora in &aceites {
+                    let _ = referencia.aceitar(piora);
+                }
+                comparacao = referencia.comparar(&medida, &historico);
+            }
+            (referencia, historico, comparacao, aceites.len())
         });
         self.leitura = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let (referencia, mut historico, comparacao, aceitos) = comparacao.await;
+            if this.update(cx, |this, cx| this.receber_comparacao(referencia, comparacao, aceitos, cx)).is_err() {
+                return;
+            }
+            let leitura = cx.background_spawn(async move {
+                let resposta = match corte {
+                    Some(corte) => historico.cruzar(&complexas, corte).map(|m| (corte, m)),
+                    None => historico.cruzar_calibrado(&complexas, mostradas),
+                };
+                (historico, resposta)
+            });
             let (historico, resposta) = leitura.await;
-            let _ = this.update(cx, |this, cx| this.receber_mudancas(historico, corte, resposta, cx));
+            let _ = this.update(cx, |this, cx| this.receber_mudancas(historico, resposta, cx));
         }));
     }
 
-    fn receber_mudancas(&mut self, historico: Historico, corte: usize, resposta: Result<Mudancas, SemHistorico>, cx: &mut Context<Self>) {
+    /// `aceitos` são quantos dos `aceites`, do começo, a referência já levou.
+    fn receber_comparacao(&mut self, referencia: Referencia, nova: Comparacao, aceitos: usize, cx: &mut Context<Self>) {
+        self.referencia = Some(referencia);
+        self.aceites.drain(..aceitos);
+        if aceitos > 0 || self.comparacao.as_ref() != Some(&nova) {
+            self.comparacao = Some(nova);
+            self.juntar(cx);
+            cx.notify();
+        }
+    }
+
+    fn receber_mudancas(&mut self, historico: Historico, resposta: Result<(usize, Mudancas), SemHistorico>, cx: &mut Context<Self>) {
         self.historico = Some(historico);
         self.leitura = None;
-        let novo = resposta.map_or_else(Cruzamento::Sem, |m| Cruzamento::Feito(corte, m));
+        if let Ok((corte, _)) = &resposta {
+            self.config.corte = *corte;
+        }
+        let novo = resposta.map_or_else(Cruzamento::Sem, |(corte, m)| Cruzamento::Feito(corte, m));
         if self.cruzamento != novo {
             self.cruzamento = novo;
             self.juntar(cx);
             cx.notify();
         }
+        if !self.aceites.is_empty() {
+            self.cruzar(cx);
+        }
+    }
+
+    /// O limite do que piorou passa a ser o valor de agora.
+    fn aceitar(&mut self, piora: Piora, cx: &mut Context<Self>) {
+        cx.emit(EventoSaude::Aviso(format!("Aceito: {} {}.", piora.titulo(), piora.numeros())));
+        self.aceites.push(piora);
+        self.juntar(cx);
+        self.cruzar(cx);
+        cx.notify();
     }
 
     /// Refaz as pastas à vista e diz se mudaram. Até a leitura seguinte, valem as funções da anterior, sem as dos arquivos que
@@ -294,7 +376,8 @@ impl TelaSaude {
         let Some(r) = &self.resultado else { return false };
         let arquivos: HashSet<&str> = r.complexas.iter().map(|c| c.arquivo.as_str()).collect();
         let funcoes: Vec<_> = self.cruzamento.funcoes().iter().filter(|f| arquivos.contains(f.arquivo.as_str())).cloned().collect();
-        let modulos = com_funcoes(&r.violacoes, &funcoes);
+        let pioras = self.comparacao.iter().flat_map(|c| &c.pioras).filter(|p| !self.aceites.contains(p));
+        let modulos = com_pioras(com_funcoes(&r.violacoes, &funcoes), &pioras.cloned().collect::<Vec<_>>());
         if modulos == self.modulos {
             return false;
         }
@@ -384,7 +467,14 @@ impl TelaSaude {
     }
 
     fn incluir(&mut self, pasta: &str, cx: &mut Context<Self>) {
-        self.ajustar(|a| logica::incluir(&mut a.excluidas, pasta), cx);
+        let de_terceiros = self.terceiros.iter().any(|t| t == pasta);
+        self.ajustar(
+            |a| {
+                logica::incluir(&mut a.excluidas, pasta);
+                a.com_terceiros |= de_terceiros;
+            },
+            cx,
+        );
     }
 
     /// O "Excluir pasta…" do ⚙: qualquer pasta do projeto, apareça ela na lista ou não. O ⚙ fica aberto, e a pasta
@@ -411,7 +501,7 @@ impl TelaSaude {
     }
 
     fn excluir_escolhida(&mut self, pasta: &Path, cx: &mut Context<Self>) {
-        match logica::escolhida(&self.chave(), &pasta.to_string_lossy(), &self.ajustes.excluidas) {
+        match logica::escolhida(&self.chave(), &pasta.to_string_lossy(), &self.ajustes.fora(&self.terceiros)) {
             Ok(modulo) => self.excluir(&modulo, cx),
             Err(recusa @ Recusa::JaExcluida(_)) => avisos::mostrar(Aviso::info(recusa.texto(), 4000), cx),
             Err(recusa) => avisos::mostrar(Aviso::alerta(recusa.texto(), 4000), cx),
@@ -557,7 +647,8 @@ impl TelaSaude {
             );
         }
         // Sem esta linha, uma lista sem funções pareceria dizer que não há nenhuma.
-        lista.children(self.cruzamento.pendencia().map(|texto| {
+        let aviso = self.comparacao.as_ref().and_then(|c| c.aviso.clone());
+        lista.children(aviso.into_iter().chain(self.cruzamento.pendencia()).map(|texto| {
             let texto = SharedString::from(texto);
             nota(texto.clone()).test_text(texto)
         }))
@@ -579,23 +670,34 @@ impl TelaSaude {
                 .child(img(icone_arquivo(&titulo, true, false)).size(px(15.)).flex_none())
                 .child(caminho_cortado(titulo.clone()).flex_1()),
         );
+        let risco = || div().mt(px(10.)).h(px(1.)).bg(cor::hairline());
+        let mut antes = false;
+        if !m.pioras.is_empty() {
+            corpo = corpo
+                .child(secao(logica::PIORAS, logica::frase_pioras(m.pioras.len()), logica::PORQUE_PIORAS, "Medidas"))
+                .children(self.pioras(m, cx));
+            antes = true;
+        }
         if m.acoplamento.viola {
             let frase = logica::frase_acoplamento(m.acoplamento.valor);
             corpo = corpo
+                .when(antes, |d| d.child(risco()))
                 .child(secao(logica::ACOPLAMENTO, frase, logica::PORQUE_ACOPLAMENTO, "Dependências"))
                 .children(self.dependencias(m, cx));
+            antes = true;
         }
         if m.coesao.viola {
             let frase = logica::frase_coesao(m.coesao.valor);
             corpo = corpo
-                .when(m.acoplamento.viola, |d| d.child(div().mt(px(10.)).h(px(1.)).bg(cor::hairline())))
+                .when(antes, |d| d.child(risco()))
                 .child(secao(logica::COESAO, frase, logica::PORQUE_COESAO, "Arquivos"))
                 .children(self.grupos(m, cx));
+            antes = true;
         }
         if !m.funcoes.is_empty() {
             let frase = logica::frase_funcoes(m.funcoes.len());
             corpo = corpo
-                .when(m.acoplamento.viola || m.coesao.viola, |d| d.child(div().mt(px(10.)).h(px(1.)).bg(cor::hairline())))
+                .when(antes, |d| d.child(risco()))
                 .child(secao(logica::FUNCOES, frase, logica::porque_funcoes(self.config.corte), "Funções"))
                 .children(self.funcoes(m, cx));
         }
@@ -607,6 +709,54 @@ impl TelaSaude {
                 .on_click(cx.listener(move |this, _, _, cx| this.adicionar_ao_chat(Some(&modulo), cx)))
                 .test_support(),
         )
+    }
+
+    /// Uma linha por medida que passou da referência: o que é e os números, e abaixo o lugar. O clique na função abre o arquivo
+    /// nela, e o "Aceitar" faz do valor de agora o limite.
+    fn pioras(&self, m: &Modulo, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let desenhar = |(i, (piora, p)): (usize, (&Piora, logica::LinhaDePiora))| {
+            let numeros = SharedString::from(p.numeros);
+            let nome = div().flex().items_baseline().gap(px(8.)).child(caminho_cortado(p.titulo).flex_1()).child(
+                div().flex_none().text_color(cor::text_secondary()).child(numeros.clone()).test_text(numeros),
+            );
+            let origem = p.origem.map(SharedString::from).map(|origem| {
+                div().min_w_0().truncate().text_size(px(11.5)).text_color(cor::text_tertiary()).child(origem.clone()).test_text(origem)
+            });
+            let piora = piora.clone();
+            let aceitar = div()
+                .id(("saude-aceitar", i))
+                .flex_none()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(tema::RAIO_SM)
+                .border_1()
+                .border_color(cor::borda_botao())
+                .text_size(px(11.5))
+                .text_color(cor::text_secondary())
+                .cursor_pointer()
+                .hover(|s| s.bg(cor::fill_hover()).text_color(cor::text_primary()))
+                .tooltip_texto("O limite passa a ser o valor de agora")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.aceitar(piora.clone(), cx);
+                }))
+                .child("Aceitar")
+                .test_support();
+            linha(("saude-piora", i))
+                .h_auto()
+                .py(px(5.))
+                .map(|d| match p.lugar {
+                    Some((caminho, linha)) => d.on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
+                        cx.emit(EventoSaude::AbrirArquivo { caminho: caminho.clone(), linha, coluna: 1, permanente: ev.click_count() >= 2 })
+                    })),
+                    None => d.cursor_default(),
+                })
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(nome).children(origem))
+                .child(aceitar)
+                .test_support()
+                .into_any_element()
+        };
+        m.pioras.iter().zip(logica::pioras(m)).enumerate().map(desenhar).collect()
     }
 
     /// Uma linha por área de destino; expandida, os arquivos da pasta analisada que dependem dela.
@@ -742,28 +892,38 @@ impl TelaSaude {
             Estado::SemArquivos => nota(logica::SEM_ARQUIVOS),
             Estado::Vazia => {
                 let nao_avaliadas = self.resultado.as_ref().map_or(0, |r| r.diagnostico.coesao_nao_avaliada.len());
-                let linhas = logica::vazia(self.config.limite, nao_avaliadas, &self.cruzamento).into_iter().map(SharedString::from);
+                let linhas = logica::vazia(self.config.limite, nao_avaliadas, &self.cruzamento, self.comparacao.as_ref()).into_iter().map(SharedString::from);
                 div().children(linhas.map(|texto| nota(texto.clone()).test_text(texto)))
             }
             Estado::Lista => self.lista(cx),
         }
     }
 
-    /// Um limite do ⚙: o rótulo, o número entre os botões e o padrão dele.
+    /// Um limite do ⚙: o rótulo e o número entre os botões, que o travam; ao lado, se é o automático ou como voltar a ele.
     fn limite(&self, cx: &mut Context<Self>, l: Limite) -> Div {
-        let Limite { botoes, rotulo, unidade, faixa: (menor, maior), passo, campo } = l;
-        let valor = *campo(&mut self.ajustes.clone());
+        let Limite { botoes, rotulo, unidade, usado, faixa: (menor, maior), passo, campo } = l;
+        let travado = *campo(&mut self.ajustes.clone());
+        let valor = travado.unwrap_or(usado);
         let botao = |id: &'static str, caminho: &'static str, para: Option<usize>, cx: &mut Context<Self>| {
             botao_icone(id, icone(caminho, 13., cor::text_secondary()), Medida::Pequena, para.is_some())
                 .border_1()
                 .border_color(cor::borda_botao())
-                .when_some(para, |d, para| d.on_click(cx.listener(move |this, _, _, cx| this.ajustar(|a| *campo(a) = para, cx))))
+                .when_some(para, |d, para| d.on_click(cx.listener(move |this, _, _, cx| this.ajustar(|a| *campo(a) = Some(para), cx))))
                 .test_support()
         };
-        let menos = botao(botoes[0], icones::MENOS, (valor > menor).then(|| valor.saturating_sub(passo).max(menor)), cx);
-        let mais = botao(botoes[1], icones::MAIS, (valor < maior).then(|| (valor + passo).min(maior)), cx);
+        let [menos, mais, automatico] = botoes;
+        let menos = botao(menos, icones::MENOS, (valor > menor).then(|| valor.saturating_sub(passo).max(menor)), cx);
+        let mais = botao(mais, icones::MAIS, (valor < maior).then(|| (valor + passo).min(maior)), cx);
         let numero = div().min_w(px(30.)).flex().justify_center().text_size(tema::TEXTO_BODY).text_color(cor::text_primary());
-        let padrao = format!("padrão {}", campo(&mut Ajustes::default()));
+        let ao_lado = div().id(automatico).ml_auto().text_size(px(11.5)).text_color(cor::text_tertiary());
+        let ao_lado = match travado {
+            None => ao_lado.child(logica::AUTOMATICO),
+            Some(_) => ao_lado
+                .cursor_pointer()
+                .hover(|s| s.text_color(cor::text_primary()))
+                .on_click(cx.listener(move |this, _, _, cx| this.ajustar(|a| *campo(a) = None, cx)))
+                .child("voltar ao automático"),
+        };
         let rotulo = em_partes(rotulo).mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM);
         div().child(rotulo.text_color(cor::text_secondary())).child(
             div()
@@ -774,7 +934,7 @@ impl TelaSaude {
                 .child(numero.child(valor.to_string()))
                 .child(mais)
                 .child(div().ml(px(2.)).child(unidade))
-                .child(div().ml_auto().text_size(px(11.5)).text_color(cor::text_tertiary()).child(padrao)),
+                .child(ao_lado.test_support()),
         )
     }
 
@@ -784,24 +944,27 @@ impl TelaSaude {
             div().mb(px(6.)).text_size(tema::TEXTO_LABEL).font_weight(FontWeight::MEDIUM).text_color(cor::text_secondary()).child(t)
         };
         let limite = self.limite(cx, Limite {
-            botoes: ["saude-menos", "saude-mais"],
+            botoes: ["saude-menos", "saude-mais", "saude-automatico"],
             rotulo: logica::LIMITE,
-            unidade: logica::palavra_area(self.ajustes.limite),
+            unidade: logica::palavra_area(self.ajustes.areas.unwrap_or(self.config.limite)),
+            usado: self.config.limite,
             faixa: (1, logica::LIMITE_MAXIMO),
             passo: 1,
-            campo: |a| &mut a.limite,
+            campo: |a| &mut a.areas,
         });
         let corte = self.limite(cx, Limite {
-            botoes: ["saude-corte-menos", "saude-corte-mais"],
+            botoes: ["saude-corte-menos", "saude-corte-mais", "saude-corte-automatico"],
             rotulo: logica::CORTE,
             unidade: "",
+            usado: self.config.corte,
             faixa: (logica::CORTE_MINIMO, logica::CORTE_MAXIMO),
             passo: logica::CORTE_PASSO,
-            campo: |a| &mut a.corte,
+            campo: |a| &mut a.conta,
         });
         let escolha = div().text_size(px(11.5)).text_color(cor::text_tertiary()).child(logica::SOBRE_OS_LIMITES);
         let mut excluidas = div().id("saude-excluidas").flex().flex_col().max_h(px(192.)).overflow_y_scroll();
-        for (i, pasta) in self.ajustes.excluidas.iter().enumerate() {
+        let fora = self.ajustes.fora(&self.terceiros);
+        for (i, pasta) in fora.iter().enumerate() {
             let alvo = pasta.clone();
             excluidas = excluidas.child(
                 div()
@@ -844,16 +1007,34 @@ impl TelaSaude {
                     cx.notify();
                 }
             }))
-            .child(limite)
-            .child(div().child(corte).child(escolha.mt(px(8.))))
             .child(
                 div().child(titulo("Pastas excluídas")).child(excluidas).child(
                     botao_largo("saude-excluir-pasta", icones::MAIS, "Excluir pasta…")
-                        .when(!self.ajustes.excluidas.is_empty(), |d| d.mt(px(6.)))
+                        .when(!fora.is_empty(), |d| d.mt(px(6.)))
                         .on_click(cx.listener(|this, _, _, cx| this.escolher_excluida(cx)))
                         .test_support(),
                 ),
             )
+            .child(
+                div()
+                    .id("saude-avancado")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_size(tema::TEXTO_LABEL)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cor::text_secondary())
+                    .hover(|s| s.text_color(cor::text_primary()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.avancado = !this.avancado;
+                        cx.notify();
+                    }))
+                    .child(icone(if self.avancado { icones::ABERTO } else { icones::SETA }, 13., cor::text_tertiary()))
+                    .child("Avançado: travar um limite")
+                    .test_support(),
+            )
+            .when(self.avancado, |d| d.child(limite).child(div().child(corte).child(escolha.mt(px(8.)))))
             .child(
                 botao_largo("saude-diagnostico", icones::COPIAR, "Copiar diagnóstico")
                     .when(self.resultado.is_none(), |d| d.opacity(0.35))
@@ -873,13 +1054,15 @@ impl TelaSaude {
 
 /// Um número do ⚙ (`TelaSaude::limite`).
 struct Limite {
-    /// O de menos e o de mais.
-    botoes: [&'static str; 2],
+    /// O de menos, o de mais e o de voltar ao automático.
+    botoes: [&'static str; 3],
     rotulo: [&'static str; 2],
     unidade: &'static str,
+    /// O da análise à vista: é o que se mostra sem nenhum travado.
+    usado: usize,
     faixa: (usize, usize),
     passo: usize,
-    campo: fn(&mut Ajustes) -> &mut usize,
+    campo: fn(&mut Ajustes) -> &mut Option<usize>,
 }
 
 /// Item do menu de contexto que roda na tela.
@@ -1281,10 +1464,13 @@ mod testes {
         vcx.update(|_, cx| tela.update(cx, |t, cx| t.excluir("src/soltos", cx)));
         desenhar(vcx);
         clicar(vcx, "saude-configurar");
+        clicar(vcx, "saude-avancado");
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.ajustar(|a| a.areas = Some(10), cx)));
+        desenhar(vcx);
         clicar(vcx, "saude-mais");
         // A pasta do teste não está num repositório: a tela diz que não leu o histórico, e não que nada passou.
         let sem_git = Cruzamento::Sem(SemHistorico::ForaDeRepositorio);
-        let linhas = |limite| logica::vazia(limite, 0, &sem_git);
+        let linhas = |limite| logica::vazia(limite, 0, &sem_git, Some(&Comparacao::default()));
         assert!(linhas(11)[3].ends_with("não verificada, porque a pasta não está num repositório Git."));
         for linha in linhas(11) {
             assert!(desenhado(vcx, &linha), "{linha}");
@@ -1369,13 +1555,102 @@ mod testes {
         let raiz = projeto_com_historico("corte", 3);
         let (tela, _, vcx) = montar(&raiz, cx);
         assert_eq!(titulos(&tela, vcx).len(), 3);
+        // Sem ninguém o travar, o corte desce até o menor que diz algo, porque a lista tem espaço.
+        vcx.update(|_, cx| assert_eq!((tela.read(cx).config.limite, tela.read(cx).config.corte), (1, 45)));
         clicar(vcx, "saude-configurar");
+        clicar(vcx, "saude-avancado");
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.ajustar(|a| a.conta = Some(100), cx)));
+        desenhar(vcx);
         // 35 × 3 = 105: com o limite em 110 ela não aparece mais, e as outras medidas continuam.
         clicar(vcx, "saude-corte-mais");
         assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
-        clicar(vcx, "saude-corte-menos");
+        clicar(vcx, "saude-corte-automatico");
         assert_eq!(titulos(&tela, vcx).len(), 3);
         vcx.update(|_, cx| assert_eq!(tela.read(cx).ajustes, Ajustes::default()));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[gpui_kit::test]
+    fn o_que_piorou_aparece_ate_ser_aceito(cx: &mut TestAppContext) {
+        let raiz = projeto_com_historico("piorou", 0);
+        let (tela, eventos, vcx) = montar(&raiz, cx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"], "a primeira análise é a referência");
+
+        // Um `if` a mais em `decidir`, e um nome a mais em `m0`, que não dependia de ninguém.
+        let texto = std::fs::read_to_string(raiz.join("src/regras/decidir.ts")).expect("ler");
+        std::fs::write(raiz.join("src/regras/decidir.ts"), texto.replacen("  if", "  if (a < 0) return 9;\n  if", 1)).expect("gravar");
+        std::fs::write(raiz.join("src/m0/x.ts"), "import { x as y } from '../m1/x';\nexport const x = y;\n").expect("gravar");
+        passar_o_tempo(&tela, vcx);
+        assert_eq!(titulos(&tela, vcx), ["src/m0", "src/regras", "src/pedidos", "src/soltos"], "o que piorou vem primeiro");
+
+        clicar(vcx, ("saude-item", 1_usize));
+        let textos = textos_em(vcx, ("saude-piora", 0_usize));
+        for esperado in ["decidir", "35 → 36", "decidir.ts:2"] {
+            assert!(textos.contains(&esperado.to_string()), "{textos:?}");
+        }
+        clicar(vcx, ("saude-piora", 0_usize));
+        let aberto = EventoSaude::AbrirArquivo { caminho: "src/regras/decidir.ts".into(), linha: 2, coluna: 1, permanente: false };
+        assert_eq!(eventos.borrow().last(), Some(&aberto));
+        clicar(vcx, "saude-chat");
+        let com_pioras = matches!(eventos.borrow().last(), Some(EventoSaude::AdicionarAoChat { violacoes, .. }) if violacoes[0].pioras.len() == 1);
+        assert!(com_pioras, "o chat recebe o que piorou");
+
+        let antes = eventos.borrow().len();
+        clicar(vcx, ("saude-aceitar", 0_usize));
+        let depois = eventos.borrow()[antes..].to_vec();
+        assert_eq!(depois, [EventoSaude::Aviso("Aceito: decidir 35 → 36.".into())], "o botão não abre o arquivo");
+        assert_eq!(titulos(&tela, vcx), ["src/m0", "src/pedidos", "src/soltos"]);
+        passar_o_tempo(&tela, vcx);
+        assert_eq!(titulos(&tela, vcx).len(), 3, "a rodada seguinte não a traz de volta");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[gpui_kit::test]
+    fn o_aceite_vale_mesmo_que_o_projeto_seja_trocado_logo_depois(cx: &mut TestAppContext) {
+        let raiz = projeto_com_historico("aceite-troca", 0);
+        // Com o estado em disco, para a referência sobreviver à troca.
+        let dados = projeto("aceite-troca-dados");
+        let (tela, vcx) = criar(&raiz, cx);
+        let interface = dados.join("interface.json");
+        vcx.update(|_, cx| estado::instalar(Rc::new(RefCell::new(estado::Estado::abrir(Some(interface)))), cx));
+        ativar(&tela, vcx, true, true);
+        std::fs::write(raiz.join("src/m0/x.ts"), "import { x as y } from '../m1/x';\nexport const x = y;\n").expect("gravar");
+        passar_o_tempo(&tela, vcx);
+        assert_eq!(titulos(&tela, vcx)[0], "src/m0");
+        assert_eq!(std::fs::read_dir(dados.join("saude")).expect("a pasta das referências").count(), 1);
+
+        // Trocar sem a comparação ter rodado, e voltar.
+        vcx.update(|w, cx| {
+            tela.update(cx, |t, cx| {
+                let piora = t.modulo("src/m0").expect("na lista").pioras[0].clone();
+                t.aceitar(piora, cx);
+                t.definir_ativa(false, true, w, cx);
+            })
+        });
+        desenhar(vcx);
+        ativar(&tela, vcx, true, true);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        passar_o_tempo(&tela, vcx);
+        assert_eq!(titulos(&tela, vcx), ["src/pedidos", "src/soltos"]);
+        vcx.update(|_, cx| assert!(tela.read(cx).aceites.is_empty(), "a referência já o levou"));
+        let _ = (std::fs::remove_dir_all(&raiz), std::fs::remove_dir_all(&dados));
+    }
+
+    #[gpui_kit::test]
+    fn a_pasta_de_terceiros_sai_sozinha_e_pode_voltar(cx: &mut TestAppContext) {
+        let raiz = projeto("terceiros");
+        let imports: String = (0..3).map(|i| format!("import {{ x as x{i} }} from '../../src/m{i}/x';\n")).collect();
+        std::fs::create_dir_all(raiz.join("vendor/lib")).expect("criar");
+        std::fs::write(raiz.join("vendor/lib/a.ts"), imports).expect("gravar");
+        let (tela, _, vcx) = montar(&raiz, cx);
+        let analisa = |vcx: &mut VisualTestContext| vcx.update(|_, cx| tela.read(cx).medida.clone());
+        let sem = analisa(vcx);
+        vcx.update(|_, cx| assert_eq!(tela.read(cx).config.excluidas, ["vendor/"]));
+        clicar(vcx, "saude-configurar");
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.incluir("vendor/", cx)));
+        desenhar(vcx);
+        vcx.update(|_, cx| assert!(tela.read(cx).config.excluidas.is_empty()));
+        assert_ne!(analisa(vcx), sem);
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
@@ -1477,6 +1752,9 @@ mod testes {
         let raiz = projeto("ajustes");
         let (tela, _, vcx) = montar(&raiz, cx);
         clicar(vcx, "saude-configurar");
+        clicar(vcx, "saude-avancado");
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.ajustar(|a| a.areas = Some(10), cx)));
+        desenhar(vcx);
         // Limite 11: as 11 áreas deixam de passar dele.
         clicar(vcx, "saude-mais");
         assert_eq!(titulos(&tela, vcx), ["src/soltos"]);
@@ -1498,7 +1776,7 @@ mod testes {
         ativar(&tela, vcx, true, true);
         vcx.update(|_, cx| {
             let t = tela.read(cx);
-            assert_eq!(t.ajustes, Ajustes { limite: 11, excluidas: vec!["src/soltos/".into()], ..Ajustes::default() });
+            assert_eq!(t.ajustes, Ajustes { areas: Some(11), excluidas: vec!["src/soltos/".into()], ..Ajustes::default() });
             let r = t.resultado.as_deref().expect("analisado ao voltar");
             assert!(r.violacoes.is_empty());
         });
@@ -1509,6 +1787,8 @@ mod testes {
     fn so_analisa_com_a_rota_aberta(cx: &mut TestAppContext) {
         let raiz = projeto("rota");
         let (tela, vcx) = criar(&raiz, cx);
+        // Com o limite automático, a pasta continuaria na lista com 2 áreas.
+        vcx.update(|_, cx| tela.update(cx, |t, cx| t.ajustar(|a| a.areas = Some(10), cx)));
         // Projeto aberto com a rota fechada: nem ao abrir, nem pelo relógio, nem por `cutucar`.
         ativar(&tela, vcx, true, false);
         passar_o_tempo(&tela, vcx);

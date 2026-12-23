@@ -61,7 +61,8 @@ fn paginas<'a>(leitores: &[Box<dyn Leitor>], arquivos: &[(&'a str, Carimbo)], co
 /// O que se pede de uma análise, além dos arquivos.
 #[derive(Clone, Copy)]
 pub(super) struct Pedida {
-    pub limite: usize,
+    /// `None` é o calibrado pelo próprio projeto.
+    pub limite: Option<usize>,
     pub com_cruas: bool,
 }
 

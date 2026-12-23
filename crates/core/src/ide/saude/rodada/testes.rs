@@ -72,7 +72,7 @@ fn lido(codigo: bool, manifesto: bool) -> Atualizacao {
 /// As 32 combinações do que há com o que se pede.
 #[test]
 fn a_analise_anterior_vale_ate_onde_o_que_mudou_deixa() {
-    let opcoes = [(10, false), (10, true), (3, false), (3, true)].map(|(limite, com_cruas)| Pedida { limite, com_cruas });
+    let opcoes = [(Some(10), false), (Some(10), true), (None, false), (None, true)].map(|(limite, com_cruas)| Pedida { limite, com_cruas });
     for tinha in opcoes {
         for agora in opcoes {
             let passo = |codigo, manifesto| decidir(Some(((), tinha)), agora, &lido(codigo, manifesto));
@@ -81,7 +81,7 @@ fn a_analise_anterior_vale_ate_onde_o_que_mudou_deixa() {
             assert_eq!(passo(true, false), Passo::Julgar(()));
             let igual = matches!((tinha.limite == agora.limite, tinha.com_cruas, agora.com_cruas), (true, true, _) | (true, false, false));
             let esperado = if igual { Passo::Repetir(()) } else { Passo::Medir(()) };
-            let caso = format!("{} {} → {} {}", tinha.limite, tinha.com_cruas, agora.limite, agora.com_cruas);
+            let caso = format!("{:?} {} → {:?} {}", tinha.limite, tinha.com_cruas, agora.limite, agora.com_cruas);
             assert_eq!(passo(false, false), esperado, "{caso}");
         }
     }
@@ -90,7 +90,7 @@ fn a_analise_anterior_vale_ate_onde_o_que_mudou_deixa() {
 /// Uma lista de arquivos diferente pode não ter trazido nada para ler (um só foi apagado): mesmo assim se julga do zero.
 #[test]
 fn sem_analise_que_sirva_comeca_do_zero_mesmo_sem_nada_lido() {
-    let agora = Pedida { limite: 10, com_cruas: false };
+    let agora = Pedida { limite: Some(10), com_cruas: false };
     for (codigo, manifesto) in [(false, false), (true, false), (false, true), (true, true)] {
         assert_eq!(decidir::<()>(None, agora, &lido(codigo, manifesto)), Passo::Completar(None));
     }

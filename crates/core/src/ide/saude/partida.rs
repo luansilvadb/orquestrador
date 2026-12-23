@@ -56,7 +56,7 @@ fn maior_funcao(decisoes: &Decisoes) -> String {
 }
 
 /// Os arquivos de código da análise e o tamanho de cada um.
-type Arquivos = BTreeMap<String, u64>;
+pub(super) type Arquivos = BTreeMap<String, u64>;
 
 /// O projeto numa medida.
 #[derive(Clone, Default)]
@@ -302,8 +302,8 @@ fn quantos_grupos(crua: &Crua) -> String {
 
 /// O novo lugar de uma pasta.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Mudou<'a> {
-    para: &'a str,
+pub(super) struct Mudou<'a> {
+    pub para: &'a str,
     /// Quantos dos arquivos dela estão lá, e quantos ela tinha.
     achados: usize,
     de: usize,
@@ -311,7 +311,7 @@ struct Mudou<'a> {
 
 /// A pasta que em `agora` tem mais da metade dos arquivos que `pasta` tinha em `antes`: nos mesmos lugares dentro dela, com
 /// tamanho parecido (mudar de lugar mexe nos imports) e que não estavam lá.
-fn para_onde<'a>(pasta: &str, antes: &Arquivos, agora: &'a Arquivos) -> Option<Mudou<'a>> {
+pub(super) fn para_onde<'a>(pasta: &str, antes: &Arquivos, agora: &'a Arquivos) -> Option<Mudou<'a>> {
     let dentro_de = |arquivo: &'_ str, acima: &str| if acima.is_empty() { 0 } else { acima.len() + 1 }.min(arquivo.len());
     let dela: HashMap<&str, u64> =
         antes.iter().filter(|(arquivo, _)| sob(arquivo, pasta)).map(|(arquivo, &n)| (&arquivo[dentro_de(arquivo, pasta)..], n)).collect();

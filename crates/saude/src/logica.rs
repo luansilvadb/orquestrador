@@ -1,7 +1,7 @@
 //! Regras da tela sem interface: a ordem e os textos da lista, os estados, o que cada seção do detalhe lista e a
 //! preferência por projeto. A tela mostra as medidas sem veredito: quem decide se há algo a mudar é a pessoa.
 use orquestrador_core::ide::saude::{
-    Citacao, Config, Modulo, Mudancas, Quente, Resultado, SemHistorico, COMPLEXIDADE_MINIMA, DIAS, MUDANCAS_MINIMAS,
+    Citacao, Comparacao, Medido, Modulo, Mudancas, Quente, Resultado, SemHistorico, COMPLEXIDADE_MINIMA, DIAS, MUDANCAS_MINIMAS,
 };
 use orquestrador_ui::caminhos::{mesmo_caminho, nome_arquivo, relativo_a, resto_sob};
 use orquestrador_ui::colagem;
@@ -9,12 +9,15 @@ use orquestrador_ui::estado::Secao;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 pub const NAO_SUPORTADA: &str = "Linguagem ainda não suportada.";
 pub const SEM_ARQUIVOS: &str = "Nenhum arquivo para analisar.";
 pub const ACOPLAMENTO: &str = "Acoplamento";
 pub const COESAO: &str = "Coesão";
 pub const FUNCOES: &str = "Complexidade × mudança";
+pub const PIORAS: &str = "Piorou desde a referência";
+pub const PORQUE_PIORAS: &str = "A referência é o melhor valor que cada item já teve num commit. Ela só sobe quando você aceita.";
 /// O que a medida conta, sem dizer se é muito.
 pub const PORQUE_ACOPLAMENTO: &str =
     "Uma área é uma pasta de fora, com as subpastas dela. As mais usadas no projeto não entram na conta.";
@@ -24,7 +27,10 @@ pub const PORQUE_COESAO: &str = "Nenhum arquivo de um grupo importa um arquivo d
 pub const LIMITE: [&str; 2] = ["Mostrar pastas que dependem", "de mais de"];
 /// O rótulo do limite das funções (`Config::corte`).
 pub const CORTE: [&str; 2] = ["Mostrar funções com complexidade", "× mudança a partir de"];
-pub const SOBRE_OS_LIMITES: &str = "Os dois limites são uma escolha do projeto, não uma regra.";
+/// O que o ⚙ diz de um limite que ninguém travou.
+pub const AUTOMATICO: &str = "automático";
+pub const SOBRE_OS_LIMITES: &str =
+    "Os limites saem do próprio projeto, para a lista ter de 5 a 10 pastas. O que piorou aparece sempre, fora dessa conta.";
 
 /// Quantas palavras em comum cabem no rótulo de um grupo, como no texto do chat.
 const PALAVRAS_DO_GRUPO: usize = 3;
@@ -72,7 +78,11 @@ pub fn frase_funcoes(quantas: usize) -> String {
 }
 
 pub fn porque_funcoes(corte: usize) -> String {
-    format!("Conta os commits que mudaram a função. O limite de {corte} é uma escolha do projeto e se muda na Configuração.")
+    format!("Conta os commits que mudaram a função. O limite é {corte} e se pode travar na Configuração.")
+}
+
+pub fn frase_pioras(quantas: usize) -> String {
+    format!("{quantas} {} do limite.", if quantas == 1 { "medida passou" } else { "medidas passaram" })
 }
 
 /// O que se sabe da complexidade × mudança: ela chega depois do resto, porque lê o histórico do Git.
@@ -106,8 +116,9 @@ impl Cruzamento {
 }
 
 /// A lista sem nenhuma pasta: o que se verificou, linha a linha, com os limites da análise que está na tela, e o que a rota
-/// não vê. Não achar nada nisto não é dizer que não há o que melhorar. `nao_avaliadas` são as pastas sem coesão avaliada.
-pub fn vazia(limite: usize, nao_avaliadas: usize, cruzamento: &Cruzamento) -> Vec<String> {
+/// não vê. Não achar nada nisto não é dizer que não há o que melhorar. `nao_avaliadas` são as pastas sem coesão avaliada, e
+/// `comparacao`, a com a referência, se já houve.
+pub fn vazia(limite: usize, nao_avaliadas: usize, cruzamento: &Cruzamento, comparacao: Option<&Comparacao>) -> Vec<String> {
     let grupos = match nao_avaliadas {
         0 => "Grupos: nenhum encontrado.".to_string(),
         1 => "Grupos: nenhum encontrado; 1 pasta não pôde ser avaliada.".to_string(),
@@ -120,15 +131,20 @@ pub fn vazia(limite: usize, nao_avaliadas: usize, cruzamento: &Cruzamento) -> Ve
                 1 => "1 commit".to_string(),
                 n => format!("{n} commits"),
             };
-            format!("{FUNCOES}: nenhuma função passou do limite em {DIAS} dias ({commits}). O limite de {corte} é uma escolha do projeto.")
+            format!("{FUNCOES}: nenhuma função passou do limite de {corte} em {DIAS} dias ({commits}).")
         }
         outro => outro.pendencia().unwrap_or_default(),
+    };
+    let referencia = match comparacao {
+        None => "Referência: comparando…".to_string(),
+        Some(c) => c.aviso.clone().unwrap_or_else(|| "Referência: nenhuma pasta ou função piorou.".into()),
     };
     vec![
         "Nada passou dos limites no que foi verificado.".into(),
         format!("Dependências: nenhuma pasta usa mais de {}.", areas(limite)),
         grupos,
         funcoes,
+        referencia,
         "Não verifica testes, desempenho nem erros de lógica.".into(),
     ]
 }
@@ -185,7 +201,12 @@ pub fn subtitulo(m: &Modulo) -> String {
         1 => Some("1 função complexa que muda".to_string()),
         n => Some(format!("{n} funções complexas que mudam")),
     };
-    acoplamento.into_iter().chain(coesao).chain(funcoes).collect::<Vec<_>>().join(ENTRE_NUMEROS)
+    let pioras = match m.pioras.len() {
+        0 => None,
+        1 => Some("1 medida piorou".to_string()),
+        n => Some(format!("{n} medidas pioraram")),
+    };
+    pioras.into_iter().chain(acoplamento).chain(coesao).chain(funcoes).collect::<Vec<_>>().join(ENTRE_NUMEROS)
 }
 
 /// Uma linha da lista.
@@ -197,14 +218,15 @@ pub struct Item {
     pub subtitulo: String,
 }
 
-/// Um item por pasta: as que passam do limite, da que depende de mais áreas à de menos; depois as que só aparecem pelos
+/// Um item por pasta: primeiro as que pioraram e depois as outras, cada parte na mesma ordem: as que passam do limite, da
+/// que depende de mais áreas à de menos; depois as que só aparecem pelos
 /// grupos, da que tem mais à que tem menos; por fim as que só aparecem pelas funções, da que tem a maior conta à que tem a
 /// menor; no empate, por caminho (como o `localeCompare`).
 pub fn lista(violacoes: &[Modulo], projeto: &str) -> Vec<Item> {
     let ordem = |m: &Modulo| {
         let a = &m.acoplamento;
         let maior_conta = m.funcoes.iter().map(Quente::conta).max().filter(|_| !a.viola && !m.coesao.viola);
-        Reverse((a.viola, m.coesao.viola && !a.viola, if a.viola { a.valor } else { m.coesao.valor }, maior_conta))
+        Reverse((!m.pioras.is_empty(), a.viola, m.coesao.viola && !a.viola, if a.viola { a.valor } else { m.coesao.valor }, maior_conta))
     };
     let mut ordenados: Vec<&Modulo> = violacoes.iter().collect();
     ordenados.sort_by(|a, b| ordem(a).cmp(&ordem(b)).then_with(|| colagem::comparar(&a.caminho, &b.caminho)));
@@ -310,6 +332,32 @@ pub fn funcoes(m: &Modulo) -> Vec<Linha> {
     m.funcoes.iter().map(linha).collect()
 }
 
+/// Uma linha do que piorou.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinhaDePiora {
+    pub titulo: String,
+    /// "12 → 13".
+    pub numeros: String,
+    /// O lugar da função e, do que é novo, de onde vem o limite; `None` quando não há o que dizer.
+    pub origem: Option<String>,
+    /// Da função, onde ela está.
+    pub lugar: Option<(String, u32)>,
+}
+
+/// O que piorou, na ordem de `Modulo::pioras`.
+pub fn pioras(m: &Modulo) -> Vec<LinhaDePiora> {
+    let linha = |p: &orquestrador_core::ide::saude::Piora| {
+        let lugar = match &p.medido {
+            Medido::Funcao { arquivo, linha, .. } => Some((arquivo.clone(), *linha)),
+            _ => None,
+        };
+        let onde = lugar.as_ref().map(|(arquivo, linha)| format!("{}:{linha}", nome_arquivo(arquivo)));
+        let origem: Vec<String> = onde.into_iter().chain(p.porque()).collect();
+        LinhaDePiora { titulo: p.titulo(), numeros: p.numeros(), origem: (!origem.is_empty()).then(|| origem.join(ENTRE_NUMEROS)), lugar }
+    };
+    m.pioras.iter().map(linha).collect()
+}
+
 /// Põe a pasta do módulo nas excluídas (com "/" no fim) e devolve o que entrou, para o "Desfazer". `None` quando nada
 /// muda: já estava, ou é a raiz, que não se exclui (seria o projeto inteiro).
 pub fn excluir(excluidas: &mut Vec<String>, modulo: &str) -> Option<String> {
@@ -359,25 +407,51 @@ pub fn escolhida(raiz: &str, pasta: &str, excluidas: &[String]) -> Result<String
     Ok(relativa)
 }
 
-/// O que o usuário ajusta num projeto.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Onde se guarda, na raiz do projeto, o código de terceiros copiado para dentro dele. Só na raiz: mais fundo, o nome pode
+/// ser o de uma parte do próprio projeto.
+const DE_TERCEIROS: [&str; 2] = ["vendor", "third_party"];
+
+/// As pastas de terceiros que há em `raiz`, como as excluídas (com "/" no fim).
+pub fn de_terceiros(raiz: &Path) -> Vec<String> {
+    DE_TERCEIROS.iter().filter(|pasta| raiz.join(pasta).is_dir()).map(|pasta| format!("{pasta}/")).collect()
+}
+
+/// O que o usuário ajusta num projeto. O padrão não pede nada: os limites saem do próprio projeto.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ajustes {
-    pub limite: usize,
-    pub corte: usize,
+    /// O limite de áreas travado; `None` é o automático.
+    pub areas: Option<usize>,
+    /// O das funções.
+    pub conta: Option<usize>,
     pub excluidas: Vec<String>,
+    /// As pastas de terceiros (`de_terceiros`) entram na análise.
+    pub com_terceiros: bool,
+    /// Como os dois limites se gravavam quando eram sempre um número. Só se leem.
+    #[serde(skip_serializing)]
+    pub(crate) limite: Option<usize>,
+    #[serde(skip_serializing)]
+    pub(crate) corte: Option<usize>,
 }
 
-impl Default for Ajustes {
-    fn default() -> Ajustes {
-        let Config { limite, corte, excluidas } = Config::default();
-        Ajustes { limite, corte, excluidas }
-    }
-}
+/// Os padrões de quando os limites eram sempre um número: gravados, são de quem não os escolheu.
+const LIMITE_DE_ANTES: usize = 10;
+const CORTE_DE_ANTES: usize = 100;
 
 impl Ajustes {
-    pub fn config(&self) -> Config {
-        Config { limite: self.limite, corte: self.corte, excluidas: self.excluidas.clone() }
+    /// As pastas fora da análise. `terceiros` são as que há no projeto (`de_terceiros`).
+    pub fn fora(&self, terceiros: &[String]) -> Vec<String> {
+        let terceiros = terceiros.iter().filter(|pasta| !self.com_terceiros && !self.excluidas.contains(pasta));
+        self.excluidas.iter().chain(terceiros).cloned().collect()
+    }
+
+    fn validar(&mut self) {
+        // O número que alguém escolheu continua valendo, agora como trava.
+        self.areas = self.areas.or(self.limite.take().filter(|&n| n != LIMITE_DE_ANTES)).map(|n| n.clamp(1, LIMITE_MAXIMO));
+        self.conta = self.conta.or(self.corte.take().filter(|&n| n != CORTE_DE_ANTES)).map(|n| n.clamp(CORTE_MINIMO, CORTE_MAXIMO));
+        (self.limite, self.corte) = (None, None);
+        let mut vistas = HashSet::new();
+        self.excluidas.retain(|p| !p.trim_matches('/').is_empty() && vistas.insert(p.clone()));
     }
 }
 
@@ -403,10 +477,7 @@ impl Secao for PreferenciaSaude {
     const VERSAO: u32 = 1;
     fn validar(&mut self) {
         for a in self.projetos.values_mut() {
-            a.limite = a.limite.clamp(1, LIMITE_MAXIMO);
-            a.corte = a.corte.clamp(CORTE_MINIMO, CORTE_MAXIMO);
-            let mut vistas = HashSet::new();
-            a.excluidas.retain(|p| !p.trim_matches('/').is_empty() && vistas.insert(p.clone()));
+            a.validar();
         }
     }
 }
@@ -415,7 +486,7 @@ impl Secao for PreferenciaSaude {
 mod testes {
     use super::*;
     use orquestrador_core::ide::saude::{
-        Acoplamento, Area, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade, Nascimento,
+        Acoplamento, Area, Citacao, Coesao, Dependencia, Diagnostico, Item as Filho, Localidade, Nascimento, Piora,
     };
 
     /// Uma pasta que depende de `areas` (acima do limite de 10 quando passa dele) e tem `grupos` (dois já a mostram).
@@ -432,6 +503,7 @@ mod testes {
                 isolados: Vec::new(),
             },
             funcoes: Vec::new(),
+            pioras: Vec::new(),
         }
     }
 
@@ -440,7 +512,7 @@ mod testes {
     }
 
     fn resultado(violacoes: Vec<Modulo>, linguagem_suportada: bool) -> Resultado {
-        Resultado { violacoes, linguagem_suportada, complexas: Vec::new(), diagnostico: Diagnostico::default() }
+        Resultado { violacoes, limite: 10, linguagem_suportada, complexas: Vec::new(), diagnostico: Diagnostico::default() }
     }
 
     #[test]
@@ -499,6 +571,39 @@ mod testes {
     }
 
     #[test]
+    fn o_que_piorou_vem_primeiro_na_lista_e_na_linha() {
+        let piora = |medido, novo| Piora { pasta: "src/b".into(), medido, limite: 12, atual: 13, novo };
+        let funcao = Medido::Funcao { arquivo: "src/b/x.rs".into(), chave: "Tela<Render>::abrir".into(), linha: 7 };
+        let b = Modulo {
+            pioras: vec![piora(Medido::NomesExternos, false), piora(Medido::ImportsCuringa, true), piora(funcao.clone(), false), piora(funcao, true)],
+            ..modulo("src/b", 2, 0)
+        };
+        let uma = Modulo { pioras: vec![piora(Medido::NomesExternos, false)], ..modulo("src/c", 11, 0) };
+        let itens = lista(&[modulo("src/a", 30, 0), b.clone(), uma], "loja");
+        let linhas: Vec<(&str, &str)> = itens.iter().map(|i| (i.titulo.as_str(), i.subtitulo.as_str())).collect();
+        assert_eq!(
+            linhas,
+            [("src/c", "1 medida piorou · Depende de 11 áreas"), ("src/b", "4 medidas pioraram"), ("src/a", "Depende de 30 áreas")]
+        );
+        let linha = |titulo: &str, numeros: &str, origem: Option<&str>, lugar: Option<(&str, u32)>| LinhaDePiora {
+            titulo: titulo.into(),
+            numeros: numeros.into(),
+            origem: origem.map(String::from),
+            lugar: lugar.map(|(arquivo, linha)| (arquivo.to_string(), linha)),
+        };
+        assert_eq!(
+            pioras(&b),
+            [
+                linha("Nomes externos", "12 → 13", None, None),
+                linha("Imports curinga", "13", Some("pasta nova: o máximo entre as outras é 12"), None),
+                linha("Tela::abrir", "12 → 13", Some("x.rs:7"), Some(("src/b/x.rs", 7))),
+                linha("Tela::abrir", "13", Some("x.rs:7 · função nova: aparece a partir de 15"), Some(("src/b/x.rs", 7))),
+            ]
+        );
+        assert_eq!((frase_pioras(1), frase_pioras(2)), ("1 medida passou do limite.".into(), "2 medidas passaram do limite.".into()));
+    }
+
+    #[test]
     fn a_linha_de_uma_funcao_diz_a_conta_o_lugar_e_quando_nasceu() {
         let mut m = modulo("src", 0, 0);
         m.funcoes = vec![quente("src/saude/mod.rs", "Analisador::rodar", 27, 13)];
@@ -515,29 +620,33 @@ mod testes {
     fn a_lista_vazia_diz_o_que_se_verificou_e_o_que_nao() {
         let feito = Cruzamento::Feito(100, Mudancas { commits: 123, funcoes: Vec::new() });
         assert_eq!(
-            vazia(10, 23, &feito),
+            vazia(10, 23, &feito, Some(&Comparacao::default())),
             [
                 "Nada passou dos limites no que foi verificado.",
                 "Dependências: nenhuma pasta usa mais de 10 áreas.",
                 "Grupos: nenhum encontrado; 23 pastas não puderam ser avaliadas.",
-                "Complexidade × mudança: nenhuma função passou do limite em 30 dias (123 commits). O limite de 100 é uma escolha do projeto.",
+                "Complexidade × mudança: nenhuma função passou do limite de 100 em 30 dias (123 commits).",
+                "Referência: nenhuma pasta ou função piorou.",
                 "Não verifica testes, desempenho nem erros de lógica.",
             ]
         );
-        let linhas = vazia(1, 1, &Cruzamento::Feito(50, Mudancas { commits: 1, funcoes: Vec::new() }));
+        let linhas = vazia(1, 1, &Cruzamento::Feito(50, Mudancas { commits: 1, funcoes: Vec::new() }), None);
         assert_eq!(linhas[1], "Dependências: nenhuma pasta usa mais de 1 área.");
         assert_eq!(linhas[2], "Grupos: nenhum encontrado; 1 pasta não pôde ser avaliada.");
-        assert!(linhas[3].contains("(1 commit). O limite de 50 "), "{}", linhas[3]);
-        assert_eq!(vazia(1, 0, &feito)[2], "Grupos: nenhum encontrado.");
-        assert!(vazia(1, 0, &Cruzamento::Feito(100, Mudancas::default()))[3].contains("(nenhum commit)"));
+        assert!(linhas[3].contains("limite de 50 em 30 dias (1 commit)."), "{}", linhas[3]);
+        assert_eq!(linhas[4], "Referência: comparando…");
+        let sem = Comparacao { aviso: Some("Referência: x".into()), ..Comparacao::default() };
+        assert_eq!(vazia(1, 0, &feito, Some(&sem))[4], "Referência: x");
+        assert_eq!(vazia(1, 0, &feito, None)[2], "Grupos: nenhum encontrado.");
+        assert!(vazia(1, 0, &Cruzamento::Feito(100, Mudancas::default()), None)[3].contains("(nenhum commit)"));
     }
 
     #[test]
     fn sem_historico_a_tela_diz_por_que_no_lugar_do_nada_encontrado() {
-        assert_eq!(vazia(10, 0, &Cruzamento::Lendo)[3], "Complexidade × mudança: lendo o histórico do Git…");
+        assert_eq!(vazia(10, 0, &Cruzamento::Lendo, None)[3], "Complexidade × mudança: lendo o histórico do Git…");
         let raso = Cruzamento::Sem(SemHistorico::Raso);
         let frase = "Complexidade × mudança: não verificada, porque o clone é raso e não traz os últimos 30 dias de histórico.";
-        assert_eq!(vazia(10, 0, &raso)[3], frase);
+        assert_eq!(vazia(10, 0, &raso, None)[3], frase);
         assert_eq!(raso.pendencia().as_deref(), Some(frase), "com pastas na lista, a mesma frase vai abaixo dela");
         let falha = Cruzamento::Sem(SemHistorico::Falha("fatal: algo.\n".into()));
         assert_eq!(falha.pendencia().as_deref(), Some("Complexidade × mudança: não verificada, porque fatal: algo."));
@@ -563,7 +672,7 @@ mod testes {
         assert_eq!((ACOPLAMENTO, COESAO, FUNCOES), ("Acoplamento", "Coesão", "Complexidade × mudança"));
         assert_eq!(
             porque_funcoes(100),
-            "Conta os commits que mudaram a função. O limite de 100 é uma escolha do projeto e se muda na Configuração."
+            "Conta os commits que mudaram a função. O limite é 100 e se pode travar na Configuração."
         );
         assert_eq!(CORTE.join(" "), "Mostrar funções com complexidade × mudança a partir de");
         assert_eq!(
@@ -660,19 +769,48 @@ mod testes {
         assert_eq!(excluidas, ["src/gerado/"]);
 
         let mut p = PreferenciaSaude::default();
-        p.definir("D:\\a", &Ajustes { limite: 0, corte: 0, excluidas: vec!["x/".into(), "x/".into(), "/".into()] });
-        p.definir("D:\\b", &Ajustes { limite: 5000, corte: 5000, excluidas: Vec::new() });
+        p.definir("D:\\a", &Ajustes { areas: Some(0), conta: Some(0), excluidas: vec!["x/".into(), "x/".into(), "/".into()], ..Ajustes::default() });
+        p.definir("D:\\b", &Ajustes { areas: Some(5000), conta: Some(5000), ..Ajustes::default() });
         p.validar();
-        assert_eq!(p.projetos["D:\\a"], Ajustes { limite: 1, corte: CORTE_MINIMO, excluidas: vec!["x/".into()] });
-        assert_eq!((p.projetos["D:\\b"].limite, p.projetos["D:\\b"].corte), (LIMITE_MAXIMO, CORTE_MAXIMO));
+        assert_eq!(p.projetos["D:\\a"], Ajustes { areas: Some(1), conta: Some(CORTE_MINIMO), excluidas: vec!["x/".into()], ..Ajustes::default() });
+        assert_eq!((p.projetos["D:\\b"].areas, p.projetos["D:\\b"].conta), (Some(LIMITE_MAXIMO), Some(CORTE_MAXIMO)));
         p.definir("D:\\a", &Ajustes::default());
         assert!(!p.projetos.contains_key("D:\\a"), "padrão não ocupa lugar");
-        assert_eq!((Ajustes::default().limite, Ajustes::default().corte), (10, 100));
         assert!(CORTE_MINIMO <= COMPLEXIDADE_MINIMA as usize * MUDANCAS_MINIMAS, "o menor limite mostra todas");
-        // O que foi gravado antes de haver o limite das funções fica com o padrão dele.
-        let gravado = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new([("limite", 7_usize)].into_iter());
-        let antigo = Ajustes::deserialize(gravado).unwrap();
-        assert_eq!((antigo.limite, antigo.corte), (7, 100));
+    }
+
+    #[test]
+    fn o_limite_gravado_antes_vira_trava_so_se_alguem_o_escolheu() {
+        // O `interface.json` como a versão de antes o gravava.
+        let arquivo = std::env::temp_dir().join(format!("orq-saude-antes-{}.json", std::process::id()));
+        let gravado = |ajustes: &str| {
+            let texto = format!(r#"{{"saude":{{"versao":1,"dados":{{"projetos":{{"p":{ajustes}}}}}}}}}"#);
+            std::fs::write(&arquivo, texto).unwrap();
+            let lido: PreferenciaSaude = orquestrador_ui::estado::Estado::abrir(Some(arquivo.clone())).ler();
+            lido.projetos["p"].clone()
+        };
+        let padrao = Ajustes { excluidas: vec!["gen/".into()], ..Ajustes::default() };
+        assert_eq!(gravado(r#"{"limite":10,"corte":100,"excluidas":["gen/"]}"#), padrao, "eram os padrões");
+        assert_eq!(gravado(r#"{"limite":6,"corte":60,"excluidas":[]}"#), Ajustes { areas: Some(6), conta: Some(60), ..Ajustes::default() });
+        assert_eq!(gravado(r#"{"limite":7}"#), Ajustes { areas: Some(7), ..Ajustes::default() });
+        assert_eq!(gravado(r#"{"areas":3,"conta":null}"#), Ajustes { areas: Some(3), ..Ajustes::default() });
+        let _ = std::fs::remove_file(&arquivo);
+    }
+
+    #[test]
+    fn o_codigo_de_terceiros_da_raiz_sai_sozinho() {
+        let raiz = std::env::temp_dir().join(format!("orq-saude-terceiros-{}", std::process::id()));
+        std::fs::create_dir_all(raiz.join("vendor")).unwrap();
+        std::fs::create_dir_all(raiz.join("src/third_party")).unwrap();
+        let terceiros = de_terceiros(&raiz);
+        assert_eq!(terceiros, ["vendor/"], "mais fundo, o nome pode ser do projeto");
+        let mut a = Ajustes { excluidas: vec!["gen/".into()], ..Ajustes::default() };
+        assert_eq!(a.fora(&terceiros), ["gen/", "vendor/"]);
+        a.excluidas.push("vendor/".into());
+        assert_eq!(a.fora(&terceiros), ["gen/", "vendor/"], "sem repetir");
+        a = Ajustes { com_terceiros: true, ..Ajustes::default() };
+        assert_eq!(a.fora(&terceiros), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! O motor lê o disco e não tem interface: quem usa o chama de uma thread de fundo.
 mod acoplamento;
 mod assunto;
+mod calibragem;
 mod caminho;
 mod coleta;
 mod conascencia;
@@ -19,6 +20,7 @@ mod leitor;
 mod leitura;
 mod medidas;
 mod partida;
+mod referencia;
 mod rodada;
 mod rust;
 #[cfg(test)]
@@ -47,6 +49,7 @@ pub use historico::{
     com_funcoes, diagnostico_das_funcoes, Historico, Mudancas, Nascimento, Quente, SemHistorico, DIAS, MUDANCAS_MINIMAS,
 };
 pub(crate) use partida::Acompanhamento;
+pub use referencia::{com_pioras, Comparacao, Medida, Medido, Piora, Referencia};
 pub use texto::texto_para_chat;
 
 use crate::ide::files;
@@ -88,6 +91,8 @@ impl Default for Config {
 pub struct Resultado {
     /// Só os módulos que a rota mostra, na ordem dela (`medidas::violacoes`).
     pub violacoes: Vec<Modulo>,
+    /// O limite de áreas que as escolheu: o pedido ou, sem ele, o calibrado pelo próprio projeto.
+    pub limite: usize,
     /// Falso quando nenhum arquivo do projeto tem extensão de algum leitor: não há o que julgar.
     pub linguagem_suportada: bool,
     /// As funções de `COMPLEXIDADE_MINIMA` ou mais, fora dos testes: só aparecem as que também mudam, e isso quem diz é o
@@ -116,16 +121,24 @@ pub struct Modulo {
     pub coesao: Coesao,
     /// As funções complexas que mudam e estão diretamente nela. A análise a deixa vazia: quem a preenche é `com_funcoes`.
     pub funcoes: Vec<Quente>,
+    /// O que nela passou da referência. A análise também a deixa vazia: quem a preenche é `com_pioras`.
+    pub pioras: Vec<Piora>,
 }
 
 impl Modulo {
-    /// Uma pasta que só aparece pelas funções: as outras medidas vêm zeradas, e não medidas.
+    /// Uma pasta que só aparece pelas funções.
     fn so_com(pasta: &str, funcao: Quente) -> Modulo {
+        Modulo { funcoes: vec![funcao], ..Modulo::sem_medidas(pasta) }
+    }
+
+    /// Uma pasta que a análise não mostraria: as medidas vêm zeradas, e não medidas.
+    fn sem_medidas(pasta: &str) -> Modulo {
         Modulo {
             caminho: pasta.to_string(),
             acoplamento: Acoplamento { valor: 0, limite: 0, viola: false, areas: Vec::new(), comuns: Vec::new() },
             coesao: Coesao::nao_avaliada(),
-            funcoes: vec![funcao],
+            funcoes: Vec::new(),
+            pioras: Vec::new(),
         }
     }
 }
@@ -258,12 +271,13 @@ enum Lido {
 struct Anterior {
     /// Os prefixos das pastas excluídas.
     excluidas: Vec<String>,
-    limite: usize,
+    /// O pedido; `None` é o calibrado.
+    limite: Option<usize>,
     /// Todos os arquivos que havia, em ordem. Iguais eles e as excluídas, os de código são os mesmos e na mesma ordem.
     presentes: Vec<String>,
     julgamentos: Julgamentos,
     resultado: Resultado,
-    /// Só quando pedidas (`analisar_com_cruas`): a tela não as usa.
+    /// Só quando pedidas (`rodar`).
     cruas: Option<Arc<Cruas>>,
 }
 
@@ -338,17 +352,28 @@ impl Analisador {
     /// Lista o projeto, lê o que mudou e acerta a resolução e as medidas com isso. `progresso(lidos, total)` conta os
     /// arquivos a ler nesta rodada e roda nesta mesma thread. Demora o que o disco demorar: chame de uma thread de fundo.
     pub fn analisar(&mut self, config: &Config, progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
-        self.rodar(config, false, progresso)
+        self.rodar(Some(config.limite), &config.excluidas, false, progresso)
+    }
+
+    /// `analisar` para a tela: sem `limite`, ele é calibrado pelo próprio projeto (`Resultado::limite`), e o que a
+    /// `Referencia` compara vem junto.
+    pub fn analisar_com_medida(
+        &mut self, limite: Option<usize>, excluidas: &[String], progresso: impl FnMut(usize, usize),
+    ) -> Result<(Resultado, Medida), String> {
+        let resultado = self.rodar(limite, excluidas, true, progresso)?;
+        Ok((resultado, self.medida(excluidas)))
     }
 
     /// `analisar` e as medidas cruas da mesma leitura.
     fn analisar_com_cruas(&mut self, config: &Config) -> Result<(Resultado, Arc<Cruas>), String> {
-        let resultado = self.rodar(config, true, |_, _| {})?;
+        let resultado = self.rodar(Some(config.limite), &config.excluidas, true, |_, _| {})?;
         // A rodada que deu certo sempre as deixa ali.
         Ok((resultado, self.anterior.as_ref().and_then(|a| a.cruas.clone()).unwrap_or_default()))
     }
 
-    fn rodar(&mut self, config: &Config, com_cruas: bool, mut progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
+    fn rodar(
+        &mut self, limite: Option<usize>, excluidas: &[String], com_cruas: bool, mut progresso: impl FnMut(usize, usize),
+    ) -> Result<Resultado, String> {
         let mut relogio = Relogio(Instant::now());
         let mut diagnostico = Diagnostico::default();
 
@@ -357,7 +382,7 @@ impl Analisador {
         let presentes: Vec<(&str, Carimbo)> = listados.iter().zip(carimbos).filter_map(|(rel, c)| Some((rel.as_str(), c?))).collect();
         diagnostico.tempos.push(relogio.fase("listagem"));
 
-        let excluidas = prefixos(&config.excluidas);
+        let excluidas = prefixos(excluidas);
         let Escolhidos { ativos, codigo, paginas, mut manifestos } = rodada::escolher(&self.leitores, &self.referidos, &presentes, &excluidas);
         let mut lido = self.atualizar(&codigo, &paginas, &manifestos, &mut progresso)?;
         let (_, leitura) = relogio.fase("leitura");
@@ -370,7 +395,7 @@ impl Analisador {
             let pedida = Pedida { limite: a.limite, com_cruas: a.cruas.is_some() };
             (a, pedida)
         });
-        let trabalho = match rodada::decidir(anterior, Pedida { limite: config.limite, com_cruas }, &lido) {
+        let trabalho = match rodada::decidir(anterior, Pedida { limite, com_cruas }, &lido) {
             Passo::Repetir(a) => return Ok(self.repetir(a, lido.lidos, diagnostico.tempos, relogio)),
             Passo::Medir(a) => Trabalho::Pronto(a.julgamentos),
             Passo::Julgar(a) => Trabalho::Falta(self.projeto(&presentes, &HashSet::new()), Some(a.julgamentos)),
@@ -412,7 +437,7 @@ impl Analisador {
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
         let grafo = medidas::grafo(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida);
-        let mut violacoes = medidas::violacoes(&grafo, config.limite, &mut diagnostico);
+        let (mut violacoes, limite_usado) = medidas::violacoes(&grafo, limite, &mut diagnostico);
         let cruas = com_cruas.then(|| Arc::new(cru::medir(&grafo, de_codigo.iter().copied().zip(&julgamentos.codigo))));
         let medidas = relogio.fase("medidas");
         let localidade = |arquivo: &str, modulo: &str| julgamento::localidade(&self.leitores, &com_pacote, arquivo, modulo);
@@ -432,9 +457,9 @@ impl Analisador {
         }));
         diagnostico.sem_leitor = self.sem_leitor(&arquivos);
         let complexas = self.inventario().complexas();
-        let resultado = Resultado { violacoes, linguagem_suportada: !codigo.is_empty(), complexas, diagnostico };
+        let resultado = Resultado { violacoes, limite: limite_usado, linguagem_suportada: !codigo.is_empty(), complexas, diagnostico };
         let presentes = presentes.iter().map(|p| p.0.to_string()).collect();
-        self.anterior = Some(Anterior { excluidas, limite: config.limite, presentes, julgamentos, resultado: resultado.clone(), cruas });
+        self.anterior = Some(Anterior { excluidas, limite, presentes, julgamentos, resultado: resultado.clone(), cruas });
         Ok(resultado)
     }
 

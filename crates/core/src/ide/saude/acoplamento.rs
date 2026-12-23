@@ -82,6 +82,12 @@ pub(super) fn comuns<'a>(externos: &Externos<'a>) -> HashMap<&'a str, Comum> {
         .collect()
 }
 
+/// De quantas áreas `pasta` depende: o `valor` de `medir`, sem montar o resto.
+pub(super) fn quantas(pasta: &str, destinos: &HashMap<&str, Vec<&Citacao>>, comuns: &HashMap<&str, Comum>) -> usize {
+    let areas: HashSet<&str> = destinos.keys().map(|&destino| area(pasta, destino)).collect();
+    areas.into_iter().filter(|area| !comuns.get(area).is_some_and(|comum| comum.vale(pasta, area))).count()
+}
+
 /// O acoplamento de `pasta`, que depende das pastas de `destinos`. A localidade e a conascência são de
 /// `conascencia::anexar`.
 pub(super) fn medir(

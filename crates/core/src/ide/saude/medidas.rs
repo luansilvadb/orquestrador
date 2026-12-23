@@ -7,6 +7,7 @@
 //! e o estilo ao lado, teria um grupo por componente. Os grupos ainda passam pelo nome (`assunto`).
 use super::acoplamento::{self, Externos};
 use super::assunto::{self, Calada};
+use super::calibragem;
 use super::caminho::{alfabetica, ate_a_raiz, filho, nome_de, pasta_de, sob};
 use super::{Citacao, Coesao, Diagnostico, Item, Modulo};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -216,13 +217,16 @@ pub(super) fn grafo<'a>(
 
 /// Os módulos a mostrar: os que passam do limite, do que depende de mais áreas ao que depende de menos; depois os que só
 /// têm os grupos, pelo número deles; no empate, o caminho. As que o nome dos itens deixa de mostrar pelos grupos vão ao
-/// `diagnostico`.
-pub(super) fn violacoes(grafo: &Grafo, limite: usize, diagnostico: &mut Diagnostico) -> Vec<Modulo> {
+/// `diagnostico`. Sem `limite`, ele sai do próprio projeto (`calibragem`); o usado vem junto.
+pub(super) fn violacoes(grafo: &Grafo, limite: Option<usize>, diagnostico: &mut Diagnostico) -> (Vec<Modulo>, usize) {
     // O comum se sabe do projeto inteiro, antes de medir cada pasta.
     let comuns = acoplamento::comuns(&grafo.externos);
     diagnostico.areas_comuns = comuns.iter().map(|(&area, comum)| (area.to_string(), comum.porcentagem)).collect();
     diagnostico.areas_comuns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| alfabetica(&a.0, &b.0)));
 
+    let limite = limite.unwrap_or_else(|| {
+        calibragem::limite(grafo.externos.iter().map(|(pasta, externos)| acoplamento::quantas(pasta, externos, &comuns)).collect())
+    });
     let nenhum = HashMap::new();
     let mut modulos = Vec::new();
     for &caminho in grafo.pastas.keys() {
@@ -245,7 +249,7 @@ pub(super) fn violacoes(grafo: &Grafo, limite: usize, diagnostico: &mut Diagnost
         if !acoplamento.viola && !coesao.viola {
             continue;
         }
-        modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao, funcoes: Vec::new() });
+        modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao, funcoes: Vec::new(), pioras: Vec::new() });
     }
     let ordem = |m: &Modulo| {
         let a = &m.acoplamento;
@@ -254,7 +258,7 @@ pub(super) fn violacoes(grafo: &Grafo, limite: usize, diagnostico: &mut Diagnost
     modulos.sort_by(|a, b| ordem(a).cmp(&ordem(b)).then_with(|| alfabetica(&a.caminho, &b.caminho)));
     diagnostico.caladas_pelo_nome.sort_by(|a, b| alfabetica(a, b));
     diagnostico.caladas_sem_marca.sort_by(|a, b| alfabetica(a, b));
-    modulos
+    (modulos, limite)
 }
 
 /// Cada pasta que tem algum arquivo, em qualquer profundidade, com os seus filhos diretos.

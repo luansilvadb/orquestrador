@@ -39,6 +39,11 @@ impl Estado {
         Estado { arquivo, secoes }
     }
 
+    /// A pasta do arquivo, para o que é grande demais para ele; `None` quando só há memória.
+    pub fn pasta(&self) -> Option<PathBuf> {
+        self.arquivo.as_ref()?.parent().map(PathBuf::from)
+    }
+
     pub fn ler<S: Secao>(&self) -> S {
         let Some(Value::Object(sec)) = self.secoes.get(S::NOME) else { return S::default() };
         if sec.get("versao").and_then(Value::as_u64) != Some(u64::from(S::VERSAO)) {
@@ -101,6 +106,11 @@ pub fn instalar(estado: Compartilhado, cx: &mut App) {
 /// Lê a seção; sem estado instalado (testes de uma tela isolada), devolve o padrão.
 pub fn ler<S: Secao>(cx: &App) -> S {
     cx.try_global::<Global_>().map(|g| g.0.borrow().ler()).unwrap_or_default()
+}
+
+/// `Estado::pasta`; sem estado instalado, nenhuma.
+pub fn pasta(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<Global_>()?.0.borrow().pasta()
 }
 
 /// Grava a seção; sem estado instalado, não faz nada.
