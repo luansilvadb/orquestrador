@@ -202,12 +202,12 @@ fn guarda_compartilhada_recusa_a_segunda_operacao(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     // Outra tela (o editor) está gravando: a lateral espera e avisa.
-    assert!(na_janela(cx, j, |w, cx| guarda.entrar(w, cx)));
+    let vez = na_janela(cx, j, |w, cx| guarda.entrar(w, cx)).unwrap();
     na_janela(cx, j, |w, cx| tela.update(cx, |t, cx| t.preparar(Vec::new(), false, w, cx)));
     cx.run_until_parked();
     assert_eq!(s.contar("git_stage"), 0);
     assert!(cx.read(orquestrador_ui::avisos::visiveis).iter().any(|a| a.titulo.as_ref() == "Espere a operação do Git em andamento terminar."));
-    guarda.sair();
+    drop(vez);
     na_janela(cx, j, |w, cx| tela.update(cx, |t, cx| t.preparar(Vec::new(), false, w, cx)));
     cx.run_until_parked();
     assert_eq!(s.contar("git_stage"), 1);
@@ -347,6 +347,27 @@ fn montar_vista<V: 'static + gpui_kit::Render>(
     let r = cx.update(|cx| gpui_kit::open_window(opcoes(), cx, move |window, cx| cx.new(|cx| construir(window, cx))).unwrap());
     cx.run_until_parked();
     r
+}
+
+fn conferir_liberacao_ao_fechar<V: 'static>(cx: &mut TestAppContext, j: AnyWindowHandle, v: Entity<V>, guarda: &GuardaGit) {
+    assert!(guarda.ocupada(), "a operação tomou a trava");
+    let fraca = v.downgrade();
+    drop(v);
+    na_janela(cx, j, |w, _| w.remove_window());
+    assert!(fraca.upgrade().is_none(), "a vista continua viva");
+    cx.run_until_parked();
+    assert!(!guarda.ocupada(), "a trava ficou presa ao fechar a aba");
+}
+
+#[gpui_kit::test]
+fn diff_libera_a_guarda_ao_fechar_durante_preparo(cx: &mut TestAppContext) {
+    let fonte: Fonte = Arc::new(Simulado::default());
+    let guarda = GuardaGit::new();
+    let g2 = guarda.clone();
+    let alvo = Alvo::Diff { lado: Lado::Alteracoes, caminho: "src/editor-workspace.tsx".into() };
+    let (j, v) = montar_vista(cx, move |w, cx| VisaoDiff::new(fonte, g2, alvo, w, cx));
+    na_janela(cx, j, |w, cx| v.update(cx, |v, cx| v.preparar_bloco(0, w, cx)));
+    conferir_liberacao_ao_fechar(cx, j, v, &guarda);
 }
 
 #[gpui_kit::test]
@@ -503,6 +524,21 @@ fn commit_so_renomeado_mostra_comparador_vazio(cx: &mut TestAppContext) {
 const DOIS: &str = "topo\n<<<<<<< ours\natual-1\n=======\nrecebida-1\n>>>>>>> theirs\nmeio\n<<<<<<< ours\natual-2\n=======\nrecebida-2\n>>>>>>> theirs\nfim\n";
 
 #[gpui_kit::test]
+fn conflito_libera_a_guarda_ao_fechar_durante_gravacao(cx: &mut TestAppContext) {
+    let fonte: Fonte = Arc::new(Simulado::default());
+    let guarda = GuardaGit::new();
+    let g2 = guarda.clone();
+    let (j, v) = montar_vista(cx, move |w, cx| VisaoConflito::new(fonte, g2, "src/conflito.ts".into(), None, w, cx));
+    na_janela(cx, j, |w, cx| {
+        v.update(cx, |v, cx| {
+            v.escolher(0, Escolha::Atual, w, cx);
+            v.salvar(false, w, cx);
+        })
+    });
+    conferir_liberacao_ao_fechar(cx, j, v, &guarda);
+}
+
+#[gpui_kit::test]
 fn conflito_escolhe_salva_e_marca(cx: &mut TestAppContext) {
     let s = Arc::new(Simulado::default());
     s.conflito("src/dois.ts", Some("atual-1\natual-2\n"), Some("recebida-1\nrecebida-2\n"), Some(DOIS));
@@ -566,6 +602,28 @@ fn conflito_remocao_aceita_apaga(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(s.contar("git_accept_deletion"), 1);
     assert!(s.texto("docs/apagado.md").is_none());
+}
+
+#[gpui_kit::test]
+fn conflito_remocao_respeita_a_guarda_compartilhada(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    let fonte: Fonte = s.clone();
+    let guarda = GuardaGit::new();
+    let g2 = guarda.clone();
+    let (j, v) = montar_vista(cx, move |w, cx| VisaoConflito::new(fonte, g2, "docs/apagado.md".into(), None, w, cx));
+    let rev = cx.read(|cx| v.read(cx).revisao_lida()).unwrap();
+    let vez = na_janela(cx, j, |w, cx| guarda.entrar(w, cx)).unwrap();
+    na_janela(cx, j, |w, cx| v.update(cx, |v, cx| v.remover_confirmado(rev.clone(), w, cx)));
+    cx.run_until_parked();
+    assert_eq!(s.contar("git_accept_deletion"), 0);
+    assert!(cx.read(orquestrador_ui::avisos::visiveis).iter().any(|a| a.titulo.as_ref() == "Espere a operação do Git em andamento terminar."));
+    drop(vez);
+    na_janela(cx, j, |w, cx| v.update(cx, |v, cx| v.remover_confirmado(rev, w, cx)));
+    assert!(guarda.ocupada(), "a remoção tomou a trava");
+    cx.run_until_parked();
+    assert_eq!(s.contar("git_accept_deletion"), 1);
+    assert!(s.texto("docs/apagado.md").is_none());
+    assert!(!guarda.ocupada(), "a remoção libera a trava no fim");
 }
 
 

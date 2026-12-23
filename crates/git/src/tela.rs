@@ -567,9 +567,10 @@ impl TelaGit {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ocupado.is_some() || !self.guarda.entrar(window, cx) {
+        if self.ocupado.is_some() {
             return;
         }
+        let Some(vez) = self.guarda.entrar(window, cx) else { return };
         self.ocupado = Some(tipo);
         cx.notify();
         let fonte = self.fonte.clone();
@@ -578,7 +579,7 @@ impl TelaGit {
             let r = tarefa.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.ocupado = None;
-                this.guarda.sair();
+                drop(vez);
                 if let Err(e) = &r {
                     comum::falha(e.clone(), cx);
                 }

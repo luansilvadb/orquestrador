@@ -267,9 +267,7 @@ impl VisaoConflito {
             comum::falha("Salve ou descarte a edição aberta deste arquivo antes de gravar a resolução.", cx);
             return;
         }
-        if !self.guarda.entrar(window, cx) {
-            return;
-        }
+        let Some(vez) = self.guarda.entrar(window, cx) else { return };
         // Uma cópia do texto vai para a gravação; a outra vira a base do rascunho quando ela volta.
         let (texto, enviado, revisao) = (r.texto.clone(), r.texto.clone(), r.revisao.clone());
         self.ocupado = true;
@@ -289,7 +287,7 @@ impl VisaoConflito {
         self.guardar(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
             let _ = this.update_in(cx, |this, _, cx| {
-                this.guarda.sair();
+                drop(vez);
                 this.ocupado = false;
                 this.marcando = false;
                 this.aplicar_somente_leitura(cx);
@@ -346,6 +344,7 @@ impl VisaoConflito {
         if self.bloqueado() {
             return;
         }
+        let Some(vez) = self.guarda.entrar(window, cx) else { return };
         self.ocupado = true;
         let fonte = self.fonte.clone();
         let caminho = self.caminho.clone();
@@ -353,6 +352,7 @@ impl VisaoConflito {
         self.guardar(cx.spawn_in(window, async move |this, cx| {
             let r = tarefa.await;
             let _ = this.update_in(cx, |this, _, cx| {
+                drop(vez);
                 this.ocupado = false;
                 match r {
                     Err(e) => comum::falha(e, cx),

@@ -340,9 +340,10 @@ impl VisaoDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.livre() || !self.guarda.entrar(window, cx) {
+        if !self.livre() {
             return;
         }
+        let Some(vez) = self.guarda.entrar(window, cx) else { return };
         self.ocupado = true;
         cx.notify();
         let fonte = self.fonte.clone();
@@ -355,7 +356,7 @@ impl VisaoDiff {
             }
             let _ = this.update_in(cx, |this, _, cx| {
                 this.ocupado = false;
-                this.guarda.sair();
+                drop(vez);
                 match r {
                     Ok(()) => cx.emit(EventoDiff::AtualizarGit),
                     Err(e) => comum::falha(e, cx),

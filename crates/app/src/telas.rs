@@ -893,11 +893,12 @@ impl Bancada {
             return;
         }
         let Some(t) = self.telas.get_mut(&id) else { return };
-        if t.sincronizando || !t.guarda.entrar(window, cx) {
+        if t.sincronizando {
             return;
         }
+        let Some(vez) = t.guarda.entrar(window, cx) else { return };
         t.sincronizando = true;
-        let (fonte, guarda, git) = (t.fonte.clone(), t.guarda.clone(), t.git.clone());
+        let (fonte, git) = (t.fonte.clone(), t.git.clone());
         let tarefa = cx.background_spawn(async move {
             fonte.pull()?;
             if let Ok(Estado::Repo { status }) = fonte.estado() {
@@ -914,7 +915,7 @@ impl Bancada {
                     Ok(()) => avisos::mostrar(Aviso::sucesso("Alterações sincronizadas", 3000), cx),
                     Err(e) => avisos::mostrar(Aviso::erro(e, 7000), cx),
                 }
-                guarda.sair();
+                drop(vez);
                 if let Some(t) = this.telas.get_mut(&id) {
                     t.sincronizando = false;
                 }
