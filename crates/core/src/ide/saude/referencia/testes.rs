@@ -330,6 +330,153 @@ fn excluir_outra_pasta_nao_esconde_o_que_ja_tinha_piorado() {
     assert!(c.pioras().iter().any(|p| p.starts_with("nova: ")), "{:?}", c.pioras());
 }
 
+/// Como `Caso::novo`, com a referência começada com `vendor/` fora da análise.
+fn sem_vendor(tag: &str, arquivos: &[(&str, &str)]) -> Caso {
+    let t = Tmp::new("orq-saude", tag);
+    git(&t.0, &["init", "-q", "-b", "main"]);
+    identity(&t.0);
+    let mut c = Caso::sem_git(t, arquivos);
+    c.excluidas = vec!["vendor/".into()];
+    commit_all(&c.t.0, "começo");
+    assert_eq!(c.pioras(), NADA);
+    c
+}
+
+#[test]
+fn a_funcao_que_ja_existia_na_pasta_reincluida_nao_e_nova() {
+    let velhas = funcao("velha", 20) + &funcao("pequena", 3);
+    let mut c = sem_vendor("ref-voltou", &[("a.rs", &funcao("f", 3)), ("vendor/v.rs", &velhas), ("vendor/w.rs", &funcao("antiga", 18))]);
+    // De nome e de arquivo com a pasta ainda fora: é a que já havia.
+    std::fs::remove_file(c.t.0.join("vendor/w.rs")).unwrap();
+    c.gravar("vendor/x.rs", &funcao("trocada", 18));
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), NADA);
+    c.escrever("vendor/v.rs", &(funcao("velha", 21) + &funcao("pequena", 4)));
+    c.escrever("vendor/x.rs", &funcao("trocada", 19));
+    assert_eq!(c.pioras(), ["vendor: velha 20 → 21", "vendor: pequena 3 → 4", "vendor: trocada 18 → 19"]);
+}
+
+#[test]
+fn a_funcao_criada_na_pasta_depois_que_ela_saiu_continua_nova() {
+    let mut c = sem_vendor("ref-voltou-nova", &[("vendor/v.rs", &funcao("velha", 20))]);
+    // Com a pasta ainda fora: uma no arquivo que havia, com commit, e outra num arquivo novo, sem.
+    c.gravar("vendor/v.rs", &(funcao("velha", 20) + &funcao("cedo", 15)));
+    c.escrever("vendor/w.rs", &funcao("solta", 16));
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), ["vendor: cedo 15 novo", "vendor: solta 16 novo"]);
+    // E com ela já de volta.
+    c.gravar("vendor/x.rs", &funcao("tarde", 17));
+    assert_eq!(c.pioras(), ["vendor: cedo 15 novo", "vendor: solta 16 novo", "vendor: tarde 17 novo"]);
+}
+
+#[test]
+fn excluir_e_reincluir_nao_esconde_a_funcao_nova() {
+    let mut c = Caso::novo("ref-voltou-piora", &[("a.rs", &funcao("f", 3)), ("vendor/v.rs", &funcao("velha", 3))]);
+    c.gravar("vendor/v.rs", &(funcao("velha", 3) + &funcao("passa", 15)));
+    let passa = ["vendor: passa 15 novo"];
+    assert_eq!(c.pioras(), passa);
+    c.excluidas = vec!["vendor/".into()];
+    // Um registro com a pasta fora, num commit em que a função já existe.
+    c.gravar("a.rs", &funcao("f", 2));
+    assert_eq!(c.pioras(), NADA);
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), passa);
+}
+
+#[test]
+fn a_funcao_nova_levada_para_a_pasta_reincluida_continua_nova() {
+    let mut c = sem_vendor("ref-voltou-movida", &[("a.rs", &funcao("f", 3)), ("vendor/v.rs", &funcao("velha", 20))]);
+    // A melhora de `f` registra um commit em que `passa` já existe, fora de `vendor/`.
+    c.gravar("a.rs", &(funcao("f", 2) + &funcao("passa", 15)));
+    assert_eq!(c.pioras(), [": passa 15 novo"]);
+    c.escrever("a.rs", &funcao("f", 2));
+    c.gravar("vendor/v.rs", &(funcao("velha", 20) + &funcao("passa", 15)));
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), ["vendor: passa 15 novo"]);
+}
+
+#[test]
+fn a_funcao_nova_de_uma_pasta_excluida_depois_continua_nova_na_reincluida() {
+    let arquivos = [("a.rs", funcao("f", 3)), ("lib/l.rs", funcao("g", 3)), ("vendor/v.rs", funcao("velha", 20))];
+    let mut c = sem_vendor("ref-voltou-de-lib", &arquivos.each_ref().map(|(a, t)| (*a, t.as_str())));
+    c.gravar("lib/l.rs", &(funcao("g", 3) + &funcao("passa", 15)));
+    assert_eq!(c.pioras(), ["lib: passa 15 novo"]);
+    c.excluidas.push("lib/".into());
+    // Um registro com `lib/` também fora, num commit em que `passa` ainda está lá.
+    c.gravar("a.rs", &funcao("f", 2));
+    assert_eq!(c.pioras(), NADA);
+    c.escrever("lib/l.rs", &funcao("g", 3));
+    c.gravar("vendor/v.rs", &(funcao("velha", 20) + &funcao("passa", 15)));
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), ["vendor: passa 15 novo"]);
+}
+
+#[test]
+fn a_pasta_que_voltou_sem_limite_para_as_funcoes_se_acerta_sozinha() {
+    let mut c = sem_vendor("ref-voltou-antiga", &[("vendor/v.rs", &(funcao("velha", 20) + &funcao("pequena", 3)))]);
+    c.excluidas.clear();
+    c.comparar();
+    // O que se gravava antes: das funções da pasta que voltava, só as que cabiam. E o app reaberto.
+    let eventos = c.referencia.eventos.as_mut().unwrap().iter_mut().filter(|e| e.excluidas.is_empty());
+    eventos.flat_map(|e| e.funcoes.values_mut()).for_each(|f| f.retain(|_, valor| *valor <= FUNCAO_NOVA));
+    c.referencia.anterior = None;
+    assert_eq!(c.pioras(), NADA);
+    c.escrever("vendor/v.rs", &(funcao("velha", 21) + &funcao("pequena", 3)));
+    assert_eq!(c.pioras(), ["vendor: velha 20 → 21"]);
+}
+
+#[test]
+fn sem_git_a_pasta_reincluida_vale_o_dia_so_na_primeira_comparacao() {
+    let arquivos = [("a.rs", funcao("f", 3)), ("vendor/v.rs", funcao("velha", 20))];
+    let mut c = Caso::sem_git(Tmp::new("orq-saude", "ref-voltou-sem-git"), &arquivos.each_ref().map(|(a, t)| (*a, t.as_str())));
+    c.excluidas = vec!["vendor/".into()];
+    assert_eq!(c.pioras(), NADA);
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), NADA);
+    c.escrever("vendor/v.rs", &(funcao("velha", 21) + &funcao("depois", 15)));
+    let esperado = ["vendor: velha 20 → 21", "vendor: depois 15 novo"];
+    assert_eq!(c.pioras(), esperado);
+    c.excluidas = vec!["vendor/".into()];
+    assert_eq!(c.pioras(), NADA);
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), esperado);
+}
+
+#[test]
+fn a_pasta_reincluida_depois_de_o_commit_sumir_nao_e_erro() {
+    let mut c = sem_vendor("ref-voltou-amend", &[("vendor/v.rs", &funcao("velha", 20))]);
+    let antes = git(&c.t.0, &["rev-parse", "HEAD"]);
+    c.escrever("b.rs", "struct S;\n");
+    git(&c.t.0, &["add", "-A"]);
+    git(&c.t.0, &["commit", "-q", "--amend", "-m", "de novo"]);
+    // Como depois de um `git gc`: o commit de antes já não está no repositório.
+    git(&c.t.0, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&c.t.0, &["prune", "--expire=now"]);
+    assert!(c.historico.arquivos_em(antes.trim()).is_err());
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), NADA);
+    c.escrever("vendor/v.rs", &funcao("velha", 21));
+    assert_eq!(c.pioras(), ["vendor: velha 20 → 21"]);
+}
+
+#[test]
+fn o_resumo_dos_eventos_nao_faz_de_uma_pasta_ja_medida_uma_que_sempre_esteve_fora() {
+    let arquivos = [("a.rs", funcao("f", 9)), ("lib/l.rs", funcao("g", 3)), ("vendor/v.rs", funcao("velha", 20))];
+    let mut c = sem_vendor("ref-voltou-resumo", &arquivos.each_ref().map(|(a, t)| (*a, t.as_str())));
+    c.gravar("lib/l.rs", &(funcao("g", 3) + &funcao("passa", 15)));
+    assert_eq!(c.pioras(), ["lib: passa 15 novo"]);
+    c.excluidas = vec!["vendor/".into(), "lib/".into()];
+    assert_eq!(c.pioras(), NADA);
+    let eventos = c.referencia.eventos.as_mut().unwrap();
+    let ultimo = eventos.last().unwrap().clone();
+    eventos.resize(EVENTOS, ultimo);
+    c.gravar("a.rs", &funcao("f", 5));
+    assert_eq!(c.pioras(), NADA);
+    assert!(c.referencia.eventos.as_ref().unwrap().len() < EVENTOS, "resumiu");
+    c.excluidas.clear();
+    assert_eq!(c.pioras(), ["lib: passa 15 novo"], "`vendor/` sempre esteve fora, e `lib/` não");
+}
+
 #[test]
 fn sem_git_o_limite_so_muda_quando_se_aceita() {
     let mut c = Caso::sem_git(Tmp::new("orq-saude", "ref-sem-git"), &[("a.rs", &funcao("f", 5))]);

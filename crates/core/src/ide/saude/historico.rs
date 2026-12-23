@@ -9,7 +9,7 @@
 //! O que cada commit fez é guardado: um commit não muda, e a rodada seguinte só lê os novos. Merges não contam, porque o
 //! que trazem já está nos commits deles.
 use super::calibragem;
-use super::caminho::pasta_de;
+use super::caminho::{excluido, pasta_de};
 use super::funcoes::{self, nome_da_chave, ultimo_nome, Corpo};
 use super::leitor::Leitor;
 use super::leitura::{em_paralelo, ler};
@@ -317,7 +317,7 @@ impl Historico {
     /// O corte usado e as funções que chegam a ele.
     fn quentes(&mut self, complexas: &[Complexa], corte: &Corte) -> Result<(usize, Vec<Quente>), SemHistorico> {
         let Some(janela) = &self.janela else { return Ok((calibragem::CORTE_MINIMO, Vec::new())) };
-        let no_disco = self.no_disco("HEAD", &complexas.iter().map(|c| c.arquivo.as_str()).collect())?;
+        let no_disco = self.no_disco("HEAD", &complexas.iter().map(|c| c.arquivo.as_str()).collect(), &[])?;
         let mut achadas: Vec<(&Complexa, Vivida)> = Vec::new();
         for c in complexas {
             // O que está só no disco ainda não é mudança, mas pode já ter dado outro lugar à função.
@@ -364,9 +364,15 @@ impl Historico {
     }
 
     /// O que o disco tem de diferente de `commit`, como se fosse um commit só; vazio quando nenhum dos `arquivos` está
-    /// diferente.
-    fn no_disco(&self, commit: &str, arquivos: &HashSet<&str>) -> Result<Feito, SemHistorico> {
-        let pares = self.diferentes(commit)?;
+    /// diferente. Com `pastas` (prefixos, como os de `excluido`), o que está fora delas não entra.
+    fn no_disco(&self, commit: &str, arquivos: &HashSet<&str>, pastas: &[String]) -> Result<Feito, SemHistorico> {
+        let mut pares = self.diferentes(commit)?;
+        if !pastas.is_empty() {
+            for par in &mut pares {
+                par.antes.take_if(|v| !excluido(pastas, &v.caminho));
+                par.depois.take_if(|v| !excluido(pastas, &v.caminho));
+            }
+        }
         if !pares.iter().any(|p| p.depois.as_ref().is_some_and(|v| arquivos.contains(v.caminho.as_str()))) {
             return Ok(Feito::new());
         }
@@ -394,12 +400,19 @@ impl Historico {
 
     /// Onde estava em `commit` cada uma das funções `lugares` do disco que lá tinha outro nome ou outro arquivo.
     pub(super) fn origens(&self, commit: &str, lugares: &[Lugar]) -> Result<HashMap<Lugar, Lugar>, SemHistorico> {
-        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect())?;
+        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect(), &[])?;
         let origem = |lugar: &Lugar| {
             let vivida = viver(lugar.clone(), [(&feito, "")]);
             (vivida.nasceu.is_none() && vivida.lugar != *lugar).then(|| (lugar.clone(), vivida.lugar))
         };
         Ok(lugares.iter().filter_map(origem).collect())
+    }
+
+    /// Das funções `lugares` do disco, as que já havia em `commit` dentro das `pastas`: a que veio de fora delas conta
+    /// como nascida depois.
+    pub(super) fn ja_havia(&self, commit: &str, pastas: &[String], lugares: &[Lugar]) -> Result<HashSet<Lugar>, SemHistorico> {
+        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect(), pastas)?;
+        Ok(lugares.iter().filter(|&lugar| viver(lugar.clone(), [(&feito, "")]).nasceu.is_none()).cloned().collect())
     }
 
     /// Os arquivos de código que havia em `commit` e o tamanho de cada um.

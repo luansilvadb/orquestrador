@@ -8,6 +8,10 @@
 //! **O item novo** não tem o que comparar com ele mesmo. A função aparece a partir de `COMPLEXIDADE_MINIMA`; a pasta, acima
 //! da pior entre as outras, fora a que junta o app. Enquanto passa disso ele não ganha limite próprio: continua novo.
 //!
+//! **A pasta que sempre esteve fora** e volta não traz funções novas com ela. O corte é o commit do último registro que a
+//! referência fez com a pasta fora. A função que já existia nela nesse commit começa no valor de agora. A criada depois
+//! aparece como nova, mesmo que a pasta ainda estivesse excluída.
+//!
 //! **O limite só desce com o que está num commit.** A tela mede a cada segundo e meio, e uma função pela metade o levaria a
 //! um valor que ela nunca teve. Sem Git, ele não desce.
 //!
@@ -17,7 +21,7 @@
 //! **Mover e renomear** não zeram: a função é seguida pela semelhança do texto (`Historico::origens`) e a pasta pelos
 //! arquivos dela (`partida::para_onde`). O limite do lugar antigo também fica guardado, e apagar uma função num commit para
 //! a recriar no outro, no mesmo arquivo e com o mesmo nome, dá no limite de antes.
-use super::caminho::{ate_a_raiz, pasta_de, sob};
+use super::caminho::{ate_a_raiz, excluido, pasta_de, sob};
 use super::cru::Crua;
 use super::decisoes::Peso;
 use super::funcoes::nome_da_chave;
@@ -359,6 +363,10 @@ impl Referencia {
             evento.pastas.extend(mudadas.pastas);
         }
         limites.aplicar(&evento, &dados.excluidas);
+        for (lugar, valor) in self.voltaram(dados, &limites, historico, &cabeca, &noutra)? {
+            evento.funcao(&lugar, valor);
+            limites.funcoes.insert(lugar, valor);
+        }
 
         let das_novas = limites.das_novas(dados);
         let Achado { pioras, melhores } = comparar(dados, &limites, &das_novas);
@@ -432,7 +440,15 @@ impl Referencia {
         let mut resumo = Evento::novo(Tipo::Inicio, cabeca, medida);
         resumo.pastas.clone_from(&limites.pastas);
         limites.funcoes.iter().for_each(|(lugar, &valor)| resumo.funcao(lugar, valor));
-        *eventos = vec![resumo];
+        // Excluída agora não é o mesmo que excluída desde o começo (`voltaram`): se alguma já esteve dentro, um evento
+        // vazio antes do resumo guarda quais não estiveram.
+        let fora = sempre_fora(eventos.iter());
+        let mut ficam = Vec::new();
+        if !resumo.excluidas.iter().all(|pasta| excluido(&fora, pasta)) {
+            ficam.push(Evento { excluidas: fora, ..Evento::novo(Tipo::Desce, cabeca, medida) });
+        }
+        ficam.push(resumo);
+        *eventos = ficam;
     }
 
     /// Os limites das pastas na primeira vez com estas excluídas: o valor de hoje, ou o limite que já havia com menos pastas
@@ -470,6 +486,43 @@ impl Referencia {
         pastas
     }
 
+    /// As funções sem limite que estavam fora da análise desde o começo da referência e já existiam no último registro com
+    /// elas fora, com o valor de agora: como os números das pastas, os delas nunca foram medidos. A que já esteve dentro não
+    /// entra, mesmo que a pasta dela tenha saído e voltado.
+    fn voltaram(
+        &self, dados: &Dados, limites: &Limites, historico: &Historico, cabeca: &Option<String>, noutra: &BTreeSet<String>,
+    ) -> Result<Vec<(Lugar, usize)>, String> {
+        let eventos: Vec<&Evento> = self.daqui(noutra).collect();
+        // Por quantos eventos, do primeiro em diante, o arquivo esteve fora: o último deles diz em que commit as procurar.
+        let mut fora: BTreeMap<usize, Vec<&Peso>> = BTreeMap::new();
+        for f in dados.funcoes.iter().filter(|f| !limites.funcoes.contains_key(&f.lugar)) {
+            let quantos = eventos.iter().take_while(|e| excluido(&e.excluidas, &f.lugar.0)).count();
+            if quantos > 0 {
+                fora.entry(quantos).or_default().push(f);
+            }
+        }
+        let mut voltaram = Vec::new();
+        for (quantos, mut funcoes) in fora {
+            let ultimo = eventos[quantos - 1];
+            match (&ultimo.commit, cabeca) {
+                (Some(commit), Some(cabeca)) => {
+                    let lugares: Vec<Lugar> = funcoes.iter().map(|f| f.lugar.clone()).collect();
+                    // Só as pastas fora em todos eles: o que veio de uma excluída depois já tinha sido medido.
+                    let pastas = sempre_fora(eventos[..quantos].iter().copied());
+                    let havia = |commit: &str| historico.ja_havia(commit, &pastas, &lugares);
+                    // O commit pode já não existir, como o da base em `tentar`.
+                    let havia = havia(commit).or_else(|_| havia(cabeca)).map_err(|e| e.texto())?;
+                    funcoes.retain(|f| havia.contains(&f.lugar));
+                }
+                // Sem Git não se sabe se já existiam: só valem antes de algum evento medir a pasta.
+                _ if quantos < eventos.len() => funcoes.clear(),
+                _ => {}
+            }
+            voltaram.extend(funcoes.into_iter().map(|f| (f.lugar.clone(), f.valor)));
+        }
+        Ok(voltaram)
+    }
+
     /// Os commits de eventos que não valem em `cabeca`.
     fn noutra_linha(&self, cabeca: &Option<String>, historico: &Historico) -> Result<BTreeSet<String>, String> {
         let Some(cabeca) = cabeca else { return Ok(BTreeSet::new()) };
@@ -503,6 +556,13 @@ impl Referencia {
             }
         }
     }
+}
+
+/// Das pastas excluídas em algum dos `eventos`, as que estiveram fora em todos, mesmo que dentro de um prefixo mais curto.
+fn sempre_fora<'a>(eventos: impl Iterator<Item = &'a Evento> + Clone) -> Vec<String> {
+    let em_todos = |pasta: &&String| eventos.clone().all(|e| excluido(&e.excluidas, pasta));
+    let pastas: BTreeSet<&String> = eventos.clone().flat_map(|e| &e.excluidas).filter(em_todos).collect();
+    pastas.into_iter().cloned().collect()
 }
 
 /// As pastas e as funções sem limite que já existiam em `base` noutro lugar, com o limite que tinham lá.

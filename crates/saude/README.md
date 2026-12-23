@@ -33,7 +33,7 @@ O limite de cada pasta e de cada função é o melhor valor que ela já teve num
 - Item novo: a função aparece a partir de 15; a pasta, acima da pior entre as outras, fora a que junta o app (a que depende de mais pastas). Enquanto passa disso, não ganha limite próprio.
 - Mover e renomear levam o limite: a função é seguida pela semelhança do texto, e a pasta, pelos arquivos dela.
 - Outro branch: vale a melhora que está no passado do commit aberto. Num commit de antes da referência não se compara, e a tela diz isso.
-- Excluir uma pasta não esconde a piora das outras. Reincluir uma que sempre esteve fora recomeça os limites das pastas, porque aqueles números nunca foram medidos.
+- Excluir uma pasta não esconde a piora das outras. Reincluir uma que sempre esteve fora recomeça os limites das pastas, porque aqueles números nunca foram medidos. Pelo mesmo motivo, as funções que já existiam nela ficam com o valor de agora como limite. Vale o que existia no commit do último registro que a referência fez com a pasta fora. Uma função criada depois desse registro aparece como nova, mesmo que a pasta ainda estivesse excluída. Sem Git não se sabe quais já existiam: todas ficam com o valor de agora, e só na primeira comparação em que a pasta entra.
 
 Fica num arquivo por projeto, fora dele, em `saude/` ao lado do `interface.json`. Apagar o arquivo recomeça a referência. Ela só anda com a rota Saúde aberta: melhorar e piorar com a rota fechada, entre uma análise e outra, não deixa rastro. Sem Git, o limite não desce.
 
