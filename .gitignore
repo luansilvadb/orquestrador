@@ -1,10 +1,8 @@
 /target/
-# Chave privada de assinatura do updater: fica fora do repositório (ver releases/README.md).
+# Chave privada, de qualquer tipo, fica fora do repositório.
 *.key
 # Capturas e logs do Playwright MCP, da conferência local da interface.
 .playwright-mcp/
-# Targets próprios dos workspaces do assinador e do compat-tauri.
-/crates/app/empacotamento/*/target/
 
 # Artefatos de planejamento locais
 .omx/

@@ -120,16 +120,8 @@ mod testes {
     use super::*;
 
     #[test]
-    fn canal_e_o_do_tauri() {
-        assert_eq!(URL, URL_OFICIAL, "o build de teste não troca o canal");
-        // O mesmo canal e as regras do updater do 0.1.48.
-        let c: serde_json::Value =
-            serde_json::from_str(include_str!("../../empacotamento/compat-tauri/updater-0.1.48.json")).unwrap();
-        let u = &c["updater"];
-        assert_eq!(u["endpoints"], serde_json::json!([URL_OFICIAL]), "só a última release publicada");
-        assert_eq!(c["identifier"], "dev.luansilvadb.orquestrador");
-        assert_eq!(u["allowDowngrades"], false);
-        assert_eq!(u["windows"]["installMode"], "quiet");
+    fn o_build_de_teste_nao_troca_o_canal() {
+        assert_eq!(URL, URL_OFICIAL);
     }
 
     #[test]

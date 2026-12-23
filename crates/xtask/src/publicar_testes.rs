@@ -1,13 +1,11 @@
 //! O `release publicar` sem rede: um `Mundo` falso responde pelo git, pelo GitHub e pelas ferramentas e registra a ordem.
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine};
-use crate::release::testes::valid_notes;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const OUTRO: &str = "2222222222222222222222222222222222222222";
-const PUBKEY: &str = "PUBKEY-DE-TESTE";
+const NOTAS: &str = "- A tela tal faz isto.\n";
 
 /// Falha do comando: a `vez`-ésima linha que contém `trecho` sai com este `stderr`.
 struct Falha {
@@ -17,25 +15,16 @@ struct Falha {
 }
 
 /// Mudança no estado simulado.
-pub type Mudanca = fn(&mut Falso);
+type Mudanca = fn(&mut Falso);
 
 /// Projeto e PC temporários mais o estado simulado do git e do GitHub.
-pub struct Falso {
+struct Falso {
     dir: PathBuf,
     versao: String,
-    pub chave_env: Option<String>,
-    pub senha_env: Option<String>,
-    /// A senha da chave; vazia, ela não tem.
-    pub senha: String,
-    /// O que será digitado, e o que se perguntou.
-    pub digitadas: Vec<String>,
-    pub perguntas: Vec<String>,
-    pub linhas: Vec<String>,
-    pub falas: Vec<String>,
+    linhas: Vec<String>,
+    falas: Vec<String>,
     /// Pausas pedidas; o falso não espera.
     pausas: Vec<Duration>,
-    /// Variáveis passadas a algum processo: (linha do comando, nome, valor).
-    pub envs: Vec<(String, &'static str, String)>,
     origin: String,
     branch: String,
     sujeira: String,
@@ -69,7 +58,7 @@ fn escrever(caminho: PathBuf, conteudo: &str) {
     std::fs::write(caminho, conteudo).unwrap();
 }
 
-pub fn falso() -> Falso {
+fn falso() -> Falso {
     falso_da("0.6.0", "0.5.0")
 }
 
@@ -81,24 +70,15 @@ fn falso_da(versao: &str, anterior: &str) -> Falso {
     escrever(raiz.join("Cargo.toml"), &format!("[workspace.package]\nversion = \"{versao}\"\n"));
     let pacote = |n: &str| format!("[[package]]\nname = \"{n}\"\nversion = \"{versao}\"\n");
     escrever(raiz.join("Cargo.lock"), &format!("{}{}", pacote("orquestrador-core"), pacote("orquestrador-app")));
-    escrever(raiz.join(format!("releases/v{versao}.md")), &valid_notes(versao, anterior));
-    let updater = json!({ "updater": { "pubkey": PUBKEY } }).to_string();
-    escrever(raiz.join("crates/app/empacotamento/compat-tauri/updater-0.1.48.json"), &updater);
-    escrever(dir.join("perfil/.tauri/orquestrador-updater.key"), "conteúdo que o comando não lê");
+    escrever(raiz.join(format!("releases/v{versao}.md")), NOTAS);
     std::fs::create_dir_all(dir.join("tmp")).unwrap();
     std::fs::create_dir_all(dir.join("nuvem")).unwrap();
     Falso {
         dir,
         versao: versao.into(),
-        chave_env: None,
-        senha_env: None,
-        senha: String::new(),
-        digitadas: Vec::new(),
-        perguntas: Vec::new(),
         linhas: Vec::new(),
         falas: Vec::new(),
         pausas: Vec::new(),
-        envs: Vec::new(),
         origin: format!("https://github.com/{REPO}.git"),
         branch: "main".into(),
         sujeira: String::new(),
@@ -127,13 +107,12 @@ fn erro(stderr: impl Into<String>) -> Saida {
     Saida { codigo: Some(1), stdout: String::new(), stderr: stderr.into() }
 }
 
-/// O que um instalador conferível contém: os três arquivos, coerentes entre si.
+/// O que o empacotamento gera: o instalador e o `latest.json` dele.
 fn gerar_pacote(pasta: &Path, versao: &str, notas: &str) {
     let nome = release::installer_name(versao);
-    let entrada = json!({ "signature": "ASSINATURA", "url": release::installer_url(versao, REPO) });
+    let entrada = json!({ "url": release::installer_url(versao, REPO) });
     let manifesto = json!({ "version": versao, "notes": notas.trim(), "platforms": { "windows-x86_64": entrada } });
     escrever(pasta.join(&nome), "instalador");
-    escrever(pasta.join(format!("{nome}.sig")), "ASSINATURA");
     escrever(pasta.join("latest.json"), &manifesto.to_string());
 }
 
@@ -146,18 +125,15 @@ impl Falso {
         self.dir.join("raiz")
     }
 
-    pub fn pc(&self) -> Pc {
+    fn pc(&self) -> Pc {
         Pc {
             raiz: self.raiz(),
             alvo: self.raiz().join("target"),
-            chave: self.chave_env.clone(),
-            senha: self.senha_env.clone(),
-            perfil: Some(self.dir.join("perfil")),
             temporarios: self.dir.join("tmp"),
         }
     }
 
-    pub fn rodar(&mut self, extra: &[&str]) -> R<String> {
+    fn rodar(&mut self, extra: &[&str]) -> R<String> {
         let args: Vec<String> = [self.versao.as_str()].iter().chain(extra).map(|a| a.to_string()).collect();
         let (pc, op) = (self.pc(), opcoes(&args)?);
         publicar(self, &pc, &op)
@@ -210,7 +186,7 @@ impl Falso {
             ("gh", ["release", "create", _, "-R", REPO, ..]) => {
                 self.release = Some(c.args.iter().any(|a| a == "--draft"));
                 self.corpo = std::fs::read_to_string(depois_de(&c.args, "--notes-file")).unwrap();
-                self.enviar(&c.args[5..8]);
+                self.enviar(&c.args[5..7]);
                 ok("")
             }
             ("gh", ["release", "edit", _, "-R", REPO, "--draft=false", "--latest"]) => {
@@ -223,7 +199,7 @@ impl Falso {
                 ok("")
             }
             ("gh", ["release", "upload", _, "-R", REPO, .., "--clobber"]) => {
-                self.enviar(&c.args[5..8]);
+                self.enviar(&c.args[5..7]);
                 ok("")
             }
             ("gh", ["release", "download", _, "-R", REPO, ..]) => {
@@ -246,37 +222,24 @@ impl Falso {
                 ok("")
             }
             ("cargo", ["test" | "clippy" | "build", ..]) => ok(""),
-            ("orquestrador-assinador.exe" | "orquestrador-compat-tauri.exe", ["verificar", PUBKEY, ..]) => ok(""),
-            ("orquestrador-assinador.exe", ["abre"] | ["senha", _]) => {
-                let env = |nome: &str| c.env.iter().find(|e| e.0 == nome).map(|e| e.1.clone());
-                if env(SENHA).as_ref() != Some(&self.senha) {
-                    return Saida { codigo: Some(3), ..erro("a senha não abre a chave privada") };
-                }
-                self.senha = env(SENHA_NOVA).unwrap_or(self.senha.clone());
-                ok("")
-            }
             _ => panic!("comando que o falso não conhece: {linha}"),
         }
     }
 
-    pub fn contando(&self, trecho: &str) -> usize {
+    fn contando(&self, trecho: &str) -> usize {
         self.linhas.iter().filter(|l| l.contains(trecho)).count()
     }
 
-    pub fn posicao(&self, trecho: &str) -> usize {
+    fn posicao(&self, trecho: &str) -> usize {
         self.linhas.iter().position(|l| l.contains(trecho)).unwrap_or_else(|| panic!("não rodou: {trecho}"))
     }
 
-    pub fn ultima_posicao(&self, trecho: &str) -> usize {
-        self.linhas.iter().rposition(|l| l.contains(trecho)).unwrap_or_else(|| panic!("não rodou: {trecho}"))
-    }
-
     /// Comandos que criam tag ou mudam algo no GitHub.
-    pub fn alteracoes(&self) -> Vec<&str> {
+    fn alteracoes(&self) -> Vec<&str> {
         self.linhas.iter().map(String::as_str).filter(|l| !e_leitura(l)).filter(|l| l.starts_with("git ") || l.starts_with("gh ")).collect()
     }
 
-    pub fn disse(&self, trecho: &str) -> bool {
+    fn disse(&self, trecho: &str) -> bool {
         self.falas.iter().any(|f| f.contains(trecho))
     }
 }
@@ -291,9 +254,6 @@ fn e_leitura(linha: &str) -> bool {
 impl Mundo for Falso {
     fn executar(&mut self, c: &Comando) -> R<Saida> {
         let linha = c.linha();
-        for (nome, valor) in &c.env {
-            self.envs.push((linha.clone(), nome, valor.clone()));
-        }
         self.linhas.push(linha.clone());
         for (trecho, vez, mudar) in self.ao_chegar.clone() {
             if linha.contains(trecho) && self.contando(trecho) == vez {
@@ -311,27 +271,13 @@ impl Mundo for Falso {
         self.falas.push(texto.to_string());
     }
 
-    fn perguntar(&mut self, pedido: &str) -> R<String> {
-        self.perguntas.push(pedido.to_string());
-        if self.digitadas.is_empty() {
-            return Err("sem terminal".into());
-        }
-        Ok(self.digitadas.remove(0))
-    }
-
     fn esperar(&mut self, pausa: Duration) {
         self.pausas.push(pausa);
     }
 }
 
-impl Falso {
-    pub fn falhar(&mut self, trecho: &'static str, vez: usize) {
-        self.falhas.push(Falha { trecho, vez, stderr: "falha simulada" });
-    }
-}
-
 fn falhar(f: &mut Falso, trecho: &'static str, vez: usize) {
-    f.falhar(trecho, vez);
+    f.falhas.push(Falha { trecho, vez, stderr: "falha simulada" });
 }
 
 // ---------------------------------------------------------------- a sequência
@@ -352,25 +298,18 @@ gh api repos/luansilvadb/orquestrador/releases/latest --jq .tag_name
 gh release view v0.6.0 -R luansilvadb/orquestrador --json isDraft
 git rev-parse -q --verify refs/tags/v0.6.0^{commit}
 git ls-remote --tags origin refs/tags/v0.6.0 refs/tags/v0.6.0^{}
-cargo build --release --locked --manifest-path crates/app/empacotamento/assinador/Cargo.toml --target-dir crates/app/empacotamento/assinador/target
-orquestrador-assinador.exe abre
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release --locked --manifest-path crates/app/empacotamento/compat-tauri/Cargo.toml --target-dir crates/app/empacotamento/compat-tauri/target
 pwsh -NoProfile -File ./crates/app/empacotamento/empacotar.ps1 -Versao 0.6.0 -Notas ./releases/v0.6.0.md -Saida ./target/pacote
-orquestrador-assinador.exe verificar PUBKEY-DE-TESTE 0.6.0 ./target/pacote/latest.json ./target/pacote/Orquestrador_0.6.0_x64-setup.exe
-orquestrador-compat-tauri.exe verificar PUBKEY-DE-TESTE ./target/pacote/latest.json ./target/pacote/Orquestrador_0.6.0_x64-setup.exe
 git rev-parse HEAD
 git status --porcelain --untracked-files=all
 git rev-parse -q --verify refs/tags/v0.6.0^{commit}
 git tag v0.6.0 1111111111111111111111111111111111111111
 git push --no-follow-tags origin refs/tags/v0.6.0
 gh release view v0.6.0 -R luansilvadb/orquestrador --json isDraft
-gh release create v0.6.0 -R luansilvadb/orquestrador ./target/pacote/Orquestrador_0.6.0_x64-setup.exe ./target/pacote/Orquestrador_0.6.0_x64-setup.exe.sig ./target/pacote/latest.json --draft --title Orquestrador v0.6.0 --notes-file ./target/pacote/body.md --verify-tag
+gh release create v0.6.0 -R luansilvadb/orquestrador ./target/pacote/Orquestrador_0.6.0_x64-setup.exe ./target/pacote/latest.json --draft --title Orquestrador v0.6.0 --notes-file ./target/pacote/body.md --verify-tag
 gh release view v0.6.0 -R luansilvadb/orquestrador --json isDraft,body
-gh release download v0.6.0 -R luansilvadb/orquestrador --pattern latest.json --pattern Orquestrador_0.6.0_x64-setup.exe.sig --pattern Orquestrador_0.6.0_x64-setup.exe --dir <tmp>
-orquestrador-assinador.exe verificar PUBKEY-DE-TESTE 0.6.0 <tmp>/latest.json <tmp>/Orquestrador_0.6.0_x64-setup.exe
-orquestrador-compat-tauri.exe verificar PUBKEY-DE-TESTE <tmp>/latest.json <tmp>/Orquestrador_0.6.0_x64-setup.exe
+gh release download v0.6.0 -R luansilvadb/orquestrador --pattern latest.json --pattern Orquestrador_0.6.0_x64-setup.exe --dir <tmp>
 gh release edit v0.6.0 -R luansilvadb/orquestrador --draft=false --latest
 gh release view v0.6.0 -R luansilvadb/orquestrador --json isDraft,isPrerelease
 gh api repos/luansilvadb/orquestrador/releases/latest --jq .tag_name";
@@ -392,13 +331,10 @@ fn publica_na_ordem_certa_e_so_altera_depois_de_tudo_conferido() {
     for antes in ["cargo test", "cargo clippy", "empacotar.ps1", "git status", "git fetch", "releases/latest", "ls-remote"] {
         assert!(f.posicao(antes) < primeira, "{antes} depois da tag");
     }
-    for conferencia in ["orquestrador-assinador.exe", "orquestrador-compat-tauri.exe"] {
-        assert!(f.posicao(conferencia) < primeira, "{conferencia} do PC depois da tag");
-    }
     assert_eq!(f.contando("--draft=false"), 1);
     assert_eq!(f.contando("--latest"), 1);
     assert_eq!(f.alteracoes().last().copied(), Some("gh release edit v0.6.0 -R luansilvadb/orquestrador --draft=false --latest"));
-    assert!(f.ultima_posicao("orquestrador-compat-tauri.exe") < f.posicao("--draft=false"));
+    assert!(f.posicao("gh release download") < f.posicao("--draft=false"));
     // A release nasce como rascunho, e nenhum `gh` fica sem dizer o repositório.
     assert!(f.linhas[f.posicao("gh release create")].contains(" --draft "));
     assert!(f.linhas.iter().filter(|l| l.starts_with("gh ")).all(|l| l.contains(REPO)));
@@ -423,7 +359,7 @@ fn barrado(mut f: Falso, motivo: &str) -> Falso {
     f
 }
 
-pub fn com(mudar: impl FnOnce(&mut Falso)) -> Falso {
+fn com(mudar: impl FnOnce(&mut Falso)) -> Falso {
     let mut f = falso();
     mudar(&mut f);
     f
@@ -446,9 +382,6 @@ fn cada_condicao_das_conferencias_barra_a_publicacao() {
     barrado(com(|f| f.packager = "cargo-packager 0.11.7"), "0.11.8 exigido");
     barrado(com(|f| falhar(f, "pwsh --version", 1)), "PowerShell 7");
 
-    barrado(com(|f| std::fs::remove_file(f.dir.join("perfil/.tauri/orquestrador-updater.key")).unwrap()), "releases/README.md");
-    barrado(com(|f| f.chave_env = Some("C:/nao/existe.key".into())), "não é um arquivo nem o conteúdo");
-
     barrado(com(|f| f.origin = "https://github.com/outro/orquestrador.git".into()), "O `origin` é");
     barrado(com(|f| f.branch = "tarefa".into()), "não `main`");
     barrado(com(|f| f.sujeira = "?? sobra.txt".into()), "não está limpa");
@@ -467,8 +400,7 @@ fn cada_condicao_das_conferencias_barra_a_publicacao() {
 
     let notas = |f: &Falso| f.raiz().join("releases/v0.6.0.md");
     barrado(com(|f| std::fs::remove_file(notas(f)).unwrap()), "Notas ausentes");
-    barrado(com(|f| escrever(notas(f), "# Orquestrador v0.6.0\n")), "Notas da 0.6.0 recusadas");
-    barrado(com(|f| escrever(notas(f), &valid_notes("0.6.0", "0.4.0"))), "não cita v0.5.0");
+    barrado(com(|f| escrever(notas(f), "# Orquestrador v0.6.0\n")), "As notas da 0.6.0 estão vazias");
 }
 
 #[test]
@@ -525,7 +457,7 @@ fn falha_de_teste_ou_clippy_barra() {
         let mut f = com(|f| falhar(f, trecho, 1));
         assert!(f.rodar(&[]).unwrap_err().contains("Corrija"));
         assert_eq!(f.alteracoes(), Vec::<&str>::new());
-        assert_eq!((f.contando("compat-tauri"), f.contando("empacotar.ps1")), (0, 0));
+        assert_eq!(f.contando("empacotar.ps1"), 0);
     }
 }
 
@@ -544,36 +476,14 @@ fn sem_testes_pula_so_o_test_e_o_clippy() {
 
 #[test]
 fn conferencia_no_pc_barra_antes_da_tag() {
-    let sem_sig: fn(&Path) = |p| escrever(p.join("Orquestrador_0.6.0_x64-setup.exe.sig"), "OUTRA");
-    for mudar in [
-        (|f: &mut Falso| falhar(f, "cargo build", 1)) as Mudanca,
-        |f| falhar(f, "cargo build", 2),
-        |f| falhar(f, "empacotar.ps1", 1),
-        |f| falhar(f, "orquestrador-assinador.exe verificar", 1),
-        |f| falhar(f, "orquestrador-compat-tauri.exe verificar", 1),
+    for (mudar, motivo) in [
+        ((|f: &mut Falso| falhar(f, "empacotar.ps1", 1)) as Mudanca, "empacotar.ps1"),
+        (|f| f.estragar_pacote = Some(|p| escrever(p.join("latest.json"), r#"{"version":"0.5.9"}"#)), "anuncia 0.5.9, não 0.6.0"),
     ] {
         let mut f = com(mudar);
-        f.rodar(&[]).unwrap_err();
+        let e = f.rodar(&[]).unwrap_err();
+        assert!(e.contains(motivo), "{e}");
         assert_eq!(f.alteracoes(), Vec::<&str>::new());
-    }
-    let mut f = com(|f| f.estragar_pacote = Some(sem_sig));
-    assert!(f.rodar(&[]).unwrap_err().contains("não é a do .sig"));
-    assert_eq!(f.alteracoes(), Vec::<&str>::new());
-}
-
-#[test]
-fn chave_vai_so_pela_variavel_de_quem_a_usa() {
-    let conteudo = STANDARD.encode("untrusted comment: rsign encrypted secret key\nCONTEUDO-SECRETO\n");
-    for (env, esperado) in [(Some(conteudo.clone()), Some(conteudo.clone())), (None, None)] {
-        let mut f = com(|f| f.chave_env = env);
-        let padrao = texto(&f.dir.join("perfil").join(".tauri").join("orquestrador-updater.key"));
-        f.rodar(&[]).unwrap();
-        // Sem a variável, segue só o caminho.
-        let esperado = esperado.unwrap_or(padrao);
-        let (quem, valores): (Vec<&str>, Vec<&String>) = f.envs.iter().filter(|e| e.1 == CHAVE).map(|e| (e.0.as_str(), &e.2)).unzip();
-        assert!(matches!(quem[..], ["orquestrador-assinador.exe abre", empacotar] if empacotar.contains("empacotar.ps1")), "{quem:?}");
-        assert_eq!(valores, [&esperado, &esperado]);
-        assert!(!f.linhas.iter().chain(&f.falas).any(|t| t.contains(&conteudo) || t.contains("-Chave")));
     }
 }
 
@@ -606,20 +516,18 @@ fn head_ou_arvore_que_mudam_na_execucao_param_antes_da_tag() {
 #[test]
 fn qualquer_conferencia_do_rascunho_que_falhe_impede_a_publicacao() {
     let manifesto: fn(&Path) = |p| escrever(p.join("latest.json"), r#"{"version":"0.6.0","platforms":{}}"#);
-    let assinatura: fn(&Path) = |p| escrever(p.join("Orquestrador_0.6.0_x64-setup.exe.sig"), "OUTRA");
+    let pela_metade: fn(&Path) = |p| escrever(p.join("Orquestrador_0.6.0_x64-setup.exe"), "insta");
     let sem_arquivo: fn(&Path) = |p| std::fs::remove_file(p.join("latest.json")).unwrap();
-    let falhas: [Mudanca; 8] = [
+    let falhas: [Mudanca; 6] = [
         |f| falhar(f, "isDraft,body", 1),
         |f| f.ao_chegar.push(("isDraft,body", 1, |f| f.release = Some(false))),
         |f| falhar(f, "gh release download", 1),
-        |f| falhar(f, "orquestrador-assinador.exe verificar", 2),
-        |f| falhar(f, "orquestrador-compat-tauri.exe verificar", 2),
         |f| f.ao_chegar.push(("isDraft,body", 1, |f| f.corpo.push_str("alterado"))),
         |f| falhar(f, "gh release create", 1),
         |f| falhar(f, "git push", 1),
     ];
     let mut casos: Vec<Falso> = falhas.into_iter().map(com).collect();
-    casos.extend([manifesto, assinatura, sem_arquivo].into_iter().map(|estragar| com(|f| f.estragar_download = Some(estragar))));
+    casos.extend([manifesto, pela_metade, sem_arquivo].into_iter().map(|estragar| com(|f| f.estragar_download = Some(estragar))));
     for (i, mut f) in casos.into_iter().enumerate() {
         let e = f.rodar(&[]).unwrap_err();
         assert!(e.contains("Nada foi publicado"), "caso {i}: {e}");
@@ -692,8 +600,6 @@ fn ensaio_nunca_altera_tag_nem_github() {
     (f.branch, f.sujeira, f.origin_main) = ("tarefa".into(), "?? x".into(), OUTRO.into());
     (f.latest, f.release) = (Some("v0.5.0".into()), Some(false));
     (f.tag_local, f.tag_remota) = (Some(OUTRO.into()), Some(OUTRO.into()));
-    // As notas não citam a anterior: com a versão já publicada, não há anterior a conferir.
-    escrever(f.raiz().join("releases/v0.5.0.md"), &valid_notes("0.5.0", "0.0.1"));
     let fim = f.rodar(&["--ensaio"]).unwrap();
     assert!(fim.contains("Impediriam a publicação: 7"), "{fim}");
     for motivo in ["não `main`", "não está limpa", "origin/main", "não é maior", "já está publicada", "tag v0.5.0 local", "tag v0.5.0 no remoto"] {
@@ -702,9 +608,7 @@ fn ensaio_nunca_altera_tag_nem_github() {
     assert_eq!(f.contando("cargo test"), 1);
     assert_eq!(f.alteracoes(), Vec::<&str>::new());
 
-    for mudar in [(|f: &mut Falso| f.release = Some(true)) as Mudanca, |f| falhar(f, "cargo test", 1), |f| {
-        falhar(f, "orquestrador-assinador.exe verificar", 1)
-    }] {
+    for mudar in [(|f: &mut Falso| f.release = Some(true)) as Mudanca, |f| falhar(f, "cargo test", 1), |f| falhar(f, "empacotar.ps1", 1)] {
         let mut f = com(mudar);
         let _ = f.rodar(&["--ensaio"]);
         assert_eq!(f.alteracoes(), Vec::<&str>::new());
@@ -718,7 +622,6 @@ fn ensaio_continua_parando_no_que_nao_e_so_da_publicacao() {
         (|f| f.escreve = "false", "não escreve em"),
         (|f| falhar(f, "releases/latest", 1), "Sem saber"),
         (|f| falhar(f, "release view", 1), "falha simulada"),
-        (|f| falhar(f, "orquestrador-assinador.exe verificar", 1), "recusariam"),
     ] {
         let mut f = com(mudar);
         let e = f.rodar(&["--ensaio"]).unwrap_err();
@@ -741,7 +644,7 @@ fn argumento_desconhecido_e_erro() {
 
 #[test]
 fn processos_nao_herdam_o_que_o_cargo_run_acrescenta() {
-    for nome in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "ORQ_CHAVE_ASSINATURA", "ORQ_CHAVE_SENHA", "orq_chave_senha_nova", "ORQ_ATUALIZACAO_URL"] {
+    for nome in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "orq_versao", "ORQ_ATUALIZACAO_URL"] {
         assert!(nao_passa(nome), "{nome}");
     }
     // Configuração do usuário segue.

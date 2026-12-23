@@ -1,6 +1,6 @@
-# Ponta a ponta local, sem tocar na instalação real: chave temporária, produto `OrquestradorTeste`, exe `orquestrador-teste`.
-# 1. O updater do 0.1.48 (compat-tauri, tauri-plugin-updater 2.14.1) instala a 0.2.0-teste.1 pelo instalador novo.
-# 2. A .1 abre sozinha (/R), acha a .2 no latest.json local, baixa, valida, instala e reabre.
+# Ponta a ponta local, sem tocar na instalação real: produto `OrquestradorTeste`, exe `orquestrador-teste`.
+# 1. O instalador da 0.2.0-teste.1 roda como o app o roda (/S /UPDATE /R).
+# 2. A .1 abre sozinha (/R), acha a .2 no latest.json local, baixa, instala e reabre.
 # 3. Confere registro e exe, desinstala e confere a limpeza. Exige o cargo-packager e Python (servidor HTTP).
 # Antes do passo 1, grava as associações por extensão de uma instalação antiga, que o instalador novo tem de tirar.
 param(
@@ -27,34 +27,21 @@ $extensoes = -split 'txt md json jsonc yaml yml toml ini cfg conf env xml csv lo
 if (Test-Path $chaveReg) { throw "$produto já instalado; desinstale antes." }
 
 New-Item -ItemType Directory -Force $Raiz, "$Raiz\srv", "$Raiz\local" | Out-Null
-cargo build --release --locked --manifest-path (Join-Path $aqui 'assinador\Cargo.toml') --target-dir (Join-Path $aqui 'assinador\target')
-cargo build --release --locked --manifest-path (Join-Path $aqui 'compat-tauri\Cargo.toml') --target-dir (Join-Path $aqui 'compat-tauri\target')
-$assinador = Join-Path $aqui 'assinador\target\release\orquestrador-assinador.exe'
-$compat = Join-Path $aqui 'compat-tauri\target\release\orquestrador-compat-tauri.exe'
-$chave = Join-Path $Raiz 'teste.key'
-if (-not (Test-Path $chave)) { & $assinador chaves $chave | Out-Null }
-$pub = (Get-Content -Raw (Join-Path $Raiz 'teste.pub')).Trim()
-
 if (-not $SemBuild) {
     $env:ORQ_ATUALIZACAO_URL = "$base/latest.json"
-    $env:ORQ_ATUALIZACAO_CHAVE = $pub
     # Mutex e pipe próprios: com o app real aberto, o de teste não cede a vez a ele.
     $env:ORQ_INSTANCIA = 'orquestrador-teste'
     foreach ($v in $versoes) {
         $nome = "${produto}_${v}_x64-setup.exe"
-        & pwsh (Join-Path $aqui 'empacotar.ps1') -Versao $v -Chave $chave -Produto $produto -Binario $binario `
+        & pwsh (Join-Path $aqui 'empacotar.ps1') -Versao $v -Produto $produto -Binario $binario `
             -Url "$base/$v/$nome" -Saida (Join-Path $Raiz $v)
     }
-    Remove-Item env:ORQ_ATUALIZACAO_URL, env:ORQ_ATUALIZACAO_CHAVE, env:ORQ_INSTANCIA
+    Remove-Item env:ORQ_ATUALIZACAO_URL, env:ORQ_INSTANCIA
 }
 foreach ($v in $versoes) {
     New-Item -ItemType Directory -Force "$Raiz\srv\$v" | Out-Null
     Copy-Item "$Raiz\$v\*-setup.exe" "$Raiz\srv\$v\"
-    & $assinador verificar $pub $v "$Raiz\$v\latest.json" (Get-Item "$Raiz\$v\*-setup.exe").FullName
-    & $compat verificar $pub "$Raiz\$v\latest.json" (Get-Item "$Raiz\$v\*-setup.exe").FullName
 }
-# O 0.1.48 consulta tauri.json (a .1); o app novo consulta latest.json (a .2).
-Copy-Item "$Raiz\$($versoes[0])\latest.json" "$Raiz\srv\tauri.json"
 Copy-Item "$Raiz\$($versoes[1])\latest.json" "$Raiz\srv\latest.json"
 
 $servidor = Start-Process python -ArgumentList '-m', 'http.server', $Porta, '--bind', '127.0.0.1', '--directory', "$Raiz\srv" -PassThru -WindowStyle Hidden
@@ -88,9 +75,10 @@ try {
     New-ItemProperty -LiteralPath "$classes\Applications\$binario.exe\SupportedTypes" -Name '.txt' -PropertyType String -Value '' | Out-Null
     if (@(valoresTxt) -notcontains "$progId|String|") { throw 'A instalação antiga não foi simulada' }
     Write-Host "instalação antiga simulada (do usuário em .txt: $($previos -join '; ')): ok"
-    & $compat instalar $pub "$base/tauri.json" "/D=$destino"
+    # O /D do NSIS é o último e não leva aspas.
+    Start-Process (Get-Item "$Raiz\$($versoes[0])\*-setup.exe").FullName -ArgumentList '/S', '/UPDATE', '/R', "/D=$destino"
     esperar $versoes[0] 120
-    Write-Host "0.1.48 (Tauri) → $($versoes[0]): ok"
+    Write-Host "instalador da $($versoes[0]): ok"
     esperar $versoes[1] 300
     Write-Host "$($versoes[0]) → $($versoes[1]) pelo app: ok"
     # A .2 reabre (/R); espera o processo e encerra antes de ele ir longe na etapa dos CLIs.
