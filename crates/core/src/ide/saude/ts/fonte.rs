@@ -568,19 +568,13 @@ impl<'a> Declaracoes<'a> {
                 }
                 self.novo_escopo(no, pilha, true);
             }
-            "class_declaration" | "abstract_class_declaration" => {
+            "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "type_alias_declaration" => {
                 if let Some(nome) = nome {
                     self.declarar(atual, nome, Ligado::Local);
                 }
                 self.novo_escopo(no, pilha, false);
             }
-            "interface_declaration" | "type_alias_declaration" => {
-                if let Some(nome) = nome {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
-                self.novo_escopo(no, pilha, false);
-            }
-            "enum_declaration" => {
+            "enum_declaration" | "type_parameter" | "mapped_type_clause" => {
                 if let Some(nome) = nome {
                     self.declarar(atual, nome, Ligado::Local);
                 }
@@ -628,12 +622,7 @@ impl<'a> Declaracoes<'a> {
                     self.declarar_padrao(atual, padrao, &Ligado::Local);
                 }
             }
-            "type_parameter" | "mapped_type_clause" => {
-                if let Some(nome) = nome {
-                    self.declarar(atual, nome, Ligado::Local);
-                }
-            }
-            "infer_type" => {
+            "infer_type" | "import_alias" => {
                 if let Some(nome) = no.named_child(0) {
                     self.declarar(atual, nome, Ligado::Local);
                 }
@@ -645,11 +634,6 @@ impl<'a> Declaracoes<'a> {
                     self.declarar_padrao(onde, padrao, &Ligado::Local);
                     self.guardar_require(onde, atual, padrao, no.child_by_field_name("value"));
                     self.guardar_constante(onde, atual, padrao, no, acima.last());
-                }
-            }
-            "import_alias" => {
-                if let Some(nome) = no.named_child(0) {
-                    self.declarar(atual, nome, Ligado::Local);
                 }
             }
             "import_statement" => self.import(no, atual),

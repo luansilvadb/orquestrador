@@ -206,14 +206,14 @@ pub(crate) fn largura_do_texto(texto: &str, tamanho: Pixels, peso: FontWeight, w
 }
 
 /// Bloco de texto corrido com o `text-wrap: pretty` do Lobe, na largura do próprio bloco (a do pai, medida no quadro
-/// anterior). `tamanho` e `peso` são os do texto desenhado; o resto do estilo vem do pai ou de quem chama.
+/// anterior), no peso normal. `tamanho` é o do texto desenhado; o resto do estilo vem do pai ou de quem chama.
 pub fn texto_pretty(
-    id: impl Into<ElementId>, texto: impl Into<SharedString>, tamanho: Pixels, peso: FontWeight, window: &mut Window, cx: &mut App,
+    id: impl Into<ElementId>, texto: impl Into<SharedString>, tamanho: Pixels, window: &mut Window, cx: &mut App,
 ) -> Div {
     let texto: SharedString = texto.into();
     let largura = window.use_keyed_state(id, cx, |_, _| 0f32);
     let l = *largura.read(cx);
-    let quebrado: SharedString = if l > 0. { linhas_pretty(&texto, l, tamanho, peso, window).into() } else { texto };
+    let quebrado: SharedString = if l > 0. { linhas_pretty(&texto, l, tamanho, FontWeight::NORMAL, window).into() } else { texto };
     let medidor = canvas(
         move |b, window, cx| {
             let n = f32::from(b.size.width);
@@ -229,7 +229,7 @@ pub fn texto_pretty(
     )
     .absolute()
     .size_full();
-    div().relative().w_full().min_w_0().text_size(tamanho).font_weight(peso).child(quebrado).child(medidor)
+    div().relative().w_full().min_w_0().text_size(tamanho).font_weight(FontWeight::NORMAL).child(quebrado).child(medidor)
 }
 
 /// Borda do painel onde fica a alça de redimensionar.

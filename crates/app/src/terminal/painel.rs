@@ -1093,7 +1093,7 @@ impl Terminais {
                                     .border_1()
                                     .border_color(cor::hairline())
                                     .bg(cor::panel_black())
-                                    .child(orquestrador_ui::widgets::texto_pretty("aviso-orquestrador-texto", aviso.clone(), tema::TEXTO_BODY, gpui_kit::FontWeight::NORMAL, window, cx)),
+                                    .child(orquestrador_ui::widgets::texto_pretty("aviso-orquestrador-texto", aviso.clone(), tema::TEXTO_BODY, window, cx)),
                             )
                         })
                         .child(
@@ -1106,7 +1106,6 @@ impl Terminais {
                                 "orquestrador-dica",
                                 "Abre o orquestrador, com quem você conversa. Os executores aparecem em abas quando ele delega.",
                                 tema::TEXTO_LABEL,
-                                gpui_kit::FontWeight::NORMAL,
                                 window,
                                 cx,
                             )

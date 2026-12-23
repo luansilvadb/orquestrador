@@ -2143,7 +2143,7 @@ impl Explorador {
                 .border_color(tom.opacity(0.35))
                 .bg(tom.opacity(0.1))
                 .child(div().mt(px(3.)).child(icone(caminho, 14., tom)))
-                .child(div().flex_1().min_w_0().child(widgets::texto_pretty(id, texto, tema::TEXTO_MENU, FontWeight::NORMAL, window, cx)))
+                .child(div().flex_1().min_w_0().child(widgets::texto_pretty(id, texto, tema::TEXTO_MENU, window, cx)))
         };
         let mut corpo = div().flex().flex_col().flex_1().min_w_0().pl(px(24.)).child(
             div()
@@ -2153,9 +2153,9 @@ impl Explorador {
                 .mb(px(8.))
                 .text_size(px(18.))
                 .line_height(px(22.))
-                .child(div().flex_1().min_w_0().child(widgets::texto_pretty("arvore-excluir-pergunta", pergunta, px(18.), FontWeight::NORMAL, window, cx))),
+                .child(div().flex_1().min_w_0().child(widgets::texto_pretty("arvore-excluir-pergunta", pergunta, px(18.), window, cx))),
         );
-        corpo = corpo.child(widgets::texto_pretty("arvore-excluir-detalhe", detalhe, tema::TEXTO_MENU, FontWeight::NORMAL, window, cx));
+        corpo = corpo.child(widgets::texto_pretty("arvore-excluir-detalhe", detalhe, tema::TEXTO_MENU, window, cx));
         let mut extras = div().flex().flex_col().gap(px(8.)).mt(px(8.));
         let mut tem_extra = false;
         if e.caminhos.len() > 1 {

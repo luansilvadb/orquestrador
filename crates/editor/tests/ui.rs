@@ -1608,3 +1608,280 @@ fn listas_e_blocos_que_nao_cabem_tem_barra(cx: &mut TestAppContext) {
     clicar(cx, j, "usar-disco");
     assert_eq!(de_10(v), 1, "comparação");
 }
+
+// ---- Teclado da área ----
+
+/// Conta as teclas que chegaram ao fim sem ninguém consumir: `observe_keystrokes` não vê as de `stop_propagation`.
+struct Sobras(Rc<std::cell::Cell<usize>>);
+
+impl Sobras {
+    fn observar(cx: &mut TestAppContext) -> Sobras {
+        let n = Rc::new(std::cell::Cell::new(0));
+        let conta = n.clone();
+        cx.update(|cx| {
+            cx.observe_keystrokes(move |ev, _, _| {
+                if ev.action.is_none() {
+                    conta.set(conta.get() + 1);
+                }
+            })
+            .detach();
+        });
+        Sobras(n)
+    }
+
+    /// Aperta `tecla` com o foco na própria área. Verdadeiro se ela seguiu adiante.
+    fn segue(&self, cx: &mut TestAppContext, j: WindowHandle<Root>, a: &Entity<AreaEditor>, tecla: &str) -> bool {
+        let antes = self.0.get();
+        na_area(cx, j, a, tecla);
+        self.0.get() > antes
+    }
+}
+
+/// Aperta `tecla` com o foco na própria área: sem os atalhos do editor de texto no caminho.
+fn na_area(cx: &mut TestAppContext, j: WindowHandle<Root>, a: &Entity<AreaEditor>, tecla: &str) {
+    let a = a.clone();
+    cx.update_window(j.into(), |_, window, cx| {
+        let foco = a.read(cx).foco.clone();
+        foco.focus(window, cx);
+        window.press(tecla, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// `a.ts`, `b.ts` e `c.ts` permanentes, com o `c.ts` focado.
+fn com_tres_abas(cx: &mut TestAppContext, nome: &str) -> (Tmp, WindowHandle<Root>, Entity<AreaEditor>) {
+    let tmp = Tmp::new(nome);
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    for f in ["src/a.ts", "src/b.ts", "src/c.ts"] {
+        com(cx, j, &a, |a, w, cx| a.abrir_arquivo(f, FIXA, w, cx));
+    }
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("nada".into()));
+    (tmp, j, a)
+}
+
+fn caminhos(cx: &mut TestAppContext, a: &Entity<AreaEditor>) -> Vec<String> {
+    nomes(cx, a, Grupo::A).into_iter().map(|(c, _)| c).collect()
+}
+
+/// A aba focada: o caminho (vazio no rascunho) e se está fixa.
+fn focada(cx: &mut TestAppContext, a: &Entity<AreaEditor>) -> (String, bool) {
+    cx.read(|cx| {
+        let t = a.read(cx).workspace().aba_focada().expect("aba focada");
+        (t.alvo.caminho().unwrap_or("").to_string(), t.pinned)
+    })
+}
+
+fn grupos(cx: &mut TestAppContext, a: &Entity<AreaEditor>) -> usize {
+    cx.read(|cx| a.read(cx).workspace().groups.len())
+}
+
+fn clipboard(cx: &mut TestAppContext) -> String {
+    cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default()
+}
+
+/// O foco está no editor de texto da aba focada.
+fn texto_com_foco(cx: &mut TestAppContext, j: WindowHandle<Root>, a: &Entity<AreaEditor>) -> bool {
+    use gpui_kit::Focusable as _;
+    let e = editor_ativo(cx, a);
+    cx.update_window(j.into(), |_, window, cx| e.read(cx).focus_handle(cx).is_focused(window)).unwrap()
+}
+
+#[gpui_kit::test]
+fn teclado_ctrl_w_e_ctrl_f4_fecham_a_aba_focada(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-fechar");
+    let s = Sobras::observar(cx);
+    assert!(!s.segue(cx, j, &a, "ctrl-w"));
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "src/b.ts"]);
+    assert!(!s.segue(cx, j, &a, "ctrl-f4"));
+    assert_eq!(caminhos(cx, &a), ["src/a.ts"]);
+    assert!(!s.segue(cx, j, &a, "ctrl-win-w"), "a tecla Win não entra na comparação");
+    assert!(caminhos(cx, &a).is_empty());
+    // Sem aba focada, quem pede uma não faz nada e a tecla segue adiante.
+    for t in ["ctrl-w", "ctrl-f4", "alt-shift-c", "ctrl-\\", "ctrl-shift-\\", "ctrl-alt-\\"] {
+        assert!(s.segue(cx, j, &a, t), "{t}");
+    }
+    assert_eq!(clipboard(cx), "nada");
+    assert_eq!((grupos(cx, &a), caminhos(cx, &a).len()), (1, 0));
+}
+
+#[gpui_kit::test]
+fn teclado_ctrl_tab_anda_pelas_abas(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-tab");
+    let s = Sobras::observar(cx);
+    for (t, esperada) in [
+        ("ctrl-tab", "src/a.ts"),
+        ("ctrl-shift-tab", "src/c.ts"),
+        ("ctrl-alt-tab", "src/a.ts"),
+        ("ctrl-alt-shift-tab", "src/c.ts"),
+        ("ctrl-win-tab", "src/a.ts"),
+    ] {
+        assert!(!s.segue(cx, j, &a, t), "{t}");
+        assert_eq!(focada(cx, &a).0, esperada, "{t}");
+        assert!(texto_com_foco(cx, j, &a), "{t}: o foco vai ao texto da aba");
+    }
+}
+
+#[gpui_kit::test]
+fn teclado_ctrl_shift_t_reabre_e_ctrl_barra_divide(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-reabrir");
+    let s = Sobras::observar(cx);
+    na_area(cx, j, &a, "ctrl-w");
+    na_area(cx, j, &a, "ctrl-w");
+    assert_eq!(caminhos(cx, &a), ["src/a.ts"]);
+    assert!(!s.segue(cx, j, &a, "ctrl-shift-t"));
+    assert_eq!(focada(cx, &a).0, "src/b.ts");
+    assert!(!s.segue(cx, j, &a, "ctrl-alt-shift-t"));
+    assert_eq!(focada(cx, &a).0, "src/c.ts");
+    // Sem o que reabrir, a tecla é consumida do mesmo jeito.
+    assert!(!s.segue(cx, j, &a, "ctrl-shift-t"));
+    assert_eq!(caminhos(cx, &a).len(), 3);
+
+    for t in ["ctrl-\\", "ctrl-shift-\\", "ctrl-alt-\\", "ctrl-alt-shift-\\"] {
+        assert!(!s.segue(cx, j, &a, t), "{t}");
+        assert_eq!(grupos(cx, &a), 2, "{t}");
+        com(cx, j, &a, |a, _, cx| a.unir_grupos(cx));
+        assert_eq!(grupos(cx, &a), 1);
+    }
+}
+
+#[gpui_kit::test]
+fn teclado_ctrl_n_ctrl_p_e_alt_shift_c(cx: &mut TestAppContext) {
+    let (tmp, j, a) = com_tres_abas(cx, "tec-novo");
+    let s = Sobras::observar(cx);
+    assert!(!s.segue(cx, j, &a, "alt-shift-c"));
+    assert_eq!(clipboard(cx), format!("{}\\src\\c.ts", tmp.raiz()));
+
+    assert!(!s.segue(cx, j, &a, "ctrl-n"));
+    assert!(!s.segue(cx, j, &a, "ctrl-win-n"), "a tecla Win não entra na comparação");
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "src/b.ts", "src/c.ts", "", ""]);
+    // No rascunho não há caminho a copiar, mas a tecla é consumida.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("nada".into()));
+    assert!(!s.segue(cx, j, &a, "alt-shift-c"));
+    assert_eq!(clipboard(cx), "nada");
+
+    assert!(!s.segue(cx, j, &a, "ctrl-p"));
+    let mut vcx = VisualTestContext::from_window(j.into(), cx);
+    vcx.simulate_input("b.ts");
+    vcx.executor().advance_clock(std::time::Duration::from_millis(200));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(focada(cx, &a).0, "src/b.ts", "o abrir rápido estava aberto");
+}
+
+#[gpui_kit::test]
+fn teclado_modificador_a_mais_segue_adiante(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-nada");
+    let s = Sobras::observar(cx);
+    for t in [
+        "k", "n", "w", "p", "t", "c", "\\", "enter", "shift-enter", "f4", "alt-f4", "ctrl-shift-f4",
+        "ctrl-shift-k", "ctrl-alt-k", "ctrl-shift-n", "ctrl-alt-n", "ctrl-shift-w", "ctrl-alt-w", "ctrl-shift-p",
+        "ctrl-alt-p", "ctrl-t", "alt-shift-t", "alt-c", "shift-c", "ctrl-shift-c", "ctrl-alt-shift-c", "alt-tab",
+    ] {
+        assert!(s.segue(cx, j, &a, t), "{t}");
+    }
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "src/b.ts", "src/c.ts"]);
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
+    assert_eq!((grupos(cx, &a), clipboard(cx).as_str()), (1, "nada"));
+}
+
+#[gpui_kit::test]
+fn teclado_acorde_ctrl_k(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-acorde");
+    let s = Sobras::observar(cx);
+    assert!(!s.segue(cx, j, &a, "ctrl-k"));
+    assert!(!s.segue(cx, j, &a, "shift-enter"));
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), true));
+    assert!(!s.segue(cx, j, &a, "ctrl-win-k"), "a tecla Win não entra na comparação");
+    assert!(!s.segue(cx, j, &a, "shift-win-enter"));
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
+
+    assert!(!s.segue(cx, j, &a, "ctrl-k"));
+    assert!(!s.segue(cx, j, &a, "ctrl-shift-c"));
+    assert_eq!(clipboard(cx), "src\\c.ts");
+
+    // Outro Ctrl+K mantém o acorde; o W fecha as abas do grupo focado.
+    assert!(!s.segue(cx, j, &a, "ctrl-k"));
+    assert!(!s.segue(cx, j, &a, "ctrl-k"));
+    assert!(!s.segue(cx, j, &a, "w"));
+    assert!(caminhos(cx, &a).is_empty());
+
+    // Sem aba focada, as três continuam sendo do acorde e são consumidas.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("nada".into()));
+    for t in ["ctrl-shift-c", "shift-enter", "w"] {
+        assert!(!s.segue(cx, j, &a, "ctrl-k"));
+        assert!(!s.segue(cx, j, &a, t), "{t}");
+    }
+    assert_eq!(clipboard(cx), "nada");
+}
+
+#[gpui_kit::test]
+fn teclado_outra_tecla_desfaz_o_acorde_e_segue_adiante(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-engole");
+    let s = Sobras::observar(cx);
+    // Nem as que sozinhas são atalho valem logo depois do Ctrl+K.
+    for t in [
+        "x", "c", "enter", "shift-w", "ctrl-w", "ctrl-f4", "ctrl-n", "ctrl-p", "ctrl-tab", "ctrl-\\", "ctrl-shift-t",
+        "alt-shift-c", "ctrl-shift-k", "ctrl-alt-k", "ctrl-alt-shift-c", "ctrl-shift-enter", "alt-shift-enter",
+    ] {
+        assert!(!s.segue(cx, j, &a, "ctrl-k"));
+        assert!(s.segue(cx, j, &a, t), "{t}");
+        // O acorde acabou: o W já não é dele.
+        assert!(s.segue(cx, j, &a, "w"), "{t}");
+    }
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "src/b.ts", "src/c.ts"]);
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
+    assert_eq!((grupos(cx, &a), clipboard(cx).as_str()), (1, "nada"));
+}
+
+/// Com o foco no texto, os atalhos do editor de texto vêm antes: o Shift+Enter quebra a linha (e o acorde fica de pé) e
+/// o Ctrl+Shift+\ vai ao par, sem dividir.
+#[gpui_kit::test]
+fn teclado_com_o_foco_no_texto(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-texto");
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-shift-\\");
+    assert_eq!(grupos(cx, &a), 1);
+    teclas(cx, j, &e, "ctrl-k x");
+    assert!(texto(cx, &a, "src/c.ts").contains('x'), "o que não é do acorde chega ao texto");
+    let antes = texto(cx, &a, "src/c.ts");
+    teclas(cx, j, &e, "ctrl-k shift-enter");
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
+    assert_eq!(texto(cx, &a, "src/c.ts").len(), antes.len() + 1);
+    let antes = texto(cx, &a, "src/c.ts");
+    teclas(cx, j, &e, "w");
+    assert!(cx.read(|cx| a.read(cx).nao_salvos()) == ["src/c.ts"], "sujo: fechar tudo pergunta antes");
+    assert_eq!(texto(cx, &a, "src/c.ts"), antes, "o W foi do acorde, não do texto");
+    assert!(existe(cx, j, "discard"));
+}
+
+/// O prazo do Ctrl+K, no relógio falso: aos 1500 ms ele já venceu.
+#[gpui_kit::test]
+fn teclado_acorde_vence(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-prazo");
+    let s = Sobras::observar(cx);
+    na_area(cx, j, &a, "ctrl-k");
+    esperar(cx, 1500);
+    assert!(s.segue(cx, j, &a, "shift-enter"));
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
+    // Vencido, a tecla vale como se não houvesse acorde.
+    na_area(cx, j, &a, "ctrl-k");
+    esperar(cx, 1500);
+    assert!(!s.segue(cx, j, &a, "ctrl-w"));
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "src/b.ts"]);
+    // Um instante antes, ainda é do acorde.
+    na_area(cx, j, &a, "ctrl-k");
+    esperar(cx, 1499);
+    assert!(!s.segue(cx, j, &a, "shift-enter"));
+    assert_eq!(focada(cx, &a), ("src/b.ts".into(), true));
+    na_area(cx, j, &a, "ctrl-k");
+    na_area(cx, j, &a, "shift-enter");
+    // Outro Ctrl+K renova o prazo.
+    na_area(cx, j, &a, "ctrl-k");
+    esperar(cx, 1000);
+    na_area(cx, j, &a, "ctrl-k");
+    esperar(cx, 1000);
+    assert!(!s.segue(cx, j, &a, "w"));
+    assert!(caminhos(cx, &a).is_empty());
+}

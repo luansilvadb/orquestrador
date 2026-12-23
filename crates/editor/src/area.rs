@@ -15,7 +15,7 @@ use crate::modelo::{self as m, Alvo, Escopo, Grupo, Vista, Workspace};
 use crate::{abrir_rapido, formatar, migalhas, minimapa};
 use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, AnyView, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Task,
+    Focusable, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Task,
     WeakEntity, Window,
 };
 use gpui_kit::component::button::ButtonVariants as _;
@@ -36,6 +36,8 @@ use std::time::Duration;
 
 mod git;
 mod pre;
+mod teclado;
+use teclado::{Atalho, Segunda};
 
 /// Intervalo da consulta ao disco das abas ativas.
 pub const CONSULTA: Duration = Duration::from_millis(2500);
@@ -48,6 +50,8 @@ const MUDOU_NO_DISCO: &str = "O arquivo mudou no disco e você tem alterações.
 const TENTATIVAS_EM_USO: usize = 10;
 const ESPERA_EM_USO: Duration = Duration::from_millis(100);
 const ESPERA_RECUPERACAO: Duration = Duration::from_millis(400);
+/// Quanto a tecla seguinte ao Ctrl+K ainda é do acorde.
+const PRAZO_ACORDE: Duration = Duration::from_millis(1500);
 
 /// Marca no `App` que os atalhos do editor e do Preview, que são globais, já foram registrados.
 struct AtalhosRegistrados;
@@ -1729,61 +1733,55 @@ impl AreaEditor {
 
     // ---- Teclado ----
 
+    /// O que cada tecla pede está em [`teclado`]. A tecla atendida não segue para o resto da tela.
     fn tecla(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
-        let (ctrl, shift, alt) = (k.modifiers.control, k.modifiers.shift, k.modifiers.alt);
-        let tecla = k.key.as_str();
-        let focada = self.aba_focada();
-        if let Some(t) = self.acorde.take() {
-            if t.elapsed() < Duration::from_millis(1500) {
-                if ctrl && !shift && !alt && tecla == "k" {
-                    self.acorde = Some(std::time::Instant::now());
-                } else if !ctrl && !alt && !shift && tecla == "w" {
-                    let g = self.ws.focus;
-                    self.fechar(Escopo::Todas(g), window, cx);
-                } else if ctrl && shift && !alt && tecla == "c" {
-                    if let Some(f) = &focada {
-                        self.copiar_caminho(TipoCopia::Relativo, &f.alvo.clone(), cx);
-                    }
-                } else if !ctrl && !alt && shift && tecla == "enter" {
-                    if let Some(f) = &focada {
-                        let ws = m::alternar_fixa(&self.ws, &f.id);
-                        self.definir_ws(ws, cx);
-                    }
-                } else {
-                    return;
+        if self.tecla_do_acorde(k, window, cx) {
+            return;
+        }
+        let Some(atalho) = teclado::atalho(k, self.ws.aba_focada()) else { return };
+        cx.stop_propagation();
+        match atalho {
+            Atalho::IniciarAcorde => self.acorde = Some(cx.background_executor().now()),
+            Atalho::NovoArquivo => self.novo_arquivo(window, cx),
+            Atalho::Fechar(id) => self.fechar(Escopo::Uma(id), window, cx),
+            Atalho::CopiarAbsoluto(alvo) => self.copiar_caminho(TipoCopia::Absoluto, &alvo, cx),
+            Atalho::Navegar(passo) => {
+                let ws = m::navegar(&self.ws, passo);
+                self.definir_ws(ws, cx);
+                self.focar_ativo(window, cx);
+            }
+            Atalho::Reabrir => self.reabrir_fechada(window, cx),
+            Atalho::Dividir(id) => self.dividir(&id, window, cx),
+            Atalho::AbrirRapido => self.abrir_rapido(window, cx),
+        }
+    }
+
+    /// Com um Ctrl+K pendente e no prazo, a tecla é do acorde e não vale para mais nada: devolve verdadeiro.
+    fn tecla_do_acorde(&mut self, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(inicio) = self.acorde.take() else { return false };
+        let agora = cx.background_executor().now();
+        if agora.duration_since(inicio) >= PRAZO_ACORDE {
+            return false;
+        }
+        let Some(segunda) = teclado::segunda_do_acorde(k) else { return true };
+        cx.stop_propagation();
+        match segunda {
+            Segunda::Renovar => self.acorde = Some(agora),
+            Segunda::FecharTodas => self.fechar(Escopo::Todas(self.ws.focus), window, cx),
+            Segunda::CopiarRelativo => {
+                if let Some(f) = self.aba_focada() {
+                    self.copiar_caminho(TipoCopia::Relativo, &f.alvo, cx);
                 }
-                cx.stop_propagation();
-                return;
+            }
+            Segunda::AlternarFixa => {
+                if let Some(f) = self.aba_focada() {
+                    let ws = m::alternar_fixa(&self.ws, &f.id);
+                    self.definir_ws(ws, cx);
+                }
             }
         }
-        if ctrl && !shift && !alt && tecla == "k" {
-            cx.stop_propagation();
-            self.acorde = Some(std::time::Instant::now());
-        } else if ctrl && !shift && !alt && tecla == "n" {
-            cx.stop_propagation();
-            self.novo_arquivo(window, cx);
-        } else if let Some(f) = focada.as_ref().filter(|_| ctrl && !shift && !alt && (tecla == "w" || tecla == "f4")) {
-            cx.stop_propagation();
-            self.fechar(Escopo::Uma(f.id.clone()), window, cx);
-        } else if let Some(f) = focada.as_ref().filter(|_| alt && shift && !ctrl && tecla == "c") {
-            cx.stop_propagation();
-            self.copiar_caminho(TipoCopia::Absoluto, &f.alvo, cx);
-        } else if ctrl && tecla == "tab" {
-            cx.stop_propagation();
-            let ws = m::navegar(&self.ws, if shift { -1 } else { 1 });
-            self.definir_ws(ws, cx);
-            self.focar_ativo(window, cx);
-        } else if ctrl && shift && tecla == "t" {
-            cx.stop_propagation();
-            self.reabrir_fechada(window, cx);
-        } else if let Some(f) = focada.as_ref().filter(|_| ctrl && tecla == "\\") {
-            cx.stop_propagation();
-            self.dividir(&f.id, window, cx);
-        } else if ctrl && !shift && !alt && tecla == "p" {
-            cx.stop_propagation();
-            self.abrir_rapido(window, cx);
-        }
+        true
     }
 
     fn comando(&mut self, cmd: Comando, window: &mut Window, cx: &mut Context<Self>) {
@@ -2548,7 +2546,7 @@ impl AreaEditor {
             "pergunta",
             480.,
             p.titulo.clone(),
-            widgets::texto_pretty("pergunta-corpo", p.corpo.clone(), tema::TEXTO_BODY, gpui::FontWeight::NORMAL, window, cx)
+            widgets::texto_pretty("pergunta-corpo", p.corpo.clone(), tema::TEXTO_BODY, window, cx)
                 .line_height(px(22.4))
                 .text_color(cor::text_secondary())
                 .into_any_element(),
@@ -2635,7 +2633,7 @@ fn nota(texto: &str, perigo: bool, window: &mut Window, cx: &mut App) -> gpui::D
         .text_size(tema::TEXTO_BODY)
         .line_height(px(22.))
         .text_color(if perigo { cor::signal_error() } else { cor::text_tertiary() })
-        .child(widgets::texto_pretty("nota", texto.to_string(), tema::TEXTO_BODY, gpui::FontWeight::NORMAL, window, cx))
+        .child(widgets::texto_pretty("nota", texto.to_string(), tema::TEXTO_BODY, window, cx))
 }
 
 /// Modal do Lobe UI: a máscara comum, cartão `raised_black` com borda e raio de 8 px.

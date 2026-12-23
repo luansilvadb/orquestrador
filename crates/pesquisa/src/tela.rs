@@ -1178,7 +1178,7 @@ impl TelaPesquisa {
         let mut n = 0usize;
         let mut p = |t: String, c: Hsla| {
             n += 1;
-            widgets::texto_pretty(("mensagem", n), t, tema::TEXTO_MENU, FontWeight::NORMAL, window, cx).text_color(c)
+            widgets::texto_pretty(("mensagem", n), t, tema::TEXTO_MENU, window, cx).text_color(c)
         };
         let status = self.status();
         let mut el = div()
@@ -1539,7 +1539,7 @@ impl TelaPesquisa {
                         div()
                             .mr(px(-4.))
                             .line_height(px(22.))
-                            .child(widgets::texto_pretty("confirmar-corpo", corpo, tema::TEXTO_BODY, FontWeight::NORMAL, window, cx)),
+                            .child(widgets::texto_pretty("confirmar-corpo", corpo, tema::TEXTO_BODY, window, cx)),
                     )
                     .child(div().relative().flex().flex_col().child(lista).child(barra::lista_vertical(&self.rolagem_confirmar))),
             )

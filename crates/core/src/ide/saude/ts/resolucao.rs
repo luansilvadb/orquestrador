@@ -20,7 +20,7 @@ use super::fonte::Tipo;
 use super::{codigo_ao_lado, instalado, Ts, EXTENSOES};
 use super::manifesto::{Manifesto, Padroes};
 use oxc_resolver::{
-    FileMetadata, FileSystem, ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery,
+    FileMetadata, FileSystem, Resolution, ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery,
 };
 use regex::Regex;
 use std::cmp::Reverse;
@@ -530,16 +530,19 @@ impl Indice {
         // Se algum passe foi até um arquivo que falta: o manifesto oferece o que se pede.
         let mut oferecido = false;
         let falta = |erro: &ResolveError| !matches!(erro, ResolveError::PackagePathNotExported { .. });
+        // O que o resolvedor devolveu, já como resolução; o erro é o que não decidiu.
+        let decidir = |resultado: Result<Resolution, ResolveError>| match resultado {
+            Ok(achado) => Ok(self.alvo(arquivo, achado.path(), especificador)),
+            Err(ResolveError::Builtin { .. }) => Ok(Resolucao::Externa),
+            Err(ResolveError::Ignored(_)) => Ok(self.fora(arquivo, especificador)),
+            Err(erro) => Err(erro),
+        };
         for (passe, resolvedor) in self.resolvedores[jeito].iter().enumerate() {
-            match resolvedor.resolve_file(&de, especificador) {
-                Ok(achado) => return self.alvo(arquivo, achado.path(), especificador),
-                Err(ResolveError::Builtin { .. }) => return Resolucao::Externa,
-                Err(ResolveError::Ignored(_)) => return self.fora(arquivo, especificador),
+            match decidir(resolvedor.resolve_file(&de, especificador)) {
+                Ok(resolucao) => return resolucao,
                 Err(ResolveError::TsconfigLoadFailed { .. } | ResolveError::TsconfigNotFound(_)) if passe == 0 => {
-                    match self.sem_tsconfig[jeito].resolve(absoluto(pasta_de(arquivo)), especificador) {
-                        Ok(achado) => return self.alvo(arquivo, achado.path(), especificador),
-                        Err(ResolveError::Builtin { .. }) => return Resolucao::Externa,
-                        Err(ResolveError::Ignored(_)) => return self.fora(arquivo, especificador),
+                    match decidir(self.sem_tsconfig[jeito].resolve(absoluto(pasta_de(arquivo)), especificador)) {
+                        Ok(resolucao) => return resolucao,
                         Err(erro) => {
                             oferecido |= falta(&erro);
                             break;

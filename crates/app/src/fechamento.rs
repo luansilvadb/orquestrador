@@ -313,7 +313,7 @@ impl Bancada {
         let mut n_par = 0usize;
         let mut paragrafo = |t: String| {
             n_par += 1;
-            orquestrador_ui::widgets::texto_pretty(("fechar-paragrafo", n_par), t, tema::TEXTO_BODY, gpui_kit::FontWeight::NORMAL, window, cx)
+            orquestrador_ui::widgets::texto_pretty(("fechar-paragrafo", n_par), t, tema::TEXTO_BODY, window, cx)
                 .line_height(px(22.4))
                 .text_color(cor::text_secondary())
         };

@@ -858,7 +858,7 @@ impl TelaGit {
             .gap(px(12.))
             .px(px(12.))
             .py(px(8.))
-            .child(widgets::texto_pretty("git-vazio", texto, tema::TEXTO_LABEL, gpui_kit::FontWeight::NORMAL, window, cx).line_height(px(19.)).text_color(cor::text_tertiary()))
+            .child(widgets::texto_pretty("git-vazio", texto, tema::TEXTO_LABEL, window, cx).line_height(px(19.)).text_color(cor::text_tertiary()))
             .when(matches!(estado, Estado::NoRepo), |d| {
                 d.child(
                     div()
