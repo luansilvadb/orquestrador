@@ -208,12 +208,11 @@ impl<'a> Busca<'a, '_> {
         for &no in &variantes {
             let Some(arquivo) = self.arquivo(no) else { continue };
             let (fonte, bloco, de) = (arquivo.fonte, indice.nos[no].escopo, self.de);
-            if fonte.itens.iter().any(|i| i.dono == bloco && i.nome == nome && indice.alcanca(&i.vis, no, de)) {
+            if fonte.itens_com(bloco, nome).any(|i| indice.alcanca(&i.vis, no, de)) {
                 self.passa(no);
                 achado = true;
             }
-            let repassa = |u: &&Uso| u.nome.as_deref() == Some(nome) && fonte.vale_em(u, bloco) && indice.alcanca(&u.vis, no, de);
-            for uso in fonte.usos.iter().filter(repassa) {
+            for uso in fonte.usos_com(bloco, nome).filter(|u| indice.alcanca(&u.vis, no, de)) {
                 self.passa(no);
                 achado = true;
                 match uso.de_macro {

@@ -276,11 +276,9 @@ impl Indice {
         self.variantes(no).any(|no| {
             let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
             let bloco = self.nos[no].escopo;
-            fonte.itens.iter().any(|i| i.dono == bloco && i.nome == nome && (tudo || i.tipo))
-                || fonte.usos.iter().any(|u| {
-                    // O `use` de dentro só não disputa onde a disputa seria de tipos.
-                    fonte.vale_em(u, bloco) && u.nome.as_deref() == Some(nome) && (tudo || !de_dentro(&u.caminho, nome))
-                })
+            // O `use` de dentro só não disputa onde a disputa seria de tipos.
+            fonte.itens_com(bloco, nome).any(|i| tudo || i.tipo)
+                || fonte.usos_com(bloco, nome).any(|u| tudo || !de_dentro(&u.caminho, nome))
                 || (tudo || sob_cfg) && (self.origem_oculta(fonte, bloco).is_some() || self.glob_pode_trazer(no, nome, tudo, sob_cfg, de, vistos))
         })
     }
@@ -339,7 +337,7 @@ impl Indice {
     fn so_valor(&self, no: usize, nome: &str) -> bool {
         let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
         let bloco = self.nos[no].escopo;
-        let itens = || fonte.itens.iter().filter(|i| i.dono == bloco && i.nome == nome);
+        let itens = || fonte.itens_com(bloco, nome);
         self.nos[no].variantes.is_empty()
             && self.filho(no, nome).is_none()
             && self.origem_oculta(fonte, bloco).is_none()
@@ -467,7 +465,7 @@ impl Indice {
         self.variantes(no).any(|no| {
             let Some(fonte) = self.fonte(&self.nos[no].arquivo) else { return false };
             let bloco = self.nos[no].escopo;
-            fonte.itens.iter().any(|i| i.dono == bloco && i.tipo && i.nome == nome)
+            fonte.itens_com(bloco, nome).any(|i| i.tipo)
                 || talvez_de_macro(fonte, bloco, nome)
                 || self.explicito(no, bloco, nome, Fim::Prefixo, vistos, |uso| !de_dentro(&uso.caminho, nome)).is_some()
         })
@@ -684,7 +682,7 @@ impl Indice {
             Some(Visao::Toda) => Some(self.pelo_submodulo(modulo, nome, fim, quem, vistos)),
             Some(Visao::Parte) => Some(Alvo::Incerto(modulo)),
             Some(Visao::Nenhuma) | None => {
-                let mut itens = fonte.itens.iter().filter(|i| i.dono == bloco && i.nome == nome && (i.tipo || fim == Fim::Use));
+                let mut itens = fonte.itens_com(bloco, nome).filter(|i| i.tipo || fim == Fim::Use);
                 let item = itens.any(|i| visivel(&i.vis)).then_some(Alvo::Item(modulo));
                 match self.explicito(modulo, bloco, nome, fim, vistos, |uso| visivel(&uso.vis)) {
                     Some(uso) => Some(self.um_so(item, uso, fim)),
@@ -701,12 +699,12 @@ impl Indice {
         }
         // O que o módulo declara, mesmo escondido de quem olha, esconde o que um `use *` dele daria.
         let ocupado = submodulo
-            || fonte.itens.iter().any(|i| i.dono == bloco && i.tipo && i.nome == nome)
+            || fonte.itens_com(bloco, nome).any(|i| i.tipo)
             || self.explicito(modulo, bloco, nome, Fim::Prefixo, vistos, |_| true).is_some();
         if ocupado {
             return;
         }
-        if fonte.usos.iter().any(|u| u.de_macro && fonte.vale_em(u, bloco) && u.nome.as_deref() == Some(nome) && visivel(&u.vis)) {
+        if fonte.usos_com(bloco, nome).any(|u| u.de_macro && visivel(&u.vis)) {
             trazido.duvidar(USE_DE_MACRO);
         }
         self.por_glob(modulo, bloco, busca, quem, vistos, trazido);
@@ -773,8 +771,7 @@ fn contem(fonte: &Fonte, bloco: usize, mut dentro: usize) -> bool {
 
 /// Se um `use` escrito numa macro do bloco, que o leitor não expande, traz `nome`.
 fn talvez_de_macro(fonte: &Fonte, bloco: usize, nome: &str) -> bool {
-    let dono = fonte.escopos[bloco].dono;
-    dono.is_some() && fonte.usos.iter().any(|u| u.de_macro && fonte.escopos[u.escopo].dono == dono && u.nome.as_deref() == Some(nome))
+    fonte.escopos[bloco].dono.is_some_and(|dono| fonte.usos_com(dono, nome).any(|u| u.de_macro))
 }
 
 /// Um `use` de dentro do próprio submódulo (`pub use ler::ler;`) não disputa o tipo com ele: se trouxesse um, não

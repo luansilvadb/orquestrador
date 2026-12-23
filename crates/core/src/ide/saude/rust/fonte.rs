@@ -64,6 +64,16 @@ impl Fonte {
     pub(super) fn vale_em(&self, uso: &Uso, bloco: usize) -> bool {
         self.escopos[uso.escopo].dono == Some(bloco)
     }
+
+    /// Os itens que valem em `bloco` com este nome.
+    pub(super) fn itens_com<'a>(&'a self, bloco: usize, nome: &'a str) -> impl Iterator<Item = &'a Item> + 'a {
+        self.itens.iter().filter(move |i| i.dono == bloco && i.nome == nome)
+    }
+
+    /// Os `use` que trazem este nome a `bloco`.
+    pub(super) fn usos_com<'a>(&'a self, bloco: usize, nome: &'a str) -> impl Iterator<Item = &'a Uso> + 'a {
+        self.usos.iter().filter(move |u| u.nome.as_deref() == Some(nome) && self.vale_em(u, bloco))
+    }
 }
 
 /// Uma chamada com muitos argumentos posicionais, como está escrita.

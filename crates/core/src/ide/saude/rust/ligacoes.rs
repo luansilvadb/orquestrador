@@ -412,7 +412,7 @@ impl Arquivo<'_> {
         self.indice.variantes(modulo).any(|v| {
             let no = &self.indice.nos[v];
             let Some(fonte) = self.indice.fonte(&no.arquivo) else { return false };
-            fonte.itens.iter().any(|i| i.dono == no.escopo && i.nome == nome && (i.tipo || !tipo))
+            fonte.itens_com(no.escopo, nome).any(|i| i.tipo || !tipo)
                 || !tipo && fonte.usos.iter().any(|u| !u.de_macro && u.escopo == no.escopo && u.nome.as_deref() == Some(nome))
         })
     }
