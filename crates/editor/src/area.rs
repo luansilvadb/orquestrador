@@ -2457,6 +2457,23 @@ impl AreaEditor {
         self.caixas_faixa[idx(outro)].get().contains(&self.ponteiro).then_some(outro)
     }
 
+    /// O mouse andou com uma aba presa: só redesenha quando ela entra na faixa do outro grupo ou sai dela.
+    fn arrastar_aba(&mut self, ponteiro: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let antes = self.destino_arrasto();
+        self.conferir_arrasto_cancelado();
+        self.ponteiro = ponteiro;
+        if self.destino_arrasto() != antes {
+            cx.notify();
+        }
+    }
+
+    /// O mouse andou até `x` com o divisor preso. Nenhum dos grupos fica com menos de 15%.
+    fn arrastar_divisor(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some((x0, p0, largura)) = self.arrasto_divisor.filter(|&(_, _, largura)| largura > 0.) else { return };
+        self.proporcao = (p0 + (x - x0) / largura).clamp(0.15, 0.85);
+        cx.notify();
+    }
+
     /// Soltar a aba arrastada sobre a faixa do outro grupo: entra antes da primeira aba cujo meio fica à direita.
     fn soltar_aba(&mut self, cx: &mut Context<Self>) {
         let destino = self.destino_arrasto();
@@ -2811,14 +2828,7 @@ impl Render for AreaEditor {
         }
         if self.arrasto_aba.is_some() {
             linha = linha
-                .on_mouse_move(cx.listener(|a, ev: &MouseMoveEvent, _, cx| {
-                    let antes = a.destino_arrasto();
-                    a.conferir_arrasto_cancelado();
-                    a.ponteiro = ev.position;
-                    if a.destino_arrasto() != antes {
-                        cx.notify();
-                    }
-                }))
+                .on_mouse_move(cx.listener(|a, ev: &MouseMoveEvent, _, cx| a.arrastar_aba(ev.position, cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|a, _: &MouseUpEvent, _, cx| {
                     a.soltar_aba(cx);
                     cx.notify();
@@ -2826,14 +2836,7 @@ impl Render for AreaEditor {
         }
         if self.arrasto_divisor.is_some() {
             linha = linha
-                .on_mouse_move(cx.listener(|a, ev: &MouseMoveEvent, _, cx| {
-                    if let Some((x0, p0, larg)) = a.arrasto_divisor {
-                        if larg > 0. {
-                            a.proporcao = (p0 + (f32::from(ev.position.x) - x0) / larg).clamp(0.15, 0.85);
-                            cx.notify();
-                        }
-                    }
-                }))
+                .on_mouse_move(cx.listener(|a, ev: &MouseMoveEvent, _, cx| a.arrastar_divisor(ev.position.x.into(), cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|a, _: &MouseUpEvent, _, cx| {
                     a.arrasto_divisor = None;
                     a.agendar_recuperacao(cx);

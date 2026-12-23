@@ -606,6 +606,48 @@ fn esc_no_arrasto_entre_grupos_nao_move(cx: &mut TestAppContext) {
     assert!(nomes(&mut vcx, &a, Grupo::A).is_empty(), "sem Esc, a aba vai para o outro grupo");
 }
 
+/// O divisor segue o mouse, para antes de sumir com um grupo e fica onde foi solto.
+#[gpui_kit::test]
+fn arrastar_o_divisor_muda_a_largura_dos_grupos(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("divisor");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/a.ts", FIXA, w, cx));
+    com(cx, j, &a, |a, w, cx| a.abrir_ao_lado("src/b.ts", FIXA, w, cx));
+    let id = cx.read(|cx| a.read(cx).workspace().grupo(Grupo::B).unwrap().tabs[0].id.clone());
+    let aba: &'static str = Box::leak(format!("aba-{id}").into_boxed_str());
+    let mut vcx = VisualTestContext::from_window(j.into(), cx);
+    vcx.run_until_parked();
+    let largura = f32::from(vcx.update(|w, _| w.viewport_size().width));
+    // A primeira aba do grupo da direita começa onde o divisor acaba.
+    let inicio = |vcx: &mut VisualTestContext| f32::from(vcx.debug_bounds(aba).expect("aba do grupo B").left());
+    let mover = |vcx: &mut VisualTestContext, x: f32| {
+        vcx.simulate_mouse_move(point(px(x), px(200.)), Some(MouseButton::Left), Modifiers::none());
+        vcx.run_until_parked();
+    };
+    let meio = inicio(&mut vcx);
+    assert!((meio - largura / 2.).abs() < 5., "os grupos começam iguais: {meio} de {largura}");
+    mover(&mut vcx, meio + 50.);
+    assert_eq!(inicio(&mut vcx), meio, "sem apertar o botão no divisor, nada muda");
+
+    let pego = meio - 2.;
+    vcx.simulate_mouse_down(point(px(pego), px(200.)), MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    mover(&mut vcx, pego + 90.);
+    assert!((inicio(&mut vcx) - meio - 90.).abs() < 1.5, "o divisor anda com o mouse: {}", inicio(&mut vcx));
+    mover(&mut vcx, 0.);
+    assert!((inicio(&mut vcx) - largura * 0.15).abs() < 5., "o grupo da esquerda fica com 15%: {}", inicio(&mut vcx));
+    mover(&mut vcx, largura - 1.);
+    assert!((inicio(&mut vcx) - largura * 0.85).abs() < 5., "o da direita também: {}", inicio(&mut vcx));
+
+    mover(&mut vcx, pego - 60.);
+    vcx.simulate_mouse_up(point(px(pego - 60.), px(200.)), MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    let solto = inicio(&mut vcx);
+    assert!((solto - meio + 60.).abs() < 1.5, "fica onde foi solto: {solto}");
+    mover(&mut vcx, pego + 90.);
+    assert_eq!(inicio(&mut vcx), solto, "solto, não segue mais o mouse");
+}
+
 #[gpui_kit::test]
 fn pre_carregar_le_antes_de_abrir(cx: &mut TestAppContext) {
     // Sem o `orquestrador-midia`, a tabela de teste do core diz o que é mídia.
