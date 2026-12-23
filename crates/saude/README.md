@@ -34,6 +34,11 @@ Uma função aparece com as três coisas juntas: complexidade 15 ou mais, 3 ou m
 
 No texto do chat e na seção `SAÚDE` vão as decisões, sem a frequência, que não muda no meio de um lote: a maior função, a soma da pasta, a do projeto, as que estão em macros, as funções novas e quantas delas são chamadas uma vez só (fora as que dividem o nome com outra do projeto, porque não se sabe de qual é a chamada). A soma é de decisões, e não de complexidades, para que dividir uma função não a mude. O que ela não vê: trocar um `if` por um método que faz o mesmo (`.then()`, `.filter()`) a diminui sem simplificar nada.
 
+Limites conhecidos:
+
+- Cada commit conta igual, mude ele uma linha ou a função inteira. Uma função que só acompanha um tipo comum, uma linha por vez, pode subir na lista sem ser a mais preocupante. Exemplo, em 22/12/2026: `Go::ligacoes` (22 × 8 = 176) e `Ts::ligacoes` (21 × 8 = 168) mudaram nos mesmos 8 commits, e a de Go só acompanhou o tipo comum em 5 deles, a de TS em 3. Sem esses, a de Go sairia da lista (22 × 3 = 66) e a de TS ficaria (21 × 5 = 105).
+- Funções que mudam juntas podem seguir o mesmo contrato, e não ser cópia uma da outra. É o caso dessas duas: preenchem o mesmo tipo (`Ligacao`), cada uma com as regras da sua linguagem. A lista não diz qual dos dois é; para saber, é preciso ler as mudanças.
+
 ## Duas medidas
 
 A área, a área comum e a palavra em comum escolhem o que a tela mostra. A linha `Partida` do texto do chat e a seção `SAÚDE` usam outra medida, a crua (`ide::saude::cru` no core), para que mover ou renomear um arquivo não pareça trabalho feito:
