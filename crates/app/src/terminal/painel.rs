@@ -631,37 +631,6 @@ impl Terminais {
         }
     }
 
-    /// Por que um texto de várias linhas não pode ir agora ao rascunho do orquestrador (`None`: pode). Quem demora a
-    /// preparar o texto confere antes de começar.
-    pub fn impedimento_de_colar(&self, projeto: &Option<String>, cx: &App) -> Option<&'static str> {
-        let k = chave(projeto.as_deref(), ORCHESTRATOR);
-        let vista = self.vistas.get(&k).map(|v| v.read(cx)).filter(|v| self.orquestrador_aberto(projeto) && v.vivo);
-        match vista {
-            None => Some("O Orquestrador não está aberto."),
-            Some(v) if !v.aceita_varias_linhas() => Some("O Orquestrador ainda não está pronto. Tente de novo em instantes."),
-            Some(_) => None,
-        }
-    }
-
-    /// Cola um texto de várias linhas no rascunho do orquestrador, sem Enter ("Adicionar ao Chat" da Saúde). O erro diz
-    /// ao usuário por que não colou. `focar` leva o teclado ao orquestrador.
-    pub fn colar_texto_no_orquestrador(
-        &mut self, projeto: Option<String>, texto: &str, focar: bool, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
-        if let Some(motivo) = self.impedimento_de_colar(&projeto, cx) {
-            return Err(motivo);
-        }
-        let k = chave(projeto.as_deref(), ORCHESTRATOR);
-        // `Ok` é o que autoriza registrar o que foi ao chat: o "não colou" da vista não se perde.
-        if !self.vistas[&k].clone().update(cx, |v, cx| v.colar_texto(texto, cx)) {
-            return Err("Não foi possível colar no rascunho do Orquestrador.");
-        }
-        if focar {
-            self.focar(&k, window, cx);
-        }
-        Ok(())
-    }
-
     // ---------- shells ----------
 
     /// Nova aba de shell: id novo e ativa. O shell abre quando o terminal é medido (`medido`).

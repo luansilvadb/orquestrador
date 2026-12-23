@@ -1,7 +1,7 @@
 //! As telas de cada projeto (árvore, editor, pesquisa, Git e Saúde) e as ligações entre elas, como `src/App.tsx` faz com
 //! `GitFilesScreen`, `SearchScreen`, `GitSidebar` e `EditorWorkspace`.
 use crate::bancada::{Bancada, Rota};
-use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, Context, Entity, Subscription, WeakEntity, Window};
+use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, Subscription, WeakEntity, Window};
 use orquestrador_arvore::{EventoArvore, Explorador};
 use orquestrador_core::core::PartidaPendente;
 use orquestrador_core::ide::saude::{Config, Modulo};
@@ -542,57 +542,36 @@ impl Bancada {
                 };
                 t.editor.update(cx, |ed, cx| ed.abrir_arquivo(caminho, op, window, cx));
             }
-            EventoSaude::AdicionarAoChat { config, violacoes } => {
-                self.enviar_saude_ao_chat(p, config.clone(), violacoes.clone(), window, cx)
-            }
+            EventoSaude::Copiar { config, violacoes } => self.copiar_saude(p, config.clone(), violacoes.clone(), cx),
             EventoSaude::Aviso(texto) => avisos::mostrar(Aviso::sucesso(texto.clone(), 3000), cx),
         }
     }
 
-    /// "Adicionar ao Chat" da Saúde: o core mede as pastas e devolve o texto do rascunho e a partida delas, pendente.
-    /// Para isso analisa o projeto, o que na primeira vez pode levar segundos: roda numa thread de fundo.
-    fn enviar_saude_ao_chat(
-        &mut self, p: &str, config: Config, violacoes: Vec<Modulo>, window: &mut Window, cx: &mut Context<Self>,
-    ) {
-        // Sem onde colar, nem vale medir.
-        if let Some(motivo) = self.terminais.read(cx).impedimento_de_colar(&Some(p.to_string()), cx) {
-            return self.colar_saude(p, Err(motivo.to_string()), window, cx);
-        }
+    /// "Copiar" da Saúde: o core mede as pastas e devolve o texto e a partida delas, pendente. Para isso analisa o projeto,
+    /// o que na primeira vez pode levar segundos: roda numa thread de fundo.
+    fn copiar_saude(&mut self, p: &str, config: Config, violacoes: Vec<Modulo>, cx: &mut Context<Self>) {
         let (projetos, id) = (self.backend.projetos.clone(), p.to_string());
         let tarefa = cx.background_spawn(async move { projetos.core(&id)?.preparar_saude(&config, &violacoes) });
         let id = p.to_string();
-        cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            let envio = tarefa.await;
-            let _ = this.update_in(cx, |this, window, cx| this.colar_saude(&id, envio, window, cx));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let copia = tarefa.await;
+            let _ = this.update(cx, |this, cx| this.terminar_copia_da_saude(&id, copia, cx));
         })
         .detach();
     }
 
-    /// O fim do envio: cola o texto no rascunho do Orquestrador e só então registra a partida; ou mostra o erro. Todo
-    /// caminho que não cola larga a partida pendente, e a anterior continua como estava.
-    fn colar_saude(
-        &mut self, p: &str, envio: Result<(String, PartidaPendente), String>, window: &mut Window, cx: &mut Context<Self>,
-    ) {
-        // Projeto fechado enquanto o core calculava: não há onde colar.
+    /// O fim da cópia: põe o texto na área de transferência e registra a partida, ou mostra o erro.
+    fn terminar_copia_da_saude(&mut self, p: &str, copia: Result<(String, PartidaPendente), String>, cx: &mut Context<Self>) {
+        // Projeto fechado enquanto o core calculava: a área de transferência fica como estava.
         let Some(t) = self.telas.get(p) else { return };
-        t.saude.update(cx, |s, cx| s.envio_terminado(cx));
-        // Fechando, os terminais dele estão sendo encerrados: o que se escrevesse neles não chegaria ao chat.
-        if self.fechando.as_deref() == Some(p) {
-            return;
-        }
-        // Com outro projeto à vista, o teclado fica onde está.
-        let focar = self.ativa.as_deref() == Some(p);
-        let colado = envio.and_then(|(texto, partida)| {
-            let projeto = Some(p.to_string());
-            self.terminais
-                .update(cx, |t, cx| t.colar_texto_no_orquestrador(projeto, texto.trim_end(), focar, window, cx))
-                .map_err(String::from)?;
-            // Aqui, na thread da janela: os envios se registram na ordem em que foram colados.
-            partida.registrar();
-            Ok(())
-        });
-        match colado {
-            Ok(()) => avisos::mostrar(Aviso::sucesso("Adicionado ao rascunho do Orquestrador.", 3000), cx),
+        t.saude.update(cx, |s, cx| s.copia_terminada(cx));
+        match copia {
+            Ok((texto, partida)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(texto.trim_end().to_string()));
+                // Aqui, na thread da janela: as partidas se registram na ordem em que foram copiadas.
+                partida.registrar();
+                avisos::mostrar(Aviso::sucesso("Medidas copiadas.", 3000), cx)
+            }
             Err(e) => avisos::mostrar(Aviso::erro(e, 7000), cx),
         }
     }

@@ -25,8 +25,6 @@ pub(crate) struct Funcao {
     /// A partir de 1.
     pub linha: u32,
     pub decisoes: u32,
-    /// As que estão no que as macros dela recebem, fora de `decisoes`.
-    pub em_macros: u32,
     /// Só existe na compilação dos testes.
     pub de_teste: bool,
     /// A gramática não a entendeu por inteiro: a conta pode estar errada.
@@ -36,12 +34,6 @@ pub(crate) struct Funcao {
 impl Funcao {
     pub(crate) fn complexidade(&self) -> u32 {
         self.decisoes + 1
-    }
-
-    /// A complexidade com o que está nas macros: é o que a referência compara, para que levar um `if` para dentro de uma
-    /// macro não pareça melhora.
-    pub(crate) fn peso(&self) -> u32 {
-        self.complexidade() + self.em_macros
     }
 }
 
@@ -365,12 +357,7 @@ impl<'a> Percurso<'a> {
         match papel {
             Papel::Decide => self.decidir(1),
             Papel::Operador if acima == Papel::Binaria => self.decidir(1),
-            _ if acima == Papel::Fichas && !self.de_teste && DECIDEM_NA_MACRO.contains(&no.kind()) => {
-                self.achado.em_macros += 1;
-                if let Some(funcao) = self.funcao {
-                    self.achado.funcoes[funcao].em_macros += 1;
-                }
-            }
+            _ if acima == Papel::Fichas && !self.de_teste && DECIDEM_NA_MACRO.contains(&no.kind()) => self.achado.em_macros += 1,
             _ => {}
         }
         if let (true, Some(funcao)) = (self.com_textos, self.funcao) {
@@ -402,7 +389,7 @@ impl<'a> Percurso<'a> {
                 let chave = self.chave_livre(&nome);
                 let linha = no.start_position().row as u32 + 1;
                 self.funcao = Some(self.achado.funcoes.len());
-                self.achado.funcoes.push(Funcao { chave, linha, decisoes: 0, em_macros: 0, de_teste: self.de_teste, com_erro: no.has_error() });
+                self.achado.funcoes.push(Funcao { chave, linha, decisoes: 0, de_teste: self.de_teste, com_erro: no.has_error() });
                 self.textos.push(Texto::default());
                 nome
             }

@@ -17,15 +17,6 @@ pub const COMPLEXIDADE_MINIMA: u32 = 15;
 #[derive(Clone, Default)]
 pub(super) struct Inventario(Arc<BTreeMap<String, Arc<Funcoes>>>);
 
-/// Uma função e quanto ela decide (`Funcao::peso`).
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Peso {
-    /// O arquivo e a chave.
-    pub lugar: (String, String),
-    pub linha: u32,
-    pub valor: usize,
-}
-
 /// O que uma pasta (com as subpastas) decide.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Decisoes {
@@ -63,12 +54,6 @@ impl Inventario {
             complexidade: f.complexidade(),
         };
         complexas.map(complexa).collect()
-    }
-
-    /// As que a referência acompanha. A que a gramática não entendeu por inteiro fica de fora, como em `complexas`.
-    pub(super) fn pesos(&self) -> Vec<Peso> {
-        let peso = |(arquivo, f): (&str, &funcoes::Funcao)| Peso { lugar: (arquivo.to_string(), f.chave.clone()), linha: f.linha, valor: f.peso() as usize };
-        self.funcoes().filter(|(_, f)| !f.com_erro).map(peso).collect()
     }
 
     /// Na raiz (""), as do projeto.

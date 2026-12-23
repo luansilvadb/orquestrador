@@ -592,10 +592,9 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
 
 // Rota Saúde pelo app.
 
-const ADICIONADO: &str = "Adicionado ao rascunho do Orquestrador.";
-const SEM_ORQUESTRADOR: &str = "O Orquestrador não está aberto.";
+const COPIADAS: &str = "Medidas copiadas.";
 
-/// Um projeto TS em que `src/pedidos` depende de 11 pastas, acima do limite de 10, aberto na rota Saúde com a CLI falsa.
+/// Um projeto TS em que `src/pedidos` depende de 11 pastas, acima do limite, aberto na rota Saúde com a CLI falsa.
 struct NaSaude {
     janela: WindowHandle<Root>,
     b: Entity<Bancada>,
@@ -639,9 +638,9 @@ fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
 }
 
 impl NaSaude {
-    /// "Adicionar tudo ao Chat". O cálculo roda em tarefa de fundo: até o próximo `run_until_parked` (o do
-    /// `esperar`), nada foi colado.
-    fn adicionar_ao_chat(&self, cx: &mut TestAppContext) {
+    /// "Copiar tudo". O cálculo roda em tarefa de fundo: até o próximo `run_until_parked` (o do `esperar`), nada foi
+    /// copiado.
+    fn copiar_tudo(&self, cx: &mut TestAppContext) {
         cx.update_window(self.janela.into(), |_, window, cx| window.click("saude-tudo", cx)).expect("janela");
     }
 
@@ -661,6 +660,10 @@ impl NaSaude {
         let core = cx.update(|cx| self.b.read(cx).backend.projetos.core(&self.id)).expect("core");
         core.secao_saude()
     }
+}
+
+fn copiado(cx: &mut TestAppContext) -> String {
+    cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default()
 }
 
 fn avisos_com(cx: &mut TestAppContext, texto: &str) -> usize {
@@ -687,83 +690,44 @@ fn a_barra_da_saude_nao_leva_numero(cx: &mut TestAppContext) {
     assert_eq!(textos_do_botao(cx, s.janela, "nav-saude"), Vec::<String>::new());
 }
 
-/// A rota Saúde de ponta a ponta: a lista sai da análise, e "Adicionar ao Chat" cola o texto no rascunho do
-/// orquestrador com o bracketed paste que a CLI ligou (a sequência atravessa o ConPTY) e registra a partida no core.
+/// A rota Saúde de ponta a ponta, sem Orquestrador aberto: a lista sai da análise, e "Copiar tudo" põe o texto na área de
+/// transferência e registra a partida no core.
 #[gpui_kit::test]
-fn saude_cola_as_violacoes_no_rascunho_do_orquestrador(cx: &mut TestAppContext) {
+fn saude_copia_as_medidas_e_registra_a_partida(cx: &mut TestAppContext) {
     let s = na_saude(cx, "saude");
-    // Sem orquestrador, o envio para no aviso, e o botão volta a valer.
-    for vezes in 1..=2 {
-        s.adicionar_ao_chat(cx);
-        desenhar(cx, s.janela);
-        assert_eq!(avisos_com(cx, SEM_ORQUESTRADOR), vezes);
-    }
-
-    let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
-    cx.update_window(s.janela.into(), |_, window, _| assert!(window.find("tela-saude").visible())).expect("janela");
-    s.adicionar_ao_chat(cx);
-    // Fechar a rota logo depois não larga o envio, que o core mede por conta própria.
+    s.copiar_tudo(cx);
+    // Fechar a rota logo depois não larga a cópia, que o core mede por conta própria.
     s.fechar_rota(cx);
-    // A tela fica no fim do texto: a última dependência, na ordem do motor, é a de `src/m9`.
-    esperar(cx, s.janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("src/m9 (mesmo pacote)"));
-    s.esperar_aviso(cx, ADICIONADO, 1);
+    s.esperar_aviso(cx, COPIADAS, 1);
+    let texto = copiado(cx);
+    assert!(texto.starts_with("Saúde do código: medidas de 1 módulo."), "{texto}");
+    // A última dependência, na ordem do motor.
+    assert!(texto.contains("src/m9 (mesmo pacote)"), "{texto}");
     let secao = s.secao(cx);
     assert!(secao.contains("src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; imports curinga 0 → 0; arquivos 1 → 1\n"), "{secao}");
 }
 
-/// A partida só é registrada quando o texto chega ao chat: a colagem que falha, o projeto que fecha e o orquestrador
-/// que sai no meio do cálculo não registram nada nem mexem na partida anterior.
+/// O projeto que fecha no meio do cálculo não mexe na área de transferência.
 #[gpui_kit::test]
-fn saude_so_registra_a_partida_do_que_chegou_ao_chat(cx: &mut TestAppContext) {
-    let s = na_saude(cx, "saude-falha");
-    abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
-    let t = terminais(cx, &s.b);
-    let registro = cx.update(|cx| s.b.read(cx).backend.terminais.clone());
-
-    // A colagem falha: a CLI desliga o bracketed paste enquanto o core calcula.
-    s.adicionar_ao_chat(cx);
-    registro.receber(Some(&s.id), ORCHESTRATOR, b"\x1b[?2004l");
-    s.esperar_aviso(cx, "O Orquestrador ainda não está pronto. Tente de novo em instantes.", 1);
-    assert_eq!(s.secao(cx), "");
-    registro.receber(Some(&s.id), ORCHESTRATOR, b"\x1b[?2004h");
-
-    s.adicionar_ao_chat(cx);
-    s.esperar_aviso(cx, ADICIONADO, 1);
-    let secao = s.secao(cx);
-    assert!(secao.contains("src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; imports curinga 0 → 0; arquivos 1 → 1\n"), "{secao}");
-
-    // Daqui em diante um envio registrado poria a partida em 2 arquivos; a do primeiro tem 1.
-    std::fs::write(s.pasta.join("src/pedidos/outro.ts"), "export const y = 1;\n").expect("outro");
-    let anterior = "src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; imports curinga 0 → 0; arquivos 1 → 2\n";
-
-    // O projeto em fechamento: nem cola nem registra, e não há o que avisar.
-    s.adicionar_ao_chat(cx);
-    s.b.update(cx, |b, _| b.fechando = Some(s.id.clone()));
+fn saude_nao_copia_de_um_projeto_ja_fechado(cx: &mut TestAppContext) {
+    let s = na_saude(cx, "saude-fechado");
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("de antes".into()));
+    s.copiar_tudo(cx);
+    s.b.update(cx, |b, cx| b.fechar_confirmado(&s.id, cx));
     cx.run_until_parked();
-    s.b.update(cx, |b, _| b.fechando = None);
-    assert_eq!(avisos_com(cx, ADICIONADO), 1);
-    let secao = s.secao(cx);
-    assert!(secao.contains(anterior), "{secao}");
-
-    // O orquestrador sai no meio. O envio anterior acabou, então o botão voltou a valer.
-    s.adicionar_ao_chat(cx);
-    let saiu = serde_json::json!({ "project": s.id, "code": 0 });
-    t.update(cx, |t, cx| t.receber("orchestrator-exit", &saiu, cx));
-    s.esperar_aviso(cx, SEM_ORQUESTRADOR, 1);
-    let secao = s.secao(cx);
-    assert!(secao.contains(anterior), "{secao}");
-    assert_eq!(avisos_com(cx, ADICIONADO), 1);
+    assert_eq!(copiado(cx), "de antes");
+    assert_eq!(avisos_com(cx, COPIADAS), 0);
 }
 
-/// O caminho inteiro pelo app: "Adicionar ao Chat", um lote delegado pelo orquestrador e, no resultado que ele recebe,
+/// O caminho inteiro pelo app: "Copiar tudo", um lote delegado pelo orquestrador e, no resultado que ele recebe,
 /// a seção SAÚDE com os números de antes e de depois.
 #[gpui_kit::test]
 fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
     let s = na_saude(cx, "saude-lote");
     let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
     let t = terminais(cx, &s.b);
-    s.adicionar_ao_chat(cx);
-    s.esperar_aviso(cx, ADICIONADO, 1);
+    s.copiar_tudo(cx);
+    s.esperar_aviso(cx, COPIADAS, 1);
     // A seção do resultado não depende da rota aberta.
     s.fechar_rota(cx);
 

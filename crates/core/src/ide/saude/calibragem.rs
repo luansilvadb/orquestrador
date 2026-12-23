@@ -1,6 +1,6 @@
 //! Os limites que ninguém escolheu: saem do próprio projeto, para a lista do que já existe ter de `ITENS_MINIMOS` a
-//! `ITENS_MAXIMOS` pastas. Eles só escolhem o que se mostra; o que piorou aparece sempre, por mais que a lista já tenha
-//! (`referencia`).
+//! `ITENS_MAXIMOS` pastas. Eles só escolhem o que se mostra; a pasta com dois ou mais grupos aparece sempre, por mais que a
+//! lista já tenha.
 use super::{COMPLEXIDADE_MINIMA, MUDANCAS_MINIMAS};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;

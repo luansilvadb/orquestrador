@@ -7,7 +7,7 @@ use super::testes_conascencia::{projeto, CRATE, GO_MOD};
 use super::*;
 use crate::testutil::{write, Tmp};
 
-/// Um projeto e o que foi ao chat dele.
+/// Um projeto e o que se copiou dele.
 struct Trabalho {
     tmp: Tmp,
     config: Config,
@@ -15,7 +15,7 @@ struct Trabalho {
 }
 
 impl Trabalho {
-    /// Manda ao chat `pastas`, que a tela tem de mostrar.
+    /// Copia `pastas`, que a tela tem de mostrar.
     fn novo(tag: &str, limite: usize, arquivos: &[(&str, &str)], pastas: &[&str]) -> Trabalho {
         let tmp = projeto(tag, arquivos);
         let config = Config { limite, ..Config::default() };

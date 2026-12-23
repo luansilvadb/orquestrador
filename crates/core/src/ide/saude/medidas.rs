@@ -249,7 +249,7 @@ pub(super) fn violacoes(grafo: &Grafo, limite: Option<usize>, diagnostico: &mut 
         if !acoplamento.viola && !coesao.viola {
             continue;
         }
-        modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao, funcoes: Vec::new(), pioras: Vec::new() });
+        modulos.push(Modulo { caminho: caminho.to_string(), acoplamento, coesao, funcoes: Vec::new() });
     }
     let ordem = |m: &Modulo| {
         let a = &m.acoplamento;

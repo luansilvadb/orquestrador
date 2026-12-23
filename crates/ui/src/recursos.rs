@@ -97,7 +97,6 @@ const PROPRIOS: &[(&str, &[u8])] = embutidos![
     "icons/gauge.svg",
     // Saúde (crate orquestrador-saude).
     "icons/heart-pulse.svg",
-    "icons/message-square-plus.svg",
 ];
 
 pub struct Recursos;

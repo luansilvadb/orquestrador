@@ -20,7 +20,6 @@ mod leitor;
 mod leitura;
 mod medidas;
 mod partida;
-mod referencia;
 mod rodada;
 mod rust;
 #[cfg(test)]
@@ -49,7 +48,6 @@ pub use historico::{
     com_funcoes, diagnostico_das_funcoes, Historico, Mudancas, Nascimento, Quente, SemHistorico, DIAS, MUDANCAS_MINIMAS,
 };
 pub(crate) use partida::Acompanhamento;
-pub use referencia::{com_pioras, Comparacao, Medida, Medido, Piora, Referencia};
 pub use texto::texto_para_chat;
 
 use crate::ide::files;
@@ -121,24 +119,16 @@ pub struct Modulo {
     pub coesao: Coesao,
     /// As funções complexas que mudam e estão diretamente nela. A análise a deixa vazia: quem a preenche é `com_funcoes`.
     pub funcoes: Vec<Quente>,
-    /// O que nela passou da referência. A análise também a deixa vazia: quem a preenche é `com_pioras`.
-    pub pioras: Vec<Piora>,
 }
 
 impl Modulo {
-    /// Uma pasta que só aparece pelas funções.
+    /// Uma pasta que só aparece pelas funções: as outras medidas vêm zeradas, e não medidas.
     fn so_com(pasta: &str, funcao: Quente) -> Modulo {
-        Modulo { funcoes: vec![funcao], ..Modulo::sem_medidas(pasta) }
-    }
-
-    /// Uma pasta que a análise não mostraria: as medidas vêm zeradas, e não medidas.
-    fn sem_medidas(pasta: &str) -> Modulo {
         Modulo {
             caminho: pasta.to_string(),
             acoplamento: Acoplamento { valor: 0, limite: 0, viola: false, areas: Vec::new(), comuns: Vec::new() },
             coesao: Coesao::nao_avaliada(),
-            funcoes: Vec::new(),
-            pioras: Vec::new(),
+            funcoes: vec![funcao],
         }
     }
 }
@@ -277,7 +267,7 @@ struct Anterior {
     presentes: Vec<String>,
     julgamentos: Julgamentos,
     resultado: Resultado,
-    /// Só quando pedidas (`rodar`).
+    /// Só quando pedidas (`analisar_com_cruas`): a tela não as usa.
     cruas: Option<Arc<Cruas>>,
 }
 
@@ -355,13 +345,9 @@ impl Analisador {
         self.rodar(Some(config.limite), &config.excluidas, false, progresso)
     }
 
-    /// `analisar` para a tela: sem `limite`, ele é calibrado pelo próprio projeto (`Resultado::limite`), e o que a
-    /// `Referencia` compara vem junto.
-    pub fn analisar_com_medida(
-        &mut self, limite: Option<usize>, excluidas: &[String], progresso: impl FnMut(usize, usize),
-    ) -> Result<(Resultado, Medida), String> {
-        let resultado = self.rodar(limite, excluidas, true, progresso)?;
-        Ok((resultado, self.medida(excluidas)))
+    /// `analisar` com o limite de áreas calibrado pelo próprio projeto. Ele vem no `Resultado::limite`.
+    pub fn analisar_calibrado(&mut self, excluidas: &[String], progresso: impl FnMut(usize, usize)) -> Result<Resultado, String> {
+        self.rodar(None, excluidas, false, progresso)
     }
 
     /// `analisar` e as medidas cruas da mesma leitura.

@@ -413,7 +413,7 @@ struct Inner {
     foto_sessao: Arc<Git>,
     /// A foto do fim do último lote (ou a da sessão): a base do que mudou fora de lote.
     ultima_foto: Arc<Git>,
-    /// O que a rota Saúde mandou ao chat neste projeto (`saude.rs`). Atravessa as sessões do orquestrador e some com o
+    /// O que se copiou da rota Saúde neste projeto (`saude.rs`). Atravessa as sessões do orquestrador e some com o
     /// projeto. Locks próprios: medir lê o disco e não pode segurar o do `Core`.
     saude: Option<Arc<Acompanhamento>>,
     /// Os comandos de validação de um projeto; os testes trocam.
@@ -2348,23 +2348,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "do revisor", "o app não desfaz o que o revisor fez");
     }
 
-    /// A análise do projeto como a tela Saúde a faria, e o envio das pastas `enviadas` dela, ainda sem registrar.
-    fn calcular_envio(core: &Core, enviadas: &[&str]) -> (String, PartidaPendente) {
+    /// A análise do projeto como a tela Saúde a faria, e a cópia das `pastas` dela, ainda sem registrar.
+    fn calcular_copia(core: &Core, pastas: &[&str]) -> (String, PartidaPendente) {
         use crate::ide::saude::{Analisador, Config};
         let config = Config { limite: 1, ..Config::default() };
         let r = Analisador::novo(core.repo().unwrap()).analisar(&config, |_, _| {}).unwrap();
-        core.preparar_saude(&config, r.violacoes.iter().filter(|m| enviadas.contains(&m.caminho.as_str()))).unwrap()
+        core.preparar_saude(&config, r.violacoes.iter().filter(|m| pastas.contains(&m.caminho.as_str()))).unwrap()
     }
 
-    /// Um envio que chegou ao chat.
-    fn enviar_ao_chat(core: &Core, enviadas: &[&str]) -> String {
-        let (texto, partida) = calcular_envio(core, enviadas);
+    /// Uma cópia feita.
+    fn copiar_da_saude(core: &Core, pastas: &[&str]) -> String {
+        let (texto, partida) = calcular_copia(core, pastas);
         partida.registrar();
         texto
     }
 
     #[test]
-    fn a_saude_so_registra_o_que_chegou_ao_chat() {
+    fn a_saude_so_registra_o_que_foi_copiado() {
         let (core, _root) = git_core("saude-pendente");
         let repo = core.repo().unwrap();
         write(&repo, "go.mod", "module ex.com/app\n");
@@ -2372,31 +2372,31 @@ mod tests {
         write(&repo, "x/x.go", "package x\nfunc F() {}\n");
         write(&repo, "y/y.go", "package y\nfunc F() {}\n");
 
-        // Calculado e largado sem colar: nada a acompanhar.
-        drop(calcular_envio(&core, &["app"]));
+        // Calculado e largado sem copiar: nada a acompanhar.
+        drop(calcular_copia(&core, &["app"]));
         assert_eq!(core.secao_saude(), "");
 
-        enviar_ao_chat(&core, &["app"]);
+        copiar_da_saude(&core, &["app"]);
         let secao = core.secao_saude();
         assert!(secao.contains("app: pastas externas 2 → 2; nomes externos 2 → 2; imports curinga 0 → 0; arquivos 1 → 1\n"), "{secao}");
-        // Um segundo envio que não chega ao chat deixa a partida do primeiro.
+        // Uma segunda cópia que não termina deixa a partida da primeira.
         write(&repo, "app/b.go", "package app\n");
-        drop(calcular_envio(&core, &["app"]));
+        drop(calcular_copia(&core, &["app"]));
         let secao = core.secao_saude();
         assert!(secao.contains("arquivos 1 → 2\n"), "{secao}");
 
-        // Projeto fechado entre o cálculo e a colagem: registrar já não alcança o projeto reaberto.
-        let (_, partida) = calcular_envio(&core, &["app"]);
+        // Projeto fechado entre o cálculo e a cópia: registrar já não alcança o projeto reaberto.
+        let (_, partida) = calcular_copia(&core, &["app"]);
         core.close_project().unwrap();
         core.set_project(&repo).unwrap();
         partida.registrar();
         assert_eq!(core.secao_saude(), "");
     }
 
-    /// Com pasta enviada ao chat, o resultado do lote compara a partida com o projeto de agora, e o revisor vê a mesma
+    /// Com pasta copiada, o resultado do lote compara a partida com o projeto de agora, e o revisor vê a mesma
     /// seção; sem registro, ou com o projeto fechado, não há seção.
     #[test]
-    fn lote_compara_a_saude_das_pastas_enviadas_ao_chat() {
+    fn lote_compara_a_saude_das_pastas_copiadas() {
         let (core, root) = git_core("saude");
         let session = sessao(&core, &root.0);
         let repo = core.repo().unwrap();
@@ -2415,8 +2415,8 @@ mod tests {
         let texto = fechar_lote(&core, &session, &a);
         assert!(!texto.contains("SAÚDE"), "{texto}");
 
-        let chat = enviar_ao_chat(&core, &["app", "velha"]);
-        assert!(chat.contains("\napp\nPartida: pastas externas 2; nomes externos 2; imports curinga 0; arquivos 1\n"), "{chat}");
+        let copiado = copiar_da_saude(&core, &["app", "velha"]);
+        assert!(copiado.contains("\napp\nPartida: pastas externas 2; nomes externos 2; imports curinga 0; arquivos 1\n"), "{copiado}");
 
         let b = delegate::publish(&session, &["Mexa".to_string()]).unwrap();
         volta(&core);

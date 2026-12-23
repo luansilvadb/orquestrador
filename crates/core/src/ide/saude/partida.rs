@@ -1,8 +1,8 @@
-//! A partida de uma pasta enviada ao chat: os números de antes do trabalho, que o Orquestrador compara com os de depois.
+//! A partida de uma pasta copiada na tela: os números de antes do trabalho, que o Orquestrador compara com os de depois.
 //! São os da medida crua (`cru`), para mover, renomear ou passar por uma fachada não parecer trabalho feito. Mesmo ela não
 //! distingue desfazer uma dependência de escondê-la (função que só chama outra, objeto que junta os módulos, arquivo
 //! absorvido na pasta): a rota não julga isso, ela dá os números e ele julga. O `Acompanhamento` guarda a partida do que foi
-//! ao chat e mede de novo quando pedido, no fim de cada lote.
+//! copiado e mede de novo quando pedido, no fim de cada lote.
 //!
 //! Das funções vão a maior, as decisões da pasta, do projeto e das macros, e as novas com quantas são chamadas uma vez só: é
 //! onde se vê a função picotada, a que só mudou de pasta e a que foi para dentro de uma macro. Quanto cada uma muda fica de
@@ -18,7 +18,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Os números de uma pasta quando foi ao chat.
+/// Os números de uma pasta quando foi copiada.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Partida {
     pub pastas_externas: usize,
@@ -41,7 +41,7 @@ impl Partida {
         format!("pastas externas {pastas}; nomes externos {nomes}; imports curinga {curingas}; arquivos {arquivos}{grupos}")
     }
 
-    /// `None` na pasta sem função nenhuma. A soma do projeto, que é a mesma para todas, o texto do chat diz no topo.
+    /// `None` na pasta sem função nenhuma. A soma do projeto, que é a mesma para todas, o texto copiado diz no topo.
     pub(super) fn linha_das_funcoes(&self) -> Option<String> {
         self.decisoes.maior.as_ref()?;
         let Decisoes { soma, em_macros, .. } = self.decisoes;
@@ -56,7 +56,7 @@ fn maior_funcao(decisoes: &Decisoes) -> String {
 }
 
 /// Os arquivos de código da análise e o tamanho de cada um.
-pub(super) type Arquivos = BTreeMap<String, u64>;
+type Arquivos = BTreeMap<String, u64>;
 
 /// O projeto numa medida.
 #[derive(Clone, Default)]
@@ -68,19 +68,19 @@ struct Foto {
     inventario: Inventario,
 }
 
-/// O que o "Adicionar ao Chat" registrou de um projeto, para comparar com o estado de depois.
+/// O que o "Copiar" registrou de um projeto, para comparar com o estado de depois.
 pub(crate) struct Acompanhamento {
     projeto: PathBuf,
     /// Guardado para as medidas seguintes só relerem o que mudou. Lock próprio: medir lê o disco.
     analisador: Mutex<Analisador>,
-    /// Lock à parte e curto: registrar um envio, na thread da janela, não espera uma medida.
+    /// Lock à parte e curto: registrar uma cópia, na thread da janela, não espera uma medida.
     enviado: Mutex<Enviado>,
 }
 
-/// O registro de um envio que ainda não chegou ao chat. Largado, nada muda.
+/// O registro de uma cópia que ainda não chegou à área de transferência. Largado, nada muda.
 type Pendente = Box<dyn FnOnce(&Acompanhamento) + Send>;
 
-/// Uma pasta que foi ao chat.
+/// Uma pasta que foi copiada.
 #[derive(Clone)]
 struct Enviada {
     partida: Partida,
@@ -90,13 +90,13 @@ struct Enviada {
     inventario: Inventario,
 }
 
-/// O que já chegou ao chat.
+/// O que já foi copiado.
 #[derive(Clone, Default)]
 struct Enviado {
     config: Config,
-    /// Por pasta enviada; reenviada, é atualizada.
+    /// Por pasta copiada; copiada de novo, é atualizada.
     pastas: BTreeMap<String, Enviada>,
-    /// O projeto inteiro no último envio.
+    /// O projeto inteiro na última cópia.
     foto: Foto,
 }
 
@@ -109,8 +109,8 @@ impl Acompanhamento {
         }
     }
 
-    /// Mede o projeto e devolve o texto para o chat e o registro pendente: a partida das pastas de `violacoes` e o que
-    /// esta medida mostraria, a aplicar só depois que o texto chegar ao chat. Até lá, e numa falha da análise, o que
+    /// Mede o projeto e devolve o texto a copiar e o registro pendente: a partida das pastas de `violacoes` e o que
+    /// esta medida mostraria, a aplicar só depois que o texto for copiado. Até lá, e numa falha da análise, o que
     /// está registrado não muda.
     pub(crate) fn preparar<'a>(
         &self, config: &Config, violacoes: impl IntoIterator<Item = &'a Modulo>,
@@ -124,7 +124,7 @@ impl Acompanhamento {
         Ok((texto, Box::new(move |registro: &Acompanhamento| registro.registrar(config, foto, enviadas))))
     }
 
-    /// Junta um envio que chegou ao chat ao que já havia. Só mexe na memória.
+    /// Junta uma cópia feita ao que já havia. Só mexe na memória.
     fn registrar(&self, config: Config, foto: Foto, enviadas: Vec<(String, Partida)>) {
         let mut enviado = travar(&self.enviado);
         // A pasta que passou a ser excluída sairia da comparação como se o trabalho a tivesse zerado.
@@ -144,7 +144,7 @@ impl Acompanhamento {
     /// Cada pasta registrada, antes e depois, e as que passaram a aparecer; ou por que não deu para medir. `None` sem
     /// pasta registrada.
     pub(crate) fn comparar(&self) -> Option<String> {
-        // Uma cópia: um envio que chegue durante a medida não espera por ela.
+        // Clonado: quem copiar pastas durante a medida não espera por ela.
         let enviado = travar(&self.enviado).clone();
         if enviado.pastas.is_empty() {
             return None;
@@ -155,7 +155,7 @@ impl Acompanhamento {
             Err(e) => return Some(format!("não foi possível medir: {e}\n")),
         };
         let mut t = String::new();
-        // As enviadas que mudaram de lugar, do novo para o antigo.
+        // As copiadas que mudaram de lugar, do novo para o antigo.
         let mut mudadas: HashMap<&str, &str> = HashMap::new();
         // `writeln!` numa `String` não falha.
         for (pasta, Enviada { partida: antes, arquivos, inventario }) in &enviado.pastas {
@@ -302,8 +302,8 @@ fn quantos_grupos(crua: &Crua) -> String {
 
 /// O novo lugar de uma pasta.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Mudou<'a> {
-    pub para: &'a str,
+struct Mudou<'a> {
+    para: &'a str,
     /// Quantos dos arquivos dela estão lá, e quantos ela tinha.
     achados: usize,
     de: usize,
@@ -311,7 +311,7 @@ pub(super) struct Mudou<'a> {
 
 /// A pasta que em `agora` tem mais da metade dos arquivos que `pasta` tinha em `antes`: nos mesmos lugares dentro dela, com
 /// tamanho parecido (mudar de lugar mexe nos imports) e que não estavam lá.
-pub(super) fn para_onde<'a>(pasta: &str, antes: &Arquivos, agora: &'a Arquivos) -> Option<Mudou<'a>> {
+fn para_onde<'a>(pasta: &str, antes: &Arquivos, agora: &'a Arquivos) -> Option<Mudou<'a>> {
     let dentro_de = |arquivo: &'_ str, acima: &str| if acima.is_empty() { 0 } else { acima.len() + 1 }.min(arquivo.len());
     let dela: HashMap<&str, u64> =
         antes.iter().filter(|(arquivo, _)| sob(arquivo, pasta)).map(|(arquivo, &n)| (&arquivo[dentro_de(arquivo, pasta)..], n)).collect();
@@ -363,7 +363,7 @@ mod tests {
         (a, texto)
     }
 
-    /// Um envio das pastas que `quais` aceitar, colado e registrado.
+    /// Uma cópia das pastas que `quais` aceitar, feita e registrada.
     fn enviar(a: &Acompanhamento, t: &Tmp, config: &Config, quais: impl Fn(&str) -> bool) -> String {
         let r = Analisador::novo(&t.0).analisar(config, |_, _| {}).unwrap();
         let (texto, pendente) = a.preparar(config, r.violacoes.iter().filter(|m| quais(&m.caminho))).unwrap();
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn o_texto_do_chat_mede_como_o_registro() {
+    fn o_texto_copiado_mede_como_o_registro() {
         let t = pequeno("partida-texto");
         write(&t.0, "loja/gerado/g.go", "package gerado\n");
         let config = Config { excluidas: vec!["loja/gerado".into()], ..LIMITE_1 };
@@ -535,12 +535,12 @@ mod tests {
         let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();
         let (texto, pendente) = a.preparar(&LIMITE_1, &r.violacoes).unwrap();
         assert!(texto.contains("\napp\nPartida: "), "{texto}");
-        assert_eq!(a.comparar(), None, "sem colar, não há pasta a acompanhar");
+        assert_eq!(a.comparar(), None, "sem copiar, não há pasta a acompanhar");
         drop(pendente);
 
         enviar(&a, &t, &LIMITE_1, |_| true);
         let antes = (partidas(&a), a.comparar().unwrap());
-        // Um segundo envio, com outra configuração e o projeto já mexido, que não chega ao chat.
+        // Uma segunda cópia, com outra configuração e o projeto já mexido, que não chega ao fim.
         write(&t.0, "app/c.go", "package app\n");
         let config = Config { limite: 2, excluidas: vec!["loja".into()], ..LIMITE_1 };
         let r = Analisador::novo(&t.0).analisar(&config, |_, _| {}).unwrap();
@@ -550,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn dois_envios_calculados_antes_de_colar_se_somam_na_ordem_em_que_sao_colados() {
+    fn duas_copias_calculadas_juntas_se_somam_na_ordem_em_que_terminam() {
         let t = pequeno("partida-dois");
         let a = Acompanhamento::novo(&t.0);
         let r = Analisador::novo(&t.0).analisar(&LIMITE_1, |_, _| {}).unwrap();

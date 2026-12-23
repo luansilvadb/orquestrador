@@ -9,15 +9,14 @@
 //! O que cada commit fez é guardado: um commit não muda, e a rodada seguinte só lê os novos. Merges não contam, porque o
 //! que trazem já está nos commits deles.
 use super::calibragem;
-use super::caminho::{excluido, pasta_de};
+use super::caminho::pasta_de;
 use super::funcoes::{self, nome_da_chave, ultimo_nome, Corpo};
 use super::leitor::Leitor;
 use super::leitura::{em_paralelo, ler};
-use super::partida::Arquivos;
 use super::{leitor_de, leitores, Complexa, Modulo, COMPLEXIDADE_MINIMA};
 use crate::ide::{files, git};
 use crate::proc::{self, Falha};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -148,7 +147,7 @@ pub fn com_funcoes(violacoes: &[Modulo], funcoes: &[Quente]) -> Vec<Modulo> {
 }
 
 /// O arquivo e a chave de uma função.
-pub(super) type Lugar = (String, String);
+type Lugar = (String, String);
 
 /// Um arquivo numa ponta de um commit.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -270,7 +269,7 @@ impl Historico {
     }
 
     /// O commit atual.
-    pub(super) fn cabeca(&self) -> Result<String, SemHistorico> {
+    fn cabeca(&self) -> Result<String, SemHistorico> {
         match proc::git_falha(&self.dir, &["rev-parse", "--verify", "HEAD"]) {
             Ok(id) => Ok(id.trim().to_string()),
             Err(Falha::Ausente(_)) => Err(SemHistorico::SemGit),
@@ -317,7 +316,7 @@ impl Historico {
     /// O corte usado e as funções que chegam a ele.
     fn quentes(&mut self, complexas: &[Complexa], corte: &Corte) -> Result<(usize, Vec<Quente>), SemHistorico> {
         let Some(janela) = &self.janela else { return Ok((calibragem::CORTE_MINIMO, Vec::new())) };
-        let no_disco = self.no_disco("HEAD", &complexas.iter().map(|c| c.arquivo.as_str()).collect())?;
+        let no_disco = self.no_disco(complexas)?;
         let mut achadas: Vec<(&Complexa, Vivida)> = Vec::new();
         for c in complexas {
             // O que está só no disco ainda não é mudança, mas pode já ter dado outro lugar à função.
@@ -363,95 +362,22 @@ impl Historico {
         Ok((corte, quentes))
     }
 
-    /// O que o disco tem de diferente de `commit`, como se fosse um commit só; vazio quando nenhum dos `arquivos` está
-    /// diferente.
-    fn no_disco(&self, commit: &str, arquivos: &HashSet<&str>) -> Result<Feito, SemHistorico> {
-        self.feito_se_tocam(&self.diferentes(commit)?, arquivos)
-    }
-
-    /// O que os `pares`, juntos como um commit só, fizeram às funções; vazio, sem ler as versões, quando nenhum dos
-    /// `arquivos` está na ponta de depois deles.
-    fn feito_se_tocam(&self, pares: &[Par], arquivos: &HashSet<&str>) -> Result<Feito, SemHistorico> {
-        if !pares.iter().any(|p| p.depois.as_ref().is_some_and(|v| arquivos.contains(v.caminho.as_str()))) {
-            return Ok(Feito::new());
-        }
-        let corpos = self.corpos(pares)?;
-        Ok(feito(pares, &corpos))
-    }
-
-    /// Os arquivos do disco que não são os de `commit`, com os que o Git ainda não acompanha.
-    fn diferentes(&self, commit: &str) -> Result<Vec<Par>, SemHistorico> {
-        let diferentes = ["diff", "--raw", "-z", "-M", "--no-abbrev", "--relative", "--no-color", commit, "--", "."];
+    /// O que o disco tem de diferente do último commit, como se fosse um commit; vazio quando nenhuma das `complexas` está
+    /// num arquivo diferente.
+    fn no_disco(&self, complexas: &[Complexa]) -> Result<Feito, SemHistorico> {
+        let diferentes = ["diff", "--raw", "-z", "-M", "--no-abbrev", "--relative", "--no-color", "HEAD", "--", "."];
         let mut pares = ler_pares(&mut em_campos(&proc::git_bytes(&self.dir, &diferentes)?).peekable());
         for depois in pares.iter_mut().filter_map(|p| p.depois.as_mut()) {
             depois.blob = None;
         }
         let fora_do_git = proc::git_saida(&self.dir, &["ls-files", "-z", "--others", "--exclude-standard", "--", "."])?;
         pares.extend(fora_do_git.split_terminator('\0').map(|caminho| Par { antes: None, depois: Some(Versao { caminho: caminho.to_string(), blob: None }) }));
-        Ok(pares)
-    }
-
-    /// Os caminhos, dos dois lados, do que no disco não é o que está em `commit`.
-    pub(super) fn mexidos(&self, commit: &str) -> Result<BTreeSet<String>, SemHistorico> {
-        let pares = self.diferentes(commit)?;
-        Ok(pares.into_iter().flat_map(|p| p.antes.into_iter().chain(p.depois)).map(|v| v.caminho).collect())
-    }
-
-    /// Onde estava em `commit` cada uma das funções `lugares` do disco que lá tinha outro nome ou outro arquivo.
-    pub(super) fn origens(&self, commit: &str, lugares: &[Lugar]) -> Result<HashMap<Lugar, Lugar>, SemHistorico> {
-        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect())?;
-        let origem = |lugar: &Lugar| {
-            let vivida = viver(lugar.clone(), [(&feito, "")]);
-            (vivida.nasceu.is_none() && vivida.lugar != *lugar).then(|| (lugar.clone(), vivida.lugar))
-        };
-        Ok(lugares.iter().filter_map(origem).collect())
-    }
-
-    /// Das funções `lugares` do disco, as que já havia em `commit` dentro das `pastas` (prefixos, como os de `excluido`).
-    /// Do que mudou desde ele, o que está fora delas não entra: a que veio de lá conta como nascida depois.
-    pub(super) fn ja_havia(&self, commit: &str, pastas: &[String], lugares: &[Lugar]) -> Result<HashSet<Lugar>, SemHistorico> {
-        let mut pares = self.diferentes(commit)?;
-        for par in &mut pares {
-            par.antes.take_if(|v| !excluido(pastas, &v.caminho));
-            par.depois.take_if(|v| !excluido(pastas, &v.caminho));
+        let tocados: HashSet<&str> = pares.iter().filter_map(|p| Some(p.depois.as_ref()?.caminho.as_str())).collect();
+        if !complexas.iter().any(|c| tocados.contains(c.arquivo.as_str())) {
+            return Ok(Feito::new());
         }
-        let feito = self.feito_se_tocam(&pares, &lugares.iter().map(|l| l.0.as_str()).collect())?;
-        Ok(lugares.iter().filter(|&lugar| viver(lugar.clone(), [(&feito, "")]).nasceu.is_none()).cloned().collect())
-    }
-
-    /// Os arquivos de código que havia em `commit` e o tamanho de cada um.
-    pub(super) fn arquivos_em(&self, commit: &str) -> Result<Arquivos, SemHistorico> {
-        let saida = proc::git_bytes(&self.dir, &["ls-tree", "-r", "-l", "-z", commit])?;
-        // `modo tipo id tamanho<tab>caminho`, com o tamanho alinhado à direita.
-        let de = |linha: String| {
-            let (dados, caminho) = linha.split_once('\t')?;
-            leitor_de(&self.leitores, caminho)?;
-            Some((caminho.to_string(), dados.rsplit(' ').next()?.parse().ok()?))
-        };
-        Ok(em_campos(&saida).filter_map(de).collect::<BTreeMap<_, _>>())
-    }
-
-    /// Dos `commits`, os que estão noutra linha da história: fora do passado de `cabeca` e ainda ao alcance de algum branch
-    /// ou tag. O que ninguém alcança foi reescrito (`commit --amend`, rebase), e o que ele fez continua no que o substituiu.
-    pub(super) fn noutra_linha(&self, cabeca: &str, commits: &BTreeSet<&str>) -> Result<BTreeSet<String>, SemHistorico> {
-        let alcancados = |de: &BTreeSet<&str>, fora: &[&str]| -> Result<BTreeSet<String>, SemHistorico> {
-            if de.is_empty() {
-                return Ok(BTreeSet::new());
-            }
-            let args = [&["rev-list", "--ignore-missing"], &de.iter().copied().collect::<Vec<_>>()[..], &["--not"], fora].concat();
-            let saida = proc::git_saida(&self.dir, &args)?;
-            Ok(saida.lines().filter(|id| de.contains(id)).map(String::from).collect())
-        };
-        let fora = alcancados(commits, &[cabeca])?;
-        // O stash guarda o commit em que nasceu, mesmo depois de reescrito.
-        let soltos = alcancados(&fora.iter().map(String::as_str).collect(), &["--exclude=refs/stash", "--all"])?;
-        Ok(fora.difference(&soltos).cloned().collect())
-    }
-
-    /// Se `cabeca` está no passado de algum dos `commits`.
-    pub(super) fn e_passado(&self, cabeca: &str, commits: &BTreeSet<String>) -> Result<bool, SemHistorico> {
-        let commits: Vec<&str> = commits.iter().map(String::as_str).collect();
-        Ok(!commits.is_empty() && proc::git_saida(&self.dir, &[&["rev-list", "-1", cabeca, "--not"], &commits[..]].concat())?.is_empty())
+        let corpos = self.corpos(&pares)?;
+        Ok(feito(&pares, &corpos))
     }
 
     /// Quando nasceu a função que estava em `lugar` na base da janela.
