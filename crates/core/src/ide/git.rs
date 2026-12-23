@@ -22,6 +22,11 @@ pub enum Kind {
     Conflicted,
 }
 
+/// O hash curto de um commit: os 7 primeiros caracteres.
+pub fn hash_curto(hash: &str) -> &str {
+    &hash[..hash.len().min(7)]
+}
+
 /// Um arquivo alterado. `staged` é a mudança no índice, `unstaged` a da pasta de trabalho; um arquivo pode ter as duas.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1385,20 +1390,7 @@ pub fn write_index(dir: &Path, rel: &str, text: &str, expected: &str) -> Result<
     }
     let rel = spec(rel)?;
     guarded(dir, rel)?;
-    let pasta = || format!("{rel} é uma pasta, não um arquivo.");
-    if dir.join(rel).is_dir() {
-        return Err(pasta());
-    }
-    // Um `ls-files` serve à pasta e ao registro do estágio 0.
-    let registros = index_registros(dir, rel)?;
-    if folder_em(dir, &registros, rel) {
-        return Err(pasta());
-    }
-    let (perm, antes) = match entry_em(&registros, rel) {
-        Some((m, hash)) if m == "100644" || m == "100755" => (m, hash),
-        Some(_) => return Err(format!("{rel} não é um arquivo comum no índice (link ou submódulo).")),
-        None => return Err(format!("{rel} não está no índice (não rastreado, em conflito ou removido do índice): prepare o arquivo inteiro.")),
-    };
+    let (perm, antes) = arquivo_no_indice(dir, rel)?;
     let mudou = || format!("O índice de {rel} mudou desde que o editor o leu. Tente de novo.");
     let indice = format!(":{rel}");
     let Some(atual) = texto_base(dir, &indice)? else {
@@ -1418,21 +1410,8 @@ pub fn write_index(dir: &Path, rel: &str, text: &str, expected: &str) -> Result<
     if blob.starts_with(&files::BOM) {
         novo.insert(0, '\u{feff}');
     }
-    let caminho = format!("--path={rel}");
-    let normal: (&[&str], &str) = (&[], &caminho);
-    // O `git add` não converte o fim de linha quando a conversão é automática e o blob no índice já tem `\r`; o
-    // `hash-object --stdin` não lê o índice e converteria o arquivo inteiro. Sem os atributos, desligar o `core.autocrlf`
-    // basta; o `text=auto` não se desliga por configuração, então aí o blob vai sem filtro.
-    let (globais, filtro) = if blob.contains(&b'\r') {
-        match atributos_eol(dir, rel)? {
-            (text, _) if text == "auto" => (normal.0, "--no-filters"),
-            (text, eol) if text == "unspecified" && eol == "unspecified" => (&["-c", "core.autocrlf=false"][..], normal.1),
-            _ => normal,
-        }
-    } else {
-        normal
-    };
-    let args = [globais, &["hash-object", "-w", "--stdin", filtro]].concat();
+    let (globais, filtro) = filtros_de_gravacao(dir, rel, &blob)?;
+    let args = [globais, &["hash-object", "-w", "--stdin", &filtro]].concat();
     let hash = proc::git_entrada_saida(dir, &args, novo.as_bytes())?;
     // Um `git add` de agente entre a leitura e aqui seria desfeito pelo `update-index`: confere o hash de novo.
     // shortcut: sobra a janela entre esta conferência e o `update-index`, um processo só; o Git não tem troca condicional.
@@ -1441,6 +1420,41 @@ pub fn write_index(dir: &Path, rel: &str, text: &str, expected: &str) -> Result<
     }
     let info = format!("{perm},{},{rel}", hash.trim());
     proc::git_saida(dir, &["update-index", "--cacheinfo", &info]).map(drop)
+}
+
+/// O modo e o hash de `rel` no índice, se ali ele é um arquivo comum.
+fn arquivo_no_indice(dir: &Path, rel: &str) -> Result<(String, String), String> {
+    let pasta = || format!("{rel} é uma pasta, não um arquivo.");
+    if dir.join(rel).is_dir() {
+        return Err(pasta());
+    }
+    // Um `ls-files` serve à pasta e ao registro do estágio 0.
+    let registros = index_registros(dir, rel)?;
+    if folder_em(dir, &registros, rel) {
+        return Err(pasta());
+    }
+    match entry_em(&registros, rel) {
+        Some((m, hash)) if m == "100644" || m == "100755" => Ok((m, hash)),
+        Some(_) => Err(format!("{rel} não é um arquivo comum no índice (link ou submódulo).")),
+        None => Err(format!("{rel} não está no índice (não rastreado, em conflito ou removido do índice): prepare o arquivo inteiro.")),
+    }
+}
+
+/// As opções globais do Git e a de filtro do `hash-object` para gravar o que substitui `blob`, o de `rel` no índice.
+///
+/// O `git add` não converte o fim de linha quando a conversão é automática e o blob no índice já tem `\r`; o
+/// `hash-object --stdin` não lê o índice e converteria o arquivo inteiro. Sem os atributos, desligar o `core.autocrlf`
+/// basta; o `text=auto` não se desliga por configuração, então aí o blob vai sem filtro.
+fn filtros_de_gravacao(dir: &Path, rel: &str, blob: &[u8]) -> Result<(&'static [&'static str], String), String> {
+    let caminho = format!("--path={rel}");
+    if !blob.contains(&b'\r') {
+        return Ok((&[], caminho));
+    }
+    Ok(match atributos_eol(dir, rel)? {
+        (text, _) if text == "auto" => (&[], "--no-filters".into()),
+        (text, eol) if text == "unspecified" && eol == "unspecified" => (&["-c", "core.autocrlf=false"], caminho),
+        _ => (&[], caminho),
+    })
 }
 
 /// Os atributos `text` e `eol` de `rel` (`set`, `unset`, `unspecified` ou o valor). Registro de `check-attr -z`:

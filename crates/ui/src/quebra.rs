@@ -10,39 +10,71 @@ pub fn linhas(texto: &str, largura: f32, medir: impl Fn(&str) -> f32) -> Vec<Str
     if palavras.is_empty() {
         return Vec::new();
     }
-    let trecho = |i: usize, j: usize| palavras[i..j].join(" ");
-    let cabe = |i: usize, j: usize| j == i + 1 || medir(&trecho(i, j)) <= largura;
-    // Gulosa, como o navegador.
-    let mut inicios = vec![0];
-    let mut i = 0;
-    while i < palavras.len() {
-        let mut j = i + 1;
-        while j < palavras.len() && cabe(i, j + 1) {
-            j += 1;
-        }
-        if j < palavras.len() {
-            inicios.push(j);
-        }
-        i = j;
-    }
+    let fim = palavras.len();
+    let paragrafo = Paragrafo { palavras, largura, medir };
+    let mut inicios = paragrafo.gulosa();
     let n = inicios.len();
-    if n >= 2 && palavras.len() - inicios[n - 1] == 1 {
-        let k = n.min(LINHAS_OTIMIZADAS);
-        let base = inicios[n - k];
+    if n >= 2 && fim - inicios[n - 1] == 1 {
+        let intactas = n - n.min(LINHAS_OTIMIZADAS);
+        // Sem distribuição possível (palavra mais larga que a linha), fica a gulosa.
+        if let Some(finais) = paragrafo.redistribuir(inicios[intactas]) {
+            inicios.truncate(intactas);
+            inicios.extend(finais);
+        }
+    }
+    inicios.iter().enumerate().map(|(k, &i)| paragrafo.trecho(i, inicios.get(k + 1).copied().unwrap_or(fim))).collect()
+}
+
+/// As palavras a quebrar. As linhas são dadas pelo índice da palavra que abre cada uma.
+struct Paragrafo<'a, M> {
+    palavras: Vec<&'a str>,
+    largura: f32,
+    medir: M,
+}
+
+impl<M: Fn(&str) -> f32> Paragrafo<'_, M> {
+    fn trecho(&self, i: usize, j: usize) -> String {
+        self.palavras[i..j].join(" ")
+    }
+
+    fn cabe(&self, i: usize, j: usize) -> bool {
+        j == i + 1 || (self.medir)(&self.trecho(i, j)) <= self.largura
+    }
+
+    /// Cada linha com o que couber, como o navegador.
+    fn gulosa(&self) -> Vec<usize> {
+        let fim = self.palavras.len();
+        let mut inicios = vec![0];
+        let mut i = 0;
+        while i < fim {
+            let mut j = i + 1;
+            while j < fim && self.cabe(i, j + 1) {
+                j += 1;
+            }
+            if j < fim {
+                inicios.push(j);
+            }
+            i = j;
+        }
+        inicios
+    }
+
+    /// As linhas da palavra `base` ao fim com a menor soma dos quadrados das sobras; `None` se nenhuma distribuição cabe.
+    fn redistribuir(&self, base: usize) -> Option<Vec<usize>> {
+        let fim = self.palavras.len();
         // custo[i] = menor soma dos quadrados das sobras de palavras[i..] em linhas que cabem.
-        let fim = palavras.len();
         let mut custo = vec![f32::INFINITY; fim + 1];
         let mut prox = vec![fim; fim + 1];
         custo[fim] = 0.;
         for i in (base..fim).rev() {
             for j in i + 1..=fim {
-                if !cabe(i, j) {
+                if !self.cabe(i, j) {
                     break;
                 }
                 let c = if j == fim {
                     if j - i < 2 { continue } else { 0. }
                 } else {
-                    let sobra = largura - medir(&trecho(i, j));
+                    let sobra = self.largura - (self.medir)(&self.trecho(i, j));
                     sobra * sobra + custo[j]
                 };
                 if c < custo[i] {
@@ -51,17 +83,8 @@ pub fn linhas(texto: &str, largura: f32, medir: impl Fn(&str) -> f32) -> Vec<Str
                 }
             }
         }
-        // Sem distribuição possível (palavra mais larga que a linha), fica a gulosa.
-        if custo[base].is_finite() {
-            inicios.truncate(n - k);
-            let mut i = base;
-            while i < fim {
-                inicios.push(i);
-                i = prox[i];
-            }
-        }
+        custo[base].is_finite().then(|| std::iter::successors(Some(base), |&i| Some(prox[i]).filter(|&p| p < fim)).collect())
     }
-    inicios.iter().enumerate().map(|(k, &i)| trecho(i, inicios.get(k + 1).copied().unwrap_or(palavras.len()))).collect()
 }
 
 #[cfg(test)]

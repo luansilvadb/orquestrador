@@ -8,6 +8,7 @@ use crate::comum::{self, acao, botao, Alvo};
 use crate::fonte::{Diff, Fonte, HunkRef, ReviewDiff};
 use crate::guarda::GuardaGit;
 use gpui_kit::TestSupportExt as _;
+use orquestrador_core::ide::git::hash_curto;
 use orquestrador_ui::sondagem::Sondagem;
 use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::button::ButtonVariant;
@@ -498,7 +499,7 @@ impl VisaoDiff {
     /// O que a barra diz da comparação, ao lado do caminho.
     pub(crate) fn contador(&self) -> String {
         if let Alvo::Commit { hash, .. } = &self.alvo {
-            return format!("commit {} · somente leitura", comum::curto(hash));
+            return format!("commit {} · somente leitura", hash_curto(hash));
         }
         match self.atual() {
             _ if self.nao_rastreado() => "arquivo novo, não rastreado".into(),

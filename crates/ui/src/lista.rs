@@ -188,6 +188,117 @@ fn fechar_item(estado: &EstadoLista, item: (&Acao, bool), vista: EntityId, windo
     cx.notify(vista);
 }
 
+/// O que o teclado faz com cada item: escolher, fechar e se ele tem alteração não salva.
+type AcoesDoItem = (Acao, Option<Acao>, bool);
+
+/// Uma tecla com o menu aberto: as setas, Home e End destacam; Enter, Delete e Esc agem.
+fn tecla_no_menu(estado: &EstadoLista, acoes: &[AcoesDoItem], vista: EntityId, ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    let n = acoes.len();
+    let atual = estado.0.destacada.get();
+    let novo = match ev.keystroke.key.as_str() {
+        "down" => Some(atual.map_or(0, |i| (i + 1) % n)),
+        "up" => Some(atual.map_or(n - 1, |i| (i + n - 1) % n)),
+        "home" => Some(0),
+        "end" => Some(n - 1),
+        "enter" | "space" => {
+            if let Some(i) = atual {
+                escolher(estado, &acoes[i].0, window, cx);
+            }
+            None
+        }
+        "delete" => {
+            if let Some((_, Some(fechar), modificado)) = atual.map(|i| &acoes[i]) {
+                fechar_item(estado, (fechar, *modificado), vista, window, cx);
+            }
+            None
+        }
+        "escape" => {
+            estado.fechar_devolvendo_foco(window, cx);
+            None
+        }
+        _ => return,
+    };
+    cx.stop_propagation();
+    if novo.is_some() {
+        estado.0.destacada.set(novo);
+    }
+    cx.notify(vista);
+}
+
+/// A linha do item `i`; `marcado` é o da aba ativa.
+fn linha_do_menu(item: ItemLista, i: usize, marcado: bool, estado: &EstadoLista, vista: EntityId) -> impl IntoElement {
+    let realce = estado.0.destacada.get() == Some(i);
+    let fechavel = item.ao_fechar.is_some();
+    let (e1, e2, e3) = (estado.clone(), estado.clone(), estado.clone());
+    let ItemLista { ao_escolher: escolha, ao_fechar: fechar, modificado, .. } = item;
+    div()
+        .id(SharedString::from(format!("lista-{}", item.chave)))
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(tema::ITEM_MENU)
+        .pl(px(8.))
+        .pr(px(30.))
+        .rounded(tema::RAIO_MENU)
+        .text_size(tema::TEXTO_MENU)
+        .cursor_pointer()
+        .when(realce, |d| d.bg(cor::fill_hover()))
+        .on_hover(move |dentro, _, cx| {
+            if *dentro && e1.0.destacada.get() != Some(i) {
+                e1.0.destacada.set(Some(i));
+                cx.notify(vista);
+            }
+        })
+        .on_click(move |_, window, cx| escolher(&e2, &escolha, window, cx))
+        .child(item.icone)
+        .child(div().max_w(px(288.)).truncate().child(item.rotulo))
+        .when(item.estado.is_some() || modificado, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .ml_auto()
+                    .pl(px(12.))
+                    .text_color(cor::text_secondary())
+                    .children(item.estado)
+                    .when(modificado, |d| d.child("●")),
+            )
+        })
+        .child(
+            div()
+                .absolute()
+                .right(px(5.))
+                .top(px(5.))
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(marcado && !(fechavel && realce), |d| {
+                    d.child(icone("icons/check.svg", 14., cor::text_secondary()))
+                })
+                .when_some(fechar.filter(|_| realce), |d, f| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("lista-fechar-{}", item.chave)))
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(2.))
+                            .hover(|s| s.bg(cor::fill_hover()))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                fechar_item(&e3, (&f, modificado), vista, window, cx);
+                            })
+                            .child(icone("icons/x.svg", 14., cor::text_secondary())),
+                    )
+                }),
+        )
+}
+
 impl RenderOnce for ListaAbas {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let vista = window.current_view();
@@ -211,11 +322,10 @@ impl RenderOnce for ListaAbas {
             return self.base.child(gatilho);
         }
 
-        let destacada = estado.0.destacada.get();
-        let acoes: Rc<Vec<(Acao, Option<Acao>, bool)>> =
-            Rc::new(self.itens.iter().map(|i| (i.ao_escolher.clone(), i.ao_fechar.clone(), i.modificado)).collect());
-        let (e, a) = (estado.clone(), acoes.clone());
-        let mut menu = div()
+        let acoes: Vec<AcoesDoItem> =
+            self.itens.iter().map(|i| (i.ao_escolher.clone(), i.ao_fechar.clone(), i.modificado)).collect();
+        let (e, e2, ativa) = (estado.clone(), estado.clone(), self.ativa);
+        let menu = div()
             .id("lista-de-abas")
             .track_focus(&estado.0.foco)
             .occlude()
@@ -229,124 +339,18 @@ impl RenderOnce for ListaAbas {
             .bg(cor::raised_black())
             .border_1()
             .border_color(cor::hairline())
-.shadow(vec![gpui_kit::BoxShadow::new(px(0.), px(0.), gpui_kit::hsla(0., 0., 1., 0.18)).spread_radius(px(1.))])
-            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                let atual = e.0.destacada.get();
-                let novo = match ev.keystroke.key.as_str() {
-                    "down" => Some(atual.map_or(0, |i| (i + 1) % n)),
-                    "up" => Some(atual.map_or(n - 1, |i| (i + n - 1) % n)),
-                    "home" => Some(0),
-                    "end" => Some(n - 1),
-                    "enter" | "space" => {
-                        if let Some(i) = atual {
-                            escolher(&e, &a[i].0, window, cx);
-                        }
-                        None
-                    }
-                    "delete" => {
-                        if let Some((Some(f), m)) = atual.map(|i| (a[i].1.clone(), a[i].2)) {
-                            fechar_item(&e, (&f, m), vista, window, cx);
-                        }
-                        None
-                    }
-                    "escape" => {
-                        e.fechar_devolvendo_foco(window, cx);
-                        None
-                    }
-                    _ => return,
-                };
-                cx.stop_propagation();
-                if novo.is_some() {
-                    e.0.destacada.set(novo);
+            .shadow(vec![gpui_kit::BoxShadow::new(px(0.), px(0.), gpui_kit::hsla(0., 0., 1., 0.18)).spread_radius(px(1.))])
+            .on_key_down(move |ev, window, cx| tecla_no_menu(&e, &acoes, vista, ev, window, cx))
+            .on_mouse_down_out(move |_, _, cx| {
+                if !e2.0.gatilho.sobre() {
+                    e2.fechar();
+                    cx.notify(vista);
                 }
-                cx.notify(vista);
             })
-            .on_mouse_down_out({
-                let e = estado.clone();
-                move |_, _, cx| {
-                    if !e.0.gatilho.sobre() {
-                        e.fechar();
-                        cx.notify(vista);
-                    }
-                }
-            });
-        for (i, item) in self.itens.into_iter().enumerate() {
-            let marcado = self.ativa.as_ref() == Some(&item.chave);
-            let realce = destacada == Some(i);
-            let fechavel = item.ao_fechar.is_some();
-            let (e1, e2, e3) = (estado.clone(), estado.clone(), estado.clone());
-            let escolha = item.ao_escolher.clone();
-            let fechar = item.ao_fechar.clone();
-            let modificado = item.modificado;
-            menu = menu.child(
-                div()
-                    .id(SharedString::from(format!("lista-{}", item.chave)))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(tema::ITEM_MENU)
-                    .pl(px(8.))
-                    .pr(px(30.))
-                    .rounded(tema::RAIO_MENU)
-                    .text_size(tema::TEXTO_MENU)
-                    .cursor_pointer()
-                    .when(realce, |d| d.bg(cor::fill_hover()))
-                    .on_hover(move |dentro, _, cx| {
-                        if *dentro && e1.0.destacada.get() != Some(i) {
-                            e1.0.destacada.set(Some(i));
-                            cx.notify(vista);
-                        }
-                    })
-                    .on_click(move |_, window, cx| escolher(&e2, &escolha, window, cx))
-                    .child(item.icone)
-                    .child(div().max_w(px(288.)).truncate().child(item.rotulo))
-                    .when(item.estado.is_some() || modificado, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .ml_auto()
-                                .pl(px(12.))
-                                .text_color(cor::text_secondary())
-                                .children(item.estado)
-                                .when(modificado, |d| d.child("●")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(5.))
-                            .top(px(5.))
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(marcado && !(fechavel && realce), |d| {
-                                d.child(icone("icons/check.svg", 14., cor::text_secondary()))
-                            })
-                            .when_some(fechar.filter(|_| realce), |d, f| {
-                                d.child(
-                                    div()
-                                        .id(SharedString::from(format!("lista-fechar-{}", item.chave)))
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(2.))
-                                        .hover(|s| s.bg(cor::fill_hover()))
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            fechar_item(&e3, (&f, modificado), vista, window, cx);
-                                        })
-                                        .child(icone("icons/x.svg", 14., cor::text_secondary())),
-                                )
-                            }),
-                    ),
-            );
-        }
+            .children(self.itens.into_iter().enumerate().map(|(i, item)| {
+                let marcado = ativa.as_ref() == Some(&item.chave);
+                linha_do_menu(item, i, marcado, &estado, vista)
+            }));
         // Abre logo abaixo do gatilho, alinhado à direita dele (`bottomRight`) ou à esquerda (`bottomLeft`).
         let canto = if self.direita { gpui_kit::Anchor::TopRight } else { gpui_kit::Anchor::TopLeft };
         self.base.child(gatilho.child(

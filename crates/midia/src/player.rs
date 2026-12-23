@@ -2,10 +2,11 @@
 //! decodifica, sincroniza e toca o áudio; a thread copia cada quadro novo da GPU para BGRA e a UI pega o último.
 //! Soltar o `Player` para a thread, que desliga o motor.
 use crate::mf;
+use orquestrador_core::trava::travar;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, BSTR, HRESULT};
@@ -94,10 +95,6 @@ struct Comum {
     parar: AtomicBool,
     /// Tamanho em pixels de tela da área do vídeo (largura << 32 | altura); 0 enquanto não desenhou.
     alvo: AtomicU64,
-}
-
-fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Player {
@@ -505,38 +502,42 @@ fn fluxos_de_audio(ex: &IMFMediaEngineEx) -> Vec<u32> {
         .collect()
 }
 
-fn tocar_arquivo(caminho: &Path, c: &Comum, comandos: &Receiver<Comando>, gpu: &Gpu, motor: &IMFMediaEngine, eventos: &Eventos) -> Result<(), String> {
-    let erro = |e: windows::core::Error| format!("Não foi possível abrir o arquivo: {}", e.message());
-    // Sem saída de áudio, as faixas de áudio são desligadas antes de o motor montar a reprodução; só áudio, nem passa por ele.
-    // `Some(tem áudio)` quando falta a saída.
-    let sem_som = if mf::tem_saida_de_audio() {
-        None
-    } else {
-        let d = mf::descrever(caminho).map_err(|e| mensagem_de_erro(caminho, &e))?;
-        let tem = |tipo| d.fluxos.iter().any(|f| f.0 == tipo);
-        match (tem(MFMediaType_Video), tem(MFMediaType_Audio)) {
-            (false, false) => return Err("O arquivo não tem áudio nem vídeo.".into()),
-            (false, true) => {
-                if !d.fluxos.iter().all(|&(p, s)| mf::decodifica(p, s)) {
-                    return Err(mensagem_de_erro(caminho, "sem decodificador para o áudio."));
-                }
-                return tocar_sem_som(c, comandos, d.duracao);
-            }
-            (true, audio) => Some(audio),
-        }
-    };
-    let bs = mf::abrir(caminho)?;
+fn erro_ao_abrir(e: windows::core::Error) -> String {
+    format!("Não foi possível abrir o arquivo: {}", e.message())
+}
+
+/// O que há num arquivo que vai tocar sem saída de áudio.
+enum SemSaida {
+    SoAudio { duracao: Option<f64> },
+    ComVideo { tem_audio: bool },
+}
+
+fn descrever_sem_saida(caminho: &Path) -> Result<SemSaida, String> {
+    let d = mf::descrever(caminho).map_err(|e| mensagem_de_erro(caminho, &e))?;
+    let tem = |tipo| d.fluxos.iter().any(|f| f.0 == tipo);
+    match (tem(MFMediaType_Video), tem(MFMediaType_Audio)) {
+        (false, false) => Err("O arquivo não tem áudio nem vídeo.".into()),
+        (false, true) if d.fluxos.iter().all(|&(p, s)| mf::decodifica(p, s)) => Ok(SemSaida::SoAudio { duracao: d.duracao }),
+        (false, true) => Err(mensagem_de_erro(caminho, "sem decodificador para o áudio.")),
+        (true, tem_audio) => Ok(SemSaida::ComVideo { tem_audio }),
+    }
+}
+
+/// Põe o arquivo no motor e espera os metadados; `sem_som` desliga as faixas de áudio. Devolve `false` se mandaram parar.
+fn abrir_no_motor(
+    caminho: &Path, bytes: &IMFByteStream, sem_som: bool, c: &Comum, motor: &IMFMediaEngine, eventos: &Eventos,
+) -> Result<bool, String> {
     let url = BSTR::from(caminho.to_string_lossy().as_ref());
-    let ex = motor.cast::<IMFMediaEngineEx>().map_err(erro)?;
-    let preload = if sem_som.is_some() { MF_MEDIA_ENGINE_PRELOAD_METADATA } else { MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC };
+    let ex = motor.cast::<IMFMediaEngineEx>().map_err(erro_ao_abrir)?;
+    let preload = if sem_som { MF_MEDIA_ENGINE_PRELOAD_METADATA } else { MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC };
     // SAFETY: chamadas COM com a sessão da thread.
     unsafe {
-        motor.SetPreload(preload).map_err(erro)?;
-        ex.SetSourceFromByteStream(&bs, &url).map_err(erro)?;
+        motor.SetPreload(preload).map_err(erro_ao_abrir)?;
+        ex.SetSourceFromByteStream(bytes, &url).map_err(erro_ao_abrir)?;
     }
     loop {
         if c.parar.load(SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(hr) = *travar(&eventos.erro) {
             return Err(mensagem_de_erro(caminho, &windows::core::Error::from(hr).message()));
@@ -546,16 +547,21 @@ fn tocar_arquivo(caminho: &Path, c: &Comum, comandos: &Receiver<Comando>, gpu: &
         }
         std::thread::sleep(PASSO);
     }
-    if sem_som.is_some() {
+    if sem_som {
         // SAFETY: chamadas COM com a sessão da thread, depois dos metadados.
         unsafe {
             for i in fluxos_de_audio(&ex) {
-                ex.SetStreamSelection(i, false).map_err(erro)?;
+                ex.SetStreamSelection(i, false).map_err(erro_ao_abrir)?;
             }
-            ex.ApplyStreamSelections().map_err(erro)?;
-            motor.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC).map_err(erro)?;
+            ex.ApplyStreamSelections().map_err(erro_ao_abrir)?;
+            motor.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC).map_err(erro_ao_abrir)?;
         }
     }
+    Ok(true)
+}
+
+/// Duração, tamanho e faixas, com os metadados carregados. `tem_audio` já vem quando as faixas de áudio foram desligadas.
+fn ler_info(motor: &IMFMediaEngine, tem_audio: Option<bool>) -> Result<Info, String> {
     // SAFETY: metadados carregados; consultas sem efeito colateral.
     let (duracao, video, tem_audio) = unsafe {
         let d = motor.GetDuration();
@@ -568,32 +574,52 @@ fn tocar_arquivo(caminho: &Path, c: &Comum, comandos: &Receiver<Comando>, gpu: &
             let largura = if px > 0 && py > 0 { ((f64::from(h) * f64::from(px) / f64::from(py)).round() as u32).max(1) } else { w };
             (largura, h)
         });
-        let tem_audio = sem_som.unwrap_or_else(|| motor.HasAudio().as_bool());
+        let tem_audio = tem_audio.unwrap_or_else(|| motor.HasAudio().as_bool());
         (duracao, video.filter(|v| v.0 > 0 && v.1 > 0), tem_audio)
     };
     if video.is_none() && !tem_audio {
         return Err("O arquivo não tem áudio nem vídeo.".into());
     }
-    {
-        let mut info = travar(&c.info);
-        info.duracao = duracao;
-        info.video = video;
-        info.tem_audio = tem_audio;
-        info.pronto = true;
+    Ok(Info { pronto: true, duracao, video, tem_audio, erro: None })
+}
+
+fn tocar_arquivo(caminho: &Path, c: &Comum, comandos: &Receiver<Comando>, gpu: &Gpu, motor: &IMFMediaEngine, eventos: &Eventos) -> Result<(), String> {
+    // Sem saída de áudio, as faixas de áudio são desligadas antes de o motor montar a reprodução; só áudio, nem passa por ele.
+    // `Some(tem áudio)` quando falta a saída.
+    let sem_som = if mf::tem_saida_de_audio() {
+        None
+    } else {
+        match descrever_sem_saida(caminho)? {
+            SemSaida::SoAudio { duracao } => return tocar_sem_som(c, comandos, duracao),
+            SemSaida::ComVideo { tem_audio } => Some(tem_audio),
+        }
+    };
+    let bytes = mf::abrir(caminho)?;
+    if !abrir_no_motor(caminho, &bytes, sem_som.is_some(), c, motor, eventos)? {
+        return Ok(());
     }
+    let info = ler_info(motor, sem_som)?;
+    let (duracao, video) = (info.duracao, info.video);
+    *travar(&c.info) = info;
     // SAFETY: chamadas COM com a sessão da thread.
     unsafe {
         let _ = motor.SetVolume(f64::from(f32::from_bits(c.volume.load(SeqCst))));
         let _ = motor.SetMuted(c.mudo.load(SeqCst));
     }
-    let mut geracao = c.geracao.load(SeqCst);
-    let mut destino: Option<Destino> = None;
-    let mut busca: Option<(f64, Instant)> = None;
-    // Posição do último quadro copiado.
-    let mut ultimo: Option<f64> = None;
-    // Sem saída de áudio, o motor parado não desenha o quadro buscado: depois da busca, toca até ele aparecer e volta a
-    // parar no alvo. `(alvo, já tocou)`.
-    let mut espiar: Option<(f64, bool)> = None;
+    let mut tocador = Tocador {
+        c,
+        gpu,
+        motor,
+        eventos,
+        duracao,
+        video,
+        sem_som: sem_som.is_some(),
+        geracao: c.geracao.load(SeqCst),
+        destino: None,
+        busca: None,
+        ultimo: None,
+        espiar: None,
+    };
     loop {
         if c.parar.load(SeqCst) {
             return Ok(());
@@ -604,102 +630,153 @@ fn tocar_arquivo(caminho: &Path, c: &Comum, comandos: &Receiver<Comando>, gpu: &
             Err(RecvTimeoutError::Timeout) => None,
         };
         while let Some(atual) = cmd {
-            // SAFETY: chamadas COM com a sessão da thread.
-            unsafe {
-                let _ = match atual {
-                    Comando::Tocar => {
-                        espiar = None;
-                        motor.Play()
-                    }
-                    Comando::Pausar => {
-                        espiar = None;
-                        motor.Pause()
-                    }
-                    Comando::Buscar(t) => {
-                        geracao = c.geracao.load(SeqCst);
-                        busca = Some((t, Instant::now()));
-                        let r = motor.SetCurrentTime(t);
-                        if sem_som.is_some() && video.is_some() && !travar(&c.relogio).tocando {
-                            espiar = Some((t, false));
-                        }
-                        r
-                    }
-                    Comando::Volume(v) => motor.SetVolume(f64::from(v)),
-                    Comando::Mudo(m) => motor.SetMuted(m),
-                    Comando::Velocidade(v) => motor.SetDefaultPlaybackRate(v).and_then(|_| motor.SetPlaybackRate(v)),
-                };
-            }
+            tocador.executar(atual);
             cmd = comandos.try_recv().ok();
         }
+        tocador.passo();
+    }
+}
+
+/// O arquivo aberto no motor e o que a thread acompanha dele.
+struct Tocador<'a> {
+    c: &'a Comum,
+    gpu: &'a Gpu,
+    motor: &'a IMFMediaEngine,
+    eventos: &'a Eventos,
+    duracao: Option<f64>,
+    video: Option<(u32, u32)>,
+    /// Falta a saída de áudio.
+    sem_som: bool,
+    /// A da última busca atendida, que vai em cada quadro.
+    geracao: u64,
+    destino: Option<Destino>,
+    /// A busca cujo quadro ainda não apareceu: o alvo e quando foi pedida.
+    busca: Option<(f64, Instant)>,
+    /// Posição do último quadro copiado.
+    ultimo: Option<f64>,
+    /// Sem saída de áudio, o motor parado não desenha o quadro buscado: depois da busca, toca até ele aparecer e volta a
+    /// parar no alvo. `(alvo, já tocou)`.
+    espiar: Option<(f64, bool)>,
+}
+
+impl Tocador<'_> {
+    fn executar(&mut self, comando: Comando) {
+        let motor = self.motor;
+        // SAFETY: chamadas COM com a sessão da thread.
+        unsafe {
+            let _ = match comando {
+                Comando::Tocar => {
+                    self.espiar = None;
+                    motor.Play()
+                }
+                Comando::Pausar => {
+                    self.espiar = None;
+                    motor.Pause()
+                }
+                Comando::Buscar(t) => {
+                    self.geracao = self.c.geracao.load(SeqCst);
+                    self.busca = Some((t, Instant::now()));
+                    let r = motor.SetCurrentTime(t);
+                    if self.sem_som && self.video.is_some() && !travar(&self.c.relogio).tocando {
+                        self.espiar = Some((t, false));
+                    }
+                    r
+                }
+                Comando::Volume(v) => motor.SetVolume(f64::from(v)),
+                Comando::Mudo(m) => motor.SetMuted(m),
+                Comando::Velocidade(v) => motor.SetDefaultPlaybackRate(v).and_then(|_| motor.SetPlaybackRate(v)),
+            };
+        }
+    }
+
+    /// Uma olhada no motor: a posição, a espiada e o quadro da vez.
+    fn passo(&mut self) {
         // SAFETY: consultas ao motor com a sessão da thread.
-        let (agora, parado, buscando) = unsafe { (motor.GetCurrentTime(), motor.IsPaused().as_bool(), motor.IsSeeking().as_bool()) };
-        {
-            let mut r = travar(&c.relogio);
-            if eventos.fim.swap(false, SeqCst) {
-                r.fixar(duracao.unwrap_or(agora));
-                r.tocando = false;
-                r.terminou = true;
-            } else if r.tocando && !parado && !buscando {
-                r.fixar(agora);
-            }
+        let (agora, parado, buscando) =
+            unsafe { (self.motor.GetCurrentTime(), self.motor.IsPaused().as_bool(), self.motor.IsSeeking().as_bool()) };
+        self.acertar_relogio(agora, !parado && !buscando);
+        if !buscando {
+            self.comecar_espiada();
         }
-        if let Some((t, tocou @ false)) = espiar.as_mut().filter(|_| !buscando) {
-            *tocou = true;
-            // A busca de antes do fim do carregamento pode ter sido ignorada: repete antes de tocar.
-            // SAFETY: chamadas COM com a sessão da thread.
-            unsafe {
-                let _ = motor.SetCurrentTime(*t);
-                let _ = motor.Play();
-            }
+        if let Some(exibe) = self.video {
+            self.entregar_quadro(exibe);
         }
-        let Some(exibe) = video else { continue };
+    }
+
+    /// Acerta o relógio da UI pela posição do motor, que só vale com ele `andando`; no fim do arquivo, para.
+    fn acertar_relogio(&self, agora: f64, andando: bool) {
+        let mut r = travar(&self.c.relogio);
+        if self.eventos.fim.swap(false, SeqCst) {
+            r.fixar(self.duracao.unwrap_or(agora));
+            r.tocando = false;
+            r.terminou = true;
+        } else if r.tocando && andando {
+            r.fixar(agora);
+        }
+    }
+
+    fn comecar_espiada(&mut self) {
+        let Some((t, tocou @ false)) = self.espiar.as_mut() else { return };
+        *tocou = true;
+        // A busca de antes do fim do carregamento pode ter sido ignorada: repete antes de tocar.
+        // SAFETY: chamadas COM com a sessão da thread.
+        unsafe {
+            let _ = self.motor.SetCurrentTime(*t);
+            let _ = self.motor.Play();
+        }
+    }
+
+    /// Copia para a UI o quadro da vez, se há um a mostrar; `exibe` é o tamanho de exibição do vídeo.
+    fn entregar_quadro(&mut self, exibe: (u32, u32)) {
         let mut pts = 0i64;
         // SAFETY: o `windows` trata S_FALSE (sem quadro novo) como sucesso; o HRESULT cru separa os dois.
-        let novo = unsafe { (Interface::vtable(motor).OnVideoStreamTick)(Interface::as_raw(motor), &mut pts) } == S_OK;
-        let alvo = c.alvo.load(SeqCst);
+        let novo = unsafe { (Interface::vtable(self.motor).OnVideoStreamTick)(Interface::as_raw(self.motor), &mut pts) } == S_OK;
+        let alvo = self.c.alvo.load(SeqCst);
         let tamanho = tamanho_saida(exibe, ((alvo >> 32) as u32, alvo as u32));
-        let pts = if novo {
-            let pts = pts as f64 / 1e7;
-            // Quadro de antes da busca que chegou depois dela (o primeiro do arquivo, por exemplo): fica de fora até o
-            // motor mostrar o do alvo, ou até o prazo, se a busca não cair exata.
+        let pts = if novo { self.aceitar_novo(pts as f64 / 1e7) } else { self.refazer_atual(tamanho) };
+        let Some(pts) = pts else { return };
+        if self.destino.as_ref().is_none_or(|d| d.tamanho != tamanho) {
+            self.destino = Destino::novo(self.gpu, tamanho).ok();
+        }
+        let Some(Ok(bgra)) = self.destino.as_ref().map(|d| d.copiar(self.gpu, self.motor)) else { return };
+        if let Some((t, _)) = self.espiar.take() {
+            // SAFETY: chamadas COM com a sessão da thread.
+            unsafe {
+                let _ = self.motor.Pause();
+                let _ = self.motor.SetCurrentTime(t);
+            }
+            self.eventos.fim.store(false, SeqCst);
+        }
+        self.ultimo = Some(pts);
+        *travar(&self.c.quadro) = Some(Quadro { pts, largura: tamanho.0, altura: tamanho.1, bgra, geracao: self.geracao });
+    }
+
+    /// A posição do quadro novo, se ele serve. Quadro de antes da busca que chegou depois dela (o primeiro do arquivo, por
+    /// exemplo) fica de fora até o motor mostrar o do alvo, ou até o prazo, se a busca não cair exata.
+    fn aceitar_novo(&mut self, pts: f64) -> Option<f64> {
+        if let Some((alvo, desde)) = self.busca {
             // Na espiada, só serve o quadro do alvo em diante.
-            let fora = |pts: f64, alvo: f64| if espiar.is_some() { pts + 0.05 < alvo || pts > alvo + 0.25 } else { (pts - alvo).abs() > 0.25 };
-            let prazo = if espiar.is_some() { PRAZO_DA_ESPIADA } else { PRAZO_DA_BUSCA };
-            if let Some((alvo, desde)) = busca {
-                if fora(pts, alvo) && desde.elapsed() < prazo {
-                    continue;
-                }
+            let (fora, prazo) = if self.espiar.is_some() {
+                (pts + 0.05 < alvo || pts > alvo + 0.25, PRAZO_DA_ESPIADA)
+            } else {
+                ((pts - alvo).abs() > 0.25, PRAZO_DA_BUSCA)
+            };
+            if fora && desde.elapsed() < prazo {
+                return None;
             }
-            busca = None;
-            pts
-        } else {
-            // Sem quadro novo, o atual é refeito quando muda o tamanho de saída ou quando a busca cai nele (o motor não
-            // repete o quadro ao buscar a posição em que já está).
-            let Some(ultimo) = ultimo.filter(|_| espiar.is_none()) else { continue };
-            let mesma_posicao = busca.is_some_and(|(alvo, _)| (alvo - ultimo).abs() < 0.05);
-            if !mesma_posicao && destino.as_ref().is_some_and(|d| d.tamanho == tamanho) {
-                continue;
-            }
-            if mesma_posicao {
-                busca = None;
-            }
-            ultimo
-        };
-        if destino.as_ref().is_none_or(|d| d.tamanho != tamanho) {
-            destino = Destino::novo(gpu, tamanho).ok();
         }
-        let Some(d) = destino.as_ref() else { continue };
-        if let Ok(bgra) = d.copiar(gpu, motor) {
-            if let Some((t, _)) = espiar.take() {
-                // SAFETY: chamadas COM com a sessão da thread.
-                unsafe {
-                    let _ = motor.Pause();
-                    let _ = motor.SetCurrentTime(t);
-                }
-                eventos.fim.store(false, SeqCst);
-            }
-            ultimo = Some(pts);
-            *travar(&c.quadro) = Some(Quadro { pts, largura: tamanho.0, altura: tamanho.1, bgra, geracao });
+        self.busca = None;
+        Some(pts)
+    }
+
+    /// Sem quadro novo, a posição do atual quando ele precisa ser refeito: mudou o tamanho de saída ou a busca cai nele (o
+    /// motor não repete o quadro ao buscar a posição em que já está).
+    fn refazer_atual(&mut self, tamanho: (u32, u32)) -> Option<f64> {
+        let ultimo = self.ultimo.filter(|_| self.espiar.is_none())?;
+        if self.busca.is_some_and(|(alvo, _)| (alvo - ultimo).abs() < 0.05) {
+            self.busca = None;
+            return Some(ultimo);
         }
+        self.destino.as_ref().is_none_or(|d| d.tamanho != tamanho).then_some(ultimo)
     }
 }

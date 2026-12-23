@@ -123,6 +123,39 @@ impl Render for Bancada {
     }
 }
 
+/// O que uma tecla da janela faz.
+#[derive(Clone, Copy, PartialEq)]
+enum Atalho {
+    /// Consumida sem efeito.
+    Nenhum,
+    AbrirPasta,
+    NovoArquivo,
+    AbrirArquivo,
+    Salvar,
+    SalvarComo,
+    AlternarTerminal,
+    Pesquisar,
+    PassoDaPesquisa(i32),
+    AbrirRapido,
+}
+
+/// Os que não são do menu Arquivo. Nenhum leva Alt nem a tecla do Windows.
+fn atalho_de_janela(k: &gpui_kit::Keystroke, com_projeto: bool, fora_do_terminal: bool) -> Option<Atalho> {
+    let m = k.modifiers;
+    if m.alt || m.platform {
+        return None;
+    }
+    match (m.control, m.shift, k.key.as_str()) {
+        // Ctrl+R e F5 são consumidos sem efeito.
+        (true, _, "r") | (_, _, "f5") => Some(Atalho::Nenhum),
+        (true, _, _) if tecla_crase(k) => Some(Atalho::AlternarTerminal),
+        (true, true, "f") if com_projeto => Some(Atalho::Pesquisar),
+        (false, volta, "f4") if com_projeto && fora_do_terminal => Some(Atalho::PassoDaPesquisa(if volta { -1 } else { 1 })),
+        (true, false, "p") if com_projeto && fora_do_terminal => Some(Atalho::AbrirRapido),
+        _ => None,
+    }
+}
+
 impl Bancada {
     /// Uma operação no editor à vista (o do projeto ativo ou o sem projeto).
     fn no_editor(
@@ -140,71 +173,48 @@ impl Bancada {
             return;
         }
         let k = &e.keystroke;
+        let fora_do_terminal = !self.terminais.read(cx).foco_em_terminal(window, cx);
+        let pronto = self.terminais.read(cx).pronto(cx);
+        let com_projeto = self.ativa.is_some() && pronto;
+        let de_arquivo = if pronto && fora_do_terminal { self.atalho_de_arquivo(k) } else { None };
+        let Some(atalho) = de_arquivo.or_else(|| atalho_de_janela(k, com_projeto, fora_do_terminal)) else { return };
+        // Num campo de texto a tecla segue adiante.
+        if atalho == Atalho::AbrirRapido && gpui_kit::component::WindowExt::has_focused_input(window, cx) {
+            return;
+        }
+        cx.stop_propagation();
+        match atalho {
+            Atalho::Nenhum => {}
+            Atalho::AbrirPasta => self.escolher_pasta(cx),
+            Atalho::NovoArquivo => self.no_editor(window, cx, AreaEditor::novo_arquivo),
+            Atalho::AbrirArquivo => self.escolher_arquivo(cx),
+            Atalho::Salvar => self.no_editor(window, cx, AreaEditor::salvar_ativa),
+            Atalho::SalvarComo => self.no_editor(window, cx, AreaEditor::salvar_ativa_como),
+            Atalho::AlternarTerminal => self.alternar_terminal(cx),
+            Atalho::Pesquisar => self.abrir_pesquisa(window, cx),
+            Atalho::PassoDaPesquisa(passo) => self.passo_pesquisa(passo, cx),
+            Atalho::AbrirRapido => self.no_editor(window, cx, AreaEditor::abrir_rapido),
+        }
+    }
+
+    /// Os do menu Arquivo, que num terminal são do programa que roda nele.
+    fn atalho_de_arquivo(&mut self, k: &gpui_kit::Keystroke) -> Option<Atalho> {
         let m = k.modifiers;
         let tecla = k.key.as_str();
         let ctrl = m.control && !m.alt && !m.platform;
-        let so_ctrl = ctrl && !m.shift;
-        let no_terminal = self.terminais.read(cx).foco_em_terminal(window, cx);
-        let pronto = self.terminais.read(cx).pronto(cx);
-        let projeto = self.ativa.is_some() && pronto;
-        if pronto && !no_terminal {
-            if let Some(t) = self.acorde_k.take() {
-                if t.elapsed() < std::time::Duration::from_millis(1500) && so_ctrl && tecla == "o" {
-                    cx.stop_propagation();
-                    self.escolher_pasta(cx);
-                    return;
-                }
-            } else if so_ctrl && tecla == "k" {
-                self.acorde_k = Some(std::time::Instant::now());
+        if let Some(t) = self.acorde_k.take() {
+            if t.elapsed() < std::time::Duration::from_millis(1500) && ctrl && !m.shift && tecla == "o" {
+                return Some(Atalho::AbrirPasta);
             }
-            match (so_ctrl, ctrl && m.shift, tecla) {
-                (true, _, "n") => {
-                    cx.stop_propagation();
-                    self.no_editor(window, cx, AreaEditor::novo_arquivo);
-                    return;
-                }
-                (true, _, "o") => {
-                    cx.stop_propagation();
-                    self.escolher_arquivo(cx);
-                    return;
-                }
-                (true, _, "s") => {
-                    cx.stop_propagation();
-                    self.no_editor(window, cx, AreaEditor::salvar_ativa);
-                    return;
-                }
-                (_, true, "s") => {
-                    cx.stop_propagation();
-                    self.no_editor(window, cx, AreaEditor::salvar_ativa_como);
-                    return;
-                }
-                _ => {}
-            }
+        } else if ctrl && !m.shift && tecla == "k" {
+            self.acorde_k = Some(std::time::Instant::now());
         }
-        // Ctrl+R e F5 são consumidos sem efeito.
-        if (ctrl && tecla == "r") || (tecla == "f5" && !m.alt && !m.platform) {
-            cx.stop_propagation();
-            return;
-        }
-        if ctrl && tecla_crase(k) {
-            cx.stop_propagation();
-            self.alternar_terminal(cx);
-            return;
-        }
-        if ctrl && m.shift && tecla == "f" && projeto {
-            cx.stop_propagation();
-            self.abrir_pesquisa(window, cx);
-            return;
-        }
-        if tecla == "f4" && !m.control && !m.alt && !m.platform && projeto && !no_terminal {
-            cx.stop_propagation();
-            self.passo_pesquisa(if m.shift { -1 } else { 1 }, cx);
-            return;
-        }
-        // Num campo de texto a tecla segue adiante.
-        if so_ctrl && tecla == "p" && projeto && !no_terminal && !gpui_kit::component::WindowExt::has_focused_input(window, cx) {
-            cx.stop_propagation();
-            self.no_editor(window, cx, AreaEditor::abrir_rapido);
+        match (ctrl, m.shift, tecla) {
+            (true, false, "n") => Some(Atalho::NovoArquivo),
+            (true, false, "o") => Some(Atalho::AbrirArquivo),
+            (true, false, "s") => Some(Atalho::Salvar),
+            (true, true, "s") => Some(Atalho::SalvarComo),
+            _ => None,
         }
     }
 

@@ -3,6 +3,7 @@
 use crate::fonte::{GitRef, Kind, RefKind};
 use crate::tela::Paginada;
 use chrono::{DateTime, Datelike, Local, Timelike};
+use orquestrador_core::ide::git::hash_curto;
 use orquestrador_ui::avisos::{self, Aviso};
 use gpui_kit::{
     canvas, div, img, prelude::*, px, rgb, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla, MouseDownEvent, Pixels,
@@ -11,7 +12,7 @@ use gpui_kit::{
 use std::collections::HashMap;
 use orquestrador_ui::caminhos::dividir;
 use orquestrador_ui::tema::{self, cor};
-use orquestrador_ui::widgets::{botao_icone, icone, Medida};
+use orquestrador_ui::widgets::{botao_icone, icone, suave, Medida};
 
 /// Lado de um diff do índice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,14 +49,9 @@ impl Alvo {
             Alvo::Diff { lado: Lado::Preparadas, .. } => format!("{nome} · preparadas"),
             Alvo::Diff { lado: Lado::Alteracoes, .. } => format!("{nome} · alterações"),
             Alvo::Conflito { .. } => format!("{nome} · conflito"),
-            Alvo::Commit { hash, .. } => format!("{} · {nome}", curto(hash)),
+            Alvo::Commit { hash, .. } => format!("{} · {nome}", hash_curto(hash)),
         }
     }
-}
-
-/// O hash curto de um commit: os 7 primeiros caracteres.
-pub fn curto(hash: &str) -> &str {
-    &hash[..hash.len().min(7)]
 }
 
 /// Título e descrição numa linha cada.
@@ -158,11 +154,6 @@ pub enum Animacao {
     Giro,
     Subir,
     Descer,
-}
-
-/// `cubic-bezier(0.22, 1, 0.36, 1)` aproximada pela saída cúbica.
-fn suave(t: f32) -> f32 {
-    1. - (1. - t.clamp(0., 1.)).powi(3)
 }
 
 /// O ícone no quadro atual da animação começada em `inicio`; pede o próximo quadro enquanto ela dura.
@@ -447,39 +438,34 @@ pub fn relativa(segundos: f64) -> String {
     }
 }
 
+/// A chave e o valor de um trailer (`Chave: valor`).
+fn trailer(linha: &str) -> Option<(&str, &str)> {
+    let (k, v) = linha.split_once(':')?;
+    let v = v.trim();
+    let valido = !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !v.is_empty();
+    valido.then_some((k, v))
+}
+
+/// O nome em `Nome <e-mail>`; sem o e-mail, o texto todo.
+fn nome_do_autor(autor: &str) -> &str {
+    match autor.rfind('<') {
+        Some(i) if autor.ends_with('>') => autor[..i].trim(),
+        _ => autor,
+    }
+}
+
 /// Coautores dos trailers `Co-Authored-By` no fim da mensagem.
 pub fn coautores(mensagem: &str) -> Vec<String> {
     let linhas: Vec<&str> = mensagem.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let mut fim = linhas.len();
-    while fim > 0 && linhas[fim - 1].trim().is_empty() {
-        fim -= 1;
-    }
-    let trailer = |l: &str| {
-        let Some((k, v)) = l.split_once(':') else { return false };
-        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !v.trim().is_empty()
-    };
-    let mut inicio = fim;
-    while inicio > 0 && trailer(linhas[inicio - 1]) {
-        inicio -= 1;
-    }
-    if inicio == fim || inicio == 0 || !linhas[inicio - 1].trim().is_empty() {
+    let fim = linhas.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    let trailers: Vec<(&str, &str)> = linhas[..fim].iter().rev().map_while(|l| trailer(l)).collect();
+    let inicio = fim - trailers.len();
+    // Os trailers são o último parágrafo: antes deles vem uma linha em branco.
+    if inicio == 0 || !linhas[inicio - 1].trim().is_empty() {
         return Vec::new();
     }
-    linhas[inicio..fim]
-        .iter()
-        .filter_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            if !k.eq_ignore_ascii_case("co-authored-by") {
-                return None;
-            }
-            let v = v.trim();
-            let nome = match v.rfind('<') {
-                Some(i) if v.ends_with('>') => v[..i].trim(),
-                _ => v,
-            };
-            (!nome.is_empty()).then(|| nome.to_string())
-        })
-        .collect()
+    let de_coautor = trailers.iter().rev().filter(|(k, _)| k.eq_ignore_ascii_case("co-authored-by"));
+    de_coautor.map(|(_, v)| nome_do_autor(v)).filter(|nome| !nome.is_empty()).map(str::to_string).collect()
 }
 
 #[cfg(test)]

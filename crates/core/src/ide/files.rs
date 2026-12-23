@@ -157,7 +157,7 @@ fn list_one(project: &Path, rel: &str) -> Result<Listagem, String> {
 }
 
 /// `nome` dentro da pasta `pasta` do projeto (com "/"; vazia é a raiz).
-pub(crate) fn juntar_rel(pasta: &str, nome: &str) -> String {
+pub fn juntar_rel(pasta: &str, nome: &str) -> String {
     if pasta.is_empty() {
         nome.to_string()
     } else {
@@ -1250,6 +1250,12 @@ mod tests {
             std::fs::write(root.join(file), "").unwrap();
         }
         tmp
+    }
+
+    #[test]
+    fn junta_pasta_e_nome() {
+        assert_eq!(juntar_rel("", "a.rs"), "a.rs");
+        assert_eq!(juntar_rel("src/lib", "a.rs"), "src/lib/a.rs");
     }
 
     #[test]

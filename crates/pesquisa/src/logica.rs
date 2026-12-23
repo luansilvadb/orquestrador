@@ -1,7 +1,7 @@
 //! Regras da tela sem interface: ocorrências por linha, corte do trecho, alinhamento da prévia, linhas da lista (lista e
 //! árvore), resumo e histórico.
+use orquestrador_core::ide::files::juntar_rel;
 use orquestrador_core::ide::search::{self, FileMatches, Match, SkipReason};
-use orquestrador_ui::caminhos::juntar;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -325,7 +325,7 @@ pub fn linhas_da_tela(arquivos: &[ArquivoVisivel], visao: Visao, recolhidos: &Ha
     for (i, f) in arquivos.iter().enumerate() {
         let mut no = &mut raiz;
         for parte in dividir(&f.caminho).0.split('/').filter(|p| !p.is_empty()) {
-            let caminho = juntar(&no.caminho, parte);
+            let caminho = juntar_rel(&no.caminho, parte);
             no = no.pastas.entry(parte.to_string()).or_insert_with(|| Pasta { caminho, ..Pasta::default() });
         }
         no.arquivos.push(i);

@@ -11,7 +11,7 @@ use gpui_kit::{
     fill, font, point, px, size, App, Bounds, ClipboardItem, ContentMask, CursorStyle, DispatchPhase, Element, ElementId, EntityId,
     Font, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
-    SharedString, Size, Style, TextAlign, TextRun, Window,
+    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, Window,
 };
 use crate::comparar::{self, Intervalo, Linha, Tipo};
 use modelo::{Celula, Modelo};
@@ -163,8 +163,33 @@ fn total_linhas(patch: &str, modelo: &Modelo) -> usize {
 /// (byte) de cada linha depois da primeira.
 fn quebrar_linha(texto: &str, util: f32, largura: &mut dyn FnMut(char) -> f32) -> Vec<usize> {
     let cs: Vec<(usize, char)> = texto.char_indices().collect();
-    // Segmentos: início, fim do conteúdo visível e fim com os espaços, por índice em `cs`; e as larguras das duas partes.
-    let mut seg: Vec<(usize, usize, f32, f32)> = Vec::new();
+    let seg = segmentos(&cs, largura);
+    let Gulosa { mut quebras, linhas, forcada } = quebra_gulosa(&cs, &seg, util, largura);
+    // `text-wrap: pretty` (o `ScoreLineBreaker` do Chromium): sem palavra cortada e com a última linha curta, as
+    // últimas 4 linhas são refeitas.
+    if forcada || linhas.len() < 2 || largura_da_linha(&seg[linhas[linhas.len() - 1]..]) >= util * ULTIMA_LINHA_MINIMA {
+        return quebras;
+    }
+    let base = linhas[linhas.len().saturating_sub(MAX_LINHAS_PRETTY)];
+    let Some(inicios) = menor_custo(&seg, base, util) else { return quebras };
+    let byte = |s: usize| cs[seg[s].ini].0;
+    let corte = byte(base);
+    quebras.retain(|&q| q <= corte);
+    quebras.extend(inicios.into_iter().map(byte));
+    quebras
+}
+
+/// O que não se separa: uma palavra e os espaços depois dela.
+struct Segmento {
+    /// Início e fim da palavra, por índice nos caracteres do texto.
+    ini: usize,
+    fim: usize,
+    palavra: f32,
+    espacos: f32,
+}
+
+fn segmentos(cs: &[(usize, char)], largura: &mut dyn FnMut(char) -> f32) -> Vec<Segmento> {
+    let mut seg = Vec::new();
     let mut i = 0;
     while i < cs.len() {
         let ini = i;
@@ -175,60 +200,72 @@ fn quebrar_linha(texto: &str, util: f32, largura: &mut dyn FnMut(char) -> f32) -
                 break;
             }
         }
-        let vis = i;
+        let fim = i;
         while i < cs.len() && cs[i].1 == ' ' {
             i += 1;
         }
-        let lw: f32 = (ini..vis).map(|k| largura(cs[k].1)).sum();
-        let ew: f32 = (vis..i).map(|k| largura(cs[k].1)).sum();
-        seg.push((ini, vis, lw, ew));
+        let palavra = cs[ini..fim].iter().map(|c| largura(c.1)).sum();
+        let espacos = cs[fim..i].iter().map(|c| largura(c.1)).sum();
+        seg.push(Segmento { ini, fim, palavra, espacos });
     }
-    let mut out = Vec::new();
-    // Linhas da passada gulosa, pelo segmento que abre cada uma (sem quebra dentro de palavra).
-    let mut linhas = vec![0usize];
-    let mut forcada = false;
+    seg
+}
+
+/// A largura de uma linha com os segmentos `seg`: os espaços do fim não contam.
+fn largura_da_linha(seg: &[Segmento]) -> f32 {
+    seg.iter().map(|s| s.palavra + s.espacos).sum::<f32>() - seg[seg.len() - 1].espacos
+}
+
+/// Cada linha com o que couber.
+struct Gulosa {
+    /// Início (byte) de cada linha depois da primeira.
+    quebras: Vec<usize>,
+    /// O segmento que abre cada linha, sem contar as quebras dentro de palavra.
+    linhas: Vec<usize>,
+    /// Alguma palavra foi cortada.
+    forcada: bool,
+}
+
+fn quebra_gulosa(cs: &[(usize, char)], seg: &[Segmento], util: f32, largura: &mut dyn FnMut(char) -> f32) -> Gulosa {
+    let mut g = Gulosa { quebras: Vec::new(), linhas: vec![0], forcada: false };
     let mut w = 0.;
-    for (n, &(ini, vis, lw, ew)) in seg.iter().enumerate() {
-        if w > 0. && w + lw > util {
-            out.push(cs[ini].0);
-            linhas.push(n);
+    for (n, s) in seg.iter().enumerate() {
+        if w > 0. && w + s.palavra > util {
+            g.quebras.push(cs[s.ini].0);
+            g.linhas.push(n);
             w = 0.;
         }
-        if w == 0. && lw > util {
+        if w == 0. && s.palavra > util {
             // `break-word`: a palavra é cortada onde a linha enche (ao menos um caractere por linha).
-            forcada = true;
-            for &(b, ch) in &cs[ini..vis] {
+            g.forcada = true;
+            for &(b, ch) in &cs[s.ini..s.fim] {
                 let c = largura(ch);
                 if w > 0. && w + c > util {
-                    out.push(b);
+                    g.quebras.push(b);
                     w = 0.;
                 }
                 w += c;
             }
         } else {
-            w += lw;
+            w += s.palavra;
         }
-        w += ew;
+        w += s.espacos;
     }
-    // `text-wrap: pretty` (o `ScoreLineBreaker` do Chromium): sem palavra cortada e com a última linha curta, as
-    // últimas 4 linhas são refeitas pelo menor custo (folga² de cada linha; a última só conta se ficar curta).
+    g
+}
+
+/// As linhas do segmento `base` ao fim com o menor custo (folga² de cada linha; a última só conta se ficar curta): o
+/// segmento que abre cada uma depois da primeira. `None` se nenhuma distribuição cabe.
+fn menor_custo(seg: &[Segmento], base: usize, util: f32) -> Option<Vec<usize>> {
     let n = seg.len();
-    let largura_linha = |a: usize, b: usize| seg[a..b].iter().map(|s| s.2 + s.3).sum::<f32>() - seg[b - 1].3;
-    if forcada || linhas.len() < 2 || largura_linha(*linhas.last().unwrap(), n) >= util * ULTIMA_LINHA_MINIMA {
-        return out;
-    }
-    let base = linhas[linhas.len().saturating_sub(MAX_LINHAS_PRETTY)];
     // custo[j]: menor custo das linhas de `base` até o segmento `j` (exclusivo), começando linha em `j`.
     let mut custo = vec![f32::INFINITY; n + 1];
     let mut de = vec![usize::MAX; n + 1];
     custo[base] = 0.;
     for b in base + 1..=n {
         for a in base..b {
-            if !custo[a].is_finite() {
-                continue;
-            }
-            let lw = largura_linha(a, b);
-            if lw > util {
+            let lw = largura_da_linha(&seg[a..b]);
+            if !custo[a].is_finite() || lw > util {
                 continue;
             }
             let folga = util - lw;
@@ -240,22 +277,11 @@ fn quebrar_linha(texto: &str, util: f32, largura: &mut dyn FnMut(char) -> f32) -
         }
     }
     if !custo[n].is_finite() {
-        return out;
+        return None;
     }
-    let mut inicios = Vec::new();
-    let mut b = n;
-    while b != base {
-        let a = de[b];
-        if a != base {
-            inicios.push(cs[seg[a].0].0);
-        }
-        b = a;
-    }
+    let mut inicios: Vec<usize> = std::iter::successors(Some(de[n]), |&b| (b != base).then(|| de[b])).filter(|&a| a != base).collect();
     inicios.reverse();
-    let corte = cs[seg[base].0].0;
-    out.retain(|&q| q <= corte);
-    out.extend(inicios);
-    out
+    Some(inicios)
 }
 
 /// Uma unidade de navegação: as fileiras (inclusive) que ela ocupa em cada modo.
@@ -918,28 +944,37 @@ impl Element for Corpo {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let g = p.geo.clone();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, cores::fundo()));
             let e = self.estado.borrow();
-            pintar(&e, &g, p.visiveis.clone(), bounds, window, cx);
+            pintar(&e, &p.geo, p.visiveis.clone(), bounds, window, cx);
         });
-        // Cursor: de redimensionar arrastando o divisor, de mão sobre as linhas (`[data-interactive-lines]`).
-        {
-            let e = self.estado.borrow();
-            if e.arrastando_divisor() {
-                window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
-            } else if let Some(pos) = p.hitbox.is_hovered(window).then(|| window.mouse_position()) {
-                let (x, y) = no_palco(pos, bounds, e.rolagem);
-                let sob = g.fileira_em(y).zip(g.colunas.texto_em(e.lado, x));
-                if sob.is_some_and(|(f, b)| e.texto_celula(f, b).is_some()) {
-                    window.set_cursor_style(CursorStyle::PointingHand, &p.hitbox);
-                }
+        self.definir_cursor(p, bounds, window);
+        self.ouvir_roda(p, window);
+        self.ouvir_aperto(p, bounds, window);
+        self.ouvir_movimento(p, bounds, window);
+        self.ouvir_soltura(p, bounds, window);
+    }
+}
+
+/// O cursor e os eventos do mouse.
+impl Corpo {
+    /// De redimensionar arrastando o divisor, de mão sobre as linhas (`[data-interactive-lines]`).
+    fn definir_cursor(&self, p: &Preparo, bounds: Bounds<Pixels>, window: &mut Window) {
+        let e = self.estado.borrow();
+        if e.arrastando_divisor() {
+            window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+        } else if p.hitbox.is_hovered(window) {
+            let (x, y) = no_palco(window.mouse_position(), bounds, e.rolagem);
+            let sob = p.geo.fileira_em(y).zip(p.geo.colunas.texto_em(e.lado, x));
+            if sob.is_some_and(|(f, b)| e.texto_celula(f, b).is_some()) {
+                window.set_cursor_style(CursorStyle::PointingHand, &p.hitbox);
             }
         }
-        let vista = self.vista;
-        let estado = self.estado.clone();
-        let hitbox = p.hitbox.clone();
+    }
+
+    fn ouvir_roda(&self, p: &Preparo, window: &mut Window) {
+        let (vista, estado, hitbox) = (self.vista, self.estado.clone(), p.hitbox.clone());
         window.on_mouse_event(move |ev: &ScrollEvent, fase, window, cx| {
             if fase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
@@ -954,83 +989,32 @@ impl Element for Corpo {
                 window.refresh();
             }
         });
-        let estado = self.estado.clone();
-        let hitbox = p.hitbox.clone();
-        let focar = self.ao_focar.clone();
-        let g2 = g.clone();
+    }
+
+    fn ouvir_aperto(&self, p: &Preparo, bounds: Bounds<Pixels>, window: &mut Window) {
+        let (estado, focar, hitbox, g) = (self.estado.clone(), self.ao_focar.clone(), p.hitbox.clone(), p.geo.clone());
         window.on_mouse_event(move |ev: &MouseDownEvent, fase, window, cx| {
             if fase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !hitbox.is_hovered(window) {
                 return;
             }
             focar(window, cx);
-            let mut e = estado.borrow_mut();
-            let (x, y) = no_palco(ev.position, bounds, e.rolagem);
-            let b = e.lado && x >= g2.colunas.num_b.0;
-            let ponto = e.ponto_em(&g2, b, x, y, window);
-            // O duplo clique pega a palavra da fileira; o triplo, o texto todo.
-            let pontas = match ev.click_count {
-                2 => Some(palavra_em(e.texto_celula(ponto.fileira, b).unwrap_or(""), ponto.byte)),
-                n if n >= 3 => Some(0..e.texto_celula(ponto.fileira, b).map_or(0, str::len)),
-                _ => None,
-            };
-            let selecao = match (pontas, e.selecao) {
-                (Some(r), _) => Selecao { b, ancora: Ponto { byte: r.start, ..ponto }, foco: Ponto { byte: r.end, ..ponto } },
-                (None, Some(s)) if ev.modifiers.shift && s.b == b => Selecao { foco: ponto, ..s },
-                _ => Selecao { b, ancora: ponto, foco: ponto },
-            };
-            e.selecao = Some(selecao);
-            e.arraste = Some(Arraste::Texto { inicio: ev.position, moveu: ev.click_count > 1 });
+            estado.borrow_mut().comecar_selecao(ev, bounds, &g, window);
             window.refresh();
         });
-        let estado = self.estado.clone();
-        let g3 = g.clone();
+    }
+
+    fn ouvir_movimento(&self, p: &Preparo, bounds: Bounds<Pixels>, window: &mut Window) {
+        let (vista, estado, g) = (self.vista, self.estado.clone(), p.geo.clone());
         window.on_mouse_event(move |ev: &MouseMoveEvent, fase, window, cx| {
-            if fase != DispatchPhase::Bubble {
-                return;
-            }
-            let mut e = estado.borrow_mut();
-            match e.arraste {
-                Some(Arraste::Divisor { x, pct, largura }) => {
-                    if !ev.dragging() {
-                        e.arraste = None;
-                        return;
-                    }
-                    e.pct = limitar_pct(pct + (f32::from(ev.position.x) - x) / largura * 100.);
-                    cx.notify(vista);
-                    window.refresh();
-                }
-                Some(Arraste::Texto { inicio, moveu }) => {
-                    if !ev.dragging() {
-                        return;
-                    }
-                    let moveu = moveu || (ev.position - inicio).magnitude() > 3.0;
-                    e.arraste = Some(Arraste::Texto { inicio, moveu });
-                    // Fora da área, rola na direção do ponteiro, como o navegador ao selecionar.
-                    let y_vis = f32::from(ev.position.y - bounds.origin.y);
-                    let alto = f32::from(bounds.size.height);
-                    if y_vis < 0. {
-                        let r = e.rolagem + y_vis;
-                        e.rolar_para(r);
-                    } else if y_vis > alto {
-                        let r = e.rolagem + (y_vis - alto);
-                        e.rolar_para(r);
-                    }
-                    let Some(s) = e.selecao else { return };
-                    let x = f32::from(ev.position.x - bounds.origin.x);
-                    let c = g3.colunas;
-                    // A seleção fica na coluna em que começou.
-                    let x = if s.b { x.max(c.txt_b.0) } else if e.lado { x.min(c.txt_a.1 - 1.) } else { x };
-                    let ponto = e.ponto_em(&g3, s.b, x, y_vis + e.rolagem, window);
-                    e.selecao = Some(Selecao { foco: ponto, ..s });
-                    cx.notify(vista);
-                    window.refresh();
-                }
-                None => {}
+            if fase == DispatchPhase::Bubble && estado.borrow_mut().arrastar(ev, bounds, &g, window) {
+                cx.notify(vista);
+                window.refresh();
             }
         });
-        let estado = self.estado.clone();
-        let escolher = self.ao_escolher.clone();
-        let g4 = g.clone();
+    }
+
+    fn ouvir_soltura(&self, p: &Preparo, bounds: Bounds<Pixels>, window: &mut Window) {
+        let (vista, estado, escolher, g) = (self.vista, self.estado.clone(), self.ao_escolher.clone(), p.geo.clone());
         window.on_mouse_event(move |ev: &MouseUpEvent, fase, window, cx| {
             if fase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
                 return;
@@ -1045,7 +1029,7 @@ impl Element for Corpo {
                     // Clique sem arrastar: limpa a seleção e escolhe a unidade da linha de mudança.
                     e.selecao = None;
                     let (x, y) = no_palco(ev.position, bounds, e.rolagem);
-                    let u = g4.fileira_em(y).zip(g4.colunas.texto_em(e.lado, x)).and_then(|(f, b)| e.unidade_em(f, b));
+                    let u = g.fileira_em(y).zip(g.colunas.texto_em(e.lado, x)).and_then(|(f, b)| e.unidade_em(f, b));
                     drop(e);
                     if let Some(u) = u {
                         escolher(u, window, cx);
@@ -1055,6 +1039,69 @@ impl Element for Corpo {
                 _ => {}
             }
         });
+    }
+}
+
+/// O mouse sobre o texto e o divisor. `bounds` é a área do comparador na janela.
+impl Comparador {
+    /// O botão apertou: a seleção começa ali; com Shift, vai até ali.
+    fn comecar_selecao(&mut self, ev: &MouseDownEvent, bounds: Bounds<Pixels>, g: &Geometria, window: &mut Window) {
+        let (x, y) = no_palco(ev.position, bounds, self.rolagem);
+        let b = self.lado && x >= g.colunas.num_b.0;
+        let ponto = self.ponto_em(g, b, x, y, window);
+        // O duplo clique pega a palavra da fileira; o triplo, o texto todo.
+        let pontas = match ev.click_count {
+            2 => Some(palavra_em(self.texto_celula(ponto.fileira, b).unwrap_or(""), ponto.byte)),
+            n if n >= 3 => Some(0..self.texto_celula(ponto.fileira, b).map_or(0, str::len)),
+            _ => None,
+        };
+        let selecao = match (pontas, self.selecao) {
+            (Some(r), _) => Selecao { b, ancora: Ponto { byte: r.start, ..ponto }, foco: Ponto { byte: r.end, ..ponto } },
+            (None, Some(s)) if ev.modifiers.shift && s.b == b => Selecao { foco: ponto, ..s },
+            _ => Selecao { b, ancora: ponto, foco: ponto },
+        };
+        self.selecao = Some(selecao);
+        self.arraste = Some(Arraste::Texto { inicio: ev.position, moveu: ev.click_count > 1 });
+    }
+
+    /// O ponteiro andou: leva o divisor ou a seleção que está sendo arrastada. Devolve se é para redesenhar.
+    fn arrastar(&mut self, ev: &MouseMoveEvent, bounds: Bounds<Pixels>, g: &Geometria, window: &mut Window) -> bool {
+        match self.arraste {
+            Some(Arraste::Divisor { x, pct, largura }) => {
+                if ev.dragging() {
+                    self.pct = limitar_pct(pct + (f32::from(ev.position.x) - x) / largura * 100.);
+                } else {
+                    self.arraste = None;
+                }
+                ev.dragging()
+            }
+            Some(Arraste::Texto { inicio, moveu }) if ev.dragging() => {
+                let moveu = moveu || (ev.position - inicio).magnitude() > 3.0;
+                self.arraste = Some(Arraste::Texto { inicio, moveu });
+                self.estender_selecao(ev.position, bounds, g, window)
+            }
+            _ => false,
+        }
+    }
+
+    /// Leva o fim da seleção até o ponteiro; devolve se há seleção.
+    fn estender_selecao(&mut self, pos: Point<Pixels>, bounds: Bounds<Pixels>, g: &Geometria, window: &mut Window) -> bool {
+        // Fora da área, rola na direção do ponteiro, como o navegador ao selecionar.
+        let y_vis = f32::from(pos.y - bounds.origin.y);
+        let alto = f32::from(bounds.size.height);
+        if y_vis < 0. {
+            self.rolar_para(self.rolagem + y_vis);
+        } else if y_vis > alto {
+            self.rolar_para(self.rolagem + (y_vis - alto));
+        }
+        let Some(s) = self.selecao else { return false };
+        let x = f32::from(pos.x - bounds.origin.x);
+        let c = g.colunas;
+        // A seleção fica na coluna em que começou.
+        let x = if s.b { x.max(c.txt_b.0) } else if self.lado { x.min(c.txt_a.1 - 1.) } else { x };
+        let foco = self.ponto_em(g, s.b, x, y_vis + self.rolagem, window);
+        self.selecao = Some(Selecao { foco, ..s });
+        true
     }
 }
 
@@ -1075,125 +1122,155 @@ fn palavra_em(t: &str, byte: usize) -> Range<usize> {
 type Coluna = (bool, (f32, f32), (f32, f32));
 
 fn pintar(e: &Comparador, g: &Geometria, visiveis: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let m = g.medidas;
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y) - e.rolagem;
-    let caixa = |x0: f32, x1: f32, y0: f32, y1: f32| Bounds::new(point(px(ox + x0), px(oy + y0)), size(px(x1 - x0), px(y1 - y0)));
-    let fileiras = e.modelo.fileiras(e.lado);
+    let p = Pintor { e, g, bounds, ox: f32::from(bounds.origin.x), oy: f32::from(bounds.origin.y) - e.rolagem, fonte: fonte() };
     let c = g.colunas;
     let colunas: &[Coluna] =
         if e.lado { &[(false, c.num_a, c.txt_a), (true, c.num_b, c.txt_b)] } else { &[(false, c.num_a, c.txt_a)] };
-    let f = fonte();
-    let tam = px(TAMANHO);
-    let ts = window.text_system().clone();
-    // O fundo do `<span>` no Chromium cobre a área de conteúdo do Consolas (winAscent + winDescent, 1,171 em): 18 px a
-    // 15,5 px, como na referência; ascent + descent do DirectWrite dá só 10.
-    let altura_caixa = (TAMANHO * 1.171).round().min(LINHA);
-    let meio = (LINHA - altura_caixa) / 2.;
-    let selecao = e.selecao.map(|s| (s.b, s.ordenada()));
-    for r in visiveis.clone() {
-        let (y0, y1) = (g.topos[r], g.topos[r + 1]);
-        for &(b, num, txt) in colunas {
-            let celula = fileiras[r].celula(b);
-            let tipo = e.modelo.tipo(celula);
-            let mudada = tipo.is_some_and(|t| t != Tipo::Contexto);
-            // No lado a lado, o texto original para antes da borda.
-            let fim_txt = if e.lado && !b { txt.1 - 1. } else { txt.1 };
-            // Fundo da calha e do texto, só nas linhas mudadas.
-            let fundos = match tipo {
-                Some(Tipo::Removida) => Some((cores::calha_removida(), cores::linha_removida())),
-                Some(Tipo::Incluida) => Some((cores::calha_incluida(), cores::linha_incluida())),
-                _ => None,
-            };
-            if let Some((fundo_calha, fundo_texto)) = fundos {
-                window.paint_quad(fill(caixa(num.0, num.1 - BORDA_CALHA, y0, y1), fundo_calha));
-                window.paint_quad(fill(caixa(txt.0, fim_txt, y0, y1), fundo_texto));
-            }
-            if celula == Celula::Vazia {
-                hachurar(caixa(txt.0, fim_txt, y0, y1), window);
-            }
-            let x_txt = txt.0 + m.ch;
-            match celula {
-                Celula::Linha(i) => {
-                    let ex = &e.exibidos[i];
-                    let faixas = e.realce.as_ref().and_then(|(antigo, novo)| {
-                        let lado = if e.modelo.lado_novo(i, b, e.lado) { novo } else { antigo };
-                        lado.get(i)
-                    });
-                    let q = &g.quebras[r][b as usize];
-                    let enfase: Vec<Range<usize>> = e.modelo.enfase[i].iter().map(|x| ex.faixa(x)).collect();
-                    let cor_enfase = if e.modelo.linhas[i].tipo == Tipo::Removida { cores::enfase_removida() } else { cores::enfase_incluida() };
-                    for s in 0..=q.len() {
-                        let ini = if s == 0 { 0 } else { q[s - 1] };
-                        let fim = q.get(s).copied().unwrap_or(ex.texto.len());
-                        let yl = y0 + s as f32 * LINHA;
-                        if oy + yl > f32::from(bounds.bottom()) || oy + yl + LINHA < f32::from(bounds.top()) {
-                            continue;
-                        }
-                        let linha = ts.shape_line(SharedString::from(ex.texto[ini..fim].to_string()), tam, &corridas(ini, fim, faixas), None);
-                        let xi = |i: usize| x_txt + f32::from(linha.x_for_index(i.saturating_sub(ini).min(fim - ini)));
-                        // Seleção (a altura da linha inteira).
-                        if let Some((sb, (a, z))) = selecao {
-                            if sb == b && r >= a.fileira && r <= z.fileira {
-                                let sa = if r == a.fileira { a.byte } else { 0 };
-                                let sz = if r == z.fileira { z.byte } else { usize::MAX };
-                                let (sa, sz) = (sa.max(ini), sz.min(fim));
-                                let quebra_fim = r < z.fileira && s == q.len();
-                                if sz > sa || (quebra_fim && sa <= fim) {
-                                    let x1 = xi(sz) + if quebra_fim { m.ch / 2. } else { 0. };
-                                    window.paint_quad(fill(caixa(xi(sa), x1, yl, yl + LINHA), cores::selecao()));
-                                }
-                            }
-                        }
-                        // O trecho alterado: caixa arredondada na altura da fonte, repetida em cada pedaço quebrado.
-                        for x in &enfase {
-                            let (a, z) = (x.start.max(ini), x.end.min(fim));
-                            if z > a {
-                                window.paint_quad(
-                                    fill(caixa(xi(a), xi(z), yl + meio, yl + meio + altura_caixa), cor_enfase).corner_radii(px(3.)),
-                                );
-                            }
-                        }
-                        let _ = linha.paint(point(px(ox + x_txt), px(oy + yl)), px(LINHA), TextAlign::Left, None, window, cx);
-                    }
-                }
-                Celula::SemQuebra(_) => {
-                    let mut cor = cores::texto();
-                    cor.a *= 0.6;
-                    let linha = ts.shape_line(SharedString::from(SEM_QUEBRA), tam, &[corrida(SEM_QUEBRA.len(), &f, cor)], None);
-                    let _ = linha.paint(point(px(ox + x_txt), px(oy + y0)), px(LINHA), TextAlign::Left, None, window, cx);
-                }
-                _ => {}
-            }
-            // Número e sinal na calha, alinhados à direita.
-            if let Some(n) = e.modelo.numero(celula, b, e.lado) {
-                let direita = num.1 - BORDA_CALHA - pad_d(e.lado, m);
-                let cor_num = match tipo {
-                    Some(Tipo::Removida) => cores::numero_removido(),
-                    Some(Tipo::Incluida) => cores::numero_incluido(),
-                    _ => cores::numero(),
-                };
-                let fim_num = if mudada { direita - m.sinal - MARGEM_SINAL } else { direita };
-                let texto = SharedString::from(n.to_string());
-                let len = texto.len();
-                let linha = ts.shape_line(texto, tam, &[corrida(len, &f, cor_num)], None);
-                let _ = linha.paint(point(px(ox + fim_num - f32::from(linha.width)), px(oy + y0)), px(LINHA), TextAlign::Left, None, window, cx);
-                if mudada {
-                    let s = if tipo == Some(Tipo::Removida) { "−" } else { "+" };
-                    let sinal = ts.shape_line(SharedString::from(s), tam, &[corrida(s.len(), &f, cores::numero())], None);
-                    let _ = sinal.paint(point(px(ox + direita - m.sinal), px(oy + y0)), px(LINHA), TextAlign::Left, None, window, cx);
-                }
-            }
+    for r in visiveis {
+        for coluna in colunas {
+            p.celula(r, coluna, window, cx);
         }
     }
     // A borda direita do texto original (só onde há fileiras).
     if e.lado && !g.topos.is_empty() {
         let (y0, y1) = (g.topos[0], *g.topos.last().unwrap());
-        window.paint_quad(fill(caixa(c.txt_a.1 - 1., c.txt_a.1, y0, y1), cores::borda()));
+        window.paint_quad(fill(p.caixa((c.txt_a.1 - 1., c.txt_a.1), (y0, y1)), cores::borda()));
     }
     // A unidade atual: barra azul de 3 px à esquerda.
-    if let Some((topo, base)) = e.atual.and_then(|u| e.faixa(u)) {
-        window.paint_quad(fill(caixa(0., 3., topo, base), cores::atual()));
+    if let Some(faixa) = e.atual.and_then(|u| e.faixa(u)) {
+        window.paint_quad(fill(p.caixa((0., 3.), faixa), cores::atual()));
+    }
+}
+
+/// O desenho das células. As posições são as do palco; (`ox`, `oy`) é a origem dele na janela, já com a rolagem.
+struct Pintor<'a> {
+    e: &'a Comparador,
+    g: &'a Geometria,
+    bounds: Bounds<Pixels>,
+    ox: f32,
+    oy: f32,
+    fonte: Font,
+}
+
+impl Pintor<'_> {
+    fn caixa(&self, (x0, x1): (f32, f32), (y0, y1): (f32, f32)) -> Bounds<Pixels> {
+        Bounds::new(point(px(self.ox + x0), px(self.oy + y0)), size(px(x1 - x0), px(y1 - y0)))
+    }
+
+    /// `texto` numa cor só.
+    fn moldar(&self, texto: impl Into<SharedString>, cor: Hsla, window: &Window) -> ShapedLine {
+        let texto = texto.into();
+        let corrida = corrida(texto.len(), &self.fonte, cor);
+        window.text_system().shape_line(texto, px(TAMANHO), &[corrida], None)
+    }
+
+    fn escrever(&self, linha: &ShapedLine, x: f32, y: f32, window: &mut Window, cx: &mut App) {
+        let _ = linha.paint(point(px(self.ox + x), px(self.oy + y)), px(LINHA), TextAlign::Left, None, window, cx);
+    }
+
+    /// A célula de uma coluna na fileira `r`: o fundo, o texto e a calha.
+    fn celula(&self, r: usize, &(b, num, txt): &Coluna, window: &mut Window, cx: &mut App) {
+        let altura = (self.g.topos[r], self.g.topos[r + 1]);
+        let celula = self.e.modelo.fileiras(self.e.lado)[r].celula(b);
+        // No lado a lado, o texto original para antes da borda.
+        let txt = (txt.0, if self.e.lado && !b { txt.1 - 1. } else { txt.1 });
+        // Fundo da calha e do texto, só nas linhas mudadas.
+        let fundos = match self.e.modelo.tipo(celula) {
+            Some(Tipo::Removida) => Some((cores::calha_removida(), cores::linha_removida())),
+            Some(Tipo::Incluida) => Some((cores::calha_incluida(), cores::linha_incluida())),
+            _ => None,
+        };
+        if let Some((fundo_calha, fundo_texto)) = fundos {
+            window.paint_quad(fill(self.caixa((num.0, num.1 - BORDA_CALHA), altura), fundo_calha));
+            window.paint_quad(fill(self.caixa(txt, altura), fundo_texto));
+        }
+        let x = txt.0 + self.g.medidas.ch;
+        match celula {
+            Celula::Linha(i) => self.linha(r, b, i, x, window, cx),
+            Celula::SemQuebra(_) => {
+                let mut cor = cores::texto();
+                cor.a *= 0.6;
+                let aviso = self.moldar(SEM_QUEBRA, cor, window);
+                self.escrever(&aviso, x, altura.0, window, cx);
+            }
+            Celula::Vazia => hachurar(self.caixa(txt, altura), window),
+            Celula::Nada => {}
+        }
+        self.calha(celula, b, num.1 - BORDA_CALHA, altura.0, window, cx);
+    }
+
+    /// O texto da linha `i` do patch a partir de `x`, com a seleção e o trecho alterado por baixo: só os pedaços à vista.
+    fn linha(&self, r: usize, b: bool, i: usize, x: f32, window: &mut Window, cx: &mut App) {
+        let (e, g) = (self.e, self.g);
+        let texto = &e.exibidos[i].texto;
+        let faixas = e.realce.as_ref().and_then(|(antigo, novo)| {
+            let lado = if e.modelo.lado_novo(i, b, e.lado) { novo } else { antigo };
+            lado.get(i)
+        });
+        let enfase: Vec<Range<usize>> = e.modelo.enfase[i].iter().map(|x| e.exibidos[i].faixa(x)).collect();
+        let cor_enfase = if e.modelo.linhas[i].tipo == Tipo::Removida { cores::enfase_removida() } else { cores::enfase_incluida() };
+        // O fundo do `<span>` no Chromium cobre a área de conteúdo do Consolas (winAscent + winDescent, 1,171 em): 18 px a
+        // 15,5 px, como na referência; ascent + descent do DirectWrite dá só 10.
+        let altura_caixa = (TAMANHO * 1.171).round().min(LINHA);
+        let meio = (LINHA - altura_caixa) / 2.;
+        let q = &g.quebras[r][b as usize];
+        for s in 0..=q.len() {
+            let ini = if s == 0 { 0 } else { q[s - 1] };
+            let fim = q.get(s).copied().unwrap_or(texto.len());
+            let y = g.topos[r] + s as f32 * LINHA;
+            if self.oy + y > f32::from(self.bounds.bottom()) || self.oy + y + LINHA < f32::from(self.bounds.top()) {
+                continue;
+            }
+            let pedaco = SharedString::from(texto[ini..fim].to_string());
+            let linha = window.text_system().shape_line(pedaco, px(TAMANHO), &corridas(ini, fim, faixas), None);
+            let xi = |i: usize| x + f32::from(linha.x_for_index(i.saturating_sub(ini).min(fim - ini)));
+            // Seleção (a altura da linha inteira).
+            if let Some((de, ate, continua)) = self.selecionado(r, b, ini..fim, s == q.len()) {
+                let x1 = xi(ate) + if continua { g.medidas.ch / 2. } else { 0. };
+                window.paint_quad(fill(self.caixa((xi(de), x1), (y, y + LINHA)), cores::selecao()));
+            }
+            // O trecho alterado: caixa arredondada na altura da fonte, repetida em cada pedaço quebrado.
+            for faixa in &enfase {
+                let (de, ate) = (faixa.start.max(ini), faixa.end.min(fim));
+                if ate > de {
+                    let caixa = self.caixa((xi(de), xi(ate)), (y + meio, y + meio + altura_caixa));
+                    window.paint_quad(fill(caixa, cor_enfase).corner_radii(px(3.)));
+                }
+            }
+            self.escrever(&linha, x, y, window, cx);
+        }
+    }
+
+    /// O que está selecionado no `pedaco` (bytes) da fileira `r`: de onde, até onde, e se a seleção continua na fileira de
+    /// baixo, o que só o `ultimo` pedaço mostra.
+    fn selecionado(&self, r: usize, b: bool, pedaco: Range<usize>, ultimo: bool) -> Option<(usize, usize, bool)> {
+        let (a, z) = self.e.selecao.filter(|s| s.b == b)?.ordenada();
+        if r < a.fileira || r > z.fileira {
+            return None;
+        }
+        let de = if r == a.fileira { a.byte.max(pedaco.start) } else { pedaco.start };
+        let ate = if r == z.fileira { z.byte.min(pedaco.end) } else { pedaco.end };
+        let continua = r < z.fileira && ultimo;
+        (ate > de || (continua && de <= pedaco.end)).then_some((de, ate, continua))
+    }
+
+    /// Número e sinal, alinhados à `direita` da calha.
+    fn calha(&self, celula: Celula, b: bool, direita: f32, y: f32, window: &mut Window, cx: &mut App) {
+        let Some(n) = self.e.modelo.numero(celula, b, self.e.lado) else { return };
+        let direita = direita - pad_d(self.e.lado, self.g.medidas);
+        let (cor, sinal) = match self.e.modelo.tipo(celula) {
+            Some(Tipo::Removida) => (cores::numero_removido(), Some("−")),
+            Some(Tipo::Incluida) => (cores::numero_incluido(), Some("+")),
+            _ => (cores::numero(), None),
+        };
+        let x_sinal = direita - self.g.medidas.sinal;
+        let numero = self.moldar(n.to_string(), cor, window);
+        let fim = if sinal.is_some() { x_sinal - MARGEM_SINAL } else { direita };
+        self.escrever(&numero, fim - f32::from(numero.width), y, window, cx);
+        if let Some(sinal) = sinal {
+            let sinal = self.moldar(sinal, cores::numero(), window);
+            self.escrever(&sinal, x_sinal, y, window, cx);
+        }
     }
 }
 

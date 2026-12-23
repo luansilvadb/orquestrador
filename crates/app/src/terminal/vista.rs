@@ -11,11 +11,13 @@ use super::teclas;
 use orquestrador_ui::widgets as ui;
 use gpui_kit::TestSupportExt;
 use crate::tema::{self, cor};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::event::EventListener;
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as TPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::TermMode;
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{RenderableCursor, Term, TermMode};
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::{
     div, fill, font, outline, point, prelude::*, px, size, App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem,
@@ -26,6 +28,7 @@ use gpui_kit::{
     UnderlineStyle, Window,
 };
 use orquestrador_core::core::projects::Projects;
+use orquestrador_core::trava::travar;
 use orquestrador_ui::barra;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -53,6 +56,7 @@ const VALIDADE_CAMINHO: Duration = Duration::from_secs(5);
 /// Medição opcional de latência de digitação, ligada por `ORQ_MEDIR`: grava p50/p95 em `%TEMP%\orq-latencia.txt` a cada 50
 /// amostras.
 pub mod medir {
+    use orquestrador_core::trava::travar;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
@@ -64,7 +68,7 @@ pub mod medir {
     /// `d`: tecla até o quadro; `saida`: tecla até a saída processada pelo motor (o resto é a janela).
     pub fn amostra(d: Duration, saida: Option<Duration>) {
         static A: Mutex<Vec<(f64, f64)>> = Mutex::new(Vec::new());
-        let mut a = crate::terminal::motor::travar(&A);
+        let mut a = travar(&A);
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         a.push((ms(d), saida.map_or(0., ms)));
         if a.len().is_multiple_of(50) {
@@ -133,13 +137,13 @@ fn tipo_do_caminho(abs: &str) -> Option<Tipo> {
     let cache = CACHE.get_or_init(Default::default);
     let chave = abs.to_lowercase();
     let agora = Instant::now();
-    if let Some((quando, tipo)) = crate::terminal::motor::travar(cache).get(&chave) {
+    if let Some((quando, tipo)) = travar(cache).get(&chave) {
         if agora.duration_since(*quando) < VALIDADE_CAMINHO {
             return *tipo;
         }
     }
     let tipo = std::fs::metadata(Path::new(abs)).ok().map(|m| if m.is_dir() { Tipo::Pasta } else { Tipo::Arquivo });
-    let mut c = crate::terminal::motor::travar(cache);
+    let mut c = travar(cache);
     if c.len() > 500 {
         c.retain(|_, (q, _)| agora.duration_since(*q) < VALIDADE_CAMINHO);
     }
@@ -165,6 +169,13 @@ enum Abrir {
 struct Geometria {
     origem: gpui_kit::Point<Pixels>,
     celula: Size<Pixels>,
+}
+
+impl Geometria {
+    /// O canto de cima, à esquerda, da célula na `coluna` e na `linha` da tela.
+    fn canto(&self, coluna: usize, linha: usize) -> gpui_kit::Point<Pixels> {
+        point(self.origem.x + self.celula.width * coluna as f32, self.origem.y + self.celula.height * linha as f32)
+    }
 }
 
 pub struct VistaTerminal {
@@ -375,7 +386,7 @@ impl VistaTerminal {
         let k = &e.keystroke;
         let m = k.modifiers;
         let so_ctrl = m.control && !m.alt && !m.platform;
-        // Ctrl+C com seleção copia; Ctrl+V cola (term.ts). Ctrl+R e F5 recarregariam o webview e são bloqueados sempre (App.tsx).
+        // Ctrl+C com seleção copia; Ctrl+V cola (term.ts).
         if so_ctrl && !m.shift && k.key == "c" && self.copiar(cx) {
             cx.stop_propagation();
             return;
@@ -385,7 +396,13 @@ impl VistaTerminal {
             self.colar(window, cx);
             return;
         }
-        if (so_ctrl && k.key == "r") || (k.key == "f5" && !m.alt) {
+        // Ctrl+R e F5 recarregariam o webview e são bloqueados sempre (App.tsx).
+        let recarrega = match k.key.as_str() {
+            "r" => so_ctrl,
+            "f5" => !m.alt,
+            _ => false,
+        };
+        if recarrega {
             cx.stop_propagation();
             return;
         }
@@ -696,31 +713,7 @@ impl VistaTerminal {
             let abrir = abrir_uri(h.uri())?;
             return Some(LinkSob { inicio: alvo, fim: alvo, abrir });
         }
-        let ultima = g.columns() - 1;
-        let topo = -(g.history_size() as i32);
-        let fundo = g.screen_lines() as i32 - 1;
-        let mut primeira = alvo.line.0;
-        while primeira > topo && g[Line(primeira - 1)][Column(ultima)].flags.contains(Flags::WRAPLINE) {
-            primeira -= 1;
-        }
-        let mut final_ = alvo.line.0;
-        while final_ < fundo && g[Line(final_)][Column(ultima)].flags.contains(Flags::WRAPLINE) {
-            final_ += 1;
-        }
-        let mut texto = String::new();
-        let mut celulas: Vec<(TPoint, usize)> = Vec::new();
-        for linha in primeira..=final_ {
-            let row = &g[Line(linha)];
-            for col in 0..g.columns() {
-                let cel = &row[Column(col)];
-                if cel.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                let largura = if cel.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-                texto.push(cel.c);
-                celulas.push((TPoint::new(Line(linha), Column(col)), largura));
-            }
-        }
+        let (texto, celulas) = linha_logica(g, alvo.line);
         drop(est);
         let indice = celulas.iter().position(|(p, _)| *p == alvo)?;
         let link = links::achar_links(&texto).into_iter().find(|l| {
@@ -771,6 +764,38 @@ impl VistaTerminal {
             f(&alvo, window, cx);
         }
     }
+}
+
+/// A linha lógica de `linha` (as linhas que a quebra automática separou, juntas): o texto e, por caractere, a célula em que
+/// ele começa e quantas ocupa.
+fn linha_logica(g: &Grid<Cell>, linha: Line) -> (String, Vec<(TPoint, usize)>) {
+    let ultima = Column(g.columns() - 1);
+    let topo = -(g.history_size() as i32);
+    let fundo = g.screen_lines() as i32 - 1;
+    let continua = |linha: i32| g[Line(linha)][ultima].flags.contains(Flags::WRAPLINE);
+    let mut primeira = linha.0;
+    while primeira > topo && continua(primeira - 1) {
+        primeira -= 1;
+    }
+    let mut final_ = linha.0;
+    while final_ < fundo && continua(final_) {
+        final_ += 1;
+    }
+    let mut texto = String::new();
+    let mut celulas: Vec<(TPoint, usize)> = Vec::new();
+    for linha in primeira..=final_ {
+        let row = &g[Line(linha)];
+        for col in 0..g.columns() {
+            let cel = &row[Column(col)];
+            if cel.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let largura = if cel.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            texto.push(cel.c);
+            celulas.push((TPoint::new(Line(linha), Column(col)), largura));
+        }
+    }
+    (texto, celulas)
 }
 
 /// OSC 8: URL web abre no navegador; `file://` vira caminho absoluto.
@@ -994,6 +1019,280 @@ impl Lote {
         }
         self.texto.push_str(s);
     }
+
+    /// Sem os espaços do fim, que não precisam de forma; `None` se não sobra nada.
+    fn aparado(mut self) -> Option<Lote> {
+        let tamanho = self.texto.trim_end_matches(' ').len();
+        let mut sobra = self.texto.len() - tamanho;
+        self.texto.truncate(tamanho);
+        while sobra > 0 {
+            let Some(r) = self.runs.last_mut() else { break };
+            let tira = sobra.min(r.len);
+            r.len -= tira;
+            sobra -= tira;
+            if r.len == 0 {
+                self.runs.pop();
+            }
+        }
+        (tamanho > 0).then_some(self)
+    }
+}
+
+/// As células da grade viram retângulos de fundo e lotes de texto, uma linha da tela por vez.
+struct Montagem<'a> {
+    grade: &'a Grid<Cell>,
+    trocadas: &'a Colors,
+    selecao: Option<SelectionRange>,
+    cor_selecao: Hsla,
+    /// O link sob o mouse, com o Ctrl apertado.
+    link: Option<&'a LinkSob>,
+    fonte: &'a Font,
+    geo: Geometria,
+    fundos: Vec<(Bounds<Pixels>, Hsla)>,
+    /// Cada lote com a linha da tela em que fica.
+    lotes: Vec<(usize, Lote)>,
+    /// O programa já escreveu algo na tela.
+    visto: bool,
+}
+
+impl Montagem<'_> {
+    /// O estilo do texto e a cor do fundo da célula `p`.
+    fn aparencia(&self, p: TPoint) -> (Estilo, Option<Hsla>) {
+        let cel = &self.grade[p];
+        let f = cel.flags;
+        let negrito = f.contains(Flags::BOLD);
+        let mut fg = cores::resolver(cel.fg, self.trocadas, negrito);
+        let mut bg = cores::resolver(cel.bg, self.trocadas, false);
+        if f.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        let mut cor = cores::hsla(fg);
+        if f.contains(Flags::DIM) {
+            cor.a *= 0.5;
+        }
+        if f.contains(Flags::HIDDEN) {
+            cor = cores::hsla(bg);
+        }
+        let fundo = if self.selecao.is_some_and(|s| s.contains(p)) {
+            Some(self.cor_selecao)
+        } else {
+            (bg != cores::FUNDO || f.contains(Flags::INVERSE)).then(|| cores::hsla(bg))
+        };
+        let sublinhado = if self.link.is_some_and(|l| (l.inicio..=l.fim).contains(&p)) {
+            Some((cor, false))
+        } else if f.intersects(Flags::ALL_UNDERLINES) {
+            let cu = cel.underline_color().map(|u| cores::hsla(cores::resolver(u, self.trocadas, false))).unwrap_or(cor);
+            Some((cu, f.contains(Flags::UNDERCURL)))
+        } else {
+            None
+        };
+        (Estilo { cor, negrito, italico: f.contains(Flags::ITALIC), sublinhado, riscado: f.contains(Flags::STRIKEOUT) }, fundo)
+    }
+
+    /// O fundo passa a ser `cor` na coluna `c`; `atual` é o que vinha até ali, com a coluna em que começou. Só a troca de cor
+    /// fecha um retângulo.
+    fn trocar_fundo(&mut self, atual: &mut Option<(usize, Hsla)>, r: usize, c: usize, cor: Option<Hsla>) {
+        if atual.map(|(_, a)| a) == cor {
+            return;
+        }
+        if let Some((de, antes)) = std::mem::replace(atual, cor.map(|b| (c, b))) {
+            let celula = self.geo.celula;
+            self.fundos.push((Bounds::new(self.geo.canto(de, r), size(celula.width * (c - de) as f32, celula.height)), antes));
+        }
+    }
+
+    /// Junta a linha `r` da tela.
+    fn linha(&mut self, r: usize) {
+        let grade = self.grade;
+        let linha = Line(r as i32 - grade.display_offset() as i32);
+        let mut buf = [0u8; 4];
+        let mut lote = Lote::novo(0);
+        let mut fundo: Option<(usize, Hsla)> = None;
+        let mut c = 0;
+        while c < grade.columns() {
+            let cel = &grade[linha][Column(c)];
+            if cel.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) && c > 0 && lote.texto.is_empty() {
+                c += 1;
+                lote.coluna = c;
+                continue;
+            }
+            let (estilo, cor_fundo) = self.aparencia(TPoint::new(linha, Column(c)));
+            self.trocar_fundo(&mut fundo, r, c, cor_fundo);
+            let ch = if matches!(cel.c, '\0' | '\t') { ' ' } else { cel.c };
+            self.visto |= ch != ' ';
+            if cel.flags.contains(Flags::WIDE_CHAR) {
+                // Caractere largo em lote próprio: a largura forçada vale por glifo.
+                let antes = std::mem::replace(&mut lote, Lote::novo(c + 2));
+                if !antes.texto.is_empty() {
+                    self.lotes.push((r, antes));
+                }
+                let mut largo = Lote::novo(c);
+                largo.empurrar(ch.encode_utf8(&mut buf), &estilo, self.fonte);
+                self.lotes.push((r, largo));
+                c += 2;
+                continue;
+            }
+            c += 1;
+            let simples = ch == ' ' && estilo.sublinhado.is_none() && !estilo.riscado;
+            if simples && lote.texto.is_empty() {
+                lote.coluna = c;
+                continue;
+            }
+            lote.empurrar(ch.encode_utf8(&mut buf), &estilo, self.fonte);
+            for z in cel.zerowidth().into_iter().flatten() {
+                lote.empurrar(z.encode_utf8(&mut buf), &estilo, self.fonte);
+            }
+        }
+        self.trocar_fundo(&mut fundo, r, grade.columns(), None);
+        self.lotes.extend(lote.aparado().map(|lote| (r, lote)));
+    }
+}
+
+/// `texto` numa cor só, na fonte do terminal. `largura` força a de cada caractere.
+fn moldar(
+    texto: SharedString, fonte: &Font, cor: Hsla, underline: Option<UnderlineStyle>, largura: Option<Pixels>, window: &Window,
+) -> ShapedLine {
+    let run = TextRun { len: texto.len(), font: fonte.clone(), color: cor, background_color: None, underline, strikethrough: None };
+    window.text_system().shape_line(texto, px(TAMANHO_FONTE), &[run], largura)
+}
+
+/// Cursor: forma do DECSCUSR, piscando como o xterm; sem foco, contorno. `None` se está escondido, fora da tela ou na parte
+/// apagada do piscar (`aceso`).
+fn cursor<T: EventListener>(term: &Term<T>, geo: Geometria, fonte: &Font, focado: bool, aceso: bool, window: &Window) -> Option<Cursor> {
+    let RenderableCursor { shape: forma, point: ponto } = term.renderable_content().cursor;
+    let g = term.grid();
+    let linha = usize::try_from(ponto.line.0 + g.display_offset() as i32).ok().filter(|&l| l < g.screen_lines())?;
+    let mostrar = aceso || !focado || !term.cursor_style().blinking;
+    if forma == CursorShape::Hidden || !mostrar {
+        return None;
+    }
+    let largo = g[ponto].flags.contains(Flags::WIDE_CHAR);
+    let largura = geo.celula.width * if largo { 2. } else { 1. };
+    let caixa = Bounds::new(geo.canto(ponto.column.0, linha), size(largura, geo.celula.height));
+    let ch = g[ponto].c;
+    let coberto = focado && forma == CursorShape::Block && !matches!(ch, ' ' | '\0');
+    let texto = coberto.then(|| {
+        let cor = cores::hsla(cores::CURSOR_TEXTO);
+        (caixa.origin, moldar(ch.to_string().into(), fonte, cor, None, Some(geo.celula.width), window))
+    });
+    Some((caixa, forma, focado, texto))
+}
+
+impl GradeTerminal {
+    /// Põe na vista as medidas e o foco deste quadro; o motor e o programa sabem do que mudou.
+    fn atualizar_vista(&self, bounds: Bounds<Pixels>, area: Bounds<Pixels>, celula: Size<Pixels>, focado: bool, cx: &mut App) {
+        let colunas = ((f32::from(bounds.size.width) / f32::from(celula.width)).floor() as u16).max(2);
+        let linhas = ((f32::from(bounds.size.height) / f32::from(celula.height)).floor() as u16).max(1);
+        self.vista.update(cx, |v, cx| {
+            v.geo = Geometria { origem: bounds.origin, celula };
+            v.medidas_barra.area.set(area);
+            v.medidas_barra.linha.set(celula.height);
+            v.pinturas += 1;
+            if v.motor.redimensionar(colunas, linhas) {
+                v.mandar_tamanho(cx);
+            }
+            if !v.medido {
+                v.medido = true;
+                cx.emit(EventoVista::Medido);
+            }
+            // Foco no terminal (modo 1004): o programa recebe `CSI I`/`CSI O`.
+            if v.focado != focado {
+                v.focado = focado;
+                v.cursor_aceso = true;
+                if v.escrevivel && v.modo().contains(TermMode::FOCUS_IN_OUT) {
+                    v.escrever(if focado { "\x1b[I" } else { "\x1b[O" });
+                }
+            }
+        });
+    }
+
+    /// Tecla → eco no quadro: a primeira preparação de desenho com saída nova depois da tecla.
+    fn medir_eco(&self, cx: &mut App) {
+        let v = self.vista.read(cx);
+        let Some((t0, g0)) = v.tecla_em else { return };
+        if v.motor.assinatura_cursor() != g0 {
+            let p = *travar(&v.motor.processado_em);
+            medir::amostra(t0.elapsed(), p.map(|p| p.saturating_duration_since(t0)));
+            self.vista.update(cx, |v, _| v.tecla_em = None);
+        }
+    }
+
+    /// Clique, movimento e soltura sobre a grade.
+    fn ouvir_ponteiro(&self, p: &Pintura, window: &mut Window) {
+        let (hitbox, v) = (p.hitbox.clone(), self.vista.clone());
+        window.on_mouse_event(move |e: &MouseDownEvent, fase, window, cx| {
+            if fase.bubble() && hitbox.is_hovered(window) {
+                cx.stop_propagation();
+                v.update(cx, |v, cx| v.mouse_down(e, window, cx));
+            }
+        });
+        let (hitbox, v) = (p.hitbox.clone(), self.vista.clone());
+        window.on_mouse_event(move |e: &MouseMoveEvent, fase, window, cx| {
+            if !fase.bubble() {
+                return;
+            }
+            let ativo = {
+                let r = v.read(cx);
+                r.selecionando || r.botao.is_some()
+            };
+            if ativo || hitbox.is_hovered(window) {
+                v.update(cx, |v, cx| v.mouse_move(e, cx));
+            } else if v.read(cx).link.is_some() {
+                v.update(cx, |v, cx| {
+                    v.link = None;
+                    cx.notify();
+                });
+            }
+        });
+        let v = self.vista.clone();
+        window.on_mouse_event(move |e: &MouseUpEvent, fase, _, cx| {
+            if fase.bubble() {
+                v.update(cx, |v, cx| v.mouse_up(e, cx));
+            }
+        });
+    }
+
+    /// O clique na faixa da barra e a roda, que vale nela e na grade.
+    fn ouvir_faixa_e_roda(&self, p: &Pintura, foco: FocusHandle, window: &mut Window) {
+        // O clique na faixa foca, como o da grade. Na captura e sem consumir: a barra, que vem depois, engole o evento
+        // antes do foco do `div`.
+        let faixa = p.faixa.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, fase, window, cx| {
+            if fase.capture() && faixa.is_hovered(window) {
+                window.focus(&foco, cx);
+            }
+        });
+        let (hitbox, faixa, v) = (p.hitbox.clone(), p.faixa.clone(), self.vista.clone());
+        window.on_mouse_event(move |e: &ScrollEvent, fase, window, cx| {
+            if fase.bubble() && (hitbox.is_hovered(window) || faixa.is_hovered(window)) {
+                cx.stop_propagation();
+                v.update(cx, |v, cx| v.rolar(e, cx));
+            }
+        });
+    }
+}
+
+impl Pintura {
+    fn pintar_cursor(&self, window: &mut Window, cx: &mut App) {
+        let Some((caixa, forma, focado, texto)) = &self.cursor else { return };
+        let cor = cores::hsla(cores::CURSOR);
+        match (forma, focado) {
+            (CursorShape::Block, true) => {
+                window.paint_quad(fill(*caixa, cor));
+                if let Some((origem, linha)) = texto {
+                    let _ = linha.paint(*origem, self.altura, TextAlign::Left, None, window, cx);
+                }
+            }
+            (CursorShape::Beam, _) => {
+                window.paint_quad(fill(Bounds::new(caixa.origin, size(px(1.), caixa.size.height)), cor));
+            }
+            (CursorShape::Underline, _) => {
+                let y = caixa.origin.y + caixa.size.height - px(1.);
+                window.paint_quad(fill(Bounds::new(point(caixa.origin.x, y), size(caixa.size.width, px(1.))), cor));
+            }
+            _ => window.paint_quad(outline(*caixa, cor, BorderStyle::Solid)),
+        }
+    }
 }
 
 impl Element for GradeTerminal {
@@ -1027,216 +1326,53 @@ impl Element for GradeTerminal {
             point(bounds.origin.x - RECUO_ESQUERDA, bounds.origin.y - RECUO_TOPO),
             size(bounds.size.width + RECUO_ESQUERDA + RECUO_DIREITA, bounds.size.height + RECUO_TOPO + RECUO_BASE),
         );
-        let colunas = ((f32::from(bounds.size.width) / f32::from(celula.width)).floor() as u16).max(2);
-        let linhas = ((f32::from(bounds.size.height) / f32::from(celula.height)).floor() as u16).max(1);
-        let focado_agora = self.vista.read(cx).foco.is_focused(window);
-        self.vista.update(cx, |v, cx| {
-            v.geo = Geometria { origem: bounds.origin, celula };
-            v.medidas_barra.area.set(area);
-            v.medidas_barra.linha.set(celula.height);
-            v.pinturas += 1;
-            if v.motor.redimensionar(colunas, linhas) {
-                v.mandar_tamanho(cx);
-            }
-            if !v.medido {
-                v.medido = true;
-                cx.emit(EventoVista::Medido);
-            }
-            // Foco no terminal (modo 1004): o programa recebe `CSI I`/`CSI O`.
-            if v.focado != focado_agora {
-                v.focado = focado_agora;
-                v.cursor_aceso = true;
-                if v.escrevivel && v.modo().contains(TermMode::FOCUS_IN_OUT) {
-                    v.escrever(if focado_agora { "\x1b[I" } else { "\x1b[O" });
-                }
-            }
-        });
+        let geo = Geometria { origem: bounds.origin, celula };
+        let focado = self.vista.read(cx).foco.is_focused(window);
+        self.atualizar_vista(bounds, area, celula, focado, cx);
         let v = self.vista.read(cx);
         let (link, ctrl, aceso, escrevivel, marcado) = (v.link.clone(), v.ctrl, v.cursor_aceso, v.escrevivel, v.marcado.clone());
         // Sem PTY (o diálogo do orquestrador ainda aberto) não há cursor.
-        let vivo = v.vivo;
+        let com_cursor = escrevivel && v.vivo;
         let iniciando = v.iniciando;
-        let mut visto = false;
         let motor = v.motor.clone();
-        let tecla_em = v.tecla_em;
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let faixa = Bounds::new(point(bounds.right(), area.origin.y), size(RECUO_DIREITA, area.size.height));
         let faixa = window.insert_hitbox(faixa, HitboxBehavior::Normal);
 
         motor.limpar();
-        // Tecla → eco no quadro: a primeira preparação de desenho com saída nova depois da tecla.
-        if let Some((t0, g0)) = tecla_em {
-            if motor.assinatura_cursor() != g0 {
-                let p = *crate::terminal::motor::travar(&motor.processado_em);
-                medir::amostra(t0.elapsed(), p.map(|p| p.saturating_duration_since(t0)));
-                self.vista.update(cx, |v, _| v.tecla_em = None);
-            }
-        }
+        self.medir_eco(cx);
         let est = motor.travar();
         let term = &est.term;
-        let g = term.grid();
-        let off = g.display_offset() as i32;
-        let cols = g.columns();
-        let trocadas = term.colors();
-        let selecao = term.selection.as_ref().and_then(|s| s.to_range(term));
-        let cor_selecao = cores::hsla(if focado_agora { cores::SELECAO } else { cores::SELECAO_INATIVA });
-        let modo = *term.mode();
-        let mut fundos: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
-        let mut lotes: Vec<(usize, Lote)> = Vec::new();
-        let x_de = |c: usize| bounds.origin.x + celula.width * c as f32;
-        let y_de = |r: usize| bounds.origin.y + celula.height * r as f32;
-        let mut buf = [0u8; 4];
-
-        for r in 0..g.screen_lines() {
-            let linha = Line(r as i32 - off);
-            let row = &g[linha];
-            let mut lote = Lote::novo(0);
-            let mut fundo_atual: Option<(usize, Hsla)> = None;
-            let fechar_fundo = |fundo_atual: &mut Option<(usize, Hsla)>, ate: usize, fundos: &mut Vec<_>| {
-                if let Some((de, cor)) = fundo_atual.take() {
-                    fundos.push((Bounds::new(point(x_de(de), y_de(r)), size(celula.width * (ate - de) as f32, celula.height)), cor));
-                }
-            };
-            let mut c = 0;
-            while c < cols {
-                let cel = &row[Column(c)];
-                if cel.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) && c > 0 && lote.texto.is_empty() {
-                    c += 1;
-                    lote.coluna = c;
-                    continue;
-                }
-                let p = TPoint::new(linha, Column(c));
-                let f = cel.flags;
-                let negrito = f.contains(Flags::BOLD);
-                let mut fg = cores::resolver(cel.fg, trocadas, negrito);
-                let mut bg = cores::resolver(cel.bg, trocadas, false);
-                if f.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                let mut cor = cores::hsla(fg);
-                if f.contains(Flags::DIM) {
-                    cor.a *= 0.5;
-                }
-                if f.contains(Flags::HIDDEN) {
-                    cor = cores::hsla(bg);
-                }
-                let mut cor_fundo = (bg != cores::FUNDO || f.contains(Flags::INVERSE)).then(|| cores::hsla(bg));
-                if selecao.is_some_and(|s| s.contains(p)) {
-                    cor_fundo = Some(cor_selecao);
-                }
-                let largura = if f.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-                // Fundo: retângulos contínuos da mesma cor.
-                match (cor_fundo, fundo_atual) {
-                    (Some(b), Some((_, a))) if a == b => {}
-                    (Some(b), _) => {
-                        fechar_fundo(&mut fundo_atual, c, &mut fundos);
-                        fundo_atual = Some((c, b));
-                    }
-                    (None, _) => fechar_fundo(&mut fundo_atual, c, &mut fundos),
-                }
-                let no_link = ctrl
-                    && link.as_ref().is_some_and(|l| {
-                        let dentro_ini = p.line > l.inicio.line || (p.line == l.inicio.line && p.column >= l.inicio.column);
-                        let dentro_fim = p.line < l.fim.line || (p.line == l.fim.line && p.column <= l.fim.column);
-                        dentro_ini && dentro_fim
-                    });
-                let sublinhado = if no_link {
-                    Some((cor, false))
-                } else if f.intersects(Flags::ALL_UNDERLINES) {
-                    let cu = cel.underline_color().map(|u| cores::hsla(cores::resolver(u, trocadas, false))).unwrap_or(cor);
-                    Some((cu, f.contains(Flags::UNDERCURL)))
-                } else {
-                    None
-                };
-                let estilo = Estilo { cor, negrito, italico: f.contains(Flags::ITALIC), sublinhado, riscado: f.contains(Flags::STRIKEOUT) };
-                let ch = if cel.c == '\0' || cel.c == '\t' { ' ' } else { cel.c };
-                visto |= iniciando && ch != ' ';
-                let simples = ch == ' ' && estilo.sublinhado.is_none() && !estilo.riscado;
-                if largura == 2 {
-                    // Caractere largo em lote próprio: a largura forçada vale por glifo.
-                    if !lote.texto.is_empty() {
-                        lotes.push((r, std::mem::replace(&mut lote, Lote::novo(c))));
-                    }
-                    let mut largo = Lote::novo(c);
-                    largo.empurrar(ch.encode_utf8(&mut buf), &estilo, &fonte);
-                    lotes.push((r, largo));
-                    c += 2;
-                    lote = Lote::novo(c);
-                    continue;
-                }
-                if simples && lote.texto.is_empty() {
-                    c += 1;
-                    lote.coluna = c;
-                    continue;
-                }
-                lote.empurrar(ch.encode_utf8(&mut buf), &estilo, &fonte);
-                if let Some(zw) = cel.zerowidth() {
-                    for z in zw {
-                        lote.empurrar(z.encode_utf8(&mut buf), &estilo, &fonte);
-                    }
-                }
-                c += 1;
-            }
-            fechar_fundo(&mut fundo_atual, cols, &mut fundos);
-            // Espaços no fim do lote não precisam de forma.
-            let tamanho = lote.texto.trim_end_matches(' ').len();
-            if tamanho > 0 {
-                let corte = lote.texto.len() - tamanho;
-                lote.texto.truncate(tamanho);
-                let mut sobra = corte;
-                while sobra > 0 {
-                    let Some(r) = lote.runs.last_mut() else { break };
-                    let tira = sobra.min(r.len);
-                    r.len -= tira;
-                    sobra -= tira;
-                    if r.len == 0 {
-                        lote.runs.pop();
-                    }
-                }
-                lotes.push((r, lote));
-            }
-        }
-
-        // Cursor: forma do DECSCUSR, piscando como o xterm; sem foco, contorno.
-        let rc = term.renderable_content().cursor;
-        let ponto = rc.point;
-        let linha_tela = ponto.line.0 + off;
-        let cursor = if rc.shape != CursorShape::Hidden && linha_tela >= 0 && (linha_tela as usize) < g.screen_lines() && escrevivel && vivo {
-            let largo = g[ponto].flags.contains(Flags::WIDE_CHAR);
-            let caixa = Bounds::new(
-                point(x_de(ponto.column.0), y_de(linha_tela as usize)),
-                size(celula.width * if largo { 2. } else { 1. }, celula.height),
-            );
-            let mostrar = aceso || !focado_agora || !term.cursor_style().blinking;
-            let ch = g[ponto].c;
-            let texto = if focado_agora && rc.shape == CursorShape::Block && ch != ' ' && ch != '\0' {
-                let s: SharedString = ch.to_string().into();
-                let run = TextRun { len: s.len(), font: fonte.clone(), color: cores::hsla(cores::CURSOR_TEXTO), background_color: None, underline: None, strikethrough: None };
-                Some((caixa.origin, window.text_system().shape_line(s, px(TAMANHO_FONTE), &[run], Some(celula.width))))
-            } else {
-                None
-            };
-            mostrar.then_some((caixa, rc.shape, focado_agora, texto))
-        } else {
-            None
+        let grade = term.grid();
+        let mut montagem = Montagem {
+            grade,
+            trocadas: term.colors(),
+            selecao: term.selection.as_ref().and_then(|s| s.to_range(term)),
+            cor_selecao: cores::hsla(if focado { cores::SELECAO } else { cores::SELECAO_INATIVA }),
+            link: link.as_ref().filter(|_| ctrl),
+            fonte: &fonte,
+            geo,
+            fundos: Vec::new(),
+            lotes: Vec::new(),
+            visto: false,
         };
+        for r in 0..grade.screen_lines() {
+            montagem.linha(r);
+        }
+        let Montagem { fundos, lotes, visto, .. } = montagem;
+        let cursor = if com_cursor { cursor(term, geo, &fonte, focado, aceso, window) } else { None };
+        // O texto que o IME ainda compõe, sobre o cursor.
         let marcado = marcado.map(|m| {
-            let caixa_y = y_de(linha_tela.max(0) as usize);
-            let origem = point(x_de(ponto.column.0), caixa_y);
-            let s: SharedString = m.into();
-            let run = TextRun {
-                len: s.len(),
-                font: fonte.clone(),
-                color: cores::hsla(cores::TEXTO),
-                background_color: None,
-                underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
-                strikethrough: None,
-            };
-            let linha = window.text_system().shape_line(s, px(TAMANHO_FONTE), &[run], None);
+            let ponto = term.renderable_content().cursor.point;
+            let linha_tela = ponto.line.0 + grade.display_offset() as i32;
+            let origem = geo.canto(ponto.column.0, linha_tela.max(0) as usize);
+            let sublinhado = UnderlineStyle { thickness: px(1.), color: None, wavy: false };
+            let linha = moldar(m.into(), &fonte, cores::hsla(cores::TEXTO), Some(sublinhado), None, window);
             (Bounds::new(origem, size(linha.width(), celula.height)), origem, linha)
         });
+        let modo = *term.mode();
         drop(est);
-        if visto {
+        if iniciando && visto {
             self.vista.update(cx, |v, cx| {
                 v.iniciando = false;
                 cx.notify();
@@ -1246,7 +1382,7 @@ impl Element for GradeTerminal {
         let linhas = lotes
             .into_iter()
             .map(|(r, lote)| {
-                let origem = point(x_de(lote.coluna), y_de(r));
+                let origem = geo.canto(lote.coluna, r);
                 (origem, window.text_system().shape_line(lote.texto.into(), px(TAMANHO_FONTE), &lote.runs, Some(celula.width)))
             })
             .collect();
@@ -1282,25 +1418,7 @@ impl Element for GradeTerminal {
             for (origem, linha) in &p.linhas {
                 let _ = linha.paint(*origem, p.altura, TextAlign::Left, None, window, cx);
             }
-            if let Some((caixa, forma, focado, texto)) = &p.cursor {
-                let cor = cores::hsla(cores::CURSOR);
-                match (forma, focado) {
-                    (CursorShape::Block, true) => {
-                        window.paint_quad(fill(*caixa, cor));
-                        if let Some((origem, linha)) = texto {
-                            let _ = linha.paint(*origem, p.altura, TextAlign::Left, None, window, cx);
-                        }
-                    }
-                    (CursorShape::Beam, _) => {
-                        window.paint_quad(fill(Bounds::new(caixa.origin, size(px(1.), caixa.size.height)), cor));
-                    }
-                    (CursorShape::Underline, _) => {
-                        let y = caixa.origin.y + caixa.size.height - px(1.);
-                        window.paint_quad(fill(Bounds::new(point(caixa.origin.x, y), size(caixa.size.width, px(1.))), cor));
-                    }
-                    _ => window.paint_quad(outline(*caixa, cor, BorderStyle::Solid)),
-                }
-            }
+            p.pintar_cursor(window, cx);
             if let Some((caixa, origem, linha)) = &p.marcado {
                 window.paint_quad(fill(*caixa, cores::hsla(cores::FUNDO)));
                 let _ = linha.paint(*origem, p.altura, TextAlign::Left, None, window, cx);
@@ -1310,60 +1428,11 @@ impl Element for GradeTerminal {
         let vista = self.vista.clone();
         let foco = vista.read(cx).foco.clone();
         window.handle_input(&foco, ElementInputHandler::new(bounds, vista.clone()), cx);
-
-        let hitbox = p.hitbox.clone();
-        let v = vista.clone();
-        window.on_mouse_event(move |e: &MouseDownEvent, fase, window, cx| {
-            if fase.bubble() && hitbox.is_hovered(window) {
-                cx.stop_propagation();
-                v.update(cx, |v, cx| v.mouse_down(e, window, cx));
-            }
-        });
-        let hitbox = p.hitbox.clone();
-        let v = vista.clone();
-        window.on_mouse_event(move |e: &MouseMoveEvent, fase, window, cx| {
-            if !fase.bubble() {
-                return;
-            }
-            let ativo = {
-                let r = v.read(cx);
-                r.selecionando || r.botao.is_some()
-            };
-            if ativo || hitbox.is_hovered(window) {
-                v.update(cx, |v, cx| v.mouse_move(e, cx));
-            } else if v.read(cx).link.is_some() {
-                v.update(cx, |v, cx| {
-                    v.link = None;
-                    cx.notify();
-                });
-            }
-        });
-        let v = vista.clone();
-        window.on_mouse_event(move |e: &MouseUpEvent, fase, _, cx| {
-            if fase.bubble() {
-                v.update(cx, |v, cx| v.mouse_up(e, cx));
-            }
-        });
-        // O clique na faixa foca, como o da grade. Na captura e sem consumir: a barra, que vem depois, engole o evento
-        // antes do foco do `div`.
-        let faixa = p.faixa.clone();
-        window.on_mouse_event(move |_: &MouseDownEvent, fase, window, cx| {
-            if fase.capture() && faixa.is_hovered(window) {
-                window.focus(&foco, cx);
-            }
-        });
-        let (hitbox, faixa) = (p.hitbox.clone(), p.faixa.clone());
-        let v = vista.clone();
-        window.on_mouse_event(move |e: &ScrollEvent, fase, window, cx| {
-            if fase.bubble() && (hitbox.is_hovered(window) || faixa.is_hovered(window)) {
-                cx.stop_propagation();
-                v.update(cx, |v, cx| v.rolar(e, cx));
-            }
-        });
-        let v = vista;
+        self.ouvir_ponteiro(p, window);
+        self.ouvir_faixa_e_roda(p, foco, window);
         window.on_key_event(move |e: &ModifiersChangedEvent, fase, _, cx| {
             if fase.bubble() {
-                v.update(cx, |v, cx| v.modificadores(e.modifiers, cx));
+                vista.update(cx, |v, cx| v.modificadores(e.modifiers, cx));
             }
         });
     }

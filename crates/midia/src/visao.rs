@@ -86,6 +86,34 @@ struct Reproducao {
     _relogio: Task<()>,
 }
 
+impl Reproducao {
+    /// Diz ao player a área do vídeo na tela; mudou, o quadro parado é refeito nela.
+    fn acompanhar_area(&mut self) {
+        let (area, escala) = if self.pip.is_some() { self.area_pip.get() } else { self.area.get() };
+        let alvo = (f32::from(area.size.width) * escala, f32::from(area.size.height) * escala);
+        if self.video && self.player.definir_alvo(alvo.0 as u32, alvo.1 as u32) {
+            self.refazer_quadro = true;
+        }
+        if self.refazer_quadro && self.estado.info.pronto {
+            self.refazer_quadro = false;
+            // Parado, o quadro da tela é refeito no tamanho novo; tocando, os próximos já vêm nele.
+            if !self.estado.tocando && self.estado.info.erro.is_none() {
+                self.player.buscar(self.estado.posicao);
+                self.sem_quadro = true;
+            }
+        }
+    }
+
+    /// Troca o quadro da tela pelo novo do player; devolve se havia um.
+    fn pegar_quadro(&mut self) -> bool {
+        let quadro = self.player.quadro(self.sem_quadro);
+        let Some(novo) = quadro.and_then(|q| imagem::quadro_bgra(q.largura, q.altura, q.bgra)) else { return false };
+        self.descartar.extend(self.quadro.replace(novo));
+        self.sem_quadro = false;
+        true
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arrasto {
     Posicao { tocava: bool },
@@ -504,29 +532,8 @@ impl VisaoMidia {
         for velho in r.descartar.drain(..) {
             cx.drop_image(velho, None);
         }
-        let mut mudou = false;
-        let (area, escala) = if r.pip.is_some() { r.area_pip.get() } else { r.area.get() };
-        let alvo = (f32::from(area.size.width) * escala, f32::from(area.size.height) * escala);
-        if r.video && r.player.definir_alvo(alvo.0 as u32, alvo.1 as u32) {
-            r.refazer_quadro = true;
-        }
-        if r.refazer_quadro && r.estado.info.pronto {
-            r.refazer_quadro = false;
-            // Parado, o quadro da tela é refeito no tamanho novo; tocando, os próximos já vêm nele.
-            if !r.estado.tocando && r.estado.info.erro.is_none() {
-                r.player.buscar(r.estado.posicao);
-                r.sem_quadro = true;
-            }
-        }
-        if let Some(q) = r.player.quadro(r.sem_quadro) {
-            if let Some(novo) = imagem::quadro_bgra(q.largura, q.altura, q.bgra) {
-                if let Some(velho) = r.quadro.replace(novo) {
-                    r.descartar.push(velho);
-                }
-                r.sem_quadro = false;
-                mudou = true;
-            }
-        }
+        r.acompanhar_area();
+        let quadro_novo = r.pegar_quadro();
         let antes = std::mem::replace(&mut r.estado, r.player.estado());
         if let Some(e) = r.estado.info.erro.clone().filter(|_| antes.info.erro.is_none()) {
             cx.emit(EventoMidia::Falhou(e));
@@ -534,8 +541,9 @@ impl VisaoMidia {
         if antes.tocando != r.estado.tocando {
             cx.emit(EventoMidia::Reproducao { tocando: r.estado.tocando });
         }
-        let controles_visiveis = !r.estado.tocando || r.ultimo_movimento.elapsed() < CONTROLES_SOMEM + Duration::from_millis(100);
-        if mudou || antes != r.estado || controles_visiveis && r.estado.tocando {
+        // Tocando com os controles à vista, a tela segue até eles sumirem.
+        let controles_visiveis = r.estado.tocando && r.ultimo_movimento.elapsed() < CONTROLES_SOMEM + Duration::from_millis(100);
+        if quadro_novo || antes != r.estado || controles_visiveis {
             cx.notify();
         }
         if r.estado.tocando || !r.estado.info.pronto || r.sem_quadro {
@@ -877,34 +885,6 @@ impl VisaoMidia {
                 window.focus(&v.foco.clone(), cx);
                 v.alternar_reproducao(cx)
             }));
-        let volume_icone = if e.mudo || e.volume == 0. { "icons/midia-mudo.svg" } else { "icons/midia-volume.svg" };
-        let nivel = if e.mudo { 0. } else { e.volume };
-        let volume = div()
-            .id("volume")
-            .flex()
-            .flex_none()
-            .items_center()
-            .on_hover(cx.listener(|v, dentro: &bool, _, cx| {
-                if let Corpo::Player(r) = &mut v.corpo {
-                    r.volume_aberto = *dentro;
-                    cx.notify();
-                }
-            }))
-            .when(r.volume_aberto || r.arrasto == Some(Arrasto::Volume), |d| {
-                d.child(barra("barra-volume", nivel, r.barra_volume.clone(), trilho_cheio(), 52.).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|v, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        if let Corpo::Player(r) = &mut v.corpo {
-                            r.arrasto = Some(Arrasto::Volume);
-                        }
-                        v.mover_arrasto(ev.position.x, cx);
-                    }),
-                ))
-            })
-            .child(
-                botao_icone("mudo", volume_icone, 20.).on_click(cx.listener(|v, _, _, cx| v.alternar_mudo(cx))),
-            );
         let barra_tempo = barra("barra-tempo", progresso, r.barra.clone(), if video { trilho_video() } else { trilho_cheio() }, 0.)
             .when(!video, |d| d.flex_1().ml(px(13.)).mr(px(16.)))
             .on_mouse_down(
@@ -921,38 +901,8 @@ impl VisaoMidia {
                     v.mover_arrasto(ev.position.x, cx);
                 }),
             );
-        let entidade = cx.entity().downgrade();
-        let velocidade = e.velocidade;
-        let pode_pip = video && habilitado;
-        let mais = Button::new("mais")
-            .ghost()
-            .xsmall()
-            .size(px(32.))
-            .rounded_full()
-            .child(icone("icons/midia-mais.svg", 20., cor::text_primary()))
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
-                let e1 = entidade.clone();
-                let e2 = entidade.clone();
-                let e3 = entidade.clone();
-                menu.min_w(px(200.))
-                    .item(PopupMenuItem::new("Fazer download").on_click(move |_, _, cx| {
-                        let _ = e1.update(cx, |v, cx| v.baixar(cx));
-                    }))
-                    .when(pode_pip, |m| {
-                        m.item(PopupMenuItem::new("Picture-in-picture").on_click(move |_, _, cx| {
-                            let _ = e3.update(cx, |v, cx| v.alternar_pip(cx));
-                        }))
-                    })
-                    .submenu("Velocidade de reprodução", window, cx, move |sub, _, _| {
-                        VELOCIDADES.iter().fold(sub, |sub, &vel| {
-                            let e = e2.clone();
-                            let rotulo = if vel == 1. { "Normal".to_string() } else { format!("{vel}").replace('.', ",") };
-                            sub.item(PopupMenuItem::new(rotulo).checked((vel - velocidade).abs() < 1e-6).on_click(move |_, _, cx| {
-                                let _ = e.update(cx, |v, cx| v.definir_velocidade(vel, cx));
-                            }))
-                        })
-                    })
-            });
+        let volume = controle_de_volume(r, cx);
+        let mais = menu_mais(e.velocidade, video && habilitado, cx);
         let texto = div().flex_none().text_size(tema::TEXTO_BODY).text_color(cor::text_primary()).child(tempo);
         if !video {
             return div()
@@ -1004,6 +954,72 @@ impl VisaoMidia {
             .child(div().px(px(7.)).child(barra_tempo))
             .into_any_element()
     }
+}
+
+/// O botão de mudo, com a barra de volume ao lado enquanto o ponteiro está nele ou a arrasta.
+fn controle_de_volume(r: &Reproducao, cx: &mut Context<VisaoMidia>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let e = &r.estado;
+    let volume_icone = if e.mudo || e.volume == 0. { "icons/midia-mudo.svg" } else { "icons/midia-volume.svg" };
+    let nivel = if e.mudo { 0. } else { e.volume };
+    div()
+        .id("volume")
+        .flex()
+        .flex_none()
+        .items_center()
+        .on_hover(cx.listener(|v, dentro: &bool, _, cx| {
+            if let Corpo::Player(r) = &mut v.corpo {
+                r.volume_aberto = *dentro;
+                cx.notify();
+            }
+        }))
+        .when(r.volume_aberto || r.arrasto == Some(Arrasto::Volume), |d| {
+            d.child(barra("barra-volume", nivel, r.barra_volume.clone(), trilho_cheio(), 52.).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Corpo::Player(r) = &mut v.corpo {
+                        r.arrasto = Some(Arrasto::Volume);
+                    }
+                    v.mover_arrasto(ev.position.x, cx);
+                }),
+            ))
+        })
+        .child(botao_icone("mudo", volume_icone, 20.).on_click(cx.listener(|v, _, _, cx| v.alternar_mudo(cx))))
+}
+
+/// O botão "mais": download, picture-in-picture (só no vídeo aberto) e velocidade.
+fn menu_mais(velocidade: f64, pode_pip: bool, cx: &mut Context<VisaoMidia>) -> gpui_kit::AnyElement {
+    let entidade = cx.entity().downgrade();
+    Button::new("mais")
+        .ghost()
+        .xsmall()
+        .size(px(32.))
+        .rounded_full()
+        .child(icone("icons/midia-mais.svg", 20., cor::text_primary()))
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
+            let e1 = entidade.clone();
+            let e2 = entidade.clone();
+            let e3 = entidade.clone();
+            menu.min_w(px(200.))
+                .item(PopupMenuItem::new("Fazer download").on_click(move |_, _, cx| {
+                    let _ = e1.update(cx, |v, cx| v.baixar(cx));
+                }))
+                .when(pode_pip, |m| {
+                    m.item(PopupMenuItem::new("Picture-in-picture").on_click(move |_, _, cx| {
+                        let _ = e3.update(cx, |v, cx| v.alternar_pip(cx));
+                    }))
+                })
+                .submenu("Velocidade de reprodução", window, cx, move |sub, _, _| {
+                    VELOCIDADES.iter().fold(sub, |sub, &vel| {
+                        let e = e2.clone();
+                        let rotulo = if vel == 1. { "Normal".to_string() } else { format!("{vel}").replace('.', ",") };
+                        sub.item(PopupMenuItem::new(rotulo).checked((vel - velocidade).abs() < 1e-6).on_click(move |_, _, cx| {
+                            let _ = e.update(cx, |v, cx| v.definir_velocidade(vel, cx));
+                        }))
+                    })
+                })
+        })
+        .into_any_element()
 }
 
 fn botao_icone_sel(id: &'static str, caminho: &'static str, tamanho: f32) -> gpui_kit::Stateful<gpui_kit::Div> {

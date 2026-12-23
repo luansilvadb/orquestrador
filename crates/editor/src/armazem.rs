@@ -375,9 +375,24 @@ pub fn decodificar_recuperacao(texto: &str, projeto: &str) -> (Recuperacao, Vec<
         return vazio(None);
     }
     let mut notas = Vec::new();
+    let buffers = ler_buffers(o.get("buffers"), &mut notas);
+    let conflicts = ler_conflitos(o.get("conflicts"), &mut notas);
+    let texto_ate = |k: &str, max: usize| o.get(k).and_then(Value::as_str).filter(|t| tamanho_js(t) <= max).map(str::to_string);
+    let r = Recuperacao {
+        workspace: texto_ate("workspace", 1_000_000),
+        layout: texto_ate("layout", 10_000),
+        split: o.get("split").and_then(Value::as_f64).filter(|s| (0.15..=0.85).contains(s)),
+        buffers,
+        conflicts,
+    };
+    (r, notas)
+}
+
+/// As abas salvas que valem, até [`MAX_BUFFERS`]; o que sai vira nota.
+fn ler_buffers(cru: Option<&Value>, notas: &mut Vec<String>) -> Vec<BufferRecuperado> {
     let mut buffers = Vec::new();
     let mut ids = HashSet::new();
-    for e in como_lista(o.get("buffers")).iter().take(MAX_BUFFERS) {
+    for e in como_lista(cru).iter().take(MAX_BUFFERS) {
         let doc = e.get("docId").and_then(Value::as_str).filter(|d| !d.is_empty() && tamanho_js(d) <= 128 && !ids.contains(*d));
         let path = e.get("path").and_then(Value::as_str).filter(|p| p.is_empty() || caminho_arquivo_seguro(p));
         let (Some(doc), Some(path)) = (doc, path) else {
@@ -398,9 +413,14 @@ pub fn decodificar_recuperacao(texto: &str, projeto: &str) -> (Recuperacao, Vec<
             dirty,
         });
     }
+    buffers
+}
+
+/// Os rascunhos de conflito que valem, um por caminho; o que sai vira nota.
+fn ler_conflitos(cru: Option<&Value>, notas: &mut Vec<String>) -> Vec<RascunhoConflito> {
     let mut conflitos = Vec::new();
     let mut caminhos = HashSet::new();
-    for e in como_lista(o.get("conflicts")) {
+    for e in como_lista(cru) {
         let s = |k: &str| e.get(k).and_then(Value::as_str);
         match (s("path"), s("origin"), s("draft"), s("revision")) {
             (Some(p), Some(origin), Some(draft), Some(revision))
@@ -415,15 +435,7 @@ pub fn decodificar_recuperacao(texto: &str, projeto: &str) -> (Recuperacao, Vec<
             _ => notas.push("Rascunho de conflito inválido descartado.".into()),
         }
     }
-    let texto_ate = |k: &str, max: usize| o.get(k).and_then(Value::as_str).filter(|t| tamanho_js(t) <= max).map(str::to_string);
-    let r = Recuperacao {
-        workspace: texto_ate("workspace", 1_000_000),
-        layout: texto_ate("layout", 10_000),
-        split: o.get("split").and_then(Value::as_f64).filter(|s| (0.15..=0.85).contains(s)),
-        buffers,
-        conflicts: conflitos,
-    };
-    (r, notas)
+    conflitos
 }
 
 fn ler_sujeira(v: &Value) -> Option<Sujeira> {

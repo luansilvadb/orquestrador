@@ -1,8 +1,8 @@
 //! A lógica da árvore sem tela: linhas à vista, seleção, decorações do Git, nomes, destino do arraste e os textos dos
 //! avisos. Caminhos relativos ao projeto com "/"; a raiz é "".
-use orquestrador_core::ide::files::{self, Entry, Falha, Moved};
+use orquestrador_core::ide::files::{self, juntar_rel, Entry, Falha, Moved};
 use orquestrador_core::ide::git::{GitFile, Kind};
-use orquestrador_ui::caminhos::{dividir, juntar, mesmo_caminho, nome_arquivo, resto_sob, trocar_base};
+use orquestrador_ui::caminhos::{dividir, mesmo_caminho, nome_arquivo, resto_sob, trocar_base};
 use std::collections::{HashMap, HashSet};
 
 /// Chave de linha provisória ("Lendo a pasta…" e o nome novo): termina em "/", o que nenhum caminho real faz.
@@ -151,7 +151,7 @@ fn andar(arvore: &Arvore, abertas: &HashSet<&str>, criando: Option<Criando>, dir
     for i in 0..=lista.len() {
         if em == Some(i) {
             out.push(Linha {
-                chave: format!("{}/", juntar(dir, "\0novo")),
+                chave: format!("{}/", juntar_rel(dir, "\0novo")),
                 nivel,
                 pai: dir.to_string(),
                 tipo: TipoLinha::Nova,
@@ -160,7 +160,7 @@ fn andar(arvore: &Arvore, abertas: &HashSet<&str>, criando: Option<Criando>, dir
             });
         }
         let Some(entrada) = lista.get(i) else { break };
-        let chave = juntar(dir, &entrada.name);
+        let chave = juntar_rel(dir, &entrada.name);
         if !entrada.dir {
             out.push(Linha { chave, nivel, pai: dir.to_string(), tipo: TipoLinha::Arquivo, entrada: Some(entrada.clone()), expansivel: false });
             continue;

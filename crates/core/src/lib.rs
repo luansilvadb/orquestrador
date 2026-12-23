@@ -11,6 +11,7 @@ pub mod open_paths;
 pub mod platform;
 pub mod proc;
 pub mod publicar;
+pub mod trava;
 pub mod uso;
 #[cfg(test)]
 mod testutil;

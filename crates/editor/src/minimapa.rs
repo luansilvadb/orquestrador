@@ -4,11 +4,12 @@
 //! fonte do editor com esse tamanho, na cor do texto. A largura é 1/6 da do editor, até 120 px.
 use crate::realce;
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, App, Bounds, ContentMask, DispatchPhase, Entity, Hsla, MouseButton,
+    canvas, div, fill, point, prelude::*, px, size, App, Bounds, ContentMask, DispatchPhase, Entity, Font, Hsla, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, SharedString, TextAlign, TextRun, Window,
 };
-use gpui_kit::component::input::{EditorState, RopeExt};
+use gpui_kit::component::input::{EditorState, Rope, RopeExt};
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -146,6 +147,26 @@ impl Estado {
     fn sobre_sobreposicao(&self, y: Pixels, origem: Pixels, topo: f32, h: f32) -> bool {
         self.sobre_janela && y >= origem + px(topo) && y < origem + px(topo + h)
     }
+
+    /// A sobreposição deste quadro, com o ponteiro em `y` e o minimapa começando em `origem`; anda a transição.
+    fn sobreposicao(&mut self, r: &Rolagem, y: Pixels, origem: Pixels) -> Sobreposicao {
+        let agora = Instant::now();
+        let (altura, topo) = r.sobreposicao();
+        let topo = self.arrasto.map_or(topo, |(_, t)| t);
+        self.ponteiro_sobre = self.sobre_sobreposicao(y, origem, topo, altura);
+        let arrastando = self.arrasto.is_some();
+        self.fade.mirar(if self.sobre_janela || arrastando { 1. } else { 0. }, agora);
+        let base = if arrastando { 0.4 } else if self.ponteiro_sobre { 0.3 } else { 0.2 };
+        Sobreposicao { topo, altura, base, opacidade: self.fade.valor(agora) }
+    }
+}
+
+/// A sobreposição num quadro: `base` é a opacidade dela inteira, e `opacidade`, a da transição (0 a 1).
+struct Sobreposicao {
+    topo: f32,
+    altura: f32,
+    base: f32,
+    opacidade: f32,
 }
 
 fn rolar(editor: &Entity<EditorState>, topo: f32, cx: &mut App) {
@@ -219,124 +240,153 @@ impl RenderOnce for Minimapa {
     }
 }
 
-fn pintar(editor: &Entity<EditorState>, b: Bounds<Pixels>, estado: &Rc<RefCell<Estado>>, git: Option<&[(usize, Hsla)]>, window: &mut Window, cx: &mut App) {
-    // Arraste e soltura valem fora do minimapa, como os ouvintes do pacote na `window`.
-    {
-        let (est, ed) = (estado.clone(), editor.clone());
-        window.on_mouse_event(move |ev: &MouseMoveEvent, fase, window, cx| {
-            if fase != DispatchPhase::Bubble {
-                return;
-            }
-            let mut e = est.borrow_mut();
-            let y = f32::from(ev.position.y);
-            let Some((ultimo, topo)) = e.arrasto else {
-                // A sobreposição fica mais clara com o ponteiro sobre ela: só redesenha quando isso muda.
-                let sobre = e.sobre_janela
-                    && Rolagem::de(ed.read(cx)).is_some_and(|r| {
-                        let (h, topo) = r.sobreposicao();
-                        e.sobre_sobreposicao(ev.position.y, e.caixa.origin.y, topo, h)
-                    });
-                if sobre != e.ponteiro_sobre {
-                    window.refresh();
-                }
-                return;
-            };
-            let Some(r) = Rolagem::de(ed.read(cx)) else { return };
-            let dy = y - ultimo;
-            e.arrasto = Some((y, topo));
-            let (h, _) = r.sobreposicao();
-            let abs_topo = f32::from(e.caixa.origin.y) + topo;
-            let no_topo = r.topo <= 0.;
-            let no_fim = r.topo.round() >= r.maximo().round();
-            if (no_topo && (dy < 0. || y < abs_topo)) || (no_fim && (dy > 0. || y > abs_topo + h)) {
-                return;
-            }
-            let (rolagem, novo) = r.arrastar(topo, dy);
-            e.arrasto = Some((y, novo));
-            drop(e);
-            rolar(&ed, rolagem, cx);
+/// Arraste e soltura valem fora do minimapa, como os ouvintes do pacote na `window`.
+fn ouvir_arraste(editor: &Entity<EditorState>, estado: &Rc<RefCell<Estado>>, window: &mut Window) {
+    let (est, ed) = (estado.clone(), editor.clone());
+    window.on_mouse_event(move |ev: &MouseMoveEvent, fase, window, cx| {
+        if fase == DispatchPhase::Bubble {
+            ponteiro_moveu(&ed, &est, ev.position.y, window, cx);
+        }
+    });
+    let est = estado.clone();
+    window.on_mouse_event(move |_: &MouseUpEvent, fase, window, _| {
+        if fase == DispatchPhase::Bubble && est.borrow_mut().arrasto.take().is_some() {
             window.refresh();
-        });
-        let est = estado.clone();
-        window.on_mouse_event(move |_: &MouseUpEvent, fase, window, _| {
-            if fase == DispatchPhase::Bubble && est.borrow_mut().arrasto.take().is_some() {
-                window.refresh();
-            }
-        });
+        }
+    });
+}
+
+/// O ponteiro foi para `y`: leva a sobreposição arrastada e a rolagem do editor com ela.
+fn ponteiro_moveu(editor: &Entity<EditorState>, estado: &RefCell<Estado>, y: Pixels, window: &mut Window, cx: &mut App) {
+    let mut e = estado.borrow_mut();
+    let Some((ultimo, topo)) = e.arrasto else {
+        // A sobreposição fica mais clara com o ponteiro sobre ela: só redesenha quando isso muda.
+        let sobre = e.sobre_janela
+            && Rolagem::de(editor.read(cx)).is_some_and(|r| {
+                let (h, topo) = r.sobreposicao();
+                e.sobre_sobreposicao(y, e.caixa.origin.y, topo, h)
+            });
+        if sobre != e.ponteiro_sobre {
+            window.refresh();
+        }
+        return;
+    };
+    let Some(r) = Rolagem::de(editor.read(cx)) else { return };
+    let y = f32::from(y);
+    let dy = y - ultimo;
+    e.arrasto = Some((y, topo));
+    let (h, _) = r.sobreposicao();
+    let abs_topo = f32::from(e.caixa.origin.y) + topo;
+    let no_topo = r.topo <= 0.;
+    let no_fim = r.topo.round() >= r.maximo().round();
+    if (no_topo && (dy < 0. || y < abs_topo)) || (no_fim && (dy > 0. || y > abs_topo + h)) {
+        return;
     }
+    let (rolagem, novo) = r.arrastar(topo, dy);
+    e.arrasto = Some((y, novo));
+    drop(e);
+    rolar(editor, rolagem, cx);
+    window.refresh();
+}
+
+/// As linhas que o minimapa mostra, na escala dele.
+struct Linhas {
+    caixa: Bounds<Pixels>,
+    texto: Rope,
+    /// Só as linhas desta faixa aparecem.
+    visiveis: Range<usize>,
+    /// Altura de uma linha, que é também o tamanho da fonte (o pacote usa a altura da linha reduzida).
+    altura: f32,
+    /// Onde o texto começa.
+    x: Pixels,
+    fonte: Font,
+}
+
+impl Linhas {
+    fn topo(&self, l: usize) -> Pixels {
+        self.caixa.origin.y + px((l - self.visiveis.start) as f32 * self.altura)
+    }
+
+    fn pintar_texto(&self, l: usize, window: &mut Window, cx: &mut App) {
+        // `fillText` troca tabulação e quebras por espaço.
+        let mut t: String = self.texto.slice_line(l).to_string().chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+        t.truncate(t.trim_end().len());
+        if t.is_empty() {
+            return;
+        }
+        let cor = crate::documento::cor::texto();
+        let run = TextRun { len: t.len(), font: self.fonte.clone(), color: cor, background_color: None, underline: None, strikethrough: None };
+        let moldada = window.text_system().shape_line(SharedString::from(t), px(self.altura), &[run], None);
+        // O canvas desenha em 2× e o navegador reduz: o traço fica mais encorpado que o da fonte rasterizada
+        // direto em 2,4 px. Duas passadas igualam a tinta média medida nas capturas.
+        for _ in 0..PASSADAS {
+            let _ = moldada.paint(point(self.x, self.topo(l)), px(self.altura), TextAlign::Left, None, window, cx);
+        }
+    }
+
+    /// A seleção `sel` na linha `l` (`SelectionState.drawLine`): a parte selecionada e, se continua na linha de baixo, o
+    /// resto da largura a 65%. `ch` é a largura de um caractere.
+    fn pintar_selecao(&self, l: usize, sel: &Range<usize>, ch: f32, window: &mut Window) {
+        let (ini, fim) = (self.texto.line_start_offset(l), self.texto.line_end_offset(l));
+        if sel.start >= sel.end || sel.start > fim || sel.end <= ini {
+            return;
+        }
+        let cor = crate::documento::cor::selecao_inativa();
+        let col = |o: usize| self.texto.slice(ini..o.clamp(ini, fim)).chars().count() as f32 * ch;
+        let (a, z) = (col(sel.start), col(sel.end));
+        let comeco = point(self.x + px(a), self.topo(l));
+        if sel.end > fim {
+            let r = Bounds::new(comeco, size(self.caixa.size.width, px(self.altura)));
+            window.paint_quad(fill(r, cor.opacity(0.65)));
+        }
+        window.paint_quad(fill(Bounds::new(comeco, size(px(z - a), px(self.altura))), cor));
+    }
+
+    /// A faixa do Git de cada linha visível.
+    fn pintar_git(&self, git: &[(usize, Hsla)], window: &mut Window) {
+        for &(l, cor) in git.iter().filter(|(l, _)| self.visiveis.contains(l)) {
+            let origem = point(self.caixa.origin.x + px(GIT_X), self.topo(l));
+            window.paint_quad(fill(Bounds::new(origem, size(px(GIT_LARGURA), px(self.altura))), cor));
+        }
+    }
+}
+
+fn pintar(editor: &Entity<EditorState>, b: Bounds<Pixels>, estado: &Rc<RefCell<Estado>>, git: Option<&[(usize, Hsla)]>, window: &mut Window, cx: &mut App) {
+    ouvir_arraste(editor, estado, window);
     let s = editor.read(cx);
     let Some(r) = Rolagem::de(s) else { return };
-    let linha = r.lh / ESCALA;
-    let alt = f32::from(b.size.height);
+    let altura = r.lh / ESCALA;
     let texto = s.text().clone();
-    let linhas = texto.lines_len();
-    let (inicio, cabem) = faixa_linhas(linhas, linha, alt, r.fracao());
-    let fim = (inicio + cabem).min(linhas);
-    let cor_texto = crate::documento::cor::texto();
-    let selecao_cor = crate::documento::cor::selecao_inativa();
+    let total = texto.lines_len();
+    let (inicio, cabem) = faixa_linhas(total, altura, f32::from(b.size.height), r.fracao());
     let sel = s.selected_range();
-    let x0 = b.origin.x + px(if git.is_some() { TEXTO_X } else { 0. });
     let fonte = gpui::font(crate::documento::FONTE_EDITOR);
-    // O pacote usa a altura da linha reduzida como tamanho da fonte.
-    let tamanho = px(linha);
     let ts = window.text_system().clone();
     // `charWidth` do pacote: a largura de "_".
-    let ch = ts.advance(ts.resolve_font(&fonte), tamanho, '_').map(|s| f32::from(s.width)).unwrap_or(linha * 0.55);
-    let agora = Instant::now();
-    let (h, topo, sobre_sobreposicao, arrastando, opacidade) = {
-        let mut e = estado.borrow_mut();
-        let (h, topo) = r.sobreposicao();
-        let topo = e.arrasto.map_or(topo, |(_, t)| t);
-        let sobre = e.sobre_sobreposicao(window.mouse_position().y, b.origin.y, topo, h);
-        e.ponteiro_sobre = sobre;
-        let alvo = if e.sobre_janela || e.arrasto.is_some() { 1. } else { 0. };
-        e.fade.mirar(alvo, agora);
-        (h, topo, sobre, e.arrasto.is_some(), e.fade.valor(agora))
+    let ch = ts.advance(ts.resolve_font(&fonte), px(altura), '_').map(|s| f32::from(s.width)).unwrap_or(altura * 0.55);
+    let linhas = Linhas {
+        caixa: b,
+        texto,
+        visiveis: inicio..(inicio + cabem).min(total),
+        altura,
+        x: b.origin.x + px(if git.is_some() { TEXTO_X } else { 0. }),
+        fonte,
     };
+    let sobreposicao = estado.borrow_mut().sobreposicao(&r, window.mouse_position().y, b.origin.y);
     window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-        for l in inicio..fim {
-            let y = b.origin.y + px((l - inicio) as f32 * linha);
-            // `fillText` troca tabulação e quebras por espaço.
-            let mut t: String = texto.slice_line(l).to_string().chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
-            t.truncate(t.trim_end().len());
-            if !t.is_empty() {
-                let run = TextRun { len: t.len(), font: fonte.clone(), color: cor_texto, background_color: None, underline: None, strikethrough: None };
-                let moldada = window.text_system().shape_line(SharedString::from(t), tamanho, &[run], None);
-                // O canvas desenha em 2× e o navegador reduz: o traço fica mais encorpado que o da fonte rasterizada
-                // direto em 2,4 px. Duas passadas igualam a tinta média medida nas capturas.
-                for _ in 0..PASSADAS {
-                    let _ = moldada.paint(point(x0, y), px(linha), TextAlign::Left, None, window, cx);
-                }
-            }
-            // Seleção por cima do texto (`SelectionState.drawLine`): a parte selecionada e, se continua na linha de
-            // baixo, o resto da largura a 65%.
-            let (ini, fim_l) = (texto.line_start_offset(l), texto.line_end_offset(l));
-            if sel.start < sel.end && sel.start <= fim_l && sel.end > ini {
-                let col = |o: usize| texto.slice(ini..o.clamp(ini, fim_l)).chars().count() as f32 * ch;
-                let (a, z) = (col(sel.start), col(sel.end));
-                if sel.end > fim_l {
-                    let r = Bounds::new(point(x0 + px(a), y), size(b.size.width, px(linha)));
-                    window.paint_quad(fill(r, selecao_cor.opacity(0.65)));
-                }
-                window.paint_quad(fill(Bounds::new(point(x0 + px(a), y), size(px(z - a), px(linha))), selecao_cor));
-            }
+        for l in linhas.visiveis.clone() {
+            linhas.pintar_texto(l, window, cx);
+            linhas.pintar_selecao(l, &sel, ch, window);
         }
-        for &(l, cor) in git.unwrap_or_default() {
-            if l < inicio || l >= fim {
-                continue;
-            }
-            let y = b.origin.y + px((l - inicio) as f32 * linha);
-            window.paint_quad(fill(Bounds::new(point(b.origin.x + px(GIT_X), y), size(px(GIT_LARGURA), px(linha))), cor));
-        }
-        if r.rola() && opacidade > 0. {
-            let base = if arrastando { 0.4 } else if sobre_sobreposicao { 0.3 } else { 0.2 };
+        linhas.pintar_git(git.unwrap_or_default(), window);
+        if r.rola() && sobreposicao.opacidade > 0. {
             let cor: Hsla = gpui::rgb(0x797979).into();
-            let caixa = Bounds::new(point(b.origin.x, b.origin.y + px(topo)), size(b.size.width, px(h)));
-            window.paint_quad(fill(caixa, cor.opacity(base * opacidade)));
+            let caixa = Bounds::new(point(b.origin.x, b.origin.y + px(sobreposicao.topo)), size(b.size.width, px(sobreposicao.altura)));
+            window.paint_quad(fill(caixa, cor.opacity(sobreposicao.base * sobreposicao.opacidade)));
         }
     });
     // Transição em curso: o alvo é 0 ou 1.
-    if opacidade != estado.borrow().fade.para {
+    if sobreposicao.opacidade != estado.borrow().fade.para {
         window.request_animation_frame();
     }
 }

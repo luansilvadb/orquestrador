@@ -114,8 +114,6 @@ fn com_new_de_valor(texto: &str) -> Option<Tree> {
 /// tokens, e não na árvore com erro, em que o trecho errado pode ser o arquivo todo.
 fn news_com_valor(texto: &str) -> Vec<usize> {
     let bytes = texto.as_bytes();
-    // O fim do que vai até `fim`, inclusive; sem ele, o do texto.
-    let ate = |de: usize, fim: &str| texto.get(de..).and_then(|resto| resto.find(fim)).map_or(bytes.len(), |n| de + n + fim.len());
     let mut achados = Vec::new();
     // Os parênteses abertos: o `new` de que cada um é, e se há outro `new(` dentro.
     let mut abertos: Vec<(Option<usize>, bool)> = Vec::new();
@@ -124,48 +122,56 @@ fn news_com_valor(texto: &str) -> Vec<usize> {
     let mut i = 0;
     while i < bytes.len() {
         let inicio = i;
-        let (era_ponto, era_novo) = (ponto, novo);
-        match bytes[i] {
-            b if b.is_ascii_whitespace() => {
-                i += 1;
-                continue;
-            }
-            b'/' if bytes[i..].starts_with(b"//") => {
-                i = ate(i, "\n");
-                continue;
-            }
-            b'/' if bytes[i..].starts_with(b"/*") => {
-                i = ate(i + 2, "*/");
-                continue;
-            }
-            b'`' => i = ate(i + 1, "`"),
-            aspa @ (b'"' | b'\'') => {
-                i += 1;
-                // Sem fim, a string acaba com a linha.
-                while i < bytes.len() && bytes[i] != aspa && bytes[i] != b'\n' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-            }
-            b if b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii() => {
-                i += bytes[i..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii()).count();
-            }
-            _ => i += 1,
+        let (fim, token) = trecho_em(texto, inicio);
+        i = fim;
+        if !token {
+            continue;
         }
+        let era_novo = novo;
+        novo = (!ponto && bytes.get(inicio..fim) == Some(b"new")).then_some(inicio);
         ponto = bytes[inicio] == b'.';
-        novo = (!era_ponto && bytes.get(inicio..i) == Some(b"new")).then_some(inicio);
         if bytes[inicio] == b'(' {
             abertos.push((era_novo, false));
         } else if let Some((deste, tem_outro)) = abertos.pop_if(|_| bytes[inicio] == b')') {
             // O que tem outro `new(` dentro é um valor (`new(T{p: new(5)})`): só o mais interno se analisa, e nada se lê
             // duas vezes, por mais fundo que seja.
-            achados.extend(deste.filter(|&em| tem_outro || !aceita_tipo(&texto[em..i])));
+            achados.extend(deste.filter(|&em| tem_outro || !aceita_tipo(&texto[em..fim])));
             if let Some(de_fora) = abertos.last_mut().filter(|_| tem_outro || deste.is_some()) {
                 de_fora.1 = true;
             }
         }
     }
     achados
+}
+
+/// Onde acaba o que começa em `i` num texto de Go, e se é um token: espaço e comentário não são.
+fn trecho_em(texto: &str, i: usize) -> (usize, bool) {
+    let bytes = texto.as_bytes();
+    // O fim do que vai até `fim`, inclusive; sem ele, o do texto.
+    let ate = |de: usize, fim: &str| texto.get(de..).and_then(|resto| resto.find(fim)).map_or(bytes.len(), |n| de + n + fim.len());
+    match bytes[i] {
+        b if b.is_ascii_whitespace() => (i + 1, false),
+        b'/' if bytes[i..].starts_with(b"//") => (ate(i, "\n"), false),
+        b'/' if bytes[i..].starts_with(b"/*") => (ate(i + 2, "*/"), false),
+        b'`' => (ate(i + 1, "`"), true),
+        aspa @ (b'"' | b'\'') => (fim_da_string(bytes, i, aspa), true),
+        b if de_nome(b) => (i + bytes[i..].iter().take_while(|&&b| de_nome(b)).count(), true),
+        _ => (i + 1, true),
+    }
+}
+
+/// O byte depois da string aberta em `i` por `aspa`. Sem fim, ela acaba com a linha.
+fn fim_da_string(bytes: &[u8], i: usize, aspa: u8) -> usize {
+    let mut i = i + 1;
+    while i < bytes.len() && bytes[i] != aspa && bytes[i] != b'\n' {
+        i += if bytes[i] == b'\\' { 2 } else { 1 };
+    }
+    i + 1
+}
+
+/// Se o byte é de um identificador ou de um número.
+fn de_nome(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
 }
 
 /// Se a gramática entende `chamada`, um `new(…)` inteiro.

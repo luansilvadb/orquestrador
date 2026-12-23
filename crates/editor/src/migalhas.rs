@@ -3,7 +3,7 @@
 use crate::area::{Abertura, AreaEditor};
 use crate::modelo::Grupo;
 use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, MouseButton, ScrollHandle, SharedString, WeakEntity};
-use orquestrador_core::ide::files::Entry;
+use orquestrador_core::ide::files::{juntar_rel, Entry};
 use orquestrador_ui::icone_arquivo;
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{icone, TooltipTexto};
@@ -151,7 +151,7 @@ pub fn seletor(s: &Seletor, ent: WeakEntity<AreaEditor>) -> AnyElement {
         }
     };
     for (i, e) in entradas.iter().enumerate() {
-        let cheio = orquestrador_ui::caminhos::juntar(&s.pasta, &e.name);
+        let cheio = juntar_rel(&s.pasta, &e.name);
         let marcado = cheio == s.marcado;
         let (ent, c, pasta) = (ent.clone(), cheio.clone(), e.dir);
         lista = lista.child(

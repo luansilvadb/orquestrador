@@ -30,12 +30,6 @@ pub fn codigo_vertical<H: ScrollbarHandle + Clone>(rolagem: &H) -> Scrollbar {
     Scrollbar::vertical(rolagem)
 }
 
-/// Horizontal, de 14 px.
-#[track_caller]
-pub fn codigo_horizontal<H: ScrollbarHandle + Clone>(rolagem: &H) -> Scrollbar {
-    Scrollbar::horizontal(rolagem)
-}
-
 /// Vertical e horizontal, de 10 px (o canto é da vertical).
 #[track_caller]
 pub fn lista<H: ScrollbarHandle + Clone>(rolagem: &H) -> Scrollbar {

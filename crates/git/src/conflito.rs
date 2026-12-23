@@ -438,6 +438,45 @@ impl VisaoConflito {
             )
     }
 
+    /// As faixas entre o topo e o texto: o que impede ou orienta a resolução, e os `n` trechos a escolher.
+    fn situacao(&self, c: &Conflict, malformado: bool, n: usize, cx: &mut Context<Self>) -> Vec<gpui_kit::Div> {
+        let remocao = c.ours.is_none() || c.theirs.is_none();
+        let ausente = c.worktree.is_none();
+        let mut faixas = Vec::new();
+        if self.arquivo_sujo {
+            faixas.push(faixa().items_center().h(px(28.)).child(texto(
+                "Este arquivo também está aberto no editor com alterações. Salve ou descarte antes de gravar a resolução.",
+                cor::signal_error(),
+            )));
+        }
+        if ausente {
+            faixas.push(self.restauro(c, cx));
+        } else if remocao {
+            faixas.push(faixa().items_center().py(px(4.)).child(texto(
+                "Um lado apagou o arquivo. Marcar como resolvido mantém o arquivo como está.",
+                cor::text_tertiary(),
+            )));
+        }
+        if remocao {
+            faixas.push(
+                faixa().items_center().py(px(4.)).child(
+                    botao("aceitar-remocao", "Aceitar a remoção", !self.bloqueado())
+                        .text_color(cor::signal_error())
+                        .on_click(cx.listener(|this, _, w, cx| this.aceitar_remocao(w, cx))),
+                ),
+            );
+        }
+        if !ausente && malformado {
+            faixas.push(faixa().py(px(6.)).child(texto(
+                "Marcadores de conflito incompletos: edite o texto final à mão.",
+                cor::text_tertiary(),
+            )));
+        } else if !ausente && n > 0 {
+            faixas.push(self.trechos(n, cx));
+        }
+        faixas
+    }
+
     /// O arquivo não existe na pasta: os botões que trazem de volta a versão de um lado.
     fn restauro(&self, c: &Conflict, cx: &mut Context<Self>) -> gpui_kit::Div {
         let bloq = self.bloqueado();
@@ -532,46 +571,10 @@ impl Render for VisaoConflito {
         let (pecas, malformado) = ler_conflito(&r.texto);
         let n = contar_blocos(&pecas);
         let marcadores = tem_marcadores(&r.texto);
-        let remocao = c.ours.is_none() || c.theirs.is_none();
-        let ausente = c.worktree.is_none();
         let bloq = self.bloqueado();
         let pode_marcar = !malformado && !marcadores && !bloq && !self.arquivo_sujo;
         let pode_salvar = r.sujo() && !bloq && !self.arquivo_sujo;
-        let mut corpo = raiz.child(self.topo(pode_salvar, pode_marcar, cx));
-        if self.arquivo_sujo {
-            corpo = corpo.child(faixa().items_center().h(px(28.)).child(texto(
-                "Este arquivo também está aberto no editor com alterações. Salve ou descarte antes de gravar a resolução.",
-                cor::signal_error(),
-            )));
-        }
-        if ausente {
-            corpo = corpo.child(self.restauro(c, cx));
-        }
-        if remocao && !ausente {
-            corpo = corpo.child(faixa().items_center().py(px(4.)).child(texto(
-                "Um lado apagou o arquivo. Marcar como resolvido mantém o arquivo como está.",
-                cor::text_tertiary(),
-            )));
-        }
-        if remocao {
-            corpo = corpo.child(
-                faixa().items_center().py(px(4.)).child(
-                    botao("aceitar-remocao", "Aceitar a remoção", !bloq)
-                        .text_color(cor::signal_error())
-                        .on_click(cx.listener(|this, _, w, cx| this.aceitar_remocao(w, cx))),
-                ),
-            );
-        }
-        if !ausente && malformado {
-            corpo = corpo.child(faixa().py(px(6.)).child(texto(
-                "Marcadores de conflito incompletos: edite o texto final à mão.",
-                cor::text_tertiary(),
-            )));
-        }
-        if !ausente && !malformado && n > 0 {
-            corpo = corpo.child(self.trechos(n, cx));
-        }
-        corpo.child(
+        raiz.child(self.topo(pode_salvar, pode_marcar, cx)).children(self.situacao(c, malformado, n, cx)).child(
             div()
                 .relative()
                 .flex()

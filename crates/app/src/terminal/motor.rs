@@ -5,6 +5,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 use orquestrador_core::core::projects::Projects;
+use orquestrador_core::trava::travar;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -67,11 +68,6 @@ impl Dimensions for Tamanho {
     fn columns(&self) -> usize {
         self.colunas
     }
-}
-
-/// Trava o mutex mesmo envenenado: um pânico noutra thread não deixa o terminal inteiro sem uso.
-pub(crate) fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Recolhe o que o emulador pede para fora: respostas ao programa (DSR, DA) e o título.

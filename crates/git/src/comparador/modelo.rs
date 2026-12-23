@@ -53,6 +53,7 @@ pub fn montar(patch: Patch) -> Modelo {
     let Patch { linhas, unidades, arquivo_novo, arquivo_removido } = patch;
     let n = linhas.len();
     let mut m = Modelo {
+        linhas,
         fileira_lado: vec![0; n],
         fileira_unificado: vec![0; n],
         enfase: vec![Vec::new(); n],
@@ -61,80 +62,74 @@ pub fn montar(patch: Patch) -> Modelo {
         arquivo_removido,
         ..Default::default()
     };
-    let lado_b = |c: Celula| if arquivo_removido { Celula::Nada } else { c };
-    // Unificado: uma fileira por linha; o aviso de fim sem quebra vem logo depois (dois no contexto, um por lado).
-    for (i, l) in linhas.iter().enumerate() {
-        m.fileira_unificado[i] = m.unificado.len();
-        m.unificado.push(Fileira { a: Celula::Linha(i), b: Celula::Nada });
-        if l.sem_quebra {
-            let k = if l.tipo == Tipo::Contexto { 2 } else { 1 };
-            for _ in 0..k {
-                m.unificado.push(Fileira { a: Celula::SemQuebra(l.tipo), b: Celula::Nada });
-            }
-        }
-    }
-    // Lado a lado, bloco por bloco: o aviso de fim sem quebra entra depois da última fileira do bloco.
+    m.montar_unificado();
     let mut i = 0;
     while i < n {
-        let bloco = linhas[i].bloco;
-        let mut fim = i;
-        while fim < n && linhas[fim].bloco == bloco {
-            fim += 1;
-        }
-        let (mut sem_d, mut sem_a) = (None, None);
-        let mut j = i;
-        while j < fim {
-            let l = &linhas[j];
-            if l.tipo == Tipo::Contexto {
-                m.fileira_lado[j] = m.lado.len();
-                m.lado.push(Fileira { a: Celula::Linha(j), b: lado_b(Celula::Linha(j)) });
-                if l.sem_quebra {
-                    sem_d = Some(Tipo::Contexto);
-                    sem_a = Some(Tipo::Contexto);
-                }
-                j += 1;
-                continue;
-            }
-            let mut k = j;
-            while k < fim && linhas[k].tipo != Tipo::Contexto {
-                k += 1;
-            }
-            let dels: Vec<usize> = (j..k).filter(|&x| linhas[x].tipo == Tipo::Removida).collect();
-            let adds: Vec<usize> = (j..k).filter(|&x| linhas[x].tipo == Tipo::Incluida).collect();
-            for p in 0..dels.len().max(adds.len()) {
-                let (d, a) = (dels.get(p).copied(), adds.get(p).copied());
-                for x in d.iter().chain(a.iter()) {
-                    m.fileira_lado[*x] = m.lado.len();
-                }
-                if d.is_some_and(|x| linhas[x].sem_quebra) {
-                    sem_d = Some(Tipo::Removida);
-                }
-                if a.is_some_and(|x| linhas[x].sem_quebra) {
-                    sem_a = Some(Tipo::Incluida);
-                }
-                m.lado.push(Fileira {
-                    a: d.map_or(Celula::Vazia, Celula::Linha),
-                    b: lado_b(a.map_or(Celula::Vazia, Celula::Linha)),
-                });
-                // O par removida × incluída ganha o realce por palavra nos dois modos.
-                if let (Some(d), Some(a)) = (d, a) {
-                    let (rd, ra) = palavras::realces(&linhas[d].texto, &linhas[a].texto);
-                    m.enfase[d] = rd;
-                    m.enfase[a] = ra;
-                }
-            }
-            j = k;
-        }
-        if sem_d.is_some() || sem_a.is_some() {
-            m.lado.push(Fileira {
-                a: sem_d.map_or(Celula::Vazia, Celula::SemQuebra),
-                b: lado_b(sem_a.map_or(Celula::Vazia, Celula::SemQuebra)),
-            });
-        }
+        let bloco = m.linhas[i].bloco;
+        let fim = (i..n).find(|&k| m.linhas[k].bloco != bloco).unwrap_or(n);
+        m.montar_bloco(i..fim);
         i = fim;
     }
-    m.linhas = linhas;
     m
+}
+
+/// A montagem das fileiras.
+impl Modelo {
+    /// Unificado: uma fileira por linha; o aviso de fim sem quebra vem logo depois (dois no contexto, um por lado).
+    fn montar_unificado(&mut self) {
+        for (i, l) in self.linhas.iter().enumerate() {
+            self.fileira_unificado[i] = self.unificado.len();
+            self.unificado.push(Fileira { a: Celula::Linha(i), b: Celula::Nada });
+            if l.sem_quebra {
+                let avisos = if l.tipo == Tipo::Contexto { 2 } else { 1 };
+                self.unificado.extend(std::iter::repeat_n(Fileira { a: Celula::SemQuebra(l.tipo), b: Celula::Nada }, avisos));
+            }
+        }
+    }
+
+    /// Um bloco do lado a lado: o aviso de fim sem quebra entra depois da última fileira dele.
+    fn montar_bloco(&mut self, bloco: Range<usize>) {
+        let mut i = bloco.start;
+        while i < bloco.end {
+            if self.linhas[i].tipo == Tipo::Contexto {
+                self.fileira_lado[i] = self.lado.len();
+                self.por_no_lado(Celula::Linha(i), Celula::Linha(i));
+                i += 1;
+                continue;
+            }
+            let fim = (i..bloco.end).find(|&k| self.linhas[k].tipo == Tipo::Contexto).unwrap_or(bloco.end);
+            self.parear(i..fim);
+            i = fim;
+        }
+        // `fora` é o tipo de linha que o lado não tem.
+        let aviso = |fora: Tipo| self.linhas[bloco.clone()].iter().rfind(|l| l.sem_quebra && l.tipo != fora).map(|l| l.tipo);
+        let (antigo, novo) = (aviso(Tipo::Incluida), aviso(Tipo::Removida));
+        if antigo.is_some() || novo.is_some() {
+            self.por_no_lado(antigo.map_or(Celula::Vazia, Celula::SemQuebra), novo.map_or(Celula::Vazia, Celula::SemQuebra));
+        }
+    }
+
+    /// Um trecho de mudança: a k-ésima remoção ao lado da k-ésima inclusão.
+    fn parear(&mut self, trecho: Range<usize>) {
+        let do_tipo = |t: Tipo| -> Vec<usize> { trecho.clone().filter(|&x| self.linhas[x].tipo == t).collect() };
+        let (removidas, incluidas) = (do_tipo(Tipo::Removida), do_tipo(Tipo::Incluida));
+        for p in 0..removidas.len().max(incluidas.len()) {
+            let (d, a) = (removidas.get(p).copied(), incluidas.get(p).copied());
+            for x in d.iter().chain(a.iter()) {
+                self.fileira_lado[*x] = self.lado.len();
+            }
+            self.por_no_lado(d.map_or(Celula::Vazia, Celula::Linha), a.map_or(Celula::Vazia, Celula::Linha));
+            // O par removida × incluída ganha o realce por palavra nos dois modos.
+            if let (Some(d), Some(a)) = (d, a) {
+                (self.enfase[d], self.enfase[a]) = palavras::realces(&self.linhas[d].texto, &self.linhas[a].texto);
+            }
+        }
+    }
+
+    fn por_no_lado(&mut self, a: Celula, b: Celula) {
+        let b = if self.arquivo_removido { Celula::Nada } else { b };
+        self.lado.push(Fileira { a, b });
+    }
 }
 
 impl Modelo {

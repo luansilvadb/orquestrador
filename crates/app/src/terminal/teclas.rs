@@ -23,6 +23,30 @@ fn controle(c: char) -> Option<u8> {
     }
 }
 
+/// O Alt vai como um ESC antes da tecla.
+fn com_alt(k: &Keystroke, mut b: Vec<u8>) -> Vec<u8> {
+    if k.modifiers.alt {
+        b.insert(0, 0x1b);
+    }
+    b
+}
+
+/// Um caractere com Ctrl ou com Alt; sem eles, e com os dois, ele vem pela entrada de texto.
+fn com_modificador(k: &Keystroke) -> Option<Vec<u8>> {
+    let mut chars = k.key.chars();
+    let c = match (chars.next()?, chars.next()) {
+        (c, None) => c,
+        _ if k.key == "space" => ' ',
+        _ => return None,
+    };
+    match (k.modifiers.control, k.modifiers.alt) {
+        (true, false) => controle(c.to_ascii_lowercase()).map(|b| vec![b]),
+        (false, true) => Some(com_alt(k, k.key_char.clone().unwrap_or_else(|| c.to_string()).into_bytes())),
+        // Ctrl+Alt é o AltGr no Windows.
+        _ => None,
+    }
+}
+
 /// `None` deixa a tecla para a entrada de texto.
 pub fn sequencia(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = k.modifiers;
@@ -46,19 +70,13 @@ pub fn sequencia(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
             None => format!("\x1bO{final_}").into_bytes(),
         }
     };
-    let com_alt = |mut b: Vec<u8>| {
-        if m.alt {
-            b.insert(0, 0x1b);
-        }
-        b
-    };
     let seq = match k.key.as_str() {
-        "enter" => com_alt(vec![b'\r']),
-        "backspace" if m.control => com_alt(vec![0x08]),
-        "backspace" => com_alt(vec![0x7f]),
+        "enter" => com_alt(k, vec![b'\r']),
+        "backspace" if m.control => com_alt(k, vec![0x08]),
+        "backspace" => com_alt(k, vec![0x7f]),
         "tab" if m.shift => b"\x1b[Z".to_vec(),
-        "tab" => com_alt(vec![b'\t']),
-        "escape" => com_alt(vec![0x1b]),
+        "tab" => com_alt(k, vec![b'\t']),
+        "escape" => com_alt(k, vec![0x1b]),
         "up" => csi("A"),
         "down" => csi("B"),
         "right" => csi("C"),
@@ -81,26 +99,7 @@ pub fn sequencia(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         "f10" => til(21),
         "f11" => til(23),
         "f12" => til(24),
-        tecla => {
-            let mut chars = tecla.chars();
-            let c = chars.next()?;
-            if chars.next().is_some() && tecla != "space" {
-                return None;
-            }
-            let c = if tecla == "space" { ' ' } else { c };
-            // Ctrl+Alt é o AltGr no Windows: o caractere vem pela entrada de texto.
-            if m.control && m.alt {
-                return None;
-            }
-            if m.control {
-                return controle(c.to_ascii_lowercase()).map(|b| vec![b]);
-            }
-            if m.alt {
-                let texto = k.key_char.clone().unwrap_or_else(|| c.to_string());
-                return Some(com_alt(texto.into_bytes()));
-            }
-            return None;
-        }
+        _ => return com_modificador(k),
     };
     Some(seq)
 }

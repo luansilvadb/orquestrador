@@ -124,6 +124,29 @@ struct Relatorio {
     fora: Vec<String>,
 }
 
+impl Relatorio {
+    /// O que foi trocado, o que falhou e o que ficou de fora, com a cor de cada mensagem.
+    fn mensagens(&self) -> Vec<(String, Hsla)> {
+        let mut saida = Vec::new();
+        if self.arquivos > 0 {
+            let por = if self.substituto.is_empty() { "nada (apagadas)".to_string() } else { format!("“{}”", self.substituto) };
+            let texto = format!(
+                "{} em {} por {por}.",
+                logica::plural(self.trocadas, "ocorrência substituída", "ocorrências substituídas"),
+                logica::plural(self.arquivos, "arquivo", "arquivos")
+            );
+            saida.push((texto, cor::text_secondary()));
+        }
+        for (c, e) in &self.erros {
+            saida.push((if c.is_empty() { e.clone() } else { format!("{c}: {e}") }, cor::signal_error()));
+        }
+        if !self.fora.is_empty() {
+            saida.push((format!("Ficaram de fora: {}.", self.fora.join("; ")), cor::signal_warning()));
+        }
+        saida
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Modo {
     Depois,
@@ -1174,13 +1197,28 @@ impl TelaPesquisa {
             )
     }
 
-    fn render_mensagens(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut n = 0usize;
-        let mut p = |t: String, c: Hsla| {
-            n += 1;
-            widgets::texto_pretty(("mensagem", n), t, tema::TEXTO_MENU, window, cx).text_color(c)
-        };
+    /// As mensagens da busca, da prévia e da última substituição, com a cor de cada uma.
+    fn mensagens(&self) -> Vec<(String, Hsla)> {
+        let mut saida = Vec::new();
         let status = self.status();
+        if !status.is_empty() {
+            saida.push((status, if self.erro.is_empty() { cor::text_secondary() } else { cor::signal_error() }));
+        }
+        if self.mostra_substituicao() && !self.erro_previa.is_empty() {
+            saida.push((self.erro_previa.clone(), cor::signal_error()));
+        }
+        if let Some(v) = self.previa_viva().filter(|v| v.dados.omitted_files > 0) {
+            let texto = format!(
+                "{} fora da prévia (limite). Não serão alterados.",
+                logica::plural(v.dados.omitted_files, "arquivo com ocorrência ficou", "arquivos com ocorrência ficaram")
+            );
+            saida.push((texto, cor::signal_warning()));
+        }
+        saida.extend(self.relatorio.iter().flat_map(Relatorio::mensagens));
+        saida
+    }
+
+    fn render_mensagens(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut el = div()
             .flex_none()
             .mt(px(-5.))
@@ -1190,68 +1228,40 @@ impl TelaPesquisa {
             .text_size(tema::TEXTO_MENU)
             .line_height(px(19.5))
             .text_color(cor::text_secondary());
-        if !status.is_empty() {
-            el = el.child(p(status, if self.erro.is_empty() { cor::text_secondary() } else { cor::signal_error() }));
+        for (i, (texto, cor)) in self.mensagens().into_iter().enumerate() {
+            el = el.child(widgets::texto_pretty(("mensagem", i + 1), texto, tema::TEXTO_MENU, window, cx).text_color(cor));
         }
-        if self.mostra_substituicao() && !self.erro_previa.is_empty() {
-            el = el.child(p(self.erro_previa.clone(), cor::signal_error()));
-        }
-        if let Some(v) = self.previa_viva().filter(|v| v.dados.omitted_files > 0) {
-            el = el.child(p(
-                format!(
-                    "{} fora da prévia (limite). Não serão alterados.",
-                    logica::plural(v.dados.omitted_files, "arquivo com ocorrência ficou", "arquivos com ocorrência ficaram")
-                ),
-                cor::signal_warning(),
-            ));
-        }
-        if let Some(r) = &self.relatorio {
-            if r.arquivos > 0 {
-                let por = if r.substituto.is_empty() { "nada (apagadas)".to_string() } else { format!("“{}”", r.substituto) };
-                el = el.child(p(
-                    format!(
-                        "{} em {} por {por}.",
-                        logica::plural(r.trocadas, "ocorrência substituída", "ocorrências substituídas"),
-                        logica::plural(r.arquivos, "arquivo", "arquivos")
-                    ),
-                    cor::text_secondary(),
-                ));
+        el.children(self.render_de_fora(cx))
+    }
+
+    /// Os arquivos que a busca não leu: a contagem, que abre e fecha a lista com o motivo de cada um.
+    fn render_de_fora(&self, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let r = self.resultados.as_ref().filter(|r| !r.skipped.is_empty())?;
+        let n = r.skipped.len() + r.skipped_omitted;
+        let aberto = self.fora_aberto;
+        let mut d = div().text_size(tema::TEXTO_LABEL).child(
+            div()
+                .id("fora")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.fora_aberto = !this.fora_aberto;
+                    cx.notify();
+                }))
+                .child(div().text_size(px(9.)).child(if aberto { "▼" } else { "▶" }))
+                .child(format!("{} de fora", logica::plural(n, "arquivo ficou", "arquivos ficaram"))),
+        );
+        if aberto {
+            for s in &r.skipped {
+                d = d.child(div().truncate().child(format!("{}: {}", s.path, logica::motivo(s.reason))));
             }
-            for (c, e) in &r.erros {
-                el = el.child(p(if c.is_empty() { e.clone() } else { format!("{c}: {e}") }, cor::signal_error()));
-            }
-            if !r.fora.is_empty() {
-                el = el.child(p(format!("Ficaram de fora: {}.", r.fora.join("; ")), cor::signal_warning()));
+            if r.skipped_omitted > 0 {
+                d = d.child(format!("e mais {}", r.skipped_omitted));
             }
         }
-        if let Some(r) = self.resultados.clone().filter(|r| !r.skipped.is_empty()) {
-            let n = r.skipped.len() + r.skipped_omitted;
-            let aberto = self.fora_aberto;
-            let mut d = div().text_size(tema::TEXTO_LABEL).child(
-                div()
-                    .id("fora")
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.fora_aberto = !this.fora_aberto;
-                        cx.notify();
-                    }))
-                    .child(div().text_size(px(9.)).child(if aberto { "▼" } else { "▶" }))
-                    .child(format!("{} de fora", logica::plural(n, "arquivo ficou", "arquivos ficaram"))),
-            );
-            if aberto {
-                for s in &r.skipped {
-                    d = d.child(div().truncate().child(format!("{}: {}", s.path, logica::motivo(s.reason))));
-                }
-                if r.skipped_omitted > 0 {
-                    d = d.child(format!("e mais {}", r.skipped_omitted));
-                }
-            }
-            el = el.child(d);
-        }
-        el
+        Some(d)
     }
 
     fn render_linha(&self, i: usize, linha: &Linha, lista_com_foco: bool, cx: &mut Context<Self>) -> AnyElement {

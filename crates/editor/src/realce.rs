@@ -15,7 +15,7 @@ use syntect::highlighting::{
     Color, FontStyle as Estilo, HighlightIterator, HighlightState, Highlighter, ScopeSelectors, StyleModifier, Theme, ThemeItem,
     ThemeSettings,
 };
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet};
 
 /// Acima disto (caracteres), o arquivo fica sem cor, como o `LIMIT` do Shiki e o `COLOR_LIMIT` do editor.
 pub const LIMITE_COR: usize = 200_000;
@@ -222,82 +222,20 @@ struct Linha {
 
 /// Cores de uma linha (`linha` com o fim de linha), em deslocamentos relativos a ela, avançando o estado.
 fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
-    let fixos = &*ESCOPOS;
     let util = linha.trim_end_matches(['\n', '\r']).len();
-    let mut da_linha: Trechos = Vec::new();
-    let ops = match estado.parse.as_mut().map(|p| p.parse_line(linha, &SINTAXES)) {
-        Some(Ok(ops)) => Some(ops),
-        Some(Err(_)) => {
+    let ops = estado.parse.as_mut().and_then(|p| p.parse_line(linha, &SINTAXES).ok());
+    let (marcas, mut da_linha) = match &ops {
+        Some(ops) => {
+            let marcas = Marcas::da_linha(ops, estado.tema.path.clone(), linha.len());
+            (marcas, cores_do_tema(&mut estado.tema, ops, linha, util))
+        }
+        None => {
+            // Sem gramática, ou com uma linha que o parser recusou: dali em diante o texto fica sem ela.
             estado.parse = None;
-            None
+            Default::default()
         }
-        None => None,
     };
-    // Faixas de string/comentário da linha, onde os colchetes não contam.
-    let mut fora: Vec<Range<usize>> = Vec::new();
-    let mut listas: Vec<Range<usize>> = Vec::new();
-    let mut sem_realce: Vec<Range<usize>> = Vec::new();
-    if let Some(ops) = &ops {
-        let mut pilha = estado.tema.path.clone();
-        let mut cursor = 0;
-        // No `.env`, o valor depois do `=` é texto para os pares.
-        let mut valor = false;
-        // O último bloco embutido consultado e se a gramática dele está carregada.
-        let mut ultimo_embutido: Option<(Scope, bool)> = None;
-        let mut marcar = |a: usize, b: usize, pilha: &ScopeStack| {
-            if a >= b {
-                return;
-            }
-            let escopos = pilha.as_slice();
-            if valor {
-                fora.push(a..b);
-            } else if escopos.iter().any(|e| fixos.atribuicao_env.is_prefix_of(*e)) {
-                valor = true;
-            }
-            // Dentro de `${…}` da template string os colchetes voltam a contar.
-            let texto = escopos.iter().rposition(|e| fixos.string.is_prefix_of(*e) || fixos.comentario.is_prefix_of(*e));
-            let expressao = escopos.iter().rposition(|e| fixos.template.is_prefix_of(*e));
-            if texto.is_some_and(|t| expressao.is_none_or(|x| x < t)) {
-                fora.push(a..b);
-            }
-            if escopos.iter().any(|e| fixos.lista.is_prefix_of(*e)) {
-                listas.push(a..b);
-            }
-            if let Some(&e) = escopos.iter().find(|e| fixos.embutido.is_prefix_of(**e)) {
-                let carregada = match ultimo_embutido {
-                    Some((ultimo, c)) if ultimo == e => c,
-                    _ => {
-                        let c = embutida_carregada(e.build_string().trim_start_matches("meta.embedded.block."));
-                        ultimo_embutido = Some((e, c));
-                        c
-                    }
-                };
-                if !carregada {
-                    sem_realce.push(a..b);
-                }
-            }
-        };
-        for (i, op) in ops {
-            marcar(cursor, *i, &pilha);
-            let _ = pilha.apply(op);
-            cursor = *i;
-        }
-        marcar(cursor, linha.len(), &pilha);
-        let mut pos = 0;
-        for (st, pedaco) in HighlightIterator::new(&mut estado.tema, ops, linha, &REALCADOR) {
-            let fim = pos + pedaco.len();
-            let alcance = pos..fim.min(util).max(pos);
-            if !alcance.is_empty() {
-                let e = estilo(st);
-                match da_linha.last_mut() {
-                    Some((r, s)) if r.end == alcance.start && *s == e => r.end = alcance.end,
-                    _ => da_linha.push((alcance, e)),
-                }
-            }
-            pos = fim;
-        }
-    }
-    for r in sem_realce {
+    for r in marcas.sem_realce {
         let r = r.start..r.end.min(util);
         if !r.is_empty() {
             cortar(&mut da_linha, r.clone());
@@ -305,40 +243,125 @@ fn colorir_linha(estado: &mut Estado, linha: &str) -> Trechos {
         }
     }
     // Colchetes, como o caminho "pares lidos do texto" de bracket-colors.ts.
-    let abertos = &mut estado.abertos;
+    let fora = &marcas.fora;
     for (i, b) in linha.bytes().enumerate() {
         // As faixas de `fora` vêm em ordem (e só se repetem iguais): basta a primeira que termina depois de `i`.
         if !crate::par::COLCHETES.contains(&b) || fora.get(fora.partition_point(|r| r.end <= i)).is_some_and(|r| r.start <= i) {
             continue;
         }
-        let cor = match b {
-            b'(' | b'[' | b'{' => {
-                let n = abertos.len();
-                abertos.push((b, n));
-                gpui::rgb(NIVEIS[n % 3]).into()
-            }
-            _ => {
-                let abre = match b {
-                    b')' => b'(',
-                    b']' => b'[',
-                    _ => b'{',
-                };
-                match abertos.iter().rposition(|(c, _)| *c == abre) {
-                    Some(topo) => {
-                        let n = abertos[topo].1;
-                        abertos.truncate(topo);
-                        gpui::rgb(NIVEIS[n % 3]).into()
-                    }
-                    None => cor_inesperado(),
-                }
-            }
-        };
-        sobrepor(&mut da_linha, i..i + 1, cor);
+        sobrepor(&mut da_linha, i..i + 1, cor_do_colchete(&mut estado.abertos, b));
     }
-    for r in listas {
+    for r in marcas.listas {
         sobrepor(&mut da_linha, r, cor_lista());
     }
     da_linha
+}
+
+/// As faixas de uma linha que não ficam só com a cor do tema.
+#[derive(Default)]
+struct Marcas {
+    /// String, comentário e valor do `.env`, onde os colchetes não contam.
+    fora: Vec<Range<usize>>,
+    /// Marcador de lista do Markdown.
+    listas: Vec<Range<usize>>,
+    /// Bloco embutido de uma gramática que não está carregada.
+    sem_realce: Vec<Range<usize>>,
+    /// No `.env`, o valor depois do `=` é texto para os pares.
+    valor: bool,
+    /// O último bloco embutido consultado e se a gramática dele está carregada.
+    ultimo_embutido: Option<(Scope, bool)>,
+}
+
+impl Marcas {
+    /// As da linha de `tamanho` bytes em que o parser achou `ops`, a partir da pilha de escopos do começo dela.
+    fn da_linha(ops: &[(usize, ScopeStackOp)], mut pilha: ScopeStack, tamanho: usize) -> Marcas {
+        let mut marcas = Marcas::default();
+        let mut cursor = 0;
+        for (i, op) in ops {
+            marcas.marcar(cursor..*i, pilha.as_slice());
+            let _ = pilha.apply(op);
+            cursor = *i;
+        }
+        marcas.marcar(cursor..tamanho, pilha.as_slice());
+        marcas
+    }
+
+    fn marcar(&mut self, faixa: Range<usize>, escopos: &[Scope]) {
+        if faixa.is_empty() {
+            return;
+        }
+        let fixos = &*ESCOPOS;
+        if self.valor {
+            self.fora.push(faixa.clone());
+        } else if escopos.iter().any(|e| fixos.atribuicao_env.is_prefix_of(*e)) {
+            self.valor = true;
+        }
+        // Dentro de `${…}` da template string os colchetes voltam a contar.
+        let texto = escopos.iter().rposition(|e| fixos.string.is_prefix_of(*e) || fixos.comentario.is_prefix_of(*e));
+        let expressao = escopos.iter().rposition(|e| fixos.template.is_prefix_of(*e));
+        if texto.is_some_and(|t| expressao.is_none_or(|x| x < t)) {
+            self.fora.push(faixa.clone());
+        }
+        if escopos.iter().any(|e| fixos.lista.is_prefix_of(*e)) {
+            self.listas.push(faixa.clone());
+        }
+        if escopos.iter().find(|e| fixos.embutido.is_prefix_of(**e)).is_some_and(|&e| !self.carregada(e)) {
+            self.sem_realce.push(faixa);
+        }
+    }
+
+    /// Se a gramática do bloco `embutido` está carregada.
+    fn carregada(&mut self, embutido: Scope) -> bool {
+        match self.ultimo_embutido {
+            Some((ultimo, carregada)) if ultimo == embutido => carregada,
+            _ => {
+                let carregada = embutida_carregada(embutido.build_string().trim_start_matches("meta.embedded.block."));
+                self.ultimo_embutido = Some((embutido, carregada));
+                carregada
+            }
+        }
+    }
+}
+
+/// As cores do tema até `util` (sem o fim de linha), juntando os pedaços vizinhos do mesmo estilo.
+fn cores_do_tema(tema: &mut HighlightState, ops: &[(usize, ScopeStackOp)], linha: &str, util: usize) -> Trechos {
+    let mut trechos = Trechos::new();
+    let mut pos = 0;
+    for (st, pedaco) in HighlightIterator::new(tema, ops, linha, &REALCADOR) {
+        let fim = pos + pedaco.len();
+        let alcance = pos..fim.min(util).max(pos);
+        if !alcance.is_empty() {
+            let e = estilo(st);
+            match trechos.last_mut() {
+                Some((r, s)) if r.end == alcance.start && *s == e => r.end = alcance.end,
+                _ => trechos.push((alcance, e)),
+            }
+        }
+        pos = fim;
+    }
+    trechos
+}
+
+/// A cor do colchete `b` pelo nível dele; o que abre entra em `abertos`, e o que fecha tira o par de lá.
+fn cor_do_colchete(abertos: &mut Vec<(u8, usize)>, b: u8) -> Hsla {
+    let abre = match b {
+        b'(' | b'[' | b'{' => {
+            let n = abertos.len();
+            abertos.push((b, n));
+            return cor_do_nivel(n);
+        }
+        b')' => b'(',
+        b']' => b'[',
+        _ => b'{',
+    };
+    let Some(topo) = abertos.iter().rposition(|(c, _)| *c == abre) else { return cor_inesperado() };
+    let n = abertos[topo].1;
+    abertos.truncate(topo);
+    cor_do_nivel(n)
+}
+
+fn cor_do_nivel(n: usize) -> Hsla {
+    gpui::rgb(NIVEIS[n % 3]).into()
 }
 
 pub(crate) fn acima_do_limite(texto: &Rope) -> bool {

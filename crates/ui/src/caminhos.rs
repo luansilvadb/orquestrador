@@ -14,15 +14,6 @@ pub fn nome_arquivo(caminho: &str) -> &str {
     dividir(caminho).1
 }
 
-/// Junta pasta e nome num caminho relativo ao projeto (pasta vazia é a raiz).
-pub fn juntar(pasta: &str, nome: &str) -> String {
-    if pasta.is_empty() {
-        nome.to_string()
-    } else {
-        format!("{pasta}/{nome}")
-    }
-}
-
 /// Caminho absoluto: unidade (`C:\` ou `C:/`), UNC (`\\`) ou raiz (`/`).
 pub fn eh_absoluto(caminho: &str) -> bool {
     let b = caminho.as_bytes();
@@ -134,12 +125,6 @@ mod testes {
         assert_eq!(dividir("a.rs"), ("", "a.rs"));
         assert_eq!(nome_arquivo("src/lib/a.rs"), "a.rs");
         assert_eq!(nome_arquivo("a.rs"), "a.rs");
-    }
-
-    #[test]
-    fn junta_pasta_e_nome() {
-        assert_eq!(juntar("", "a.rs"), "a.rs");
-        assert_eq!(juntar("src/lib", "a.rs"), "src/lib/a.rs");
     }
 
     #[test]

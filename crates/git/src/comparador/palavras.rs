@@ -67,91 +67,95 @@ struct Caminho {
     ultimo: Option<usize>,
 }
 
+/// Os caminhos do Myers sobre as fichas dos dois lados.
+struct Busca<'a> {
+    antigas: &'a [&'a str],
+    novas: &'a [&'a str],
+    nos: Vec<No>,
+}
+
+impl Busca<'_> {
+    /// Anda pelas fichas iguais à frente de `c`, na `diagonal`; devolve onde ele fica no lado novo.
+    fn extrair(&mut self, c: &mut Caminho, diagonal: isize) -> isize {
+        let novo = c.antigo - diagonal;
+        let (antigas, novas) = (&self.antigas[(c.antigo + 1) as usize..], &self.novas[(novo + 1) as usize..]);
+        let comuns = novas.iter().zip(antigas).take_while(|(n, a)| n == a).count();
+        if comuns > 0 {
+            self.nos.push(No { comp: Componente { n: comuns, incluida: false, removida: false }, anterior: c.ultimo });
+            c.ultimo = Some(self.nos.len() - 1);
+        }
+        c.antigo += comuns as isize;
+        novo + comuns as isize
+    }
+
+    /// O caminho `c` com mais uma ficha incluída ou removida.
+    fn somar(&mut self, c: Caminho, removida: bool) -> Caminho {
+        let incluida = !removida;
+        let (n, anterior) = match c.ultimo.map(|i| self.nos[i]) {
+            Some(u) if u.comp.incluida == incluida && u.comp.removida == removida => (u.comp.n + 1, u.anterior),
+            _ => (1, c.ultimo),
+        };
+        self.nos.push(No { comp: Componente { n, incluida, removida }, anterior });
+        Caminho { antigo: c.antigo + isize::from(removida), ultimo: Some(self.nos.len() - 1) }
+    }
+
+    /// O passo até a diagonal `d`: da de baixo, removendo uma ficha, ou da de cima, incluindo uma. `None` se nenhum cabe.
+    fn avancar(&mut self, de_baixo: Option<Caminho>, de_cima: Option<Caminho>, d: isize) -> Option<Caminho> {
+        let (n_novo, n_antigo) = (self.novas.len() as isize, self.antigas.len() as isize);
+        let remover = de_baixo.filter(|c| c.antigo + 1 < n_antigo);
+        let incluir = de_cima.filter(|c| (0..n_novo).contains(&(c.antigo - d)));
+        match (remover, incluir) {
+            (Some(r), Some(i)) if r.antigo < i.antigo => Some(self.somar(i, false)),
+            (Some(r), _) => Some(self.somar(r, true)),
+            (None, Some(i)) => Some(self.somar(i, false)),
+            (None, None) => None,
+        }
+    }
+
+    /// Os componentes do caminho que acaba no nó `ultimo`, do começo ao fim.
+    fn construir(&self, ultimo: Option<usize>) -> Vec<Componente> {
+        let mut v: Vec<Componente> =
+            std::iter::successors(ultimo, |&i| self.nos[i].anterior).map(|i| self.nos[i].comp).collect();
+        v.reverse();
+        v
+    }
+}
+
 /// O `Diff.diffWithOptionsObj` do jsdiff, com os mesmos desempates, sobre fichas já separadas.
 pub fn componentes(antigas: &[&str], novas: &[&str]) -> Vec<Componente> {
     let (n_novo, n_antigo) = (novas.len() as isize, antigas.len() as isize);
-    let mut nos: Vec<No> = Vec::new();
-    let max = (n_novo + n_antigo) as usize;
+    let max = n_novo + n_antigo;
+    let mut busca = Busca { antigas, novas, nos: Vec::new() };
     // `bestPath[k]` com k de -max a max.
-    let mut melhor: Vec<Option<Caminho>> = vec![None; 2 * max + 3];
-    let ix = |k: isize| (k + max as isize + 1) as usize;
-    let extrair = |c: &mut Caminho, diagonal: isize, nos: &mut Vec<No>| -> isize {
-        let mut antigo = c.antigo;
-        let mut novo = antigo - diagonal;
-        let mut comuns = 0;
-        while novo + 1 < n_novo && antigo + 1 < n_antigo && novas[(novo + 1) as usize] == antigas[(antigo + 1) as usize] {
-            novo += 1;
-            antigo += 1;
-            comuns += 1;
-        }
-        if comuns > 0 {
-            nos.push(No { comp: Componente { n: comuns, incluida: false, removida: false }, anterior: c.ultimo });
-            c.ultimo = Some(nos.len() - 1);
-        }
-        c.antigo = antigo;
-        novo
-    };
-    let construir = |ultimo: Option<usize>, nos: &[No]| -> Vec<Componente> {
-        let mut v = Vec::new();
-        let mut a = ultimo;
-        while let Some(i) = a {
-            v.push(nos[i].comp);
-            a = nos[i].anterior;
-        }
-        v.reverse();
-        v
-    };
+    let mut melhor: Vec<Option<Caminho>> = vec![None; 2 * max as usize + 3];
+    let ix = |k: isize| (k + max + 1) as usize;
     let mut inicio = Caminho { antigo: -1, ultimo: None };
-    let novo = extrair(&mut inicio, 0, &mut nos);
+    let novo = busca.extrair(&mut inicio, 0);
     if inicio.antigo + 1 >= n_antigo && novo + 1 >= n_novo {
-        return construir(inicio.ultimo, &nos);
+        return busca.construir(inicio.ultimo);
     }
     melhor[ix(0)] = Some(inicio);
-    let somar = |c: Caminho, incluida: bool, removida: bool, passo: isize, nos: &mut Vec<No>| -> Caminho {
-        match c.ultimo.map(|i| nos[i]) {
-            Some(u) if u.comp.incluida == incluida && u.comp.removida == removida => {
-                nos.push(No { comp: Componente { n: u.comp.n + 1, incluida, removida }, anterior: u.anterior });
-            }
-            _ => nos.push(No { comp: Componente { n: 1, incluida, removida }, anterior: c.ultimo }),
-        }
-        Caminho { antigo: c.antigo + passo, ultimo: Some(nos.len() - 1) }
-    };
     let (mut min_d, mut max_d) = (isize::MIN, isize::MAX);
-    let mut edicao: isize = 1;
-    while edicao as usize <= max {
+    for edicao in 1..=max {
         let mut d = min_d.max(-edicao);
         while d <= max_d.min(edicao) {
-            let remover = melhor[ix(d - 1)].take();
-            let incluir = melhor[ix(d + 1)];
-            let pode_incluir = incluir.is_some_and(|c| {
-                let novo = c.antigo - d;
-                0 <= novo && novo < n_novo
-            });
-            let pode_remover = remover.is_some_and(|c| c.antigo + 1 < n_antigo);
-            if !pode_incluir && !pode_remover {
-                melhor[ix(d)] = None;
-                d += 2;
-                continue;
-            }
-            let mut base = if !pode_remover || (pode_incluir && remover.unwrap().antigo < incluir.unwrap().antigo) {
-                somar(incluir.unwrap(), true, false, 0, &mut nos)
-            } else {
-                somar(remover.unwrap(), false, true, 1, &mut nos)
-            };
-            let novo = extrair(&mut base, d, &mut nos);
-            if base.antigo + 1 >= n_antigo && novo + 1 >= n_novo {
-                return construir(base.ultimo, &nos);
-            }
-            melhor[ix(d)] = Some(base);
-            if base.antigo + 1 >= n_antigo {
-                max_d = max_d.min(d - 1);
-            }
-            if novo + 1 >= n_novo {
-                min_d = min_d.max(d + 1);
+            let (de_baixo, de_cima) = (melhor[ix(d - 1)].take(), melhor[ix(d + 1)]);
+            melhor[ix(d)] = busca.avancar(de_baixo, de_cima, d);
+            if let Some(caminho) = &mut melhor[ix(d)] {
+                let novo = busca.extrair(caminho, d);
+                let (fim_antigo, fim_novo) = (caminho.antigo + 1 >= n_antigo, novo + 1 >= n_novo);
+                if fim_antigo && fim_novo {
+                    return busca.construir(caminho.ultimo);
+                }
+                if fim_antigo {
+                    max_d = max_d.min(d - 1);
+                }
+                if fim_novo {
+                    min_d = min_d.max(d + 1);
+                }
             }
             d += 2;
         }
-        edicao += 1;
     }
     Vec::new()
 }

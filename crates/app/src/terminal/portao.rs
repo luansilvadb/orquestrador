@@ -1,11 +1,11 @@
 //! O portão de abertura: no instalado, antes de liberar o uso, os dois CLIs são garantidos (`clis::garantir_todos`), com
 //! o andamento na tela (porte de update.rs e da tela `Screen` do App.tsx). O build de desenvolvimento libera direto.
-use orquestrador_ui::widgets::{self as ui, Variante};
+use orquestrador_ui::widgets::{self as ui, suave, Variante};
 use crate::tema::{self, cor};
 use gpui_kit::TestSupportExt;
 use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, size, App, Bounds, FontWeight, Hsla, MouseButton, PathBuilder,
-    Pixels, Window,
+    Pixels, Point, Window,
 };
 use crate::estado::AvisosDispensados;
 use orquestrador_core::clis::{Andamento, Aviso, Cli, Passo};
@@ -238,11 +238,6 @@ pub fn tela(
 
 // ---------- a marca animada do index.html ----------
 
-/// `cubic-bezier(.2, .8, .2, 1)` aproximada: sai rápido e assenta.
-fn suave(t: f32) -> f32 {
-    1. - (1. - t.clamp(0., 1.)).powi(3)
-}
-
 /// Interpola nos quadros-chave `(fração, valor)`, com a curva entre eles.
 fn quadros(t: f32, chaves: &[(f32, f32)]) -> f32 {
     for par in chaves.windows(2) {
@@ -264,16 +259,24 @@ struct Marca {
     erro: bool,
 }
 
-fn pintar_marca(b: Bounds<Pixels>, inicio: Instant, Marca { parada, erro }: Marca, window: &mut Window) {
-    let ms = if parada { 0. } else { inicio.elapsed().as_secs_f32() * 1000. };
-    let escala = f32::from(b.size.width) / 200.;
-    let p = |x: f32, y: f32| point(b.origin.x + px((x - 28.) * escala), b.origin.y + px((y - 28.) * escala));
-    let tinta: Hsla = gpui_kit::rgb(0xeceae4).into();
-    let hub = (73.9, 182.1);
-    let raizes = [((73.9, 59.1), 200.), ((156.3, 91.1), 360.), ((196.3, 169.2), 520.)];
-    let circulo = |window: &mut Window, (x, y): (f32, f32), r: f32, cor: Hsla| {
-        let c = p(x, y);
-        let r = px(r * escala);
+/// O desenho da marca na tela: as medidas são as do SVG dela, que tem 200 de lado e começa em (28, 28).
+struct Desenho {
+    origem: Point<Pixels>,
+    escala: f32,
+    tinta: Hsla,
+}
+
+impl Desenho {
+    /// O centro da marca, de onde saem os ramos.
+    const CENTRO: (f32, f32) = (73.9, 182.1);
+
+    fn ponto(&self, (x, y): (f32, f32)) -> Point<Pixels> {
+        point(self.origem.x + px((x - 28.) * self.escala), self.origem.y + px((y - 28.) * self.escala))
+    }
+
+    fn circulo(&self, centro: (f32, f32), r: f32, cor: Hsla, window: &mut Window) {
+        let c = self.ponto(centro);
+        let r = px(r * self.escala);
         window.paint_quad(gpui_kit::quad(
             Bounds::new(point(c.x - r, c.y - r), size(r * 2., r * 2.)),
             r,
@@ -282,37 +285,45 @@ fn pintar_marca(b: Bounds<Pixels>, inicio: Instant, Marca { parada, erro }: Marc
             gpui_kit::transparent_black(),
             Default::default(),
         ));
-    };
-    for ((x, y), atraso) in raizes {
-        let t = if parada { 0.5 } else { (((ms - atraso).max(0.)) % CICLO) / CICLO };
-        let antes = !parada && ms < atraso;
-        let visivel = if antes { 0. } else { quadros(t, &[(0., 0.), (0.22, 1.), (0.70, 1.), (0.90, 0.), (1., 0.)]) };
+    }
+
+    /// Um ramo do centro até `ponta`, com o nó dela, na fração `t` do ciclo.
+    fn ramo(&self, ponta: (f32, f32), t: f32, window: &mut Window) {
+        let hub = Self::CENTRO;
+        let visivel = quadros(t, &[(0., 0.), (0.22, 1.), (0.70, 1.), (0.90, 0.), (1., 0.)]);
         if visivel > 0.01 {
-            let fim = (hub.0 + (x - hub.0) * visivel, hub.1 + (y - hub.1) * visivel);
-            let mut caminho = PathBuilder::stroke(px(19. * escala));
-            caminho.move_to(p(hub.0, hub.1));
-            caminho.line_to(p(fim.0, fim.1));
+            let fim = (hub.0 + (ponta.0 - hub.0) * visivel, hub.1 + (ponta.1 - hub.1) * visivel);
+            let mut caminho = PathBuilder::stroke(px(19. * self.escala));
+            caminho.move_to(self.ponto(hub));
+            caminho.line_to(self.ponto(fim));
             if let Ok(c) = caminho.build() {
-                window.paint_path(c, tinta);
+                window.paint_path(c, self.tinta);
             }
-            circulo(window, fim, 9.5, tinta);
+            self.circulo(fim, 9.5, self.tinta, window);
         }
-        let (op, esc) = if antes {
-            (0., 0.3)
-        } else {
-            (
-                quadros(t, &[(0., 0.), (0.16, 0.), (0.26, 1.), (0.60, 1.), (0.70, 0.), (1., 0.)]),
-                quadros(t, &[(0., 0.3), (0.16, 0.3), (0.26, 1.15), (0.32, 1.), (0.60, 1.), (0.70, 0.3), (1., 0.3)]),
-            )
-        };
-        if op > 0.01 {
-            circulo(window, (x, y), 23. * esc, tinta.opacity(op));
+        let opacidade = quadros(t, &[(0., 0.), (0.16, 0.), (0.26, 1.), (0.60, 1.), (0.70, 0.), (1., 0.)]);
+        let tamanho = quadros(t, &[(0., 0.3), (0.16, 0.3), (0.26, 1.15), (0.32, 1.), (0.60, 1.), (0.70, 0.3), (1., 0.3)]);
+        if opacidade > 0.01 {
+            self.circulo(ponta, 23. * tamanho, self.tinta.opacity(opacidade), window);
+        }
+    }
+}
+
+fn pintar_marca(b: Bounds<Pixels>, inicio: Instant, Marca { parada, erro }: Marca, window: &mut Window) {
+    let ms = if parada { 0. } else { inicio.elapsed().as_secs_f32() * 1000. };
+    let desenho = Desenho { origem: b.origin, escala: f32::from(b.size.width) / 200., tinta: gpui_kit::rgb(0xeceae4).into() };
+    // Cada ramo começa o ciclo no seu atraso; antes dele, não aparece.
+    for (ponta, atraso) in [((73.9, 59.1), 200.), ((156.3, 91.1), 360.), ((196.3, 169.2), 520.)] {
+        if parada {
+            desenho.ramo(ponta, 0.5, window);
+        } else if ms >= atraso {
+            desenho.ramo(ponta, ((ms - atraso) % CICLO) / CICLO, window);
         }
     }
     let pop = if erro { 0. } else if parada { 1. } else { (ms / 360.).min(1.) };
     let batida = if parada || ms < 360. { 1. } else { quadros(((ms - 360.) % CICLO) / CICLO, &[(0., 1.), (0.08, 1.1), (0.20, 1.), (1., 1.)]) };
     let laranja: Hsla = gpui_kit::rgb(0xf5a524).into();
-    circulo(window, hub, 36.5 * (0.4 + 0.6 * suave(pop)) * batida, laranja.opacity(suave(pop)));
+    desenho.circulo(Desenho::CENTRO, 36.5 * (0.4 + 0.6 * suave(pop)) * batida, laranja.opacity(suave(pop)), window);
     if !parada {
         window.request_animation_frame();
     }

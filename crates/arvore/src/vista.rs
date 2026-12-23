@@ -4,8 +4,8 @@
 //! colar pelo clipboard de arquivos do Windows. A lista se atualiza sozinha (1,5 s com a
 //! janela em foco, 10 s sem foco).
 use crate::modelo::{self, Arvore, Criando, Linha, Mods, TipoLinha};
-use orquestrador_ui::caminhos::{dividir, juntar, nome_arquivo, relativo_a, resto_sob, texto_caminho, TipoCopia};
-use orquestrador_core::ide::files::{self, DirListing, Entry, Exclusao, Falha, Moved};
+use orquestrador_ui::caminhos::{dividir, nome_arquivo, relativo_a, resto_sob, texto_caminho, TipoCopia};
+use orquestrador_core::ide::files::{self, juntar_rel, DirListing, Entry, Exclusao, Falha, Moved};
 use orquestrador_core::ide::git::GitFile;
 use orquestrador_core::platform;
 use orquestrador_ui::avisos::{self, Aviso};
@@ -140,15 +140,52 @@ struct VistaArrasto {
 /// Opacidade da imagem de arraste do Chromium (`kDragImageAlpha`).
 const OPACIDADE_ARRASTO: f32 = 0.75;
 
+/// Guias de recuo: uma linha de 1 px por nível, a 16 px + 8 px * nível.
+fn guias(nivel: usize) -> gpui_kit::Div {
+    let linha = |n: usize| div().absolute().top_0().bottom_0().left(px(RECUO * n as f32)).w(px(1.)).bg(cor_guia());
+    div().absolute().top_0().bottom_0().left(px(16.)).children((0..nivel).map(linha))
+}
+
+type LinhaDesenhada = gpui_kit::Stateful<gpui_kit::Div>;
+
+/// Os cliques de uma linha fora de edição.
+fn com_cliques(el: LinhaDesenhada, linha: &Linha, cx: &mut Context<Explorador>) -> LinhaDesenhada {
+    let (l1, l2, l3) = (linha.clone(), linha.clone(), linha.clone());
+    el.on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+        this.agarrado.set(ev.position);
+        cx.stop_propagation();
+        let m = ev.modifiers;
+        if l1.tipo == TipoLinha::Arquivo && !m.control && !m.shift && !m.platform {
+            cx.emit(EventoArvore::PreCarregar(l1.chave.clone()));
+        }
+        if this.menu.is_some() {
+            this.menu = None;
+            cx.notify();
+        }
+    }))
+    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+        let m = ev.modifiers();
+        if ev.click_count() >= 2 {
+            this.duplo_clique(&l2, cx);
+            return;
+        }
+        this.clicar_linha(&l2, Mods { ctrl: m.control || m.platform, shift: m.shift }, window, cx);
+    }))
+    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        this.clique_direito_linha(&l3, ev.position, window, cx);
+    }))
+}
+
+/// A seta de uma pasta, virada para baixo quando ela está aberta.
+fn seta(aberta: bool) -> gpui_kit::Svg {
+    let seta = icone("icons/chevron-right.svg", 14., cor::text_secondary());
+    if aberta { seta.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(0.25))) } else { seta }
+}
+
 impl Render for VistaArrasto {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let c = &self.copia;
-        let mut guias = div().absolute().top_0().bottom_0().left(px(16.));
-        for n in 0..c.nivel {
-            guias = guias.child(div().absolute().top_0().bottom_0().left(px(RECUO * n as f32)).w(px(1.)).bg(cor_guia()));
-        }
-        let seta = icone("icons/chevron-right.svg", 14., cor::text_secondary());
-        let seta = if c.aberta { seta.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(0.25))) } else { seta };
         div()
             .debug_selector(|| "arvore-arrasto".into())
             .relative()
@@ -174,7 +211,7 @@ impl Render for VistaArrasto {
                     .rounded(tema::RAIO_XS)
                     .bg(if c.selecionada { fundo_selecionado() } else { fundo_hover() }),
             )
-            .child(guias)
+            .child(guias(c.nivel))
             .child(
                 div()
                     .ml(px(8.))
@@ -184,7 +221,7 @@ impl Render for VistaArrasto {
                     .justify_center()
                     .w(px(16.))
                     .h(px(ALTURA_LINHA))
-                    .when(c.expansivel, |d| d.child(seta)),
+                    .when(c.expansivel, |d| d.child(seta(c.aberta))),
             )
             .child(img(c.icone.clone()).size(px(16.)).flex_none().mr(px(6.)))
             .child(
@@ -953,7 +990,7 @@ impl Explorador {
     fn colisao(&self, itens: &[String], dir: &str) -> Option<String> {
         itens
             .iter()
-            .map(|item| juntar(dir, nome_arquivo(item)))
+            .map(|item| juntar_rel(dir, nome_arquivo(item)))
             .find(|t| self.abas.iter().any(|p| resto_sob(t, p).is_some()))
             .map(|t| format!("Feche a aba aberta em “{t}” antes de mover ou colar aqui."))
     }
@@ -1059,7 +1096,7 @@ impl Explorador {
         self.criando = Some(CriandoItem { pasta, dir: dir.clone(), erro: String::new(), ocupado: false });
         self.mudou();
         self.preparar_campo("", 0, window, cx);
-        self.rolar_para = Some(format!("{}/", juntar(&dir, "\0novo")));
+        self.rolar_para = Some(format!("{}/", juntar_rel(&dir, "\0novo")));
         cx.notify();
     }
 
@@ -1749,50 +1786,24 @@ impl Explorador {
             .when(selecionada, |d| d.bg(fundo_selecionado()))
             .when(!selecionada && !editando, |d| d.group_hover(grupo.clone(), |s| s.bg(fundo_hover())));
 
-        // Guias de recuo: uma linha de 1 px por nível, a 16 px + 8 px * nível; aparecem com o ponteiro na árvore.
-        let mut guias = div().absolute().top_0().bottom_0().left(px(16.)).invisible().group_hover("arvore-painel", |s| s.visible());
-        for n in 0..linha.nivel {
-            guias = guias.child(div().absolute().top_0().bottom_0().left(px(RECUO * n as f32)).w(px(1.)).bg(cor_guia()));
-        }
-
-        let chave = linha.chave.clone();
-        let seta = {
-            let ic = icone("icons/chevron-right.svg", 14., cor::text_secondary());
-            let ic = if aberta { ic.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(0.25))) } else { ic };
-            let l = linha.clone();
-            div()
-                .id(SharedString::from(format!("arvore-seta-{i}")))
-                .ml(px(8.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .w(px(16.))
-                .h(px(ALTURA_LINHA))
-                .rounded(tema::RAIO_XS)
-                .when(!linha.expansivel, |d| d.invisible())
-                .when(linha.expansivel, |d| {
-                    d.hover(|s| s.bg(fundo_selecionado())).child(ic).on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.alternar(&l.chave, cx);
-                    }))
-                })
-        };
-
-        let icone_linha: AnyElement = match linha.tipo {
-            TipoLinha::Espera => div().mr(px(6.)).child(icone("icons/file.svg", 16., cor::text_secondary())).into_any_element(),
-            TipoLinha::Nova => {
-                let c = self.criando.as_ref();
-                let pasta = c.is_some_and(|c| c.pasta);
-                let nome = self.valor_campo(cx);
-                let nome = if nome.trim().is_empty() { if pasta { "pasta".into() } else { "arquivo".into() } } else { nome.trim().to_string() };
-                img(icone_arquivo(&nome, pasta, false)).size(px(16.)).flex_none().mr(px(6.)).into_any_element()
-            }
-            _ => {
-                let e = linha.entrada.as_ref().unwrap();
-                img(icone_arquivo(&e.name, e.dir, self.arvore.aberta(&linha.chave))).size(px(16.)).flex_none().mr(px(6.)).into_any_element()
-            }
-        };
+        let l = linha.clone();
+        let seta_da_linha = div()
+            .id(SharedString::from(format!("arvore-seta-{i}")))
+            .ml(px(8.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(16.))
+            .h(px(ALTURA_LINHA))
+            .rounded(tema::RAIO_XS)
+            .when(!linha.expansivel, |d| d.invisible())
+            .when(linha.expansivel, |d| {
+                d.hover(|s| s.bg(fundo_selecionado())).child(seta(aberta)).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.alternar(&l.chave, cx);
+                }))
+            });
 
         let titulo: AnyElement = match linha.tipo {
             TipoLinha::Espera => div()
@@ -1801,50 +1812,11 @@ impl Explorador {
                 .child("Lendo a pasta…")
                 .into_any_element(),
             _ if editando => self.campo_na_linha(window, cx),
-            _ => {
-                let e = linha.entrada.as_ref().unwrap();
-                let deco = self.decoracoes.get(&linha.chave).cloned();
-                let (cor_nome, letra, dica): (Option<Hsla>, String, String) = match (&deco, e.ignored) {
-                    (Some(d), _) => (Some(hsla(d.cor)), d.letra.clone(), format!("{} · {}", e.name, d.titulo)),
-                    (None, true) => (Some(hsla(modelo::IGNORADO)), String::new(), format!("{} · {}", e.name, modelo::TITULO_IGNORADO)),
-                    (None, false) => (None, String::new(), e.name.clone()),
-                };
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("arvore-nome-{i}")))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when_some(cor_nome, |d, c| d.text_color(c))
-                            .tooltip_texto(dica)
-                            .child(e.name.clone()),
-                    )
-                    .when(!letra.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_size(tema::TEXTO_LABEL)
-                                .font_weight(FontWeight::MEDIUM)
-                                .when_some(cor_nome, |d, c| d.text_color(c))
-                                .child(letra),
-                        )
-                    })
-                    .into_any_element()
-            }
+            _ => self.nome_da_linha(i, linha).into_any_element(),
         };
 
-        let l1 = linha.clone();
-        let l2 = linha.clone();
-        let l3 = linha.clone();
-        let l4 = linha.clone();
         let mut el = div()
-            .id(SharedString::from(format!("arvore-linha-{chave}")))
+            .id(SharedString::from(format!("arvore-linha-{}", linha.chave)))
             .group(grupo)
             .relative()
             .flex()
@@ -1857,7 +1829,8 @@ impl Explorador {
             .text_size(tema::TEXTO_BODY)
             .text_color(cor::text_primary())
             .child(fundo)
-            .child(guias)
+            // As guias aparecem com o ponteiro na árvore.
+            .child(guias(linha.nivel).invisible().group_hover("arvore-painel", |s| s.visible()))
             .when_some(moldura, |d, problema| {
                 d.child(
                     div()
@@ -1868,97 +1841,133 @@ impl Explorador {
                         .border_color(if problema { cor::signal_error() } else { cor_primaria() }),
                 )
             })
-            .child(seta)
-            .child(icone_linha)
+            .child(seta_da_linha)
+            .child(self.icone_da_linha(linha, cx))
             .child(div().flex().flex_1().min_w_0().items_center().when(!editando, |d| d.pt(px(1.)).pb(px(3.))).child(titulo));
-        if !editando {
-            el = el
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.agarrado.set(ev.position);
-                    cx.stop_propagation();
-                    let m = ev.modifiers;
-                    if l1.tipo == TipoLinha::Arquivo && !m.control && !m.shift && !m.platform {
-                        cx.emit(EventoArvore::PreCarregar(l1.chave.clone()));
-                    }
-                    if this.menu.is_some() {
-                        this.menu = None;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                    let m = ev.modifiers();
-                    if ev.click_count() >= 2 {
-                        this.duplo_clique(&l2, cx);
-                        return;
-                    }
-                    this.clicar_linha(&l2, Mods { ctrl: m.control || m.platform, shift: m.shift }, window, cx);
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.clique_direito_linha(&l3, ev.position, window, cx);
-                }));
-        } else {
-            el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        }
-        {
-            let limites = self.limites_linhas.clone();
-            let k = linha.chave.clone();
-            el = el.child(
-                gpui_kit::canvas(move |b, _, _| {
-                    limites.borrow_mut().insert(k.clone(), b);
-                }, |_, _, _, _| {})
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
-        }
+        el = if editando { el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) } else { com_cliques(el, linha, cx) };
+        let limites = self.limites_linhas.clone();
+        let k = linha.chave.clone();
+        el = el.child(
+            gpui_kit::canvas(move |b, _, _| {
+                limites.borrow_mut().insert(k.clone(), b);
+            }, |_, _, _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
         if linha.real() && !renomeando {
-            let caminhos = if self.selecao.contains(&linha.chave) { self.selecao.clone() } else { vec![linha.chave.clone()] };
-            let e = linha.entrada.as_ref().unwrap();
-            let deco = self.decoracoes.get(&linha.chave);
-            let copia = CopiaLinha {
-                largura: px(0.),
-                nivel: linha.nivel,
-                expansivel: linha.expansivel,
-                aberta,
-                icone: icone_arquivo(&e.name, e.dir, aberta),
-                nome: e.name.clone().into(),
-                cor_nome: match (deco, e.ignored) {
-                    (Some(d), _) => Some(hsla(d.cor)),
-                    (None, true) => Some(hsla(modelo::IGNORADO)),
-                    (None, false) => None,
-                },
-                letra: deco.map(|d| d.letra.clone()).unwrap_or_default().into(),
-                selecionada,
-            };
-            let limites = self.limites_linhas.clone();
-            let fraco = cx.weak_entity();
-            let chave_arrasto = linha.chave.clone();
-            let agarrado = self.agarrado.clone();
-            el = el.on_drag(Arrasto { caminhos }, move |_, deslocamento, _, cx| {
-                let k = chave_arrasto.clone();
-                let _ = fraco.update(cx, |this, cx| {
-                    if !this.selecao.contains(&k) {
-                        this.selecao = vec![k];
-                        cx.notify();
-                    }
-                });
-                let mut copia = copia.clone();
-                let b = limites.borrow().get(&chave_arrasto).copied().unwrap_or_default();
-                copia.largura = if b.size.width > px(0.) { b.size.width } else { px(200.) };
-                let ajuste = b.origin + deslocamento - agarrado.get();
-                cx.new(|_| VistaArrasto { copia, ajuste })
-            });
+            el = self.com_arraste(el, linha, aberta, selecionada, cx);
         }
+        let l = linha.clone();
         el = el.on_drag_move::<Arrasto>(cx.listener(move |this, ev: &DragMoveEvent<Arrasto>, _, cx| {
             if ev.bounds.contains(&ev.event.position) {
                 let caminhos = ev.drag(cx).caminhos.clone();
-                let dest = this.destino_de(&l4);
+                let dest = this.destino_de(&l);
                 this.arrastar_sobre(dest, &caminhos, cx);
             }
         }));
         el.test_support().into_any_element()
+    }
+
+    fn icone_da_linha(&self, linha: &Linha, cx: &App) -> AnyElement {
+        let caminho = match linha.tipo {
+            TipoLinha::Espera => {
+                return div().mr(px(6.)).child(icone("icons/file.svg", 16., cor::text_secondary())).into_any_element();
+            }
+            TipoLinha::Nova => {
+                let pasta = self.criando.as_ref().is_some_and(|c| c.pasta);
+                let digitado = self.valor_campo(cx);
+                let nome = match digitado.trim() {
+                    "" if pasta => "pasta",
+                    "" => "arquivo",
+                    nome => nome,
+                };
+                icone_arquivo(nome, pasta, false)
+            }
+            _ => {
+                let e = linha.entrada.as_ref().unwrap();
+                icone_arquivo(&e.name, e.dir, self.arvore.aberta(&linha.chave))
+            }
+        };
+        img(caminho).size(px(16.)).flex_none().mr(px(6.)).into_any_element()
+    }
+
+    /// A cor do nome e a letra à direita dele, pelo estado no Git.
+    fn marca_do_git(&self, linha: &Linha) -> (Option<Hsla>, String) {
+        let ignorado = linha.entrada.as_ref().is_some_and(|e| e.ignored);
+        match self.decoracoes.get(&linha.chave) {
+            Some(d) => (Some(hsla(d.cor)), d.letra.clone()),
+            None => (ignorado.then(|| hsla(modelo::IGNORADO)), String::new()),
+        }
+    }
+
+    fn nome_da_linha(&self, i: usize, linha: &Linha) -> gpui_kit::Div {
+        let e = linha.entrada.as_ref().unwrap();
+        let (cor_nome, letra) = self.marca_do_git(linha);
+        let estado = self.decoracoes.get(&linha.chave).map(|d| d.titulo.as_str()).or(e.ignored.then_some(modelo::TITULO_IGNORADO));
+        let dica = estado.map_or_else(|| e.name.clone(), |estado| format!("{} · {estado}", e.name));
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("arvore-nome-{i}")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(cor_nome, |d, c| d.text_color(c))
+                    .tooltip_texto(dica)
+                    .child(e.name.clone()),
+            )
+            .when(!letra.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(tema::TEXTO_LABEL)
+                        .font_weight(FontWeight::MEDIUM)
+                        .when_some(cor_nome, |d, c| d.text_color(c))
+                        .child(letra),
+                )
+            })
+    }
+
+    /// Arrastar a linha leva a seleção, se ela faz parte dela; senão, só a linha, que passa a ser a selecionada.
+    fn com_arraste(&self, el: LinhaDesenhada, linha: &Linha, aberta: bool, selecionada: bool, cx: &mut Context<Self>) -> LinhaDesenhada {
+        let caminhos = if self.selecao.contains(&linha.chave) { self.selecao.clone() } else { vec![linha.chave.clone()] };
+        let e = linha.entrada.as_ref().unwrap();
+        let (cor_nome, letra) = self.marca_do_git(linha);
+        let copia = CopiaLinha {
+            largura: px(0.),
+            nivel: linha.nivel,
+            expansivel: linha.expansivel,
+            aberta,
+            icone: icone_arquivo(&e.name, e.dir, aberta),
+            nome: e.name.clone().into(),
+            cor_nome,
+            letra: letra.into(),
+            selecionada,
+        };
+        let limites = self.limites_linhas.clone();
+        let fraco = cx.weak_entity();
+        let chave = linha.chave.clone();
+        let agarrado = self.agarrado.clone();
+        el.on_drag(Arrasto { caminhos }, move |_, deslocamento, _, cx| {
+            let _ = fraco.update(cx, |this, cx| {
+                if !this.selecao.contains(&chave) {
+                    this.selecao = vec![chave.clone()];
+                    cx.notify();
+                }
+            });
+            let mut copia = copia.clone();
+            let b = limites.borrow().get(&chave).copied().unwrap_or_default();
+            copia.largura = if b.size.width > px(0.) { b.size.width } else { px(200.) };
+            let ajuste = b.origin + deslocamento - agarrado.get();
+            cx.new(|_| VistaArrasto { copia, ajuste })
+        })
     }
 
     fn campo_na_linha(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {

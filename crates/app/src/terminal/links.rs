@@ -66,8 +66,10 @@ fn digitos(t: &[char], i: usize) -> usize {
     j
 }
 
-fn numero(t: &[char], a: usize, b: usize) -> Option<u32> {
-    t[a..b].iter().collect::<String>().parse().ok()
+/// O número que começa em `i`: onde ele acaba e o valor, `None` se não cabe em 32 bits. Sem dígito em `i`, `None`.
+fn numero_em(t: &[char], i: usize) -> Option<(usize, Option<u32>)> {
+    let fim = digitos(t, i);
+    (fim > i).then(|| (fim, t[i..fim].iter().collect::<String>().parse().ok()))
 }
 
 /// O corpo do caminho a partir de `i` (sem prefixo): segmentos separados por uma barra, terminando num segmento.
@@ -90,8 +92,44 @@ fn corpo(t: &[char], mut i: usize) -> Option<usize> {
     }
 }
 
-/// Casamento do caminho em `i`: (fim do caminho, fim com sufixo, linha, coluna).
-fn casar_caminho(t: &[char], i: usize) -> Option<(usize, usize, Option<u32>, Option<u32>)> {
+/// Onde acaba a posição escrita depois de um caminho, a linha e a coluna.
+type Posicao = (usize, Option<u32>, Option<u32>);
+
+/// `l`, `l:c` ou `l-l2` a partir de `i`, depois do `:`.
+fn posicao_com_dois_pontos(t: &[char], i: usize) -> Option<Posicao> {
+    let (fim, linha) = numero_em(t, i)?;
+    let segundo = t.get(fim).filter(|&&c| c == ':' || c == '-').and_then(|_| numero_em(t, fim + 1));
+    Some(match segundo {
+        Some((fim_do_segundo, numero)) => (fim_do_segundo, linha, numero.filter(|_| t[fim] == ':')),
+        None => (fim, linha, None),
+    })
+}
+
+/// `l)` ou `l,c)` a partir de `i`, depois do `(`.
+fn posicao_entre_parenteses(t: &[char], i: usize) -> Option<Posicao> {
+    let (fim, linha) = numero_em(t, i)?;
+    match t.get(fim)? {
+        ')' => Some((fim + 1, linha, None)),
+        ',' => {
+            let espaco = t.get(fim + 1).is_some_and(|c| c.is_whitespace());
+            let (fim, coluna) = numero_em(t, fim + 1 + usize::from(espaco))?;
+            (t.get(fim) == Some(&')')).then_some((fim + 1, linha, coluna))
+        }
+        _ => None,
+    }
+}
+
+/// Um caminho achado no texto.
+struct Casado {
+    fim_caminho: usize,
+    /// O mesmo que `fim_caminho` quando não há posição depois dele.
+    fim: usize,
+    linha: Option<u32>,
+    coluna: Option<u32>,
+}
+
+/// Casamento do caminho em `i`, com a posição: `:l`, `:l:c`, `:l-l2` ou `(l,c)`.
+fn casar_caminho(t: &[char], i: usize) -> Option<Casado> {
     let mut prefixos = Vec::new();
     if i + 2 < t.len() && t[i].is_ascii_alphabetic() && t[i + 1] == ':' && separador(t[i + 2]) {
         prefixos.push(i + 3);
@@ -103,40 +141,14 @@ fn casar_caminho(t: &[char], i: usize) -> Option<(usize, usize, Option<u32>, Opt
         }
     }
     prefixos.push(i);
-    let fim = prefixos.into_iter().find_map(|p| corpo(t, p))?;
-    // Sufixo: `:l`, `:l:c`, `:l-l2` ou `(l,c)`.
-    let mut sufixo = (fim, None, None);
-    if fim < t.len() && t[fim] == ':' {
-        let d = digitos(t, fim + 1);
-        if d > fim + 1 {
-            sufixo = (d, numero(t, fim + 1, d), None);
-            if d < t.len() && (t[d] == ':' || t[d] == '-') {
-                let e = digitos(t, d + 1);
-                if e > d + 1 {
-                    let col = if t[d] == ':' { numero(t, d + 1, e) } else { None };
-                    sufixo = (e, sufixo.1, col);
-                }
-            }
-        }
-    } else if fim < t.len() && t[fim] == '(' {
-        let d = digitos(t, fim + 1);
-        if d > fim + 1 {
-            let linha = numero(t, fim + 1, d);
-            if d < t.len() && t[d] == ')' {
-                sufixo = (d + 1, linha, None);
-            } else if d < t.len() && t[d] == ',' {
-                let mut k = d + 1;
-                if k < t.len() && t[k].is_whitespace() {
-                    k += 1;
-                }
-                let e = digitos(t, k);
-                if e > k && e < t.len() && t[e] == ')' {
-                    sufixo = (e + 1, linha, numero(t, k, e));
-                }
-            }
-        }
-    }
-    Some((fim, sufixo.0, sufixo.1, sufixo.2))
+    let fim_caminho = prefixos.into_iter().find_map(|p| corpo(t, p))?;
+    let posicao = match t.get(fim_caminho) {
+        Some(':') => posicao_com_dois_pontos(t, fim_caminho + 1),
+        Some('(') => posicao_entre_parenteses(t, fim_caminho + 1),
+        _ => None,
+    };
+    let (fim, linha, coluna) = posicao.unwrap_or((fim_caminho, None, None));
+    Some(Casado { fim_caminho, fim, linha, coluna })
 }
 
 fn tem_extensao(p: &[char]) -> bool {
@@ -146,71 +158,74 @@ fn tem_extensao(p: &[char]) -> bool {
     !ext.is_empty() && ext.len() <= 10 && ext[0].is_ascii_alphabetic() && ext.iter().all(|&c| palavra(c))
 }
 
-pub fn achar_links(texto: &str) -> Vec<Link> {
-    let t: Vec<char> = texto.chars().collect();
+/// Onde acaba o `http://` ou `https://` que começa em `i`; `None` se não há um ali ou se ele é o fim de outra palavra.
+fn depois_do_esquema(t: &[char], i: usize) -> Option<usize> {
+    if i > 0 && palavra(t[i - 1]) {
+        return None;
+    }
+    let esquema = ["http://", "https://"].into_iter().find(|e| t[i..].iter().copied().take(e.len()).eq(e.chars()))?;
+    Some(i + esquema.len())
+}
+
+fn urls(t: &[char]) -> Vec<Link> {
     let mut saida = Vec::new();
     let mut i = 0;
     while i < t.len() {
-        let inicia = (i == 0 || !palavra(t[i - 1]))
-            && (t[i..].starts_with(&['h', 't', 't', 'p', ':', '/', '/']) || t[i..].starts_with(&['h', 't', 't', 'p', 's', ':', '/', '/']));
-        if !inicia {
-            i += 1;
-            continue;
-        }
-        let corpo_inicio = i + if t[i + 4] == 's' { 8 } else { 7 };
-        let mut j = corpo_inicio;
-        while j < t.len() && !fim_de_url(t[j]) {
-            j += 1;
-        }
-        if j == corpo_inicio {
-            i += 1;
-            continue;
-        }
-        let fim = i + aparar_url(&t[i..j]);
-        if fim - i > "https://".len() {
-            saida.push(Link::Url { inicio: i, fim, url: t[i..fim].iter().collect() });
-        }
-        i = j;
-    }
-    let em_url = |p: usize, s: &[Link]| s.iter().any(|l| matches!(l, Link::Url { inicio, fim, .. } if p >= *inicio && p < *fim));
-    let mut caminhos = Vec::new();
-    let mut i = 0;
-    while i < t.len() {
-        if i > 0 && bloqueia_inicio(t[i - 1]) {
-            i += 1;
-            continue;
-        }
-        let Some((fim_caminho, fim, linha, coluna)) = casar_caminho(&t, i) else {
+        let fim_do_texto = depois_do_esquema(t, i).and_then(|corpo| {
+            let n = t[corpo..].iter().take_while(|&&c| !fim_de_url(c)).count();
+            (n > 0).then_some(corpo + n)
+        });
+        let Some(proximo) = fim_do_texto else {
             i += 1;
             continue;
         };
-        let proximo = fim;
-        if !em_url(i, &saida) {
-            let mut caminho = &t[i..fim_caminho];
-            let com_sufixo = fim > fim_caminho;
-            if !com_sufixo {
-                while caminho.last().is_some_and(|&c| c == '.' || c == '-') {
-                    caminho = &caminho[..caminho.len() - 1];
-                }
-            }
-            let tem_sep = caminho.iter().any(|&c| separador(c));
-            let so_pontos = {
-                let sem = if caminho.last().is_some_and(|&c| separador(c)) { &caminho[..caminho.len() - 1] } else { caminho };
-                !sem.is_empty() && sem.len() <= 2 && sem.iter().all(|&c| c == '.')
-            };
-            if (tem_sep || tem_extensao(caminho)) && !so_pontos && !caminho.is_empty() {
-                let fim_link = if com_sufixo { fim } else { i + caminho.len() };
-                caminhos.push(Link::Caminho {
-                    inicio: i,
-                    fim: fim_link,
-                    caminho: caminho.iter().collect(),
-                    linha: if com_sufixo { linha } else { None },
-                    coluna: if com_sufixo { coluna } else { None },
-                });
-            }
+        let fim = i + aparar_url(&t[i..proximo]);
+        if fim - i > "https://".len() {
+            saida.push(Link::Url { inicio: i, fim, url: t[i..fim].iter().collect() });
         }
-        i = proximo.max(i + 1);
+        i = proximo;
     }
+    saida
+}
+
+/// O link do que casou em `inicio`; `None` se é só uma palavra ou só pontos.
+fn link_do_caminho(t: &[char], inicio: usize, casado: &Casado) -> Option<Link> {
+    let &Casado { fim_caminho, mut fim, linha, coluna } = casado;
+    let mut caminho = &t[inicio..fim_caminho];
+    // Sem posição depois, o ponto e o hífen do fim são da frase.
+    if fim == fim_caminho {
+        while let [resto @ .., '.' | '-'] = caminho {
+            caminho = resto;
+        }
+        fim = inicio + caminho.len();
+    }
+    let sem_barra = match caminho {
+        [resto @ .., '\\' | '/'] => resto,
+        _ => caminho,
+    };
+    let de_arquivo = caminho.iter().any(|&c| separador(c)) || tem_extensao(caminho);
+    let link = Link::Caminho { inicio, fim, caminho: caminho.iter().collect(), linha, coluna };
+    (de_arquivo && !matches!(sem_barra, ['.'] | ['.', '.'])).then_some(link)
+}
+
+pub fn achar_links(texto: &str) -> Vec<Link> {
+    let t: Vec<char> = texto.chars().collect();
+    let urls = urls(&t);
+    let em_url = |p: usize| urls.iter().any(|l| (l.intervalo().0..l.intervalo().1).contains(&p));
+    let mut caminhos = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let livre = i == 0 || !bloqueia_inicio(t[i - 1]);
+        let Some(casado) = livre.then(|| casar_caminho(&t, i)).flatten() else {
+            i += 1;
+            continue;
+        };
+        if !em_url(i) {
+            caminhos.extend(link_do_caminho(&t, i, &casado));
+        }
+        i = casado.fim.max(i + 1);
+    }
+    let mut saida = urls;
     saida.extend(caminhos);
     saida.sort_by_key(|l| l.intervalo().0);
     saida

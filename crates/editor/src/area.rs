@@ -24,6 +24,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use orquestrador_core::ide::files;
+use orquestrador_core::ide::git::hash_curto;
 use orquestrador_ui::avisos::{self, Aviso};
 use orquestrador_ui::tema::{self, cor};
 use orquestrador_ui::widgets::{self, icone, item_menu, TooltipTexto};
@@ -301,10 +302,6 @@ fn nome_de(a: &Alvo) -> String {
 
 fn rotulo_lado(side: m::Lado) -> &'static str {
     if side == m::Lado::Staged { "preparadas" } else { "alterações" }
-}
-
-fn hash_curto(hash: &str) -> &str {
-    &hash[..hash.len().min(7)]
 }
 
 /// Texto da aba na lista e na dica.

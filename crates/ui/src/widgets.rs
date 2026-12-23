@@ -95,6 +95,12 @@ pub fn girando(svg: Svg) -> Svg {
     svg.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::percentage(passo as f32 / 30.)))
 }
 
+/// Saída cúbica, para o `t` de 0 a 1 de uma animação: sai rápido e assenta. Aproxima as curvas `cubic-bezier(.2, .8, .2, 1)`
+/// e `cubic-bezier(.22, 1, .36, 1)`.
+pub fn suave(t: f32) -> f32 {
+    1. - (1. - t.clamp(0., 1.)).powi(3)
+}
+
 /// Medida do [`botao_icone`]: a ação pequena (24 px, raio 6) ou a do cabeçalho de seção (22 px, raio 4).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Medida {

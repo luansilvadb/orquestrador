@@ -399,6 +399,88 @@ pub(crate) fn palavra_em(texto: &str, pos: usize, eh_de_palavra: impl Fn(char) -
     ini..fim
 }
 
+/// Troca `r` por `novo` e deixa `depois` selecionado.
+fn substituir(s: &mut EditorState, r: Range<usize>, novo: String, depois: Range<usize>, window: &mut Window, cx: &mut Context<EditorState>) {
+    s.set_selected_range(r, cx);
+    s.replace(novo, window, cx);
+    s.set_selected_range(depois, cx);
+}
+
+/// `linhas` comentadas com `abre`, ou sem ele se todas as que têm texto já o têm.
+fn alternar_comentario_de_linha(linhas: &[&str], abre: &str) -> String {
+    let abre = abre.trim_end();
+    let com_texto = || linhas.iter().filter(|l| !l.trim().is_empty());
+    let todas = com_texto().all(|l| l.trim_start().starts_with(abre));
+    let recuo = com_texto().map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    let alternar = |l: &&str| {
+        if l.trim().is_empty() {
+            l.to_string()
+        } else if todas {
+            let i = l.find(abre).unwrap();
+            let resto = &l[i + abre.len()..];
+            format!("{}{}", &l[..i], resto.strip_prefix(' ').unwrap_or(resto))
+        } else {
+            format!("{}{abre} {}", &l[..recuo], &l[recuo..])
+        }
+    };
+    linhas.iter().map(alternar).collect::<Vec<_>>().join("\n")
+}
+
+/// `bloco` entre `abre` e `fecha`, ou sem eles se já está.
+fn alternar_comentario_de_bloco(bloco: &str, abre: &str, fecha: &str) -> String {
+    let corpo = bloco.trim();
+    if corpo.starts_with(abre) && corpo.ends_with(fecha) {
+        let i = bloco.find(abre).unwrap();
+        let j = bloco.rfind(fecha).unwrap();
+        let dentro = &bloco[i + abre.len()..j];
+        format!("{}{}{}", &bloco[..i], dentro.strip_prefix(' ').unwrap_or(dentro).strip_suffix(' ').unwrap_or(dentro), &bloco[j + fecha.len()..])
+    } else {
+        let recuo = bloco.len() - bloco.trim_start().len();
+        format!("{}{abre} {} {fecha}", &bloco[..recuo], &bloco[recuo..])
+    }
+}
+
+/// Passa as linhas da seleção `sel` para antes da linha de cima ou para depois da de baixo.
+fn mover_linhas(s: &mut EditorState, t: &Rope, sel: &Range<usize>, acima: bool, window: &mut Window, cx: &mut Context<EditorState>) {
+    let (a, b) = linhas_de(t, sel);
+    if (acima && a == 0) || (!acima && b + 1 >= t.lines_len()) {
+        return;
+    }
+    let (x, y) = if acima { (a - 1, b) } else { (a, b + 1) };
+    let (ini, fim, bloco) = bloco_de_linhas(t, x, y);
+    let mut linhas: Vec<&str> = bloco.split('\n').collect();
+    // A seleção anda o tamanho (com a quebra) da linha que passa para o outro lado, medido antes de girar.
+    let desloc = if acima {
+        let passa = linhas[0].len() as isize + 1;
+        linhas.rotate_left(1);
+        -passa
+    } else {
+        let passa = linhas[linhas.len() - 1].len() as isize + 1;
+        linhas.rotate_right(1);
+        passa
+    };
+    let novo = linhas.join("\n");
+    let depois = (sel.start as isize + desloc) as usize..(sel.end as isize + desloc) as usize;
+    substituir(s, ini..fim, novo, depois, window, cx);
+}
+
+/// Seleciona também a próxima ocorrência do texto selecionado, dando a volta no fim.
+fn selecionar_proxima(s: &mut EditorState, texto: &str, sel: Range<usize>, cx: &mut Context<EditorState>) {
+    if sel.is_empty() {
+        // Sem seleção: seleciona a palavra sob o cursor, como `selectNextOccurrence`.
+        let palavra = palavra_em(texto, sel.start, |c| c.is_alphanumeric() || c == '_' || c == '$');
+        if !palavra.is_empty() {
+            s.set_selected_range(palavra, cx);
+        }
+        return;
+    }
+    let alvo = &texto[sel.clone()];
+    let achado = texto[sel.end..].find(alvo).map(|i| sel.end + i).or_else(|| texto[..sel.start].find(alvo));
+    if let Some(i) = achado {
+        s.add_selection(i..i + alvo.len(), cx);
+    }
+}
+
 /// Comandos de edição sobre o estado do Kit. Cada um vira uma edição só no histórico.
 pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut Window, cx: &mut Context<EditorState>) {
     if !s.is_editable() && !matches!(cmd, Comando::SelecionarProxima | Comando::SelecionarLinha | Comando::IrParaPar) {
@@ -406,77 +488,18 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
     }
     let t = s.text().clone();
     let sel = s.selected_range();
-    let total = t.lines_len();
-    let substituir = |s: &mut EditorState, r: Range<usize>, novo: String, depois: Range<usize>, window: &mut Window, cx: &mut Context<EditorState>| {
-        s.set_selected_range(r, cx);
-        s.replace(novo, window, cx);
-        s.set_selected_range(depois, cx);
-    };
     match cmd {
         Comando::Comentar => {
             let (a, b) = linhas_de(&t, &sel);
-            let (abre, fecha) = comentario(caminho);
             let (ini, fim, bloco) = bloco_de_linhas(&t, a, b);
-            let linhas: Vec<&str> = bloco.split('\n').collect();
-            let novo = match fecha {
-                None => {
-                    let todas = linhas.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with(abre.trim_end()));
-                    let recuo = linhas.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
-                    linhas
-                        .iter()
-                        .map(|l| {
-                            if l.trim().is_empty() {
-                                l.to_string()
-                            } else if todas {
-                                let i = l.find(abre.trim_end()).unwrap();
-                                let resto = &l[i + abre.trim_end().len()..];
-                                format!("{}{}", &l[..i], resto.strip_prefix(' ').unwrap_or(resto))
-                            } else {
-                                format!("{}{} {}", &l[..recuo], abre.trim_end(), &l[recuo..])
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-                Some(fecha) => {
-                    let corpo = bloco.trim();
-                    if corpo.starts_with(abre) && corpo.ends_with(fecha) {
-                        let i = bloco.find(abre).unwrap();
-                        let j = bloco.rfind(fecha).unwrap();
-                        let dentro = &bloco[i + abre.len()..j];
-                        format!("{}{}{}", &bloco[..i], dentro.strip_prefix(' ').unwrap_or(dentro).strip_suffix(' ').unwrap_or(dentro), &bloco[j + fecha.len()..])
-                    } else {
-                        let recuo = bloco.len() - bloco.trim_start().len();
-                        format!("{}{abre} {} {fecha}", &bloco[..recuo], &bloco[recuo..])
-                    }
-                }
+            let novo = match comentario(caminho) {
+                (abre, None) => alternar_comentario_de_linha(&bloco.split('\n').collect::<Vec<_>>(), abre),
+                (abre, Some(fecha)) => alternar_comentario_de_bloco(&bloco, abre, fecha),
             };
             let depois = ini..ini + novo.len();
             substituir(s, ini..fim, novo, depois, window, cx);
         }
-        Comando::MoverLinhaAcima | Comando::MoverLinhaAbaixo => {
-            let (a, b) = linhas_de(&t, &sel);
-            let acima = cmd == Comando::MoverLinhaAcima;
-            if (acima && a == 0) || (!acima && b + 1 >= total) {
-                return;
-            }
-            let (x, y) = if acima { (a - 1, b) } else { (a, b + 1) };
-            let (ini, fim, bloco) = bloco_de_linhas(&t, x, y);
-            let mut linhas: Vec<&str> = bloco.split('\n').collect();
-            // A seleção anda o tamanho (com a quebra) da linha que passa para o outro lado, medido antes de girar.
-            let desloc = if acima {
-                let passa = linhas[0].len() as isize + 1;
-                linhas.rotate_left(1);
-                -passa
-            } else {
-                let passa = linhas[linhas.len() - 1].len() as isize + 1;
-                linhas.rotate_right(1);
-                passa
-            };
-            let novo = linhas.join("\n");
-            let depois = (sel.start as isize + desloc) as usize..(sel.end as isize + desloc) as usize;
-            substituir(s, ini..fim, novo, depois, window, cx);
-        }
+        Comando::MoverLinhaAcima | Comando::MoverLinhaAbaixo => mover_linhas(s, &t, &sel, cmd == Comando::MoverLinhaAcima, window, cx),
         Comando::CopiarLinhaAbaixo | Comando::CopiarLinhaAcima => {
             let (a, b) = linhas_de(&t, &sel);
             let (ini, fim, bloco) = bloco_de_linhas(&t, a, b);
@@ -493,7 +516,7 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
             let (a, b) = linhas_de(&t, &sel);
             let ini = t.line_start_offset(a);
             // Na última linha sai a quebra de antes.
-            let ini = if b + 1 < total { ini } else { ini.saturating_sub(usize::from(a > 0)) };
+            let ini = if b + 1 < t.lines_len() { ini } else { ini.saturating_sub(usize::from(a > 0)) };
             substituir(s, ini..fim_com_quebra(&t, b), String::new(), ini..ini, window, cx);
         }
         Comando::InserirLinhaAbaixo => {
@@ -509,22 +532,7 @@ pub fn executar(s: &mut EditorState, cmd: Comando, caminho: &str, window: &mut W
             let (a, b) = linhas_de(&t, &sel);
             s.set_selected_range(t.line_start_offset(a)..fim_com_quebra(&t, b), cx);
         }
-        Comando::SelecionarProxima => {
-            let texto = t.to_string();
-            if sel.is_empty() {
-                // Sem seleção: seleciona a palavra sob o cursor, como `selectNextOccurrence`.
-                let palavra = palavra_em(&texto, sel.start, |c| c.is_alphanumeric() || c == '_' || c == '$');
-                if !palavra.is_empty() {
-                    s.set_selected_range(palavra, cx);
-                }
-                return;
-            }
-            let alvo = &texto[sel.clone()];
-            let achado = texto[sel.end..].find(alvo).map(|i| sel.end + i).or_else(|| texto[..sel.start].find(alvo));
-            if let Some(i) = achado {
-                s.add_selection(i..i + alvo.len(), cx);
-            }
-        }
+        Comando::SelecionarProxima => selecionar_proxima(s, &t.to_string(), sel, cx),
         Comando::IrParaPar => {
             let texto = t.to_string();
             if let Some(p) = par_de(&texto, sel.end) {

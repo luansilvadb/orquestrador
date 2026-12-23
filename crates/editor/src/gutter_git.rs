@@ -582,6 +582,44 @@ fn triangulo(x: Pixels, y: Pixels, cheio: bool, cor: Hsla, window: &mut Window) 
     }
 }
 
+/// Onde o clique abre cada bloco: as marcas dele juntas, na largura da calha (que começa em `x`) e só no que `entrada` mostra.
+fn areas_de_clique(marcas: &[Marca], x: Pixels, entrada: Bounds<Pixels>) -> Vec<(usize, Bounds<Pixels>)> {
+    let mut areas: Vec<(usize, Bounds<Pixels>)> = Vec::new();
+    for m in marcas {
+        let (topo, base) = if m.tipo == Tipo::Apagado { (m.topo - px(4.), m.topo + px(4.)) } else { (m.topo, m.base) };
+        let r = Bounds::from_corners(point(x, topo.max(entrada.top())), point(x + px(LARGURA_CALHA), base.min(entrada.bottom())));
+        match areas.last_mut() {
+            Some((b, u)) if *b == m.bloco => *u = u.union(&r),
+            _ => areas.push((m.bloco, r)),
+        }
+    }
+    areas.retain(|(_, r)| r.size.height > px(0.));
+    areas
+}
+
+/// O marcador de uma linha na calha, com a barra ou o triângulo a partir de `x`.
+fn pintar_marca(m: &Marca, x: Pixels, window: &mut Window) {
+    let c = cor(m.tipo);
+    if m.tipo == Tipo::Apagado {
+        triangulo(x, m.topo, !m.preparado, c, window);
+        return;
+    }
+    if !m.preparado {
+        window.paint_quad(fill(Bounds::from_corners(point(x, m.topo), point(x + px(LARGURA_BARRA), m.base)), c));
+        return;
+    }
+    // Preparado: só o contorno; a borda de cima fecha na primeira linha e a de baixo na última.
+    let borda = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>| -> PaintQuad { fill(Bounds::from_corners(a, b), c) };
+    window.paint_quad(borda(point(x, m.topo), point(x + px(1.), m.base)));
+    window.paint_quad(borda(point(x + px(LARGURA_BARRA - 1.), m.topo), point(x + px(LARGURA_BARRA), m.base)));
+    if m.primeira {
+        window.paint_quad(borda(point(x, m.topo), point(x + px(LARGURA_BARRA), m.topo + px(1.))));
+    }
+    if m.ultima {
+        window.paint_quad(borda(point(x, m.base - px(1.)), point(x + px(LARGURA_BARRA), m.base)));
+    }
+}
+
 /// Camada por cima do editor: marcadores da calha (com o clique que abre o bloco) e o widget do bloco aberto na altura
 /// reservada. Lê a geometria do editor no mesmo quadro (vem depois dele na árvore).
 pub(crate) fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Option<(usize, AnyElement)>, acoes: Acoes) -> impl IntoElement {
@@ -603,20 +641,10 @@ pub(crate) fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Op
                 widget = Some((el, caixa));
             }
             let alvos: Vec<(usize, Hitbox)> = geometria
-                .as_ref()
-                .map(|(ms, x, entrada)| {
-                    let mut v: Vec<(usize, Bounds<Pixels>)> = Vec::new();
-                    for m in ms {
-                        let (topo, base) = if m.tipo == Tipo::Apagado { (m.topo - px(4.), m.topo + px(4.)) } else { (m.topo, m.base) };
-                        let r = Bounds::from_corners(point(*x, topo.max(entrada.top())), point(*x + px(LARGURA_CALHA), base.min(entrada.bottom())));
-                        match v.last_mut() {
-                            Some((b, u)) if *b == m.bloco => *u = u.union(&r),
-                            _ => v.push((m.bloco, r)),
-                        }
-                    }
-                    v.into_iter().filter(|(_, r)| r.size.height > px(0.)).map(|(b, r)| (b, window.insert_hitbox(r, HitboxBehavior::Normal))).collect()
-                })
-                .unwrap_or_default();
+                .iter()
+                .flat_map(|(ms, x, entrada)| areas_de_clique(ms, *x, *entrada))
+                .map(|(bloco, area)| (bloco, window.insert_hitbox(area, HitboxBehavior::Normal)))
+                .collect();
             (geometria, widget, alvos, regua)
         },
         move |caixa_camada, (geometria, widget, alvos, regua), window, cx| {
@@ -631,27 +659,7 @@ pub(crate) fn camada(editor: Entity<EditorState>, blocos: Vec<Bloco>, aberto: Op
             if let Some((ms, x, entrada)) = geometria {
                 window.with_content_mask(Some(gpui::ContentMask { bounds: entrada }), |window| {
                     for m in &ms {
-                        let c = cor(m.tipo);
-                        let bx = x + px(1.);
-                        if m.tipo == Tipo::Apagado {
-                            triangulo(bx, m.topo, !m.preparado, c, window);
-                            continue;
-                        }
-                        let r = Bounds::from_corners(point(bx, m.topo), point(bx + px(LARGURA_BARRA), m.base));
-                        if !m.preparado {
-                            window.paint_quad(fill(r, c));
-                            continue;
-                        }
-                        // Preparado: só o contorno; a borda de cima fecha na primeira linha e a de baixo na última.
-                        let borda = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>| -> PaintQuad { fill(Bounds::from_corners(a, b), c) };
-                        window.paint_quad(borda(point(bx, m.topo), point(bx + px(1.), m.base)));
-                        window.paint_quad(borda(point(bx + px(LARGURA_BARRA - 1.), m.topo), point(bx + px(LARGURA_BARRA), m.base)));
-                        if m.primeira {
-                            window.paint_quad(borda(point(bx, m.topo), point(bx + px(LARGURA_BARRA), m.topo + px(1.))));
-                        }
-                        if m.ultima {
-                            window.paint_quad(borda(point(bx, m.base - px(1.)), point(bx + px(LARGURA_BARRA), m.base)));
-                        }
+                        pintar_marca(m, x + px(1.), window);
                     }
                 });
             }
