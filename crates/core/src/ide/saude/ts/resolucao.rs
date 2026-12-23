@@ -524,10 +524,23 @@ impl Indice {
                 return self.de_fora(arquivo, nome, especificador);
             }
         }
+        let do_projeto = especificador.starts_with('#') || nome.is_some_and(|nome| self.do_projeto(arquivo, nome));
+        let oferecido = match self.pelos_passes(arquivo, tipo, especificador, do_projeto) {
+            Ok(resolucao) => return resolucao,
+            Err(oferecido) => oferecido,
+        };
+        let da_raiz = matches!(tipo, Tipo::Estatico | Tipo::Dinamico) && especificador.starts_with('/') && !especificador.starts_with("//");
+        match da_raiz.then(|| self.da_raiz_do_servidor(arquivo, sem_consulta(especificador))).flatten() {
+            Some(alvo) => Resolucao::Interna(alvo),
+            None => self.falha(arquivo, especificador, oferecido),
+        }
+    }
+
+    /// O que o `oxc_resolver` acha, passe a passe; só o que é `do_projeto` tenta o passe seguinte. Quando nenhum decide, o
+    /// erro diz se algum foi até um arquivo que falta: o manifesto oferece o que se pede.
+    fn pelos_passes(&self, arquivo: &str, tipo: Tipo, especificador: &str, do_projeto: bool) -> Result<Resolucao, bool> {
         let jeito = usize::from(tipo == Tipo::Require);
         let de = absoluto(arquivo);
-        let do_projeto = especificador.starts_with('#') || nome.is_some_and(|nome| self.do_projeto(arquivo, nome));
-        // Se algum passe foi até um arquivo que falta: o manifesto oferece o que se pede.
         let mut oferecido = false;
         let falta = |erro: &ResolveError| !matches!(erro, ResolveError::PackagePathNotExported { .. });
         // O que o resolvedor devolveu, já como resolução; o erro é o que não decidiu.
@@ -539,25 +552,17 @@ impl Indice {
         };
         for (passe, resolvedor) in self.resolvedores[jeito].iter().enumerate() {
             match decidir(resolvedor.resolve_file(&de, especificador)) {
-                Ok(resolucao) => return resolucao,
+                Ok(resolucao) => return Ok(resolucao),
+                // Com um tsconfig que não se lê, vale o que se acha sem ele.
                 Err(ResolveError::TsconfigLoadFailed { .. } | ResolveError::TsconfigNotFound(_)) if passe == 0 => {
-                    match decidir(self.sem_tsconfig[jeito].resolve(absoluto(pasta_de(arquivo)), especificador)) {
-                        Ok(resolucao) => return resolucao,
-                        Err(erro) => {
-                            oferecido |= falta(&erro);
-                            break;
-                        }
-                    }
+                    let sem = self.sem_tsconfig[jeito].resolve(absoluto(pasta_de(arquivo)), especificador);
+                    return decidir(sem).map_err(|erro| falta(&erro));
                 }
                 Err(erro) if do_projeto => oferecido |= falta(&erro),
                 Err(_) => break,
             }
         }
-        let da_raiz = matches!(tipo, Tipo::Estatico | Tipo::Dinamico) && especificador.starts_with('/') && !especificador.starts_with("//");
-        match da_raiz.then(|| self.da_raiz_do_servidor(arquivo, sem_consulta(especificador))).flatten() {
-            Some(alvo) => Resolucao::Interna(alvo),
-            None => self.falha(arquivo, especificador, oferecido),
-        }
+        Err(oferecido)
     }
 
     /// O `/x` de um import é a partir da raiz que o empacotador serve, que não se sabe: vale o arquivo, como está escrito,

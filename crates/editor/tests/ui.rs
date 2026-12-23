@@ -821,6 +821,30 @@ fn com_disco_alterado(cx: &mut TestAppContext, nome: &str, disco: &str) -> (Tmp,
 }
 
 #[gpui_kit::test]
+fn duplo_clique_no_grupo_vazio_abre_um_rascunho(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("vazio");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    clicar(cx, j, "vazio-A");
+    assert!(existe(cx, j, "vazio-A"), "um clique só não abre nada");
+    cx.update_window(j.into(), |_, window, cx| window.double_click("vazio-A", cx)).unwrap();
+    cx.run_until_parked();
+    assert!(!existe(cx, j, "vazio-A"));
+    assert_eq!(nomes(cx, &a, Grupo::A).len(), 1);
+}
+
+#[gpui_kit::test]
+fn tentar_de_novo_le_o_arquivo_que_faltava(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("tentar");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    com(cx, j, &a, |a, w, cx| a.abrir_arquivo("src/novo.ts", FIXA, w, cx));
+    assert!(existe(cx, j, "tentar-de-novo"), "o arquivo não existe");
+    std::fs::write(tmp.0.join("src/novo.ts"), "const n = 1;\n").unwrap();
+    clicar(cx, j, "tentar-de-novo");
+    assert!(!existe(cx, j, "tentar-de-novo"));
+    assert_eq!(texto(cx, &a, "src/novo.ts"), "const n = 1;\n");
+}
+
+#[gpui_kit::test]
 fn usar_disco_troca_o_texto_e_some_a_faixa(cx: &mut TestAppContext) {
     let (tmp, j, a) = com_disco_alterado(cx, "usar-disco", "export const b = 20;\r\n");
     clicar(cx, j, "usar-disco");

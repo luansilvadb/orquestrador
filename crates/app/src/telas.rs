@@ -28,6 +28,21 @@ pub enum Conteudo {
     Conflito(gpui_kit::WeakEntity<VisaoConflito>),
 }
 
+impl Conteudo {
+    /// Com executores no projeto, o diff e o conflito não gravam; a mídia só mostra.
+    fn definir_travado(&self, travado: bool, cx: &mut App) {
+        match self {
+            Conteudo::Midia(_) => {}
+            Conteudo::Diff(w) => {
+                let _ = w.update(cx, |v, cx| v.definir_travado(travado, cx));
+            }
+            Conteudo::Conflito(w) => {
+                let _ = w.update(cx, |v, cx| v.definir_travado(travado, cx));
+            }
+        }
+    }
+}
+
 /// O que a bancada aplicou por último às telas, para só repassar mudanças.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Aplicado {
@@ -82,6 +97,36 @@ impl Telas {
             }),
             _ => None,
         }
+    }
+
+    /// Repassa às telas o que mudou desde a última vez. Devolve se o projeto entrou ou saiu de vista.
+    fn aplicar(&mut self, novo: Aplicado, window: &mut Window, cx: &mut App) -> bool {
+        let antes = self.aplicado.replace(novo);
+        // Na primeira vez, tudo conta como mudança.
+        let mudou = |campo: fn(Aplicado) -> bool| antes.is_none_or(|a| campo(a) != campo(novo));
+        if mudou(|a| a.arquivos) || mudou(|a| a.chat) {
+            self.arvore.update(cx, |a, cx| {
+                a.definir_ativa(novo.arquivos, cx);
+                a.definir_chat(novo.chat);
+            });
+        }
+        if mudou(|a| a.git) {
+            self.git.update(cx, |g, cx| g.definir_ativa(novo.git, cx));
+        }
+        if mudou(|a| a.saude) || mudou(|a| a.projeto_ativo) {
+            self.saude.update(cx, |s, cx| s.definir_ativa(novo.projeto_ativo, novo.saude, window, cx));
+        }
+        if mudou(|a| a.travado) {
+            self.git.update(cx, |g, cx| g.definir_travado(novo.travado, cx));
+            self.travado.set(novo.travado);
+            for (_, c) in self.conteudos.borrow().iter() {
+                c.definir_travado(novo.travado, cx);
+            }
+        }
+        if mudou(|a| a.projeto_ativo) {
+            self.editor.update(cx, |ed, _| ed.definir_ativo(novo.projeto_ativo));
+        }
+        mudou(|a| a.projeto_ativo)
     }
 }
 
@@ -713,58 +758,18 @@ impl Bancada {
         let mut trocaram = Vec::new();
         for (id, t) in self.telas.iter_mut() {
             let projeto_ativo = self.ativa.as_deref() == Some(id.as_str());
-            let (travado, chat) = {
-                let terminais = self.terminais.read(cx);
-                let p = Some(id.clone());
-                (terminais.tem_executores(&p), terminais.orquestrador_aberto(&p))
-            };
+            let na_rota = |rota: Rota| projeto_ativo && self.vista.rota == rota;
+            let terminais = self.terminais.read(cx);
+            let p = Some(id.clone());
             let novo = Aplicado {
                 projeto_ativo,
-                arquivos: projeto_ativo && self.vista.rota == Rota::Arquivos,
-                git: projeto_ativo && self.vista.rota == Rota::Git,
-                saude: projeto_ativo && self.vista.rota == Rota::Saude,
-                travado,
-                chat,
+                arquivos: na_rota(Rota::Arquivos),
+                git: na_rota(Rota::Git),
+                saude: na_rota(Rota::Saude),
+                travado: terminais.tem_executores(&p),
+                chat: terminais.orquestrador_aberto(&p),
             };
-            let antes = t.aplicado.replace(novo);
-            if antes == Some(novo) {
-                continue;
-            }
-            // Na primeira vez, tudo conta como mudança.
-            let mudou = |campo: fn(Aplicado) -> bool| antes.is_none_or(|a| campo(a) != campo(novo));
-            if mudou(|a| a.arquivos) || mudou(|a| a.chat) {
-                t.arvore.update(cx, |a, cx| {
-                    a.definir_ativa(novo.arquivos, cx);
-                    a.definir_chat(novo.chat);
-                });
-            }
-            if mudou(|a| a.git) {
-                t.git.update(cx, |g, cx| g.definir_ativa(novo.git, cx));
-            }
-            if mudou(|a| a.saude) || mudou(|a| a.projeto_ativo) {
-                t.saude.update(cx, |s, cx| s.definir_ativa(novo.projeto_ativo, novo.saude, window, cx));
-            }
-            if mudou(|a| a.travado) {
-                t.git.update(cx, |g, cx| g.definir_travado(novo.travado, cx));
-                t.travado.set(novo.travado);
-                for (_, c) in t.conteudos.borrow().iter() {
-                    match c {
-                        Conteudo::Diff(w) => {
-                            if let Some(v) = w.upgrade() {
-                                v.update(cx, |v, cx| v.definir_travado(novo.travado, cx));
-                            }
-                        }
-                        Conteudo::Conflito(w) => {
-                            if let Some(v) = w.upgrade() {
-                                v.update(cx, |v, cx| v.definir_travado(novo.travado, cx));
-                            }
-                        }
-                        Conteudo::Midia(_) => {}
-                    }
-                }
-            }
-            if mudou(|a| a.projeto_ativo) {
-                t.editor.update(cx, |ed, _| ed.definir_ativo(novo.projeto_ativo));
+            if t.aplicar(novo, window, cx) {
                 trocaram.push(id.clone());
             }
         }

@@ -147,7 +147,7 @@ impl EstadoDoc {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ModoComparacao {
     Manter,
     Usar,
@@ -2264,23 +2264,7 @@ impl AreaEditor {
 
     fn corpo(&mut self, g: Grupo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(grupo) = self.ws.grupo(g) else { return div().into_any_element() };
-        let ent = cx.entity().downgrade();
-        let Some(aba) = grupo.ativa().cloned() else {
-            return div()
-                .id(SharedString::from(format!("vazio-{g:?}")))
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .bg(cor::pitch_black())
-                .on_click(move |ev: &ClickEvent, window, cx| {
-                    if ev.click_count() == 2 {
-                        let _ = ent.update(cx, |a, cx| a.novo_rascunho(g, window, cx));
-                    }
-                })
-                .child(marca_dagua())
-                .into_any_element();
-        };
+        let Some(aba) = grupo.ativa().cloned() else { return grupo_vazio(g, cx).into_any_element() };
         if let Some(v) = self.conteudos.get(&aba.id) {
             return div().flex().flex_col().flex_1().min_h_0().child(v.clone()).into_any_element();
         }
@@ -2295,20 +2279,7 @@ impl AreaEditor {
         };
         let Some(d) = self.doc(&doc_id) else {
             return match erro {
-                Some(e) => {
-                    let ent = ent.clone();
-                    let id = doc_id.clone();
-                    nota(&e, true, window, cx)
-                        .child(
-                            orquestrador_ui::widgets::botao_pequeno("tentar-de-novo").child("Tentar de novo").on_click(move |_, window, cx| {
-                                let _ = ent.update(cx, |a, cx| {
-                                    a.estado(&id).situacao = None;
-                                    a.ler_faltantes(window, cx);
-                                });
-                            }),
-                        )
-                        .into_any_element()
-                }
+                Some(e) => nota_de_erro(&e, doc_id, window, cx).into_any_element(),
                 None => nota("Lendo o arquivo…", false, window, cx).into_any_element(),
             };
         };
@@ -2324,42 +2295,10 @@ impl AreaEditor {
         let editor = d.editor.clone();
         let mut col = div().flex().flex_col().flex_1().min_h_0();
         if !notas.is_empty() {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .min_h(px(32.))
-                    .px(px(12.))
-                    .py(px(4.))
-                    .border_b_1()
-                    .border_color(cor::hairline())
-                    .text_size(tema::TEXTO_LABEL)
-                    .text_color(if erro.is_some() || nao_gravado.is_some() { cor::signal_error() } else { cor::text_secondary() })
-                    .child(div().min_w_0().child(notas.join(" "))),
-            );
+            col = col.child(faixa_de_notas(notas.join(" "), erro.is_some() || nao_gravado.is_some()));
         }
         if d.sujo() && self.docs.get(&doc_id).is_some_and(|e| e.disco.is_some()) {
-            let (e1, e2, d1, d2) = (ent.clone(), ent.clone(), doc_id.clone(), doc_id.clone());
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_h(px(32.))
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(cor::hairline())
-                    .child(div().text_size(tema::TEXTO_LABEL).text_color(cor::signal_error()).child(MUDOU_NO_DISCO))
-                    .child(orquestrador_ui::widgets::botao_pequeno("usar-disco").child("Comparar e usar o disco").on_click(move |_, _, cx| {
-                        let _ = e1.update(cx, |a, cx| a.abrir_comparacao(&d1, ModoComparacao::Usar, cx));
-                    }).test_support())
-                    .child(orquestrador_ui::widgets::botao_pequeno("manter-edicao").child("Comparar e salvar minha edição").on_click(move |_, _, cx| {
-                        let _ = e2.update(cx, |a, cx| a.abrir_comparacao(&d2, ModoComparacao::Manter, cx));
-                    }).test_support()),
-            );
+            col = col.child(faixa_do_disco(&doc_id, cx));
         }
         if previa {
             let p = self.previa_de(&aba.id, cx);
@@ -2369,11 +2308,17 @@ impl AreaEditor {
             }
             return col.child(p).into_any_element();
         }
-        let camada_git = self.git_camada(&doc_id, &editor, cx);
-        let barra = self.docs.get(&doc_id).map(|e| e.barra.camada(("barra-editor", editor.entity_id())));
-        let id_doc = doc_id.clone();
-        let ent_k = ent.clone();
-        let editor_el = div()
+        col.child(self.editor_da_aba(&doc_id, editor, cx)).into_any_element()
+    }
+
+    /// O editor de texto da aba, com os comandos dele, e o que se desenha por cima: o minimapa, as marcas do Git e a barra de
+    /// rolagem.
+    fn editor_da_aba(&self, doc_id: &str, editor: Entity<EditorState>, cx: &mut Context<Self>) -> impl IntoElement {
+        let camada_git = self.git_camada(doc_id, &editor, cx);
+        let barra = self.docs.get(doc_id).map(|e| e.barra.camada(("barra-editor", editor.entity_id())));
+        let id_doc = doc_id.to_string();
+        let ent_k = cx.entity().downgrade();
+        div()
             .key_context(documento::CONTEXTO)
             .on_action(cx.listener(|a, _: &documento::Salvar, w, cx| a.salvar_ativa(w, cx)))
             .on_action(cx.listener(move |a, _: &documento::Formatar, w, cx| {
@@ -2396,7 +2341,7 @@ impl AreaEditor {
             .on_action(cx.listener(|a, _: &documento::AlteracaoAnterior, w, cx| a.ir_para_alteracao(-1, w, cx)))
             // O Esc fecha o bloco do Git antes de qualquer atalho do editor.
             .capture_key_down(cx.listener({
-                let id = doc_id.clone();
+                let id = doc_id.to_string();
                 move |a, ev: &KeyDownEvent, _, cx| {
                     if ev.keystroke.key == "escape" && a.git_fechar(&id, cx) {
                         cx.stop_propagation();
@@ -2433,7 +2378,7 @@ impl AreaEditor {
             .child({
                 // Sem base do Git não há faixa no minimapa, e o texto começa na borda.
                 let mini = minimapa::Minimapa::new(editor.clone());
-                match self.docs.get(&doc_id).map(|e| &e.git).filter(|e| e.base.is_some()) {
+                match self.docs.get(doc_id).map(|e| &e.git).filter(|e| e.base.is_some()) {
                     Some(e) => mini.com_git(crate::gutter_git::faixa_minimapa(&e.blocos)),
                     None => mini,
                 }
@@ -2441,8 +2386,7 @@ impl AreaEditor {
             // Depois do minimapa: a régua fica por cima dele.
             .children(camada_git)
             // Por último: o polegador passa por cima do minimapa e das marcas, como no VS Code.
-            .children(barra);
-        col.child(editor_el).into_any_element()
+            .children(barra)
     }
 
     fn grupo(&mut self, g: Grupo, det: &HashMap<String, String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2652,6 +2596,75 @@ impl AreaEditor {
 /// Marca d'água do grupo vazio: a marca do app a 6%.
 fn marca_dagua() -> impl IntoElement {
     gpui::svg().path(orquestrador_ui::recursos::icone::MARCA_MONO).size(px(240.)).text_color(cor::marca_dagua())
+}
+
+/// O grupo sem aba: o duplo clique abre um rascunho.
+fn grupo_vazio(g: Grupo, cx: &mut Context<AreaEditor>) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("vazio-{g:?}")))
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .bg(cor::pitch_black())
+        .on_click(cx.listener(move |a, ev: &ClickEvent, window, cx| {
+            if ev.click_count() == 2 {
+                a.novo_rascunho(g, window, cx);
+            }
+        }))
+        .child(marca_dagua())
+        .test_support()
+}
+
+/// A faixa de avisos no alto da aba.
+fn faixa_de_notas(texto: String, perigo: bool) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .min_h(px(32.))
+        .px(px(12.))
+        .py(px(4.))
+        .border_b_1()
+        .border_color(cor::hairline())
+        .text_size(tema::TEXTO_LABEL)
+        .text_color(if perigo { cor::signal_error() } else { cor::text_secondary() })
+        .child(div().min_w_0().child(texto))
+}
+
+/// O arquivo mudou no disco com edição não salva: as duas saídas passam pela comparação.
+fn faixa_do_disco(doc_id: &str, cx: &mut Context<AreaEditor>) -> gpui::Div {
+    let comparar = |modo: ModoComparacao| {
+        let id = doc_id.to_string();
+        cx.listener(move |a, _, _, cx| a.abrir_comparacao(&id, modo, cx))
+    };
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(32.))
+        .px(px(12.))
+        .border_b_1()
+        .border_color(cor::hairline())
+        .child(div().text_size(tema::TEXTO_LABEL).text_color(cor::signal_error()).child(MUDOU_NO_DISCO))
+        .child(widgets::botao_pequeno("usar-disco").child("Comparar e usar o disco").on_click(comparar(ModoComparacao::Usar)).test_support())
+        .child(
+            widgets::botao_pequeno("manter-edicao")
+                .child("Comparar e salvar minha edição")
+                .on_click(comparar(ModoComparacao::Manter))
+                .test_support(),
+        )
+}
+
+/// O arquivo que não se leu, com o motivo e o botão que tenta de novo.
+fn nota_de_erro(motivo: &str, doc_id: String, window: &mut Window, cx: &mut Context<AreaEditor>) -> gpui::Div {
+    let tentar = cx.listener(move |a, _, window, cx| {
+        a.estado(&doc_id).situacao = None;
+        a.ler_faltantes(window, cx);
+    });
+    nota(motivo, true, window, cx).child(widgets::botao_pequeno("tentar-de-novo").child("Tentar de novo").on_click(tentar).test_support())
 }
 
 /// Nota no lugar do editor (`Note` de media-view.tsx): texto cinza a 16 px da borda.

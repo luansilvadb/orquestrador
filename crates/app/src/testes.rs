@@ -1121,6 +1121,52 @@ fn fechar_projeto_com_orquestrador_pede_confirmacao(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn o_dialogo_de_fechamento_fala_do_que_se_perde(cx: &mut TestAppContext) {
+    use crate::fechamento::{Escopo, Resposta::*};
+    use orquestrador_core::core::projects::ProjectSnapshot;
+    let tmp = Tmp::new("gpui-teste", "fechar-textos");
+    let (janela, bancada) = montar(cx, &tmp);
+    let mut perguntar = |arquivos: &[&str], terminais: bool, trabalho: Option<ProjectSnapshot>| {
+        let arquivos = arquivos.iter().map(|a| a.to_string()).collect();
+        cx.update_window(janela.into(), |_, window, cx| {
+            bancada.update(cx, |b, cx| b.perguntar(Escopo::Janela, arquivos, terminais, trabalho, window, cx));
+            let f = bancada.read(cx).fechamento.as_ref().expect("pergunta");
+            let (titulo, paragrafos) = f.textos();
+            (titulo, paragrafos, f.botoes().into_iter().map(|r| f.rotulo(r)).collect::<Vec<_>>())
+        })
+        .expect("janela")
+    };
+    let salvar = "Salvar grava os arquivos. Descartar joga a edição fora.";
+    let trabalho = || Some(ProjectSnapshot { orchestrator_open: true, executors_running: 0, executors_queued: 0 });
+
+    let (titulo, paragrafos, botoes) = perguntar(&["a.txt"], false, None);
+    assert_eq!(titulo, "Fechar com alterações não salvas?");
+    assert_eq!(paragrafos, ["Há alterações não salvas em a.txt.", salvar]);
+    assert_eq!(botoes, ["Cancelar", "Descartar", "Salvar"]);
+
+    // Com o que salvar, o trabalho em curso é mais um parágrafo, e não outra pergunta.
+    let (titulo, paragrafos, botoes) = perguntar(&["a.txt", "b: c.txt"], true, trabalho());
+    assert_eq!(titulo, "Fechar com alterações não salvas?");
+    assert_eq!(paragrafos, [
+        "Há alterações não salvas em 2 arquivos: a.txt, b: c.txt.",
+        salvar,
+        "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos executores para no meio.",
+    ]);
+    assert_eq!(botoes, ["Cancelar", "Descartar e encerrar todos", "Salvar e encerrar todos"]);
+
+    let (titulo, paragrafos, botoes) = perguntar(&[], true, trabalho());
+    assert_eq!(titulo, "Fechar o projeto?");
+    assert_eq!(paragrafos, ["O orquestrador aberto será encerrado. Os shells deste projeto também serão fechados."]);
+    assert_eq!(botoes, ["Cancelar", "Fechar projeto e encerrar"]);
+
+    let (titulo, paragrafos, botoes) = perguntar(&[], true, None);
+    assert_eq!(titulo, "Fechar o Orquestrador?");
+    assert_eq!(paragrafos, ["Todos os terminais serão encerrados, inclusive os shells. O trabalho dos executores para no meio."]);
+    assert_eq!(botoes, ["Cancelar", "Fechar e encerrar todos"]);
+    assert_eq!(cx.update(|cx| bancada.read(cx).fechamento.as_ref().map(|f| f.focado)), Some(Cancelar));
+}
+
+#[gpui_kit::test]
 fn sincronizar_fica_no_projeto_de_origem(cx: &mut TestAppContext) {
     use orquestrador_git::simulado::{ModoSimulado, Simulado};
     use std::sync::Arc;

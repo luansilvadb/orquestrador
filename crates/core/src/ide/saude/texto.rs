@@ -60,70 +60,91 @@ pub(super) fn montar(projeto: &Path, violacoes: &[&Modulo], partidas: &[Option<P
     let _ = writeln!(t, "Saúde do código: medidas de {modulos}. São números, não problemas apontados.");
     t.push_str(&ressalvas(partidas));
     for (&m, partida) in violacoes.iter().zip(partidas) {
-        let relativo = |caminho: &str| {
-            let resto = caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/'));
-            resto.unwrap_or(caminho).to_string()
-        };
         let _ = writeln!(t, "\n{}", nome(&m.caminho));
         if let Some(partida) = partida {
             let _ = writeln!(t, "Partida: {}", partida.linha());
             t.extend(partida.linha_das_funcoes().map(|linha| format!("Partida das funções: {linha}\n")));
         }
         let a = &m.acoplamento;
-        if a.viola {
-            let _ = writeln!(t, "Acoplamento eferente (Ce): {}.", quantos(a.valor, "área", "áreas"));
-            let acima = detalhadas_acima(violacoes, m);
-            for (pasta, modulos) in &acima {
-                let lista: Vec<String> = modulos.iter().map(|modulo| nome(modulo)).collect();
-                let _ = writeln!(t, "Ligações detalhadas em {}: {} ({})", nome(pasta), lista.join(", "), lista.len());
-            }
-            let ja: HashSet<&str> = acima.iter().flat_map(|(_, modulos)| modulos.iter().copied()).collect();
-            for area in &a.areas {
-                let novas: Vec<&Dependencia> = area.dependencias.iter().filter(|d| !ja.contains(d.modulo.as_str())).collect();
-                // A área que é a própria pasta citada vai numa linha só; as outras encabeçam as pastas de dentro.
-                let recuo = match novas[..] {
-                    [] => continue,
-                    [so] if so.modulo == area.caminho => "",
-                    _ => {
-                        let _ = writeln!(t, "- {}:", nome(&area.caminho));
-                        "  "
-                    }
-                };
-                for d in novas {
-                    let onde = match d.localidade {
-                        Localidade::MesmoPacote => "mesmo pacote",
-                        Localidade::OutroPacote => "outro pacote",
-                    };
-                    let mut citacoes: Vec<String> = d.citacoes.iter().map(|c| format!("{}:{}", relativo(&c.arquivo), c.linha)).collect();
-                    citacoes.dedup();
-                    let _ = writeln!(t, "{recuo}- {} ({onde}): {}", nome(&d.modulo), citacoes.join(", "));
-                    // As chamadas à mesma função com a mesma contagem vão numa linha só.
-                    for chamadas in d.posicoes.chunk_by(|a, b| (&a.funcao, a.argumentos) == (&b.funcao, b.argumentos)) {
-                        let mut locais: Vec<String> = chamadas.iter().map(|p| format!("{}:{}", relativo(&p.arquivo), p.linha)).collect();
-                        locais.dedup();
-                        let Posicao { funcao, argumentos, .. } = &chamadas[0];
-                        let _ = writeln!(t, "{recuo}  Posição: {funcao} com {argumentos} argumentos posicionais, em {}", locais.join(", "));
-                    }
-                    if !d.nomes.is_empty() {
-                        let nomes: Vec<&str> = d.nomes.iter().map(|n| n.nome.as_str()).collect();
-                        let _ = writeln!(t, "{recuo}  Nome, grau {}: {}", nomes.len(), nomes.join(", "));
-                    }
-                }
-            }
-        }
-        if m.coesao.viola {
-            let _ = writeln!(t, "Coesão (LCOM4): {}.", quantos(m.coesao.valor, "componente", "componentes"));
-            for (componente, marcas) in m.coesao.componentes.iter().zip(&m.coesao.marcas) {
-                let itens: Vec<String> = componente.iter().map(|i| relativo(&i.caminho) + if i.pasta { "/" } else { "" }).collect();
-                // O assunto na frente: até três das marcas, da mais frequente à menos.
-                let _ = writeln!(t, "- {}: {}", marcas[..marcas.len().min(3)].join(", "), itens.join(", "));
-            }
-        }
+        t.push_str(&acoplamento(projeto, violacoes, m));
+        t.push_str(&coesao(m));
         t.push_str(&funcoes(m));
         if a.viola && !a.comuns.is_empty() {
             let comuns: Vec<String> = a.comuns.iter().map(|area| nome(area)).collect();
             let _ = writeln!(t, "Comuns ao projeto, fora da conta de áreas: {}", comuns.join(", "));
         }
+    }
+    t
+}
+
+/// As áreas de que `m` depende, com as pastas de cada uma; vazio quando não passa do limite.
+fn acoplamento(projeto: &Path, violacoes: &[&Modulo], m: &Modulo) -> String {
+    let a = &m.acoplamento;
+    if !a.viola {
+        return String::new();
+    }
+    let nome = |caminho: &str| nome_do_modulo(projeto, caminho);
+    let mut t = format!("Acoplamento eferente (Ce): {}.\n", quantos(a.valor, "área", "áreas"));
+    let acima = detalhadas_acima(violacoes, m);
+    for (pasta, modulos) in &acima {
+        let lista: Vec<String> = modulos.iter().map(|modulo| nome(modulo)).collect();
+        let _ = writeln!(t, "Ligações detalhadas em {}: {} ({})", nome(pasta), lista.join(", "), lista.len());
+    }
+    let ja: HashSet<&str> = acima.iter().flat_map(|(_, modulos)| modulos.iter().copied()).collect();
+    for area in &a.areas {
+        let novas: Vec<&Dependencia> = area.dependencias.iter().filter(|d| !ja.contains(d.modulo.as_str())).collect();
+        // A área que é a própria pasta citada vai numa linha só; as outras encabeçam as pastas de dentro.
+        let recuo = match novas[..] {
+            [] => continue,
+            [so] if so.modulo == area.caminho => "",
+            _ => {
+                let _ = writeln!(t, "- {}:", nome(&area.caminho));
+                "  "
+            }
+        };
+        t.extend(novas.into_iter().map(|d| dependencia(projeto, m, d, recuo)));
+    }
+    t
+}
+
+/// Uma pasta de que `m` depende: onde ele a cita, as chamadas longas e os nomes que usa dela.
+fn dependencia(projeto: &Path, m: &Modulo, d: &Dependencia, recuo: &str) -> String {
+    let onde = match d.localidade {
+        Localidade::MesmoPacote => "mesmo pacote",
+        Localidade::OutroPacote => "outro pacote",
+    };
+    let citacoes = lugares(m, d.citacoes.iter().map(|c| (c.arquivo.as_str(), c.linha)));
+    let mut t = format!("{recuo}- {} ({onde}): {citacoes}\n", nome_do_modulo(projeto, &d.modulo));
+    // As chamadas à mesma função com a mesma contagem vão numa linha só.
+    for chamadas in d.posicoes.chunk_by(|a, b| (&a.funcao, a.argumentos) == (&b.funcao, b.argumentos)) {
+        let locais = lugares(m, chamadas.iter().map(|p| (p.arquivo.as_str(), p.linha)));
+        let Posicao { funcao, argumentos, .. } = &chamadas[0];
+        let _ = writeln!(t, "{recuo}  Posição: {funcao} com {argumentos} argumentos posicionais, em {locais}");
+    }
+    if !d.nomes.is_empty() {
+        let nomes: Vec<&str> = d.nomes.iter().map(|n| n.nome.as_str()).collect();
+        let _ = writeln!(t, "{recuo}  Nome, grau {}: {}", nomes.len(), nomes.join(", "));
+    }
+    t
+}
+
+/// Os lugares como `arquivo:linha`, relativos à pasta de `m`; os seguidos que são o mesmo saem uma vez só.
+fn lugares<'a>(m: &Modulo, citados: impl Iterator<Item = (&'a str, u32)>) -> String {
+    let mut lugares: Vec<String> = citados.map(|(arquivo, linha)| format!("{}:{linha}", relativo(m, arquivo))).collect();
+    lugares.dedup();
+    lugares.join(", ")
+}
+
+/// Os grupos de arquivos que não se importam, um por linha; vazio quando a pasta é um só.
+fn coesao(m: &Modulo) -> String {
+    if !m.coesao.viola {
+        return String::new();
+    }
+    let mut t = format!("Coesão (LCOM4): {}.\n", quantos(m.coesao.valor, "componente", "componentes"));
+    for (componente, marcas) in m.coesao.componentes.iter().zip(&m.coesao.marcas) {
+        let itens: Vec<String> = componente.iter().map(|i| format!("{}{}", relativo(m, &i.caminho), if i.pasta { "/" } else { "" })).collect();
+        // O assunto na frente: até três das marcas, da mais frequente à menos.
+        let _ = writeln!(t, "- {}: {}", marcas[..marcas.len().min(3)].join(", "), itens.join(", "));
     }
     t
 }
@@ -162,6 +183,11 @@ fn detalhadas_acima<'a>(violacoes: &[&'a Modulo], m: &'a Modulo) -> Vec<(&'a str
         .collect();
     achadas.reverse();
     achadas
+}
+
+/// O caminho a partir da pasta de `m`; o que está fora dela fica como é.
+fn relativo<'a>(m: &Modulo, caminho: &'a str) -> &'a str {
+    caminho.strip_prefix(m.caminho.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(caminho)
 }
 
 fn quantos(n: usize, um: &str, varios: &str) -> String {

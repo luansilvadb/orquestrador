@@ -593,6 +593,28 @@ fn conflito_com_marcadores_nao_marca_e_edicao_externa_deixa_velho(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn conflito_sem_o_arquivo_restaura_a_versao_de_um_lado(cx: &mut TestAppContext) {
+    let s = Arc::new(Simulado::default());
+    s.conflito("src/sumiu.ts", Some("atual\n"), Some("recebida\n"), None);
+    s.conflito("src/so-um.ts", Some("atual\n"), None, None);
+    let fonte: Fonte = s.clone();
+    let (j, v) = montar_vista(cx, move |w, cx| VisaoConflito::new(fonte, GuardaGit::new(), "src/sumiu.ts".into(), None, w, cx));
+    na_janela(cx, j, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("restaurar-atual").is_some());
+        w.click("restaurar-recebida", cx);
+    });
+    assert_eq!(cx.read(|cx| v.read(cx).rascunho().unwrap().texto.clone()), "recebida\n");
+    let fonte: Fonte = s.clone();
+    let (j, _) = montar_vista(cx, move |w, cx| VisaoConflito::new(fonte, GuardaGit::new(), "src/so-um.ts".into(), None, w, cx));
+    na_janela(cx, j, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("restaurar-atual").is_some());
+        assert!(w.try_find("restaurar-recebida").is_none(), "o lado que apagou não tem o que restaurar");
+    });
+}
+
+#[gpui_kit::test]
 fn conflito_remocao_aceita_apaga(cx: &mut TestAppContext) {
     let s = Arc::new(Simulado::default());
     let fonte: Fonte = s.clone();

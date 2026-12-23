@@ -38,7 +38,7 @@ use super::extensao;
 use super::funcoes::Gramatica;
 use super::leitor::{Extraido, ImportBruto, Leitor, Ligacao, Oferta, Ponto, Preparado, Projeto, Resolucao, TETO_DO_CODIGO};
 use crate::ide::files;
-use fonte::{Destino, Exportado, Fonte, Marca, Tipo};
+use fonte::{Chamada, Destino, Exportado, Fonte, Marca, Tipo};
 use manifesto::Manifesto;
 use resolucao::{sem_consulta, Indice};
 use std::collections::HashSet;
@@ -237,34 +237,29 @@ impl Leitor for Ts {
         let mut abertos = fonte.curingas.clone();
         abertos.dedup();
         ligacoes.extend(abertos.into_iter().filter_map(|i| Some(Ligacao::Tudo(Ponto::tudo(certo(i)?)))));
-        for chamada in &fonte.chamadas {
-            let (argumentos, linha, coluna) = (chamada.argumentos, chamada.linha, chamada.coluna);
-            match &chamada.destino {
-                Destino::Certo { import, nome } => {
-                    if let Some(alvo) = certo(*import) {
+        // A chamada que passa por estes imports sem um destino certo; o que não se resolveu pode levar a qualquer lugar.
+        let incerta = |imports: &[usize]| {
+            if imports.iter().any(|&i| matches!(resolvidos.get(i), Some(Resolucao::NaoResolvida(_)))) {
+                return Some(Ligacao::ChamadaIncerta { alvos: None });
+            }
+            let alvos: Vec<String> = imports.iter().filter_map(|&i| lugar(i)).collect();
+            (!alvos.is_empty()).then_some(Ligacao::ChamadaIncerta { alvos: Some(alvos) })
+        };
+        for Chamada { destino, argumentos, linha, coluna } in &fonte.chamadas {
+            ligacoes.extend(match destino {
+                Destino::Incerto(imports) => incerta(imports),
+                Destino::Certo { import, nome } => match certo(*import) {
+                    None => incerta(&[*import]),
+                    Some(alvo) => {
                         let modulo = modulo(*import, &alvo);
                         let funcao = match nome {
                             Some(nome) => format!("{modulo}.{nome}"),
                             None => modulo,
                         };
-                        ligacoes.push(Ligacao::Chamada { alvo, funcao, argumentos, linha, coluna });
-                    } else if matches!(resolvidos.get(*import), Some(Resolucao::NaoResolvida(_))) {
-                        ligacoes.push(Ligacao::ChamadaIncerta { alvos: None });
-                    } else if let Some(alvo) = lugar(*import) {
-                        ligacoes.push(Ligacao::ChamadaIncerta { alvos: Some(vec![alvo]) });
+                        Some(Ligacao::Chamada { alvo, funcao, argumentos: *argumentos, linha: *linha, coluna: *coluna })
                     }
-                }
-                Destino::Incerto(imports) => {
-                    if imports.iter().any(|&i| matches!(resolvidos.get(i), Some(Resolucao::NaoResolvida(_)))) {
-                        ligacoes.push(Ligacao::ChamadaIncerta { alvos: None });
-                        continue;
-                    }
-                    let alvos: Vec<String> = imports.iter().filter_map(|&i| lugar(i)).collect();
-                    if !alvos.is_empty() {
-                        ligacoes.push(Ligacao::ChamadaIncerta { alvos: Some(alvos) });
-                    }
-                }
-            }
+                },
+            });
         }
         ligacoes
     }

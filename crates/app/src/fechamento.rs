@@ -4,7 +4,7 @@ use crate::bancada::Bancada;
 use crate::tema::{self, cor};
 use gpui_kit::{
     anchored, deferred, div, point, prelude::*, px, rgba, App, Context, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    SharedString, Window,
+    Window,
 };
 use gpui_kit::TestSupportExt;
 use orquestrador_core::core::projects::ProjectSnapshot;
@@ -40,14 +40,58 @@ impl Fechamento {
         self.aguardando > 0
     }
 
+    /// Os botões do rodapé, na ordem em que aparecem.
+    fn rodape(&self) -> &'static [Resposta] {
+        if self.arquivos.is_empty() {
+            &[Resposta::Cancelar, Resposta::Fechar]
+        } else {
+            &[Resposta::Cancelar, Resposta::Descartar, Resposta::Salvar]
+        }
+    }
+
     /// Os botões do rodapé, na ordem do Tab; os desativados (salvando) ficam fora, como no navegador.
     pub fn botoes(&self) -> Vec<Resposta> {
-        let todos = if self.arquivos.is_empty() {
-            vec![Resposta::Cancelar, Resposta::Fechar]
-        } else {
-            vec![Resposta::Cancelar, Resposta::Descartar, Resposta::Salvar]
+        self.rodape().iter().copied().filter(|b| !self.salvando() || *b == Resposta::Salvar).collect()
+    }
+
+    /// O que o botão de `r` diz neste fechamento.
+    pub(crate) fn rotulo(&self, r: Resposta) -> &'static str {
+        match r {
+            Resposta::Cancelar => "Cancelar",
+            Resposta::Descartar if self.terminais => "Descartar e encerrar todos",
+            Resposta::Descartar => "Descartar",
+            Resposta::Salvar if self.salvando() => "Salvando…",
+            Resposta::Salvar if self.terminais => "Salvar e encerrar todos",
+            Resposta::Salvar => "Salvar",
+            Resposta::Fechar if self.trabalho.is_some() => "Fechar projeto e encerrar",
+            Resposta::Fechar => "Fechar e encerrar todos",
+        }
+    }
+
+    /// O título e os parágrafos do diálogo. Havendo o que salvar, é disso que ele fala.
+    pub(crate) fn textos(&self) -> (&'static str, Vec<String>) {
+        let lista = match &self.arquivos[..] {
+            [] => {
+                return match &self.trabalho {
+                    Some(t) => ("Fechar o projeto?", vec![texto_do_trabalho(t)]),
+                    None => ("Fechar o Orquestrador?", vec![
+                        "Todos os terminais serão encerrados, inclusive os shells. O trabalho dos executores para no meio.".into(),
+                    ]),
+                }
+            }
+            [um] => format!("em {um}"),
+            varios => format!("em {} arquivos: {}", varios.len(), varios.join(", ")),
         };
-        todos.into_iter().filter(|b| !self.salvando() || *b == Resposta::Salvar).collect()
+        let mut paragrafos = vec![
+            format!("Há alterações não salvas {lista}."),
+            "Salvar grava os arquivos. Descartar joga a edição fora.".into(),
+        ];
+        if self.terminais {
+            paragrafos.push(
+                "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos executores para no meio.".into(),
+            );
+        }
+        ("Fechar com alterações não salvas?", paragrafos)
     }
 }
 
@@ -57,6 +101,18 @@ pub enum Resposta {
     Descartar,
     Salvar,
     Fechar,
+}
+
+impl Resposta {
+    /// O id e o estilo do botão.
+    fn botao(self) -> (&'static str, Tom) {
+        match self {
+            Resposta::Cancelar => ("fechar-cancelar", Tom::Padrao),
+            Resposta::Descartar => ("fechar-descartar", Tom::Perigo),
+            Resposta::Salvar => ("fechar-salvar", Tom::Preenchido),
+            Resposta::Fechar => ("fechar-encerrar", Tom::Perigo),
+        }
+    }
 }
 
 /// O estilo de um botão do rodapé.
@@ -302,43 +358,16 @@ impl Bancada {
     /// O diálogo, por cima de tudo, com a máscara escura (clique nela cancela).
     pub(crate) fn dialogo_fechamento(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let f = self.fechamento.as_ref()?;
-        let n = f.arquivos.len();
-        let titulo = if n > 0 {
-            "Fechar com alterações não salvas?"
-        } else if f.trabalho.is_some() {
-            "Fechar o projeto?"
-        } else {
-            "Fechar o Orquestrador?"
-        };
-        let mut n_par = 0usize;
-        let mut paragrafo = |t: String| {
-            n_par += 1;
-            orquestrador_ui::widgets::texto_pretty(("fechar-paragrafo", n_par), t, tema::TEXTO_BODY, window, cx)
+        let (titulo, paragrafos) = f.textos();
+        let corpo = div().flex().flex_col().gap(px(8.)).pt(px(6.)).children(paragrafos.into_iter().enumerate().map(|(i, t)| {
+            orquestrador_ui::widgets::texto_pretty(("fechar-paragrafo", i + 1), t, tema::TEXTO_BODY, window, cx)
                 .line_height(px(22.4))
                 .text_color(cor::text_secondary())
-        };
-        let mut corpo = div().flex().flex_col().gap(px(8.)).pt(px(6.));
-        if n > 0 {
-            let lista = if n == 1 { format!("em {}", f.arquivos[0]) } else { format!("em {n} arquivos: {}", f.arquivos.join(", ")) };
-            corpo = corpo
-                .child(paragrafo(format!("Há alterações não salvas {lista}.")))
-                .child(paragrafo("Salvar grava os arquivos. Descartar joga a edição fora.".into()));
-            if f.terminais {
-                corpo = corpo.child(paragrafo(
-                    "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos executores para no meio."
-                        .into(),
-                ));
-            }
-        } else if let Some(t) = &f.trabalho {
-            corpo = corpo.child(paragrafo(texto_do_trabalho(t)));
-        } else {
-            corpo = corpo.child(paragrafo(
-                "Todos os terminais serão encerrados, inclusive os shells. O trabalho dos executores para no meio.".into(),
-            ));
-        }
+        }));
         let salvando = f.salvando();
         let anel = f.teclado.then_some(f.focado);
-        let botao = |id: &'static str, rotulo: SharedString, tipo: Tom, resposta: Resposta| {
+        let botao = |resposta: Resposta| {
+            let (id, tipo) = resposta.botao();
             let preenchido = tipo == Tom::Preenchido;
             let borda = if preenchido { 0. } else { 1. };
             div()
@@ -386,46 +415,11 @@ impl Bancada {
                             .test_support(),
                     )
                 })
-                .child(rotulo)
+                .child(f.rotulo(resposta))
                 .test_support()
                 .on_click(cx.listener(move |this, _, w, cx| this.responder_fechamento(resposta, w, cx)))
         };
-        let encerrar = f.terminais;
-        let mut rodape = div().flex().flex_wrap().justify_end().gap(px(8.)).pt(px(24.)).child(botao(
-            "fechar-cancelar",
-            "Cancelar".into(),
-            Tom::Padrao,
-            Resposta::Cancelar,
-        ));
-        if n > 0 {
-            rodape = rodape
-                .child(botao(
-                    "fechar-descartar",
-                    if encerrar { "Descartar e encerrar todos" } else { "Descartar" }.into(),
-                    Tom::Perigo,
-                    Resposta::Descartar,
-                ))
-                .child(botao(
-                    "fechar-salvar",
-                    if salvando {
-                        "Salvando…"
-                    } else if encerrar {
-                        "Salvar e encerrar todos"
-                    } else {
-                        "Salvar"
-                    }
-                    .into(),
-                    Tom::Preenchido,
-                    Resposta::Salvar,
-                ));
-        } else {
-            rodape = rodape.child(botao(
-                "fechar-encerrar",
-                if f.trabalho.is_some() { "Fechar projeto e encerrar" } else { "Fechar e encerrar todos" }.into(),
-                Tom::Perigo,
-                Resposta::Fechar,
-            ));
-        }
+        let rodape = div().flex().flex_wrap().justify_end().gap(px(8.)).pt(px(24.)).children(f.rodape().iter().map(|&r| botao(r)));
         let caixa = div()
             .id("fechar-confirmacao")
             .track_focus(&f.foco)

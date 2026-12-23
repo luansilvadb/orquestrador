@@ -30,14 +30,49 @@ pub fn serve(args: &[String]) -> i32 {
     0
 }
 
+/// O que o laço de leitura e as threads das chamadas compartilham.
+struct Server<W> {
+    out: Mutex<W>,
+    session: PathBuf,
+    window: Duration,
+    /// As chamadas em curso, pelo `id` (em JSON), e se foram canceladas.
+    in_flight: Mutex<HashMap<String, bool>>,
+    claims: Claims,
+}
+
+impl<W: Write> Server<W> {
+    /// Uma `tools/call`, que já está em `in_flight`: roda a ferramenta, responde e diz o destino do lote que ela reservou.
+    fn call(&self, id: Value, params: &Value) {
+        let key = id.to_string();
+        let name = params["name"].as_str().unwrap_or_default();
+        let cancelled = || self.in_flight.lock().unwrap().get(&key).copied().unwrap_or(false);
+        // Erro vira resposta com `isError`; só o resultado traz um lote reservado.
+        let (text, is_error, batch) = match dispatch(&self.session, name, &params["arguments"], self.window, &cancelled, &self.claims) {
+            Ok(Waited::Result { id, text }) => (text, false, Some(id)),
+            Ok(Waited::Running) => (RUNNING.into(), false, None),
+            Ok(Waited::Taken) => (TAKEN.into(), false, None),
+            Ok(Waited::Texto(text)) => (text, false, None),
+            Err(why) => (why, true, None),
+        };
+        let reply = result(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }));
+        // O cancelamento e a resposta decidem sob o mesmo lock: cancelada antes, a chamada não responde; fora do mapa,
+        // o cancelamento que chegar depois não a encontra. A escrita fica fora do lock, que o laço de leitura usa.
+        let responde = self.in_flight.lock().unwrap().remove(&key) != Some(true);
+        let written = responde && write(&self.out, &reply);
+        // A marca só entra depois que a resposta saiu inteira; sem resposta, o lote volta para a próxima espera.
+        match batch {
+            Some(batch) if written => self.claims.deliver(&self.session, &batch),
+            Some(batch) => self.claims.release(&batch),
+            None => {}
+        }
+    }
+}
+
 /// O laço de leitura: cada linha é uma mensagem. `tools/call` roda numa thread própria, para a leitura não parar
 /// enquanto uma chamada espera o lote; devolve essas threads, que só os testes esperam. A chamada cancelada
 /// (`notifications/cancelled`) não responde e devolve o lote à próxima espera.
 pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, session: PathBuf, window: Duration) -> Vec<JoinHandle<()>> {
-    let out = Arc::new(Mutex::new(output));
-    // As chamadas em curso, pelo `id` (em JSON), e se foram canceladas.
-    let in_flight: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
-    let claims: Arc<Claims> = Arc::default();
+    let server = Arc::new(Server { out: Mutex::new(output), session, window, in_flight: Mutex::default(), claims: Claims::default() });
     let mut calls = Vec::new();
     for line in input.lines() {
         let Ok(line) = line else { break };
@@ -45,53 +80,30 @@ pub fn serve_io<W: Write + Send + 'static>(input: impl BufRead, output: W, sessi
             continue;
         }
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            write(&out, &error(loose_id(&line), -32700, "JSON ilegível."));
+            write(&server.out, &error(loose_id(&line), -32700, "JSON ilegível."));
             continue;
         };
         if !msg.is_object() {
-            write(&out, &error(Value::Null, -32600, "A mensagem não é um objeto JSON-RPC."));
+            write(&server.out, &error(Value::Null, -32600, "A mensagem não é um objeto JSON-RPC."));
             continue;
         }
         // Sem `id` é notificação, e notificação não tem resposta.
         let Some(id) = msg.get("id").cloned() else {
             if msg["method"] == "notifications/cancelled" {
-                if let Some(cancelled) = in_flight.lock().unwrap().get_mut(&msg["params"]["requestId"].to_string()) {
+                if let Some(cancelled) = server.in_flight.lock().unwrap().get_mut(&msg["params"]["requestId"].to_string()) {
                     *cancelled = true;
                 }
             }
             continue;
         };
         if msg["method"] != "tools/call" {
-            write(&out, &handle(id, &msg));
+            write(&server.out, &handle(id, &msg));
             continue;
         }
-        let name = msg["params"]["name"].as_str().unwrap_or_default().to_string();
-        let args = msg["params"]["arguments"].clone();
-        let (out, session, in_flight, claims) = (Arc::clone(&out), session.clone(), Arc::clone(&in_flight), Arc::clone(&claims));
-        let key = id.to_string();
-        in_flight.lock().unwrap().insert(key.clone(), false);
-        calls.push(std::thread::spawn(move || {
-            let cancelled = || in_flight.lock().unwrap().get(&key).copied().unwrap_or(false);
-            // Erro vira resposta com `isError`; só o resultado traz um lote reservado.
-            let (text, is_error, batch) = match dispatch(&session, &name, &args, window, &cancelled, &claims) {
-                Ok(Waited::Result { id, text }) => (text, false, Some(id)),
-                Ok(Waited::Running) => (RUNNING.into(), false, None),
-                Ok(Waited::Taken) => (TAKEN.into(), false, None),
-                Ok(Waited::Texto(text)) => (text, false, None),
-                Err(why) => (why, true, None),
-            };
-            let reply = result(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }));
-            // O cancelamento e a resposta decidem sob o mesmo lock: cancelada antes, a chamada não responde; fora do mapa,
-            // o cancelamento que chegar depois não a encontra. A escrita fica fora do lock, que o laço de leitura usa.
-            let responde = in_flight.lock().unwrap().remove(&key) != Some(true);
-            let written = responde && write(&out, &reply);
-            // A marca só entra depois que a resposta saiu inteira; sem resposta, o lote volta para a próxima espera.
-            match batch {
-                Some(batch) if written => claims.deliver(&session, &batch),
-                Some(batch) => claims.release(&batch),
-                None => {}
-            }
-        }));
+        // Já aqui, e não na thread: o cancelamento da linha seguinte tem de a encontrar.
+        server.in_flight.lock().unwrap().insert(id.to_string(), false);
+        let server = Arc::clone(&server);
+        calls.push(std::thread::spawn(move || server.call(id, &msg["params"])));
     }
     calls
 }

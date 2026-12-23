@@ -64,6 +64,21 @@ impl Cena<'_> {
         excluido(self.excluidas, caminho)
     }
 
+    /// O que vale, nesta análise, da resolução que o leitor deu: ele não sabe das pastas excluídas nem do que existe.
+    fn conferir(&self, resolucao: Resolucao, leitor: usize) -> Resolucao {
+        match resolucao {
+            Resolucao::Interna(alvo) if !existe(&self.projeto, &alvo) => Resolucao::NaoResolvida("o alvo não existe no projeto".into()),
+            // O que resolve para dentro de pasta excluída some sem virar dúvida.
+            Resolucao::Interna(alvo) if self.excluido(&alvo) => Resolucao::Externa,
+            Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !self.pacotes.contains_key(&(pasta, leitor))) => {
+                Resolucao::NaoResolvida("a pasta importada não tem código".into())
+            }
+            Resolucao::Pacote(raiz) if !self.projeto.tem_pasta(&raiz) => Resolucao::NaoResolvida("o alvo não existe no projeto".into()),
+            Resolucao::Pacote(raiz) if self.excluido(&format!("{raiz}/")) => Resolucao::Externa,
+            outra => outra,
+        }
+    }
+
     /// A primeira metade: os imports. Devolve também para onde foi cada um, que é de onde a conascência parte.
     pub(super) fn resolver(&self, rel: &str, leitor: usize) -> (Julgado, Vec<Resolucao>) {
         let mut julgado = Julgado::default();
@@ -82,17 +97,7 @@ impl Cena<'_> {
         let mut resolucoes = Vec::with_capacity(extraido.imports.len());
         for import in &extraido.imports {
             let citacao = || Citacao { arquivo: rel.to_string(), linha: import.linha, coluna: import.coluna, trecho: import.trecho.clone() };
-            let resolucao = match ledor.resolver(rel, import, &self.projeto) {
-                Resolucao::Interna(alvo) if !existe(&self.projeto, &alvo) => Resolucao::NaoResolvida("o alvo não existe no projeto".into()),
-                // O que resolve para dentro de pasta excluída some sem virar dúvida.
-                Resolucao::Interna(alvo) if self.excluido(&alvo) => Resolucao::Externa,
-                Resolucao::Interna(alvo) if alvo.strip_suffix('/').is_some_and(|pasta| !self.pacotes.contains_key(&(pasta, leitor))) => {
-                    Resolucao::NaoResolvida("a pasta importada não tem código".into())
-                }
-                Resolucao::Pacote(raiz) if !self.projeto.tem_pasta(&raiz) => Resolucao::NaoResolvida("o alvo não existe no projeto".into()),
-                Resolucao::Pacote(raiz) if self.excluido(&format!("{raiz}/")) => Resolucao::Externa,
-                outra => outra,
-            };
+            let resolucao = self.conferir(ledor.resolver(rel, import, &self.projeto), leitor);
             match &resolucao {
                 Resolucao::Externa => {}
                 Resolucao::CitadaDeDentro(pasta) => {

@@ -16,6 +16,7 @@ use gpui_kit::{
     actions, div, prelude::*, px, App, Context, EventEmitter, FocusHandle, Focusable, KeyBinding, ScrollHandle,
     Subscription, Task, Window,
 };
+use gpui_kit::TestSupportExt as _;
 use orquestrador_ui::barra;
 use orquestrador_ui::tema::{self, cor};
 
@@ -392,41 +393,11 @@ fn faixa() -> gpui_kit::Div {
     div().flex().flex_none().border_b_1().border_color(cor::hairline()).px(px(12.))
 }
 
-impl Render for VisaoConflito {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let raiz = div()
-            .key_context("VisaoConflito")
-            .track_focus(&self.foco)
-            .on_action(cx.listener(|this, _: &Salvar, w, cx| this.salvar(false, w, cx)))
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .bg(cor::pitch_black())
-            .text_color(cor::text_primary())
-            .font_family(tema::FONTE);
-        let (Some(c), Some(r)) = (&self.conflito, &self.rascunho) else {
-            return raiz.child(if !self.erro.is_empty() {
-                comum::aviso_da_aba(self.erro.clone(), true)
-            } else {
-                comum::aviso_da_aba("Lendo o conflito…", false)
-            });
-        };
-        if c.binary {
-            return raiz.child(comum::aviso_da_aba(
-                "Conflito em arquivo binário: escolha um lado pelo Git; não há texto para resolver aqui.",
-                false,
-            ));
-        }
-        let (pecas, malformado) = ler_conflito(&r.texto);
-        let n = contar_blocos(&pecas);
-        let marcadores = tem_marcadores(&r.texto);
-        let remocao = c.ours.is_none() || c.theirs.is_none();
-        let ausente = c.worktree.is_none();
-        let bloq = self.bloqueado();
-        let pode_marcar = !malformado && !marcadores && !bloq && !self.arquivo_sujo;
-        let pode_salvar = r.sujo() && !bloq && !self.arquivo_sujo;
-        let topo = faixa()
+/// As partes de cima da aba; o `render` diz quais aparecem.
+impl VisaoConflito {
+    /// O caminho, os avisos do rascunho e os botões.
+    fn topo(&self, pode_salvar: bool, pode_marcar: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
+        faixa()
             .flex_wrap()
             .items_center()
             .gap(px(6.))
@@ -464,8 +435,109 @@ impl Render for VisaoConflito {
                             this.salvar(true, w, cx)
                         }
                     }))),
-            );
-        let mut corpo = raiz.child(topo);
+            )
+    }
+
+    /// O arquivo não existe na pasta: os botões que trazem de volta a versão de um lado.
+    fn restauro(&self, c: &Conflict, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let bloq = self.bloqueado();
+        let frase = if c.ours.is_none() || c.theirs.is_none() {
+            "Um lado apagou o arquivo: aceite a remoção ou restaure a versão de um lado."
+        } else {
+            "Restaure a versão de um lado para editar e salvar."
+        };
+        faixa()
+            .flex_col()
+            .gap(px(6.))
+            .py(px(6.))
+            .child(texto(format!("O arquivo não existe na pasta. {frase}"), cor::text_tertiary()))
+            .child(div().flex().flex_wrap().gap(px(6.)).children(
+                [
+                    ("restaurar-atual", "Restaurar versão atual", c.ours.clone()),
+                    ("restaurar-recebida", "Restaurar versão recebida", c.theirs.clone()),
+                ]
+                .into_iter()
+                .filter_map(|(id, rotulo, lado)| {
+                    let t = lado?;
+                    let restaurar = cx.listener(move |this: &mut Self, _, w, cx| this.restaurar_lado(t.clone(), w, cx));
+                    Some(botao(id, rotulo, !bloq).on_click(restaurar).test_support())
+                }),
+            ))
+    }
+
+    /// Os `n` trechos com conflito, cada um com as três escolhas.
+    fn trechos(&self, n: usize, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let bloq = self.bloqueado();
+        let mut lista = div()
+            .id("trechos")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(6.))
+            .p(px(8.))
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .track_scroll(&self.rolagem_trechos)
+            .border_b_1()
+            .border_color(cor::hairline())
+            .child(texto(
+                format!("{} no texto atual:", if n == 1 { "1 trecho com conflito".to_string() } else { format!("{n} trechos com conflito") }),
+                cor::text_tertiary(),
+            ));
+        for i in 0..n {
+            let mut linha = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w_0().text_size(tema::TEXTO_LABEL).child(format!("Trecho {}", i + 1)));
+            for e in [Escolha::Atual, Escolha::Recebida, Escolha::Ambas] {
+                linha = linha.child(
+                    botao(("escolha", i * 3 + e as usize), e.rotulo(), !bloq)
+                        .on_click(cx.listener(move |this, _, w, cx| this.escolher(i, e, w, cx))),
+                );
+            }
+            lista = lista.child(linha);
+        }
+        div().relative().flex().flex_col().flex_none().child(lista).child(barra::lista_vertical(&self.rolagem_trechos))
+    }
+}
+
+impl Render for VisaoConflito {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let raiz = div()
+            .key_context("VisaoConflito")
+            .track_focus(&self.foco)
+            .on_action(cx.listener(|this, _: &Salvar, w, cx| this.salvar(false, w, cx)))
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .bg(cor::pitch_black())
+            .text_color(cor::text_primary())
+            .font_family(tema::FONTE);
+        let (Some(c), Some(r)) = (&self.conflito, &self.rascunho) else {
+            return raiz.child(if !self.erro.is_empty() {
+                comum::aviso_da_aba(self.erro.clone(), true)
+            } else {
+                comum::aviso_da_aba("Lendo o conflito…", false)
+            });
+        };
+        if c.binary {
+            return raiz.child(comum::aviso_da_aba(
+                "Conflito em arquivo binário: escolha um lado pelo Git; não há texto para resolver aqui.",
+                false,
+            ));
+        }
+        let (pecas, malformado) = ler_conflito(&r.texto);
+        let n = contar_blocos(&pecas);
+        let marcadores = tem_marcadores(&r.texto);
+        let remocao = c.ours.is_none() || c.theirs.is_none();
+        let ausente = c.worktree.is_none();
+        let bloq = self.bloqueado();
+        let pode_marcar = !malformado && !marcadores && !bloq && !self.arquivo_sujo;
+        let pode_salvar = r.sujo() && !bloq && !self.arquivo_sujo;
+        let mut corpo = raiz.child(self.topo(pode_salvar, pode_marcar, cx));
         if self.arquivo_sujo {
             corpo = corpo.child(faixa().items_center().h(px(28.)).child(texto(
                 "Este arquivo também está aberto no editor com alterações. Salve ou descarte antes de gravar a resolução.",
@@ -473,30 +545,7 @@ impl Render for VisaoConflito {
             )));
         }
         if ausente {
-            let frase = if remocao {
-                "Um lado apagou o arquivo: aceite a remoção ou restaure a versão de um lado."
-            } else {
-                "Restaure a versão de um lado para editar e salvar."
-            };
-            corpo = corpo.child(
-                faixa()
-                    .flex_col()
-                    .gap(px(6.))
-                    .py(px(6.))
-                    .child(texto(format!("O arquivo não existe na pasta. {frase}"), cor::text_tertiary()))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(
-                        [
-                            ("restaurar-atual", "Restaurar versão atual", c.ours.clone()),
-                            ("restaurar-recebida", "Restaurar versão recebida", c.theirs.clone()),
-                        ]
-                        .into_iter()
-                        .filter_map(|(id, rotulo, lado)| {
-                            let t = lado?;
-                            let restaurar = cx.listener(move |this: &mut Self, _, w, cx| this.restaurar_lado(t.clone(), w, cx));
-                            Some(botao(id, rotulo, !bloq).on_click(restaurar))
-                        }),
-                    )),
-            );
+            corpo = corpo.child(self.restauro(c, cx));
         }
         if remocao && !ausente {
             corpo = corpo.child(faixa().items_center().py(px(4.)).child(texto(
@@ -520,40 +569,7 @@ impl Render for VisaoConflito {
             )));
         }
         if !ausente && !malformado && n > 0 {
-            let mut lista = div()
-                .id("trechos")
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(px(6.))
-                .p(px(8.))
-                .max_h(px(160.))
-                .overflow_y_scroll()
-                .track_scroll(&self.rolagem_trechos)
-                .border_b_1()
-                .border_color(cor::hairline())
-                .child(texto(
-                    format!("{} no texto atual:", if n == 1 { "1 trecho com conflito".to_string() } else { format!("{n} trechos com conflito") }),
-                    cor::text_tertiary(),
-                ));
-            for i in 0..n {
-                let mut linha = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().min_w_0().text_size(tema::TEXTO_LABEL).child(format!("Trecho {}", i + 1)));
-                for e in [Escolha::Atual, Escolha::Recebida, Escolha::Ambas] {
-                    linha = linha.child(
-                        botao(("escolha", i * 3 + e as usize), e.rotulo(), !bloq)
-                            .on_click(cx.listener(move |this, _, w, cx| this.escolher(i, e, w, cx))),
-                    );
-                }
-                lista = lista.child(linha);
-            }
-            corpo = corpo.child(
-                div().relative().flex().flex_col().flex_none().child(lista).child(barra::lista_vertical(&self.rolagem_trechos)),
-            );
+            corpo = corpo.child(self.trechos(n, cx));
         }
         corpo.child(
             div()
