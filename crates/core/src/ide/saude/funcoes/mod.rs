@@ -48,9 +48,16 @@ pub(crate) struct Funcoes {
     pub em_macros: u32,
     /// Os `mod x;` que só existem na compilação dos testes, pelo caminho sem extensão, relativo à raiz do projeto.
     pub modulos_de_teste: Vec<String>,
+    /// Da primeira à última linha (a partir de 1) de cada item que só existe na compilação dos testes.
+    pub linhas_de_teste: Vec<(u32, u32)>,
 }
 
 impl Funcoes {
+    /// Se o que está nesta linha só existe na compilação dos testes.
+    pub(crate) fn em_teste(&self, linha: u32) -> bool {
+        self.linhas_de_teste.iter().any(|&(primeira, ultima)| (primeira..=ultima).contains(&linha))
+    }
+
     /// As decisões do arquivo, sem as dos testes nem as das macros.
     pub(crate) fn decisoes(&self) -> u32 {
         self.soltas + self.funcoes.iter().filter(|f| !f.de_teste).map(|f| f.decisoes).sum::<u32>()
@@ -316,7 +323,7 @@ impl<'a> Percurso<'a> {
                 if e_de_teste(&self.texto[no.byte_range()]) {
                     match self.pilha.last_mut() {
                         Some(quadro) if papel == Papel::Atributo => quadro.teste_a_seguir = true,
-                        _ => self.de_teste = true,
+                        _ => self.entrar_em_teste(no.parent().unwrap_or(no)),
                     }
                 }
                 return false;
@@ -329,7 +336,7 @@ impl<'a> Percurso<'a> {
         }
         let quadro = Quadro { papel, funcao: self.funcao, escopo: self.escopo.len(), de_teste: self.de_teste, teste_a_seguir: false };
         if self.pilha.last_mut().is_some_and(|acima| std::mem::take(&mut acima.teste_a_seguir)) {
-            self.de_teste = true;
+            self.entrar_em_teste(no);
         }
         match papel {
             Papel::Decide => self.decidir(1),
@@ -344,6 +351,12 @@ impl<'a> Percurso<'a> {
         }
         self.pilha.push(quadro);
         true
+    }
+
+    /// O item `no` e tudo o que há nele só existem na compilação dos testes.
+    fn entrar_em_teste(&mut self, no: Node) {
+        self.de_teste = true;
+        self.achado.linhas_de_teste.push((no.start_position().row as u32 + 1, no.end_position().row as u32 + 1));
     }
 
     fn sair(&mut self) {

@@ -28,6 +28,8 @@ pub struct Diagnostico {
     pub arquivos_lidos: usize,
     /// Pares distintos (arquivo, alvo interno).
     pub dependencias_resolvidas: usize,
+    /// Os deles que só os testes usam, fora da conta do acoplamento.
+    pub so_nos_testes: usize,
     pub nao_resolvidos: Vec<NaoResolvido>,
     /// Imports de um pacote do projeto cujo arquivo não se sabe (o build que o manifesto aponta não existe): valem pelo
     /// pacote.
@@ -107,6 +109,7 @@ impl Diagnostico {
         let _ = writeln!(t, "Arquivos analisados: {}", self.arquivos_analisados);
         let _ = writeln!(t, "Arquivos lidos nesta rodada: {}", self.arquivos_lidos);
         let _ = writeln!(t, "Dependências resolvidas: {}", self.dependencias_resolvidas);
+        let _ = writeln!(t, "Dependências só dos testes, fora da conta do acoplamento: {}", self.so_nos_testes);
         let _ = writeln!(t, "Imports resolvidos só até o pacote (sem build): {}", self.ate_o_pacote);
         let nao_resolvidos = self.nao_resolvidos.iter();
         let nao_resolvidos = nao_resolvidos.map(|NaoResolvido { citacao: c, motivo }| format!("{}:{}  {}  ({motivo})", c.arquivo, c.linha, c.trecho));

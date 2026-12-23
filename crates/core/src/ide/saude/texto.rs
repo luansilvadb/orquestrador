@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 /// O que a partida conta, que não é o que as linhas de baixo contam.
-pub(super) const SOBRE_A_PARTIDA: &str = "Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, \
+pub(super) const SOBRE_A_PARTIDA: &str = "Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto e o que só os testes usam, \
                                cada nome pelo lugar onde está definido e os grupos só pelos imports. \
                                O que vem por um import curinga não entra nos nomes.\n";
 

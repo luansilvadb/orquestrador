@@ -476,7 +476,7 @@ fn nova_com(caso: &Caso, mut por_import: impl FnMut(usize)) -> Coesao {
         .chain([&fora])
         .map(|&(de, para)| {
             let citacao = Citacao { arquivo: de.into(), linha: 1, coluna: 1, trecho: String::new() };
-            Aresta { alvo: Alvo::Arquivos(vec![para.into()]), citacao }
+            Aresta { alvo: Alvo::Arquivos(vec![para.into()]), citacao, de_teste: false }
         })
         .collect();
     let arquivos: Vec<&str> = POOL.iter().copied().chain(["fora/y.ts"]).collect();
@@ -486,7 +486,7 @@ fn nova_com(caso: &Caso, mut por_import: impl FnMut(usize)) -> Coesao {
         caso.paginas.iter().zip(PAGINAS).map(|(citados, caminho)| Pagina { caminho, citados: citados.clone(), ausentes: &[] }).collect();
     let refs: Vec<&Aresta> = arestas.iter().collect();
     let em_duvida = HashSet::new();
-    let grafo = medidas::grafo(&arquivos, &codigo, &refs, &implicitos, &paginas, &em_duvida);
+    let grafo = medidas::grafo(&arquivos, &codigo, &Default::default(), &refs, &implicitos, &paginas, &em_duvida);
     por_import(grafo.grupos_por_import("m").expect("sem dúvida"));
     let modulos = medidas::violacoes(&grafo, &[], Some(0), &mut Diagnostico::default()).0;
     modulos.into_iter().find(|m| m.caminho == "m").expect("`m` depende de fora").coesao

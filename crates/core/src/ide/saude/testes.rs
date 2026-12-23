@@ -483,6 +483,7 @@ fn diagnostico_em_texto_tem_uma_informacao_por_linha() {
     let esperado = "Arquivos analisados: 2\n\
                     Arquivos lidos nesta rodada: 2\n\
                     Dependências resolvidas: 1\n\
+                    Dependências só dos testes, fora da conta do acoplamento: 0\n\
                     Imports resolvidos só até o pacote (sem build): 0\n\
                     Imports internos não resolvidos: 2\n\
                     \x20 src/x.f:1  usa ?um  (alvo desconhecido)\n\

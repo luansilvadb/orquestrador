@@ -542,7 +542,7 @@ fn texto_para_o_chat_no_formato_exato() {
     let t = chat("chat");
     let r = analisar(&t.0, &limite(1));
     let esperado = "Saúde do código: medidas de 2 módulos. São números, não problemas apontados.\n\
-                    Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
+                    Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto e o que só os testes usam, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
                     Decisões: os if, os laços, os braços e as condições, fora dos testes. Dividir uma função não muda a soma. Trocar um if por um método que faz o mesmo, como .then() ou .filter(), diminui a soma sem simplificar nada, e isso ela não mostra.\n\
                     Decisões do projeto: 0.\n\
                     \n\
@@ -627,7 +627,7 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
                     - m/sub/perto (mesmo pacote): f.go:5\n\
                     \x20 Nome, grau 1: perto\n";
     let cabecalho = "Saúde do código: medidas de 3 módulos. São números, não problemas apontados.\n\
-                     Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n";
+                     Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto e o que só os testes usam, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n";
     assert_eq!(texto_para_chat(&t.0, &limite(1), &r.violacoes), format!("{cabecalho}\n{de_sub}\n{de_fundo}\n{de_m}"));
     // A ordem das violações no texto não muda o que cada uma diz.
     let invertidas = texto_para_chat(&t.0, &limite(1), r.violacoes.iter().rev());
@@ -635,7 +635,7 @@ fn pasta_aninhada_nao_repete_o_que_a_de_cima_detalha() {
 
     // Sozinha, a aninhada sai completa.
     let sozinha = "Saúde do código: medidas de 1 módulo. São números, não problemas apontados.\n\
-                   Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
+                   Partida: o que a seção SAÚDE compara no fim do lote. Conta também o que é comum ao projeto e o que só os testes usam, cada nome pelo lugar onde está definido e os grupos só pelos imports. O que vem por um import curinga não entra nos nomes.\n\
                    \n\
                    m/sub\n\
                    Partida: pastas externas 3; nomes externos 3; imports curinga 0; arquivos 3\n\

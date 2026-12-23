@@ -22,8 +22,8 @@ const PASSOS: usize = 256;
 /// Os números crus de uma pasta, com as subpastas dela.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Crua {
-    /// As pastas de fora em que está algo de que ela depende, também as comuns ao projeto. É só contexto: juntar os
-    /// arquivos de fora numa pasta a diminui sem desfazer dependência nenhuma.
+    /// As pastas de fora em que está algo que ela usa, também as comuns ao projeto e o que só os testes usam. É só contexto:
+    /// juntar os arquivos de fora numa pasta a diminui sem desfazer dependência nenhuma.
     pub pastas: usize,
     /// Pares distintos (lugar onde está definido, nome) dos nomes usados de fora.
     pub nomes: usize,
@@ -174,7 +174,7 @@ pub(super) fn medir<'a>(grafo: &Grafo, codigo: impl Iterator<Item = (&'a str, &'
         nomes.iter().filter(|(lugar, nome)| !por_fora.contains(&(*lugar, nome.as_slice()))).count()
     };
     let de = |pasta: &str| Crua {
-        pastas: grafo.externos().get(pasta).map_or(0, HashMap::len),
+        pastas: grafo.pastas_de_fora(pasta),
         nomes: nomes.get(pasta).map_or(0, quantos),
         curingas: curingas.get(pasta).copied().unwrap_or_default(),
         arquivos: arquivos.get(pasta).copied().unwrap_or_default(),

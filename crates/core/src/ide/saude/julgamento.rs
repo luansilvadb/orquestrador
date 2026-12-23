@@ -7,6 +7,7 @@ use super::leitor::{Extraido, Leitor, Ligacao, Oferta, Ponto, Projeto, Resolucao
 use super::medidas::{Alvo, Aresta};
 use super::{existe, pacote_de, Citacao, Guardado};
 use crate::ide::search::SkipReason;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 /// O que o julgamento olha além do próprio arquivo: o mesmo para todos numa análise.
@@ -28,6 +29,28 @@ enum Citado {
     Codigo,
     SoLiga,
     Pacote,
+}
+
+/// As dependências de um arquivo: uma por alvo e jeito de citar, na ordem em que aparecem.
+#[derive(Default)]
+struct Citadas {
+    arestas: Vec<Aresta>,
+    onde: HashMap<(Citado, String), usize>,
+}
+
+impl Citadas {
+    /// Fica a primeira citação, mas uma de fora dos testes passa na frente da que está neles: é ela que faz contar.
+    fn citar(&mut self, como: Citado, alvo: &str, de_teste: bool, nova: impl FnOnce() -> (Alvo, Citacao)) {
+        let aresta = |(alvo, citacao)| Aresta { alvo, citacao, de_teste };
+        match self.onde.entry((como, alvo.to_string())) {
+            Entry::Vacant(vaga) => {
+                vaga.insert(self.arestas.len());
+                self.arestas.push(aresta(nova()));
+            }
+            Entry::Occupied(ja) if self.arestas[*ja.get()].de_teste && !de_teste => self.arestas[*ja.get()] = aresta(nova()),
+            Entry::Occupied(_) => {}
+        }
+    }
 }
 
 /// O que se guarda de um arquivo julgado.
@@ -104,10 +127,11 @@ impl Cena<'_> {
         let ledor = self.leitores[leitor].as_ref();
         // Descarta o que a thread tenha consultado fora de um julgamento.
         ledor.consultas();
-        let mut citados = HashSet::new();
+        let mut citadas = Citadas::default();
         let mut resolucoes = Vec::with_capacity(extraido.imports.len());
         for import in &extraido.imports {
             let citacao = || Citacao { arquivo: rel.to_string(), linha: import.linha, coluna: import.coluna, trecho: import.trecho.clone() };
+            let de_teste = extraido.funcoes.em_teste(import.linha);
             let resolucao = self.conferir(ledor.resolver(rel, import, &self.projeto), leitor);
             match &resolucao {
                 Resolucao::Externa => {}
@@ -120,9 +144,7 @@ impl Cena<'_> {
                 Resolucao::RecursoAusente(nome) => julgado.recursos_ausentes.push(nome.clone()),
                 Resolucao::Pacote(raiz) => {
                     julgado.ate_o_pacote += 1;
-                    if citados.insert((Citado::Pacote, raiz.clone())) {
-                        julgado.arestas.push(Aresta { alvo: Alvo::Pacote(raiz.clone()), citacao: citacao() });
-                    }
+                    citadas.citar(Citado::Pacote, raiz, de_teste, || (Alvo::Pacote(raiz.clone()), citacao()));
                 }
                 Resolucao::Interna(alvo) => {
                     let arquivos = match alvo.strip_suffix('/') {
@@ -132,15 +154,16 @@ impl Cena<'_> {
                     // Só a dependência de um arquivo para ele mesmo não conta.
                     let alvos = || arquivos.iter().filter(|a| **a != rel);
                     let como = if ledor.so_liga(rel, import, alvo) { Citado::SoLiga } else { Citado::Codigo };
-                    if alvos().next().is_some() && citados.insert((como, alvo.clone())) {
-                        let arquivos = alvos().map(|a| a.to_string()).collect();
-                        let alvo = if como == Citado::SoLiga { Alvo::SoLiga(arquivos) } else { Alvo::Arquivos(arquivos) };
-                        julgado.arestas.push(Aresta { alvo, citacao: citacao() });
+                    if alvos().next().is_some() {
+                        let alvos = || alvos().map(|a| a.to_string()).collect();
+                        let monta = if como == Citado::SoLiga { Alvo::SoLiga } else { Alvo::Arquivos };
+                        citadas.citar(como, alvo, de_teste, || (monta(alvos()), citacao()));
                     }
                 }
             }
             resolucoes.push(resolucao);
         }
+        julgado.arestas = citadas.arestas;
         julgado.consultas = ledor.consultas();
         (julgado, resolucoes)
     }

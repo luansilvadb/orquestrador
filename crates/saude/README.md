@@ -29,6 +29,7 @@ A análise roda em tarefa de fundo; o `Analisador` guarda o estado entre as roda
 Os dois limites saem do projeto (`ide::saude::calibragem`) e não se ajustam na tela.
 
 - Áreas: passa a pasta que destoa das outras, pela cerca de Tukey (o terceiro quartil mais uma vez e meia a distância entre ele e o primeiro), e no máximo cinco. Se nenhuma destoa, nenhuma aparece, e corrigir uma não chama a seguinte para o lugar dela. Com cinco pastas ou menos não há com o que comparar, e aparece a que depende de mais de uma área.
+- O que só os testes usam não conta como dependência da pasta, nem da área, do comum ou do limite: não é do que ela faz. Teste é o mesmo que na complexidade: os arquivos e as pastas de teste ou story pelo nome e, em Rust, o que está sob `#[cfg(test)]`. O arquivo que usa a mesma coisa nos testes e fora deles continua a contar. Os grupos de arquivos ainda veem os testes, e o diagnóstico diz quantas dependências ficaram de fora.
 - A pasta que monta o projeto não aparece pelas áreas: a de um pacote de que nada fora dele depende (o aplicativo) e o `src` dele. Ligar as partes é o papel dela, e o que muda ali não chega a mais ninguém. O diagnóstico diz quais são e com quantas áreas.
 - Complexidade × mudança: o que deixa a lista com até 10 pastas, nunca abaixo de 45, a conta de uma função com os dois mínimos, 15 × 3.
 - A pasta com dois ou mais grupos aparece sempre, e a lista pode passar de 10.
@@ -57,7 +58,7 @@ Limites conhecidos:
 
 A área, a área comum e a palavra em comum escolhem o que a tela mostra. A linha `Partida` do texto copiado e a seção `SAÚDE` usam outra medida, a crua (`ide::saude::cru` no core), para que mover ou renomear um arquivo não pareça trabalho feito:
 
-- `pastas externas`: as pastas reais de que se depende, também as comuns ao projeto. É só contexto: juntar arquivos numa pasta baixa o número.
+- `pastas externas`: as pastas reais de que se depende, também as comuns ao projeto e as que só os testes usam. É só contexto: juntar arquivos numa pasta baixa o número.
 - `nomes externos`: cada nome usado de fora, pelo lugar onde está definido (o arquivo em TypeScript e JavaScript, o módulo em Rust, o pacote em Go). As reexportações são seguidas até a definição (`export … from`, `export * as`, `pub use`), então passar os módulos por uma fachada não muda o número.
 - `imports curinga`: os imports que trazem algo de fora sem dizer o nome (`use x::*`, `import . "x"`, `export * from`, o módulo inteiro passado como valor). O que vem por eles não entra nos `nomes externos`: nomes que caem com curingas que sobem podem ser só essa troca, sem nenhuma dependência a menos. O `use` de um enum (`use x::Erro::*`) conta como o nome dele.
 - `grupos por import`: sem juntar por nome-base nem por palavra em comum. Pôr cada grupo na sua subpasta resolve, e o número cai.

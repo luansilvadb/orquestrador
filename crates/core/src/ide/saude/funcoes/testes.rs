@@ -88,6 +88,18 @@ fn o_que_so_existe_nos_testes_nao_e_do_projeto() {
 }
 
 #[test]
+fn as_linhas_que_so_existem_nos_testes() {
+    let em_teste = |texto: &str| {
+        let f = ler("a.rs", texto);
+        (1..=texto.lines().count() as u32).filter(|&linha| f.em_teste(linha)).collect::<Vec<_>>()
+    };
+    let texto = "use a::A;\n#[cfg(test)]\nuse b::B;\nuse c::C;\n#[cfg(test)]\n#[path = \"x.rs\"]\nmod x;\n#[cfg(test)]\nmod t {\n    use d::D;\n}\n#[cfg(not(test))]\nuse e::E;\n";
+    assert_eq!(em_teste(texto), [3, 7, 9, 10, 11]);
+    assert_eq!(em_teste("mod t {\n    #![cfg(test)]\n    use a::A;\n}\nuse b::B;\n"), [1, 2, 3, 4]);
+    assert_eq!(em_teste("#![cfg(test)]\nuse a::A;\nuse b::B;\n"), [1, 2, 3]);
+}
+
+#[test]
 fn em_go_conta_cada_case_e_o_metodo_leva_o_tipo() {
     let texto = "package a\nfunc F(x int) {\n\tif x > 1 && x < 9 {\n\t}\n\tfor range x {\n\t}\n\tswitch x {\n\tcase 1:\n\tcase 2:\n\tdefault:\n\t}\n}\n\
                  func (t *Tipo[K]) M(v any) {\n\tswitch v.(type) {\n\tcase int:\n\t}\n\tselect {\n\tcase <-c:\n\t}\n\tgo func() {\n\t\tif v == nil {\n\t\t}\n\t}()\n}\n\

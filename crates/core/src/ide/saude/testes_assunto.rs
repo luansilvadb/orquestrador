@@ -282,12 +282,12 @@ fn medidas_de(arquivos: &[&str], arestas: &[(&str, &str)]) -> (Option<Coesao>, D
         .iter()
         .map(|&(de, para)| {
             let citacao = Citacao { arquivo: de.into(), linha: 1, coluna: 1, trecho: String::new() };
-            Aresta { alvo: Alvo::Arquivos(vec![para.into()]), citacao }
+            Aresta { alvo: Alvo::Arquivos(vec![para.into()]), citacao, de_teste: false }
         })
         .collect();
     let refs: Vec<&Aresta> = arestas.iter().collect();
     let mut d = Diagnostico::default();
-    let modulos = medidas::violacoes(&medidas::grafo(arquivos, arquivos, &refs, &[], &[], &HashSet::new()), &[], Some(10), &mut d).0;
+    let modulos = medidas::violacoes(&medidas::grafo(arquivos, arquivos, &HashSet::new(), &refs, &[], &[], &HashSet::new()), &[], Some(10), &mut d).0;
     (modulos.into_iter().find(|m| m.caminho == "m").map(|m| m.coesao), d)
 }
 

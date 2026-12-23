@@ -28,6 +28,8 @@ const PASTAS_DE_TESTE: [&str; 5] = ["__tests__", "__mocks__", "__snapshots__", "
 pub(super) struct Aresta {
     pub alvo: Alvo,
     pub citacao: Citacao,
+    /// O arquivo só o usa no que existe na compilação dos testes. O que o arquivo inteiro é só o motor sabe (`grafo`).
+    pub de_teste: bool,
 }
 
 /// De que se depende.
@@ -48,6 +50,11 @@ impl Aresta {
     /// Se é uma dependência, e não um alvo usado só como dado.
     pub(super) fn e_dependencia(&self) -> bool {
         !matches!(self.alvo, Alvo::SoLiga(_))
+    }
+
+    /// Se é uma dependência que só os testes têm; `testes` são os arquivos que só servem a eles.
+    pub(super) fn so_nos_testes(&self, testes: &HashSet<&str>) -> bool {
+        self.e_dependencia() && (self.de_teste || testes.contains(self.citacao.arquivo.as_str()))
     }
 
     /// Os caminhos do alvo, de arquivo ou de pacote: o que a página que os cita une.
@@ -93,7 +100,10 @@ pub(super) struct Grafo<'a> {
     pastas: BTreeMap<&'a str, Filhos<'a>>,
     /// O que está numa ponta de alguma aresta, e toda pasta acima dele.
     participa: HashSet<&'a str>,
+    /// Sem o que só os testes usam: não é dependência do que a pasta faz.
     externos: Externos<'a>,
+    /// Por pasta, as pastas de fora em que está algo que ela usa, também só nos testes.
+    pastas_de_fora: HashMap<&'a str, HashSet<&'a str>>,
     /// Os pares que um import une, os que ficam unidos sem import e os que uma página cita juntos ou um arquivo lê como
     /// dado.
     unioes: Pares<'a>,
@@ -107,11 +117,12 @@ pub(super) struct Grafo<'a> {
 }
 
 /// O grafo do projeto. `arquivos` são os da análise, toda ponta de aresta está neles, `codigo` são os deles que têm leitor,
-/// `implicitos` são os pacotes implícitos (cada um, os arquivos de uma pasta), `paginas` são as páginas e `em_duvida`, as
-/// pastas que ficam sem coesão avaliada.
+/// `testes`, os que só servem aos testes, `implicitos` são os pacotes implícitos (cada um, os arquivos de uma pasta), `paginas`
+/// são as páginas e `em_duvida`, as pastas que ficam sem coesão avaliada.
 pub(super) fn grafo<'a>(
     arquivos: &[&'a str],
     codigo: &[&'a str],
+    testes: &HashSet<&str>,
     arestas: &[&'a Aresta],
     implicitos: &[&[&'a str]],
     paginas: &[Pagina<'a>],
@@ -120,6 +131,7 @@ pub(super) fn grafo<'a>(
     let pastas = filhos_de_cada_pasta(arquivos);
     let mut participa: HashSet<&str> = HashSet::new();
     let mut externos = Externos::new();
+    let mut pastas_de_fora: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut unioes = Pares::new();
     // Os pares (arquivo, o que ele usa só como dado).
     let mut lidos: Vec<(&str, &str)> = Vec::new();
@@ -155,7 +167,10 @@ pub(super) fn grafo<'a>(
                 unioes.entry(pasta).or_default().extend(para.into_iter().map(|para| (de, para)));
                 break;
             }
-            externos.entry(pasta).or_default().entry(modulo).or_default().push(&aresta.citacao);
+            pastas_de_fora.entry(pasta).or_default().insert(modulo);
+            if !aresta.so_nos_testes(testes) {
+                externos.entry(pasta).or_default().entry(modulo).or_default().push(&aresta.citacao);
+            }
         }
     }
     // Os arquivos de um pacote implícito participam e ficam juntos na pasta deles, sem que um cite o outro.
@@ -212,7 +227,7 @@ pub(super) fn grafo<'a>(
     }
 
     let de_pagina = paginas.iter().map(|p| p.caminho).collect();
-    Grafo { pastas, participa, externos, unioes, juntos, das_paginas, de_pagina, contam: que_contam(codigo), em_duvida }
+    Grafo { pastas, participa, externos, pastas_de_fora, unioes, juntos, das_paginas, de_pagina, contam: que_contam(codigo), em_duvida }
 }
 
 /// As pastas que montam o projeto: a de um pacote de que nada fora dele depende (um aplicativo) e o `src` dele. Ligar as
@@ -338,9 +353,9 @@ struct Itens<'a> {
 }
 
 impl<'a> Grafo<'a> {
-    /// Por pasta, os módulos de fora de que ela depende.
-    pub(super) fn externos(&self) -> &Externos<'a> {
-        &self.externos
+    /// Quantas pastas de fora têm algo que `pasta` usa, também só nos testes.
+    pub(super) fn pastas_de_fora(&self, pasta: &str) -> usize {
+        self.pastas_de_fora.get(pasta).map_or(0, HashSet::len)
     }
 
     pub(super) fn pastas(&self) -> impl Iterator<Item = &'a str> + '_ {

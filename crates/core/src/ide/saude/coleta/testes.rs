@@ -73,7 +73,7 @@ fn as_contagens_somam_as_de_cada_arquivo() {
 #[test]
 fn o_pacote_citado_de_dentro_poe_em_duvida_as_pastas_com_codigo_dele() {
     let do_pacote = |rel: &str, raiz: &str| Julgado {
-        arestas: vec![Aresta { alvo: Alvo::Pacote(raiz.into()), citacao: citacao(rel, 1) }],
+        arestas: vec![Aresta { alvo: Alvo::Pacote(raiz.into()), citacao: citacao(rel, 1), de_teste: false }],
         ..Julgado::default()
     };
     let codigo = [arquivo("p/src/a/x.ts", TS), arquivo("p/y.ts", TS)];
@@ -97,7 +97,7 @@ fn a_pagina_une_o_que_cita_e_so_deixa_duvida_no_que_nao_se_sabe() {
     let paginas = [arquivo("a/i.html", TS), arquivo("b/i.html", TS), arquivo("c/i.html", TS)];
     let julgadas = [
         Julgado {
-            arestas: vec![Aresta { alvo: Alvo::Arquivos(vec!["a/x.ts".into(), "a/y.ts".into()]), citacao: citacao("a/i.html", 1) }],
+            arestas: vec![Aresta { alvo: Alvo::Arquivos(vec!["a/x.ts".into(), "a/y.ts".into()]), citacao: citacao("a/i.html", 1), de_teste: false }],
             recursos_ausentes: vec!["logo.png".into()],
             ..Julgado::default()
         },

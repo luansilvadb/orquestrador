@@ -422,7 +422,9 @@ impl Analisador {
             .filter(|((_, leitor), _)| self.leitores[*leitor].pacote_implicito())
             .map(|(_, arquivos)| arquivos.as_slice())
             .collect();
-        let grafo = medidas::grafo(&arquivos, &de_codigo, &arestas, &implicitos, &citados, &em_duvida);
+        let testes = self.arquivos_de_teste();
+        diagnostico.so_nos_testes = arestas.iter().filter(|a| a.so_nos_testes(&testes)).count();
+        let grafo = medidas::grafo(&arquivos, &de_codigo, &testes, &arestas, &implicitos, &citados, &em_duvida);
         let (mut violacoes, limite_usado) = medidas::violacoes(&grafo, &com_pacote, limite, &mut diagnostico);
         let cruas = com_cruas.then(|| Arc::new(cru::medir(&grafo, de_codigo.iter().copied().zip(&julgamentos.codigo))));
         let medidas = relogio.fase("medidas");

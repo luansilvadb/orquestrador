@@ -300,12 +300,12 @@ fn por_area_a_conta_so_diminui_e_e_a_da_regra_escrita_do_jeito_mais_direto() {
             .iter()
             .map(|&(de, para)| {
                 let citacao = Citacao { arquivo: de.into(), linha: 1, coluna: 1, trecho: String::new() };
-                Aresta { alvo: Alvo::Arquivos(vec![para.into()]), citacao }
+                Aresta { alvo: Alvo::Arquivos(vec![para.into()]), citacao, de_teste: false }
             })
             .collect();
         let refs: Vec<&Aresta> = arestas.iter().collect();
         let mut diagnostico = Diagnostico::default();
-        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &refs, &[], &[], &Default::default()), &[], Some(0), &mut diagnostico).0;
+        let modulos = medidas::violacoes(&medidas::grafo(&POOL, &POOL, &Default::default(), &refs, &[], &[], &Default::default()), &[], Some(0), &mut diagnostico).0;
 
         let mut todas_as_comuns = BTreeMap::new();
         for (&pasta, destinos) in &por_pasta {
@@ -476,4 +476,73 @@ fn a_pasta_que_monta_o_projeto_nao_aparece_pelas_areas() {
     // Com um limite pedido, aparece tudo o que passa dele.
     let r = analisar(&t.0, &Config { limite: 4, ..Config::default() });
     assert_eq!(caminhos(&r), ["crates/app", "crates/app/src", "crates/nucleo", "crates/nucleo/src"]);
+}
+
+/// Cada dependência de `caminho`, com a linha da primeira citação.
+fn citadas(r: &Resultado, caminho: &str) -> Vec<(String, u32)> {
+    let dependencias = modulo(r, caminho).acoplamento.areas.iter().flat_map(|a| &a.dependencias);
+    let mut citadas: Vec<(String, u32)> = dependencias.map(|d| (d.modulo.clone(), d.citacoes[0].linha)).collect();
+    citadas.sort();
+    citadas
+}
+
+#[test]
+fn o_que_so_os_testes_usam_nao_e_dependencia_da_pasta() {
+    let t = projeto(
+        "so-nos-testes",
+        &[
+            ("Cargo.toml", "[package]\nname = \"p\"\n"),
+            ("src/lib.rs", "mod usa;\nmod a;\nmod b;\nmod c;\nmod d;\nmod e;\n"),
+            // `b` só se usa sob `cfg(test)`. `c`, nos testes e depois fora deles: vale a citação de fora.
+            (
+                "src/usa/mod.rs",
+                "use crate::a::A;\n#[cfg(test)]\nmod t {\n    use crate::b::B;\n    use crate::c::C;\n}\nuse crate::c::C;\n#[cfg(test)]\nmod provas;\n",
+            ),
+            // `d` só no arquivo que um `mod` de teste declara, e `e` só no que é de teste pelo nome.
+            ("src/usa/provas.rs", "use crate::d::D;\n"),
+            ("src/usa/tests.rs", "use crate::e::E;\n"),
+            ("src/a/mod.rs", "pub struct A;\n"),
+            ("src/b/mod.rs", "pub struct B;\n"),
+            ("src/c/mod.rs", "pub struct C;\n"),
+            ("src/d/mod.rs", "pub struct D;\n"),
+            ("src/e/mod.rs", "pub struct E;\n"),
+        ],
+    );
+    let com = |arquivo: &str, texto: &str| {
+        crate::testutil::write(&t.0, arquivo, texto);
+        analisar(&t.0, &Config { limite: 0, ..Config::default() })
+    };
+    let r = com("src/a/mod.rs", "pub struct A;\n");
+    assert_eq!(citadas(&r, "src/usa"), [("src/a".to_string(), 1), ("src/c".to_string(), 7)]);
+    assert_eq!(r.diagnostico.so_nos_testes, 2, "`b` e `d`: ninguém declara o `tests.rs`");
+
+    // O módulo deixa de ser só dos testes: o arquivo dele, que não mudou, passa a contar.
+    let r = com("src/usa/mod.rs", "use crate::a::A;\nmod provas;\n#[cfg(test)]\nmod tests;\n");
+    assert_eq!(citadas(&r, "src/usa"), [("src/a".to_string(), 1), ("src/d".to_string(), 1)]);
+}
+
+#[test]
+fn em_go_e_ts_o_teste_se_ve_pelo_nome() {
+    let t = projeto(
+        "so-nos-testes-nome",
+        &[
+            ("go.mod", GO_MOD),
+            ("usa/usa.go", "package usa\nimport _ \"ex.com/app/a\"\n"),
+            ("usa/usa_test.go", "package usa\nimport (\n\t_ \"ex.com/app/a\"\n\t_ \"ex.com/app/b\"\n)\n"),
+            ("a/a.go", "package a\n"),
+            ("b/b.go", "package b\n"),
+            ("web/tela/t.ts", "import '../x/x';\n"),
+            ("web/tela/t.test.ts", "import '../y/y';\nimport './t';\n"),
+            ("web/x/x.ts", "export {};\n"),
+            ("web/y/y.ts", "export {};\n"),
+        ],
+    );
+    let config = Config { limite: 0, ..Config::default() };
+    let r = analisar(&t.0, &config);
+    assert_eq!(caminhos(&r), ["usa", "web/tela"]);
+    assert_eq!(citadas(&r, "usa"), [("a".to_string(), 2)]);
+    assert_eq!(citadas(&r, "web/tela"), [("web/x".to_string(), 1)]);
+    // A partida segue com tudo: levar uma dependência para os testes não pode parecer trabalho feito.
+    let texto = texto_para_chat(&t.0, &config, &r.violacoes);
+    assert_eq!(texto.matches("Partida: pastas externas 2;").count(), 2, "{texto}");
 }

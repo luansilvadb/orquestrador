@@ -27,15 +27,19 @@ pub(super) struct Decisoes {
     pub em_macros: u32,
 }
 
+/// Os arquivos de `codigo` que só servem aos testes: pelo nome ou pela pasta (`e_de_teste`), ou porque o `mod` que os declara
+/// só existe na compilação deles.
+fn arquivos_de_teste<'a>(codigo: impl Iterator<Item = (&'a str, &'a Arc<Funcoes>)> + Clone) -> HashSet<&'a str> {
+    let modulos: HashSet<&str> = codigo.clone().flat_map(|(_, f)| &f.modulos_de_teste).map(String::as_str).collect();
+    // O `mod testes;` é `testes.rs` ou `testes/mod.rs`, e o que está em `testes/`.
+    let num_modulo = |arquivo: &str| arquivo.strip_suffix(".rs").is_some_and(|m| ate_a_raiz(m).any(|acima| modulos.contains(acima)));
+    codigo.map(|(arquivo, _)| arquivo).filter(|arquivo| e_de_teste(arquivo) || num_modulo(arquivo)).collect()
+}
+
 impl Inventario {
     pub(super) fn de<'a>(codigo: impl Iterator<Item = (&'a str, &'a Arc<Funcoes>)> + Clone) -> Inventario {
-        let modulos_de_teste: HashSet<&str> = codigo.clone().flat_map(|(_, f)| &f.modulos_de_teste).map(String::as_str).collect();
-        // O `mod testes;` é `testes.rs` ou `testes/mod.rs`, e o que está em `testes/`.
-        let so_de_teste = |arquivo: &str| {
-            let modulo = arquivo.strip_suffix(".rs");
-            e_de_teste(arquivo) || modulo.is_some_and(|m| ate_a_raiz(m).any(|acima| modulos_de_teste.contains(acima)))
-        };
-        Inventario(Arc::new(codigo.filter(|(arquivo, _)| !so_de_teste(arquivo)).map(|(a, f)| (a.to_string(), f.clone())).collect()))
+        let testes = arquivos_de_teste(codigo.clone());
+        Inventario(Arc::new(codigo.filter(|(arquivo, _)| !testes.contains(arquivo)).map(|(a, f)| (a.to_string(), f.clone())).collect()))
     }
 
     /// Cada função fora dos testes, com o arquivo, em ordem de caminho e de linha.
@@ -103,8 +107,17 @@ impl Inventario {
 impl Analisador {
     /// As funções da última análise.
     pub(super) fn inventario(&self) -> Inventario {
-        let lidos = self.codigo.iter().filter_map(|(rel, g)| Some((rel.as_str(), &g.leitura.as_ref().ok()?.funcoes)));
-        Inventario::de(lidos)
+        Inventario::de(self.funcoes_lidas())
+    }
+
+    /// Os arquivos de código que só servem aos testes.
+    pub(super) fn arquivos_de_teste(&self) -> HashSet<&str> {
+        arquivos_de_teste(self.funcoes_lidas())
+    }
+
+    /// Cada arquivo que se pôde ler, com as funções dele.
+    fn funcoes_lidas(&self) -> impl Iterator<Item = (&str, &Arc<Funcoes>)> + Clone {
+        self.codigo.iter().filter_map(|(rel, g)| Some((rel.as_str(), &g.leitura.as_ref().ok()?.funcoes)))
     }
 
     /// Das funções `chaves`, quantas o projeto chama uma vez só, fora dos testes. A conta é pelo nome, e a que divide o dela
