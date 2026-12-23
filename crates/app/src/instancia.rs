@@ -22,17 +22,21 @@ pub struct Guarda {
     mutex: windows_sys::Win32::Foundation::HANDLE,
 }
 
+impl Guarda {
+    /// `false` quando a principal não respondeu (ou o mutex não foi criado): pode haver outra instância viva.
+    pub fn unica(&self) -> bool {
+        !self.mutex.is_null()
+    }
+}
+
 impl Drop for Guarda {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.mutex) };
     }
 }
 
-/// Prefixo do mutex e do pipe; o build de teste de ponta a ponta (`ORQ_INSTANCIA`) não cede a vez ao app real aberto.
-const BASE: &str = match option_env!("ORQ_INSTANCIA") {
-    Some(b) => b,
-    None => "orquestrador",
-};
+/// Prefixo do mutex e do pipe.
+const BASE: &str = "orquestrador";
 
 fn nome_com_usuario(sufixo: &str) -> String {
     let prefixo = format!("{BASE}{sufixo}");

@@ -36,10 +36,14 @@ fn main() {
             println!("{}", orquestrador_core::agents::cli::ALLOW);
         }
         Some("--mcp") => std::process::exit(orquestrador_core::agents::mcp::serve(&args[1..])),
+        // Ganchos do Velopack, antes da instância única: com o app aberto, a segunda instância só repassaria os
+        // argumentos, e o gancho se perderia. Sem auto-apply, para o gancho da versão velha não aplicar de novo o pacote
+        // pendente. O `run` pode voltar num gancho sem função; o processo termina aqui, sem janela.
+        Some(a) if a.starts_with("--veloapp-") => atualizacao::ganchos().set_auto_apply_on_startup(false).run(),
         _ => {
             let cwd = std::env::current_dir().unwrap_or_default();
             // A instância única vale só no build de release.
-            let _guarda = if cfg!(debug_assertions) {
+            let guarda = if cfg!(debug_assertions) {
                 None
             } else {
                 match instancia::reivindicar(&args, &cwd) {
@@ -47,9 +51,14 @@ fn main() {
                     instancia::Instancia::Principal(guarda) => Some(guarda),
                 }
             };
+            // Só depois da instância única: aplicar uma atualização encerra tudo o que roda na pasta do app, e uma
+            // segunda instância derrubaria a primeira.
+            let unica = guarda.as_ref().is_some_and(instancia::Guarda::unica);
+            velopack::VelopackApp::build().set_auto_apply_on_startup(unica).run();
             migracao::executar();
+            atualizacao::buscar_em_segundo_plano();
             let paths = orquestrador_core::open_paths::extract_paths(&args, &cwd);
-            abrir_janela(paths, _guarda.is_some());
+            abrir_janela(paths, guarda.is_some());
         }
     }
 }

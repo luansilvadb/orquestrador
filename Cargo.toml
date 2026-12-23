@@ -2,9 +2,9 @@
 resolver = "2"
 members = ["crates/core", "crates/ui", "crates/app", "crates/editor", "crates/pesquisa", "crates/arvore", "crates/git", "crates/midia", "crates/xtask", "crates/hunks", "crates/saude"]
 
-# Versão única do app: `agents/mcp.rs` anuncia a do pacote core.
+# Fixa: a versão de verdade é a do `publicar.ps1` e a da tag `vX.Y.Z`.
 [workspace.package]
-version = "0.6.0"
+version = "0.0.0"
 edition = "2021"
 # Mínimo exigido pelo `ChildExt::main_thread_handle`, usado em `crates/core/src/platform/windows.rs`.
 rust-version = "1.100"

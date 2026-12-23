@@ -1576,6 +1576,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
+name = "derivative"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcc3dd5e9e9c0b295d6e1e4d811fb6f157d5ffd784b8d202fc62eac8035a770b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 1.0.109",
+]
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5862,7 +5873,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-app"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -5879,16 +5890,16 @@ dependencies = [
  "orquestrador-ui",
  "raw-window-handle",
  "rusty-leveldb",
- "semver",
  "serde",
  "serde_json",
- "ureq",
+ "velopack",
+ "windows-registry 0.6.1",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "orquestrador-arvore"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "gpui-kit",
  "orquestrador-core",
@@ -5898,7 +5909,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-core"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "http",
@@ -5919,7 +5930,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-editor"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "dprint-plugin-json",
@@ -5949,7 +5960,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-git"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -5963,14 +5974,14 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-hunks"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "similar",
 ]
 
 [[package]]
 name = "orquestrador-midia"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "gpui-kit",
  "image",
@@ -5986,7 +5997,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-pesquisa"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "gpui-kit",
  "orquestrador-core",
@@ -5997,7 +6008,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-saude"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "async-channel",
  "gpui-kit",
@@ -6008,7 +6019,7 @@ dependencies = [
 
 [[package]]
 name = "orquestrador-ui"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -7939,6 +7950,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9153,6 +9175,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9416,6 +9444,7 @@ checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "rand 0.10.3",
  "serde_core",
  "sha1_smol",
  "wasm-bindgen",
@@ -9442,6 +9471,38 @@ dependencies = [
  "halfbrown",
  "itoa",
  "ryu",
+]
+
+[[package]]
+name = "velopack"
+version = "1.2.161"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4295172ffaad78f9adbab35f7ffefa97e4ceefee9d2c38bda37fdce4d6c66e5a"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "derivative",
+ "glob",
+ "lazy_static",
+ "libc",
+ "log",
+ "normpath",
+ "rand 0.10.3",
+ "regex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "ureq",
+ "url",
+ "uuid",
+ "wait-timeout",
+ "waitpid-any",
+ "windows 0.62.2",
+ "xml",
+ "zip",
 ]
 
 [[package]]
@@ -9491,6 +9552,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "waitpid-any"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a685d44caf6a303c7b19eb5783fc11c984e5c21b8de7fef4685898e1e4329030"
+dependencies = [
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10723,6 +10794,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
+name = "xml"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
+
+[[package]]
 name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10747,7 +10824,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.6.0"
+version = "0.0.0"
 dependencies = [
  "orquestrador-core",
  "regex",
@@ -11142,6 +11219,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zip"
+version = "8.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "typed-path",
+ "zopfli",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11152,6 +11243,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
 
 [[package]]
 name = "zruntime"

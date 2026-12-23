@@ -6,14 +6,14 @@ App nativo para Windows (Rust e GPUI) que põe CLIs de IA para trabalhar sobre a
 
 ## Instalar
 
-1. Baixe o instalador `Orquestrador_<versão>_x64-setup.exe` na [página da última release](https://github.com/luansilvadb/orquestrador/releases/latest) e execute-o. A instalação é por usuário, sem administrador.
-2. Abra o app. Ele confere a versão e se atualiza sozinho quando há uma nova; depois instala ou atualiza os CLIs `claude` e `codex`.
+1. Baixe o instalador `OrquestradorApp-win-Setup.exe` na [página da última release](https://github.com/luansilvadb/orquestrador/releases/latest) e execute-o. A instalação é por usuário, sem administrador.
+2. Abra o app. Ele instala ou atualiza os CLIs `claude` e `codex`. Quando há uma versão nova do app, ele a baixa em segundo plano e a aplica na abertura seguinte.
 3. Na primeira vez de cada CLI, faça o login pedido no terminal dele.
 
 Requisitos:
 
 - Windows 10 ou 11, 64 bits.
-- Internet na abertura, para conferir o app e os CLIs.
+- Internet na abertura, para preparar os CLIs.
 - Conta no Claude e no ChatGPT para autenticar os CLIs. O app instala e atualiza os dois; a autenticação fica com você.
 - Git (recomendado). Sem ele, o app abre a pasta, mas sem os recursos de Git.
 
@@ -38,4 +38,11 @@ cargo test --workspace
 ## Contribuir
 
 - Mudanças nas permissões dos agentes pedem cuidado. As permissões ficam só em `cli.rs` e a regra de cada papel só em `roles.rs`.
-- Para publicar uma versão, siga o checklist em [releases](releases/README.md).
+
+## Publicar uma versão
+
+```powershell
+./publicar.ps1 0.7.0
+```
+
+Pede PowerShell 7, `gh` logado e `vpk` 1.2.161 (`dotnet tool install -g vpk --version 1.2.161`). A versão tem de ser maior que a última, e as notas da release são os títulos dos commits desde a última tag. Uma falha no meio do envio deixa um rascunho no GitHub: apague-o antes de rodar de novo.

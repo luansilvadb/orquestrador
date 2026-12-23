@@ -70,7 +70,7 @@ pub struct Andamento {
 }
 
 impl Andamento {
-    const INICIO: Andamento = Andamento { step: Passo::Checking, version: None };
+    pub const INICIO: Andamento = Andamento { step: Passo::Checking, version: None };
 }
 
 /// Como terminou um comando.
