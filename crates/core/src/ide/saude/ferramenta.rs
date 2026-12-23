@@ -1,0 +1,97 @@
+//! Os programas que já sabem achar o que o motor não procura: o fallow, o que ninguém importa em TypeScript e JavaScript, e o
+//! Clippy, o que se escreve mais rápido em Rust. Demoram segundos: quem usa os roda à parte, quando muda o que eles leem.
+use super::caminho::{ate_a_raiz, extensao, juntar, nome_de, pasta_de};
+use super::{clippy, de_terceiros, e_de_teste, fallow, Etapa, Item};
+use crate::proc::{self, FalhaPrazo, Saida};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+/// O que uma ferramenta achou, ou por que não se verificou nada.
+pub type Achados = Result<Vec<Item>, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ferramenta {
+    Fallow,
+    Clippy,
+}
+
+impl Ferramenta {
+    pub fn etapa(self) -> Etapa {
+        match self {
+            Ferramenta::Fallow => Etapa::Apagar,
+            Ferramenta::Clippy => Etapa::Polir,
+        }
+    }
+
+    /// A etapa e a linguagem, como a tela as diz.
+    fn assunto(self) -> String {
+        let lingua = match self {
+            Ferramenta::Fallow => " em TypeScript/JavaScript",
+            Ferramenta::Clippy => "",
+        };
+        format!("{}{lingua}", self.etapa().nome())
+    }
+
+    pub fn verificando(self) -> String {
+        format!("{}: verificando…", self.assunto())
+    }
+
+    pub fn nao_verificada(self, motivo: &str) -> String {
+        format!("{} não verificado: {motivo}.", self.assunto())
+    }
+
+    /// O arquivo que diz onde o projeto começa para ela.
+    pub(super) fn manifesto(self) -> &'static str {
+        match self {
+            Ferramenta::Fallow => "package.json",
+            Ferramenta::Clippy => "Cargo.toml",
+        }
+    }
+
+    /// Se o arquivo pode mudar o que ela responde.
+    pub(super) fn le(self, arquivo: &str) -> bool {
+        match self {
+            Ferramenta::Fallow => !matches!(extensao(arquivo).as_str(), "rs" | "go" | "md"),
+            Ferramenta::Clippy => {
+                let de_configurar = ["Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml"];
+                extensao(arquivo) == "rs" || de_configurar.contains(&nome_de(arquivo)) || format!("/{arquivo}").contains("/.cargo/")
+            }
+        }
+    }
+
+    /// As pastas em que ela roda: as que têm o manifesto e não estão dentro de outra que também o tem.
+    pub(super) fn raizes(self, arquivos: &[String]) -> Vec<&str> {
+        let com_manifesto = |a: &&String| nome_de(a) == self.manifesto() && !de_terceiros(a) && !e_de_teste(a) && !instalado(a);
+        let tem = |pasta: &str| arquivos.binary_search(&juntar(pasta, self.manifesto())).is_ok();
+        let de_fora = |pasta: &&str| pasta.is_empty() || !ate_a_raiz(pasta_de(pasta)).any(tem);
+        arquivos.iter().filter(com_manifesto).map(|a| pasta_de(a)).filter(de_fora).collect()
+    }
+
+    /// Roda a ferramenta no projeto em `dir`, cujos arquivos são `arquivos` (`Resultado::arquivos`). Demora: chame de uma
+    /// thread de fundo.
+    pub fn rodar(self, dir: &Path, arquivos: &[String]) -> Achados {
+        let mut itens = Vec::new();
+        for raiz in self.raizes(arquivos) {
+            itens.extend(match self {
+                Ferramenta::Fallow => fallow::rodar(dir, raiz, arquivos)?,
+                Ferramenta::Clippy => clippy::rodar(dir, raiz, arquivos)?,
+            });
+        }
+        Ok(itens)
+    }
+}
+
+fn instalado(arquivo: &str) -> bool {
+    arquivo.split('/').any(|pasta| pasta == "node_modules")
+}
+
+/// Roda `cmd` até o fim ou até `prazo`; `nome` é o programa, no motivo da falha.
+pub(super) fn executar(cmd: Command, nome: &str, prazo: Duration) -> Result<Saida, String> {
+    match proc::saida_com_prazo(cmd, b"", prazo) {
+        Ok(saida) if saida.estourou => Err(format!("o {nome} passou de {} minutos", prazo.as_secs() / 60)),
+        Ok(saida) => Ok(saida),
+        Err(FalhaPrazo::Iniciar(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("o {nome} não está instalado")),
+        Err(FalhaPrazo::Iniciar(e) | FalhaPrazo::Aguardar(e) | FalhaPrazo::Ler(e)) => Err(format!("o {nome} não rodou ({e})")),
+    }
+}

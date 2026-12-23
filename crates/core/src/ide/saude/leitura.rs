@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 /// Tamanho e data de modificação: iguais aos da rodada anterior, o arquivo não é relido.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub(super) struct Carimbo {
     tamanho: u64,
     modificado: Option<SystemTime>,

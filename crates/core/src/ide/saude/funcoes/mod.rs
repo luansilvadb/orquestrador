@@ -1,107 +1,99 @@
-//! As funções de um arquivo e quanto cada uma decide. Uma decisão é um caminho a mais: `if`, laço, braço de `match` ou `case`
-//! além do primeiro, guarda, `let … else`, `&&` e `||`. A complexidade ciclomática de uma função são as decisões dela mais
-//! um. As de uma pasta se somam sem esse um, que cresceria a cada função extraída sem nada ter piorado.
+//! As funções de um arquivo, numa passada só pela árvore dele: quanto cada uma decide, a impressão do texto dela e, em Rust,
+//! os nomes que o arquivo cita.
 //!
-//! A função é a que tem nome: a closure e a função passada adiante são da função em volta, e a função com nome dentro de
-//! outra conta à parte. O que cada linguagem chama de função e de decisão está em `linguagens`.
+//! Uma decisão é um caminho a mais: `if`, laço, guarda, `let … else`, `&&` e `||`. Um `match` ou um `switch` inteiro é uma só,
+//! tenha quantos braços tiver: lê-se como uma tabela. O que há dentro de cada braço conta. A complexidade de uma função são as
+//! decisões dela mais um; as de um projeto se somam sem esse um, que cresceria a cada função extraída.
 //!
-//! **O que não se vê.** O que uma macro recebe chega em fichas soltas: as decisões dali se contam à parte
-//! (`Funcoes::em_macros`). Um `if` trocado por um método que faz o mesmo (`bool::then`, `Option::filter`) deixa de ser
-//! decisão sem que o código fique mais simples.
+//! A função é a que tem nome: a closure é da função em volta, e a função com nome dentro de outra conta à parte. O que cada
+//! linguagem chama de função e de decisão está em `linguagens`.
 mod linguagens;
+mod origens;
 
 pub(super) use linguagens::{GO, RUST, TS, TSX};
+pub(super) use origens::{Origens, TUDO};
 
-use super::caminho::{nome_de, pasta_de};
-use super::leitor::Leitor;
-use std::collections::{BTreeMap, HashSet};
+use super::caminho::{juntar, nome_de, pasta_de};
+use std::collections::HashSet;
 use tree_sitter::{Language, Node};
 
 /// Uma função com nome.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Funcao {
+pub(super) struct Funcao {
     /// O caminho dela no arquivo (`Tipo<Trait>::nome`), com `#2` na segunda igual.
     pub chave: String,
     /// A partir de 1.
     pub linha: u32,
     pub decisoes: u32,
+    /// O que ela é por dentro: os parâmetros, o retorno e o corpo, sem o nome, a visibilidade, os comentários, os espaços e as
+    /// vírgulas. Igual em duas, elas são a mesma função.
+    pub impressao: u64,
+    /// De quantas fichas é a impressão.
+    pub fichas: u32,
+    /// A marca de cada nome solto que ela usa, em ordem e sem repetir; os de campo e de método, que são de um valor, não.
+    pub usa: Vec<u32>,
+    /// Não é de um tipo nem está dentro de outra função: nada do que ela usa vem de onde está escrita, a não ser do módulo.
+    pub livre: bool,
+    pub alcance: Alcance,
+    /// O nome dela não aparece em mais nenhum lugar do arquivo. Só se sabe em Rust.
+    pub nome_unico: bool,
     /// Só existe na compilação dos testes.
     pub de_teste: bool,
-    /// A gramática não a entendeu por inteiro: a conta pode estar errada.
+    /// A gramática não a entendeu por inteiro: a conta e a impressão podem estar erradas.
     pub com_erro: bool,
 }
 
 impl Funcao {
-    pub(crate) fn complexidade(&self) -> u32 {
+    pub(super) fn complexidade(&self) -> u32 {
         self.decisoes + 1
     }
 }
 
-/// O que se tira de um arquivo.
+/// Quem pode chamar uma função de Rust.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Alcance {
+    Projeto,
+    /// É `pub`: também quem depende do pacote.
+    Publico,
+    /// Algo que não cita o nome dela: o trait que ela cumpre, ou o que um atributo faz com ela (`#[no_mangle]`, `#[test]`).
+    Incerto,
+}
+
+/// O que se tira de um arquivo: é o que fica em cache no lugar do conteúdo.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Funcoes {
+pub(super) struct Funcoes {
     /// Na ordem do texto.
     pub funcoes: Vec<Funcao>,
     /// As decisões fora de qualquer função.
     pub soltas: u32,
-    /// As palavras de decisão no que as macros recebem ou definem.
-    pub em_macros: u32,
     /// Os `mod x;` que só existem na compilação dos testes, pelo caminho sem extensão, relativo à raiz do projeto.
     pub modulos_de_teste: Vec<String>,
-    /// Da primeira à última linha (a partir de 1) de cada item que só existe na compilação dos testes.
-    pub linhas_de_teste: Vec<(u32, u32)>,
+    /// Em Rust, a marca (`marca`) de cada palavra que o arquivo tem fora dos comentários, em ordem e sem repetir: os nomes, os
+    /// textos e o que há nos atributos e nas macros.
+    pub nomes: Vec<u32>,
+    pub origens: Origens,
+    /// Um gerador o escreveu.
+    pub gerado: bool,
 }
 
 impl Funcoes {
-    /// Se o que está nesta linha só existe na compilação dos testes.
-    pub(crate) fn em_teste(&self, linha: u32) -> bool {
-        self.linhas_de_teste.iter().any(|&(primeira, ultima)| (primeira..=ultima).contains(&linha))
+    /// De um texto que não é código: só as palavras.
+    pub(super) fn so_as_palavras(texto: &str) -> Funcoes {
+        let mut nomes: Vec<u32> = palavras(texto).map(marca).collect();
+        nomes.sort_unstable();
+        nomes.dedup();
+        nomes.shrink_to_fit();
+        Funcoes { nomes, ..Funcoes::default() }
     }
 
-    /// As decisões do arquivo, sem as dos testes nem as das macros.
-    pub(crate) fn decisoes(&self) -> u32 {
+    /// As decisões do arquivo, sem as dos testes.
+    pub(super) fn decisoes(&self) -> u32 {
         self.soltas + self.funcoes.iter().filter(|f| !f.de_teste).map(|f| f.decisoes).sum::<u32>()
     }
 }
 
-/// O texto de uma função, para saber se ela mudou, se ficou mais simples e se é outra com o nome trocado. Comentário, espaço
-/// e vírgula não contam: formatar não é mudar.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Corpo {
-    pub chave: String,
-    pub complexidade: u32,
-    pub texto: u64,
-    /// Os pares de fichas seguidas, em ordem e sem repetir.
-    pares: Vec<u64>,
-}
-
-impl Corpo {
-    /// O máximo que `semelhanca` pode dar, só pelo tamanho dos dois.
-    pub(super) fn proporcao(&self, outro: &Corpo) -> f64 {
-        let (a, b) = (self.pares.len(), outro.pares.len());
-        a.min(b) as f64 / a.max(b).max(1) as f64
-    }
-
-    /// De 0 a 1: que parte dos pares de fichas dos dois é comum a eles.
-    pub(super) fn semelhanca(&self, outro: &Corpo) -> f64 {
-        let (mut a, mut b, mut comuns) = (self.pares.iter().peekable(), outro.pares.iter().peekable(), 0);
-        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
-            match x.cmp(y) {
-                std::cmp::Ordering::Less => drop(a.next()),
-                std::cmp::Ordering::Greater => drop(b.next()),
-                std::cmp::Ordering::Equal => {
-                    comuns += 1;
-                    a.next();
-                    b.next();
-                }
-            }
-        }
-        comuns as f64 / (self.pares.len() + outro.pares.len() - comuns).max(1) as f64
-    }
-}
-
 /// O nome da função pela chave: sem o trait e sem o número da repetida.
-pub(crate) fn nome_da_chave(chave: &str) -> String {
+pub(super) fn nome_da_chave(chave: &str) -> String {
     let chave = chave.split('#').next().unwrap_or(chave);
     let (mut nome, mut dentro) = (String::with_capacity(chave.len()), 0_usize);
     for c in chave.chars() {
@@ -120,21 +112,7 @@ pub(super) fn ultimo_nome(chave: &str) -> &str {
     chave.split('#').next().unwrap_or(chave).rsplit([':', '.']).next().unwrap_or(chave)
 }
 
-/// Os textos das funções de um arquivo lido de qualquer lugar, sem as dos testes; vazio se o leitor não faz esta conta.
-pub(super) fn corpos(leitor: &dyn Leitor, caminho: &str, texto: &str) -> Vec<Corpo> {
-    let mut achados = Vec::new();
-    leitor.ver_arvore(caminho, texto, &mut |gramatica, raiz| achados = gramatica.corpos(texto, raiz));
-    achados
-}
-
-/// O `Gramatica::usos` de um arquivo.
-pub(super) fn usos(leitor: &dyn Leitor, caminho: &str, texto: &str, nomes: &HashSet<&str>) -> BTreeMap<String, usize> {
-    let mut achados = BTreeMap::new();
-    leitor.ver_arvore(caminho, texto, &mut |gramatica, raiz| achados = gramatica.usos(texto, raiz, nomes));
-    achados
-}
-
-/// O que um tipo de nó é para a conta.
+/// O que um tipo de nó é para a passada.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Papel {
     Nada,
@@ -143,44 +121,49 @@ enum Papel {
     Decide,
     /// Um caminho a mais só quando o campo está escrito: o `else` de um `let`, a guarda de um braço.
     DecideCom(&'static str),
-    /// Os braços de um `match`: um caminho a mais por braço além do primeiro.
-    Bracos(&'static str),
     /// `&&` e `||`, que fora de uma `Binaria` são outra coisa (a referência dupla, a closure sem parâmetros).
     Operador,
     Binaria,
-    /// As fichas que uma macro recebe.
-    Fichas,
     /// O atributo do item seguinte, e o do que está em volta.
     Atributo,
     AtributoDeDentro,
+    /// O `pub` de um item.
+    Visibilidade,
+    /// Um nome solto, que vem de fora do valor em que se está.
+    Identificador,
     /// Pode ser uma função ou dar nome ao que tem dentro: quem diz é `Gramatica::nomear`.
     Nomeia,
 }
 
 /// O que um nó `Nomeia` é.
 enum Nome {
+    /// Uma função que se chama só pelo nome.
     Funcao(String),
-    /// O tipo, o módulo ou a classe do que está dentro.
-    Escopo(String),
+    /// A que é de um tipo ou de um objeto.
+    Metodo(String),
+    Modulo(String),
+    /// O tipo ou a classe do que está dentro.
+    Tipo(String),
+    /// O trait, ou o que um tipo faz para cumprir um.
+    Contrato(String),
 }
 
-/// O que a conta precisa saber de uma linguagem.
-pub(crate) struct Gramatica {
+/// O que a passada precisa saber de uma linguagem.
+pub(super) struct Gramatica {
     /// Pelo número do tipo do nó: comparar os nomes em cada nó da árvore custaria mais que lê-la.
     papeis: Vec<Papel>,
     /// Entre o tipo e o nome.
     separador: &'static str,
     /// O nome do nó; o último argumento diz se ele está dentro de uma função.
     nomear: fn(Node, &str, bool) -> Option<Nome>,
+    /// Se guarda as palavras do arquivo (`Funcoes::nomes`).
+    com_nomes: bool,
 }
-
-/// O que numa macro parece uma decisão.
-const DECIDEM_NA_MACRO: [&str; 6] = ["if", "while", "for", "=>", "&&", "||"];
 
 impl Gramatica {
     fn nova(lingua: &Language, separador: &'static str, papel: fn(&str) -> Papel, nomear: fn(Node, &str, bool) -> Option<Nome>) -> Gramatica {
         let papeis = (0..lingua.node_kind_count()).map(|id| lingua.node_kind_for_id(id as u16).map_or(Papel::Nada, papel)).collect();
-        Gramatica { papeis, separador, nomear }
+        Gramatica { papeis, separador, nomear, com_nomes: false }
     }
 
     fn papel(&self, no: Node) -> Papel {
@@ -189,60 +172,53 @@ impl Gramatica {
 
     /// As funções de `texto`, cuja árvore é `raiz`; `caminho` é o do arquivo.
     pub(super) fn funcoes(&self, caminho: &str, texto: &str, raiz: Node) -> Funcoes {
-        let mut percurso = Percurso::novo(self, texto, false);
+        let mut percurso = Percurso {
+            gramatica: self,
+            texto,
+            pilha: Vec::new(),
+            aqui: Onde::default(),
+            escopo: String::new(),
+            achado: Funcoes::default(),
+            chaves: HashSet::new(),
+            nomes_das_funcoes: Vec::new(),
+            anterior: Vec::new(),
+        };
         percurso.percorrer(raiz);
-        let dentro = pasta_dos_modulos(caminho);
-        for modulo in &mut percurso.achado.modulos_de_teste {
-            *modulo = format!("{dentro}{modulo}");
+        if raiz.has_error() {
+            // O que a gramática pulou também é uso.
+            percurso.palavras(texto);
         }
-        percurso.achado
-    }
-
-    /// Os textos das funções, sem as dos testes.
-    pub(super) fn corpos(&self, texto: &str, raiz: Node) -> Vec<Corpo> {
-        let mut percurso = Percurso::novo(self, texto, true);
-        percurso.percorrer(raiz);
-        let corpos = percurso.achado.funcoes.into_iter().zip(percurso.textos);
-        corpos.filter(|(f, _)| !f.de_teste).map(|(f, t)| t.corpo(f)).collect()
-    }
-
-    /// Quantas vezes o arquivo usa cada um de `nomes` como função, fora dos testes: chamando, ou passando adiante.
-    pub(super) fn usos(&self, texto: &str, raiz: Node, nomes: &HashSet<&str>) -> BTreeMap<String, usize> {
-        let mut percurso = Percurso::novo(self, texto, false);
-        percurso.procurados = Some(nomes);
-        percurso.percorrer(raiz);
-        percurso.usos
+        let mut achado = percurso.achado;
+        for funcao in &mut achado.funcoes {
+            funcao.usa.sort_unstable();
+            funcao.usa.dedup();
+            funcao.usa.shrink_to_fit();
+        }
+        achado.origens = origens::de(raiz, texto, caminho);
+        let dentro = pasta_dos_modulos(caminho);
+        for modulo in &mut achado.modulos_de_teste {
+            *modulo = juntar(&dentro, modulo);
+        }
+        if self.com_nomes {
+            achado.nomes.sort_unstable();
+            for funcao in &mut achado.funcoes {
+                let nome = marca(ultimo_nome(&funcao.chave));
+                let primeiro = achado.nomes.partition_point(|&n| n < nome);
+                funcao.nome_unico = achado.nomes.get(primeiro + 1) != Some(&nome);
+            }
+            achado.nomes.dedup();
+            achado.nomes.shrink_to_fit();
+        }
+        achado
     }
 }
 
-/// A pasta em que estão os arquivos dos `mod x;` de `caminho`, com "/" no fim; vazia na raiz.
+/// A pasta em que estão os arquivos dos `mod x;` de `caminho`; vazia na raiz.
 fn pasta_dos_modulos(caminho: &str) -> String {
-    let pasta = pasta_de(caminho);
     let base = nome_de(caminho).trim_end_matches(".rs");
-    let partes = [pasta, if matches!(base, "mod" | "lib" | "main") { "" } else { base }];
-    partes.iter().filter(|p| !p.is_empty()).map(|p| format!("{p}/")).collect()
-}
-
-/// O texto de uma função enquanto se lê.
-#[derive(Default)]
-struct Texto {
-    texto: u64,
-    anterior: u64,
-    pares: Vec<u64>,
-}
-
-impl Texto {
-    fn ficha(&mut self, texto: &str) {
-        let ficha = fnv(0, texto.as_bytes());
-        self.texto = fnv(self.texto, &ficha.to_le_bytes());
-        self.pares.push(fnv(self.anterior, &ficha.to_le_bytes()));
-        self.anterior = ficha;
-    }
-
-    fn corpo(mut self, funcao: Funcao) -> Corpo {
-        self.pares.sort_unstable();
-        self.pares.dedup();
-        Corpo { complexidade: funcao.complexidade(), chave: funcao.chave, texto: self.texto, pares: self.pares }
+    match base {
+        "mod" | "lib" | "main" => pasta_de(caminho).to_string(),
+        _ => juntar(pasta_de(caminho), base),
     }
 }
 
@@ -251,54 +227,60 @@ fn fnv(antes: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(antes ^ 0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// As palavras de um texto: letras, números e `_` seguidos.
+pub(super) fn palavras(texto: &str) -> impl Iterator<Item = &str> {
+    texto.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|p| !p.is_empty())
+}
+
+/// O que se guarda de uma palavra. Duas com a mesma marca passam pela mesma palavra, e o erro é para o lado certo: a função
+/// parece usada.
+pub(super) fn marca(palavra: &str) -> u32 {
+    fnv(0, palavra.as_bytes()) as u32
+}
+
+/// Em que ponto do arquivo se está.
+#[derive(Clone, Copy, Default)]
+struct Onde {
+    funcao: Option<usize>,
+    de_teste: bool,
+    /// Dentro de um tipo, de um trait ou do que cumpre um.
+    num_tipo: bool,
+    /// Num trait ou no que cumpre um, ou num item com um atributo que não se conhece.
+    incerto: bool,
+}
+
 /// Um nó em que se desceu, com o que retomar ao sair dele.
 struct Quadro {
     papel: Papel,
-    funcao: Option<usize>,
+    onde: Onde,
     escopo: usize,
-    de_teste: bool,
-    /// O atributo que vale para o próximo filho é de teste.
-    teste_a_seguir: bool,
+    /// O que os atributos já lidos dizem do próximo filho.
+    a_seguir: Atributos,
 }
 
-/// A passada pela árvore, por uma pilha própria, como em `rust::sintaxe`: código gerado aninha mais do que a pilha de uma
-/// thread aguenta.
+#[derive(Clone, Copy, Default)]
+struct Atributos {
+    de_teste: bool,
+    incerto: bool,
+}
+
+/// A passada pela árvore, por uma pilha própria: código gerado aninha mais do que a pilha de uma thread aguenta.
 struct Percurso<'a> {
     gramatica: &'a Gramatica,
     texto: &'a str,
     pilha: Vec<Quadro>,
-    /// A função em que se está.
-    funcao: Option<usize>,
+    aqui: Onde,
     /// O começo da chave do que está aqui dentro, já com o separador.
     escopo: String,
-    de_teste: bool,
     achado: Funcoes,
     chaves: HashSet<String>,
-    /// Um por função, só para `corpos`.
-    textos: Vec<Texto>,
-    com_textos: bool,
-    procurados: Option<&'a HashSet<&'a str>>,
-    usos: BTreeMap<String, usize>,
+    /// Por função, o nó que é o nome dela: vai para a impressão da que está em volta, e não para a dela.
+    nomes_das_funcoes: Vec<usize>,
+    /// Por função, a que está em volta dela.
+    anterior: Vec<Option<usize>>,
 }
 
-impl<'a> Percurso<'a> {
-    fn novo(gramatica: &'a Gramatica, texto: &'a str, com_textos: bool) -> Percurso<'a> {
-        Percurso {
-            gramatica,
-            texto,
-            pilha: Vec::new(),
-            funcao: None,
-            escopo: String::new(),
-            de_teste: false,
-            achado: Funcoes::default(),
-            chaves: HashSet::new(),
-            textos: Vec::new(),
-            com_textos,
-            procurados: None,
-            usos: BTreeMap::new(),
-        }
-    }
-
+impl Percurso<'_> {
     fn percorrer(&mut self, raiz: Node) {
         let mut cursor = raiz.walk();
         loop {
@@ -320,10 +302,14 @@ impl<'a> Percurso<'a> {
         match papel {
             Papel::Comentario => return false,
             Papel::Atributo | Papel::AtributoDeDentro => {
-                if e_de_teste(&self.texto[no.byte_range()]) {
-                    match self.pilha.last_mut() {
-                        Some(quadro) if papel == Papel::Atributo => quadro.teste_a_seguir = true,
-                        _ => self.entrar_em_teste(no.parent().unwrap_or(no)),
+                self.atributo(no, papel);
+                return false;
+            }
+            Papel::Visibilidade => {
+                if let Some(funcao) = self.aqui.funcao.filter(|_| no.parent().is_some_and(|acima| acima.kind() == "function_item")) {
+                    let alcance = &mut self.achado.funcoes[funcao].alcance;
+                    if *alcance == Alcance::Projeto && &self.texto[no.byte_range()] == "pub" {
+                        *alcance = Alcance::Publico;
                     }
                 }
                 return false;
@@ -334,18 +320,13 @@ impl<'a> Percurso<'a> {
             self.folha(no, papel);
             return false;
         }
-        let quadro = Quadro { papel, funcao: self.funcao, escopo: self.escopo.len(), de_teste: self.de_teste, teste_a_seguir: false };
-        if self.pilha.last_mut().is_some_and(|acima| std::mem::take(&mut acima.teste_a_seguir)) {
-            self.entrar_em_teste(no);
-        }
+        let quadro = Quadro { papel, onde: self.aqui, escopo: self.escopo.len(), a_seguir: Atributos::default() };
+        let dito = self.pilha.last_mut().map(|acima| std::mem::take(&mut acima.a_seguir)).unwrap_or_default();
+        self.aqui.de_teste |= dito.de_teste;
+        self.aqui.incerto |= dito.incerto;
         match papel {
-            Papel::Decide => self.decidir(1),
-            Papel::DecideCom(campo) => self.decidir(u32::from(no.child_by_field_name(campo).is_some())),
-            Papel::Bracos(braco) => {
-                let mut cursor = no.walk();
-                let bracos = no.named_children(&mut cursor).filter(|filho| filho.kind() == braco).count();
-                self.decidir(bracos.saturating_sub(1) as u32);
-            }
+            Papel::Decide => self.decidir(),
+            Papel::DecideCom(campo) if no.child_by_field_name(campo).is_some() => self.decidir(),
             Papel::Nomeia => self.nomear(no),
             _ => {}
         }
@@ -353,68 +334,122 @@ impl<'a> Percurso<'a> {
         true
     }
 
-    /// O item `no` e tudo o que há nele só existem na compilação dos testes.
-    fn entrar_em_teste(&mut self, no: Node) {
-        self.de_teste = true;
-        self.achado.linhas_de_teste.push((no.start_position().row as u32 + 1, no.end_position().row as u32 + 1));
+    fn atributo(&mut self, no: Node, papel: Papel) {
+        let texto = &self.texto[no.byte_range()];
+        self.palavras(texto);
+        let (de_teste, incerto) = (e_de_teste(texto), !conhecido(texto));
+        match self.pilha.last_mut() {
+            Some(quadro) if papel == Papel::Atributo => {
+                quadro.a_seguir.de_teste |= de_teste;
+                quadro.a_seguir.incerto |= incerto;
+            }
+            // O de dentro (`#![windows_subsystem = …]`) configura o arquivo, e não entrega função nenhuma.
+            _ => self.aqui.de_teste |= de_teste,
+        }
     }
 
     fn sair(&mut self) {
         let Some(quadro) = self.pilha.pop() else { return };
-        self.funcao = quadro.funcao;
+        if self.aqui.funcao != quadro.onde.funcao {
+            // A função de dentro faz parte do que a de fora é.
+            if let Some(dentro) = self.aqui.funcao {
+                let impressao = self.achado.funcoes[dentro].impressao;
+                self.imprimir(quadro.onde.funcao, impressao);
+            }
+        }
+        self.aqui = quadro.onde;
         self.escopo.truncate(quadro.escopo);
-        self.de_teste = quadro.de_teste;
     }
 
     fn folha(&mut self, no: Node, papel: Papel) {
-        let acima = self.pilha.last().map_or(Papel::Nada, |quadro| quadro.papel);
         match papel {
-            Papel::Decide => self.decidir(1),
-            Papel::Operador if acima == Papel::Binaria => self.decidir(1),
-            _ if acima == Papel::Fichas && !self.de_teste && DECIDEM_NA_MACRO.contains(&no.kind()) => self.achado.em_macros += 1,
+            Papel::Decide => self.decidir(),
+            Papel::Operador if self.pilha.last().is_some_and(|acima| acima.papel == Papel::Binaria) => self.decidir(),
             _ => {}
         }
-        if let (true, Some(funcao)) = (self.com_textos, self.funcao) {
-            let texto = self.texto[no.byte_range()].trim();
-            if !matches!(texto, "" | ",") {
-                self.textos[funcao].ficha(texto);
+        let texto = &self.texto[no.byte_range()];
+        if no.is_named() {
+            self.palavras(texto);
+        }
+        if papel == Papel::Identificador {
+            if let Some(funcao) = self.aqui.funcao {
+                self.achado.funcoes[funcao].usa.push(marca(texto));
             }
         }
-        if let Some(procurados) = self.procurados.filter(|_| !self.de_teste && no.is_named()) {
-            let nome = &self.texto[no.byte_range()];
-            if procurados.contains(nome) && linguagens::usa_como_funcao(no) {
-                *self.usos.entry(nome.to_string()).or_default() += 1;
-            }
+        if self.aqui.funcao.is_some() && !matches!(texto.trim(), "" | ",") {
+            let e_o_nome = |&funcao: &usize| self.nomes_das_funcoes[funcao] == no.id();
+            let funcao = match self.aqui.funcao.filter(e_o_nome) {
+                Some(funcao) => self.anterior[funcao],
+                None => self.aqui.funcao,
+            };
+            self.imprimir(funcao, fnv(0, texto.trim().as_bytes()));
         }
     }
 
-    fn decidir(&mut self, decisoes: u32) {
-        match self.funcao {
-            Some(funcao) => self.achado.funcoes[funcao].decisoes += decisoes,
-            None if !self.de_teste => self.achado.soltas += decisoes,
+    fn imprimir(&mut self, funcao: Option<usize>, ficha: u64) {
+        if let Some(funcao) = funcao {
+            let funcao = &mut self.achado.funcoes[funcao];
+            funcao.impressao = fnv(funcao.impressao, &ficha.to_le_bytes());
+            funcao.fichas += 1;
+        }
+    }
+
+    /// Guarda as palavras de `texto`: um nome é uma, um texto entre aspas pode ter várias.
+    fn palavras(&mut self, texto: &str) {
+        if self.gramatica.com_nomes {
+            self.achado.nomes.extend(palavras(texto).map(marca));
+        }
+    }
+
+    fn decidir(&mut self) {
+        match self.aqui.funcao {
+            Some(funcao) => self.achado.funcoes[funcao].decisoes += 1,
+            None if !self.aqui.de_teste => self.achado.soltas += 1,
             None => {}
         }
     }
 
     fn nomear(&mut self, no: Node) {
-        let nome = match (self.gramatica.nomear)(no, self.texto, self.funcao.is_some()) {
-            Some(Nome::Escopo(nome)) => nome,
-            Some(Nome::Funcao(nome)) => {
-                let chave = self.chave_livre(&nome);
-                let linha = no.start_position().row as u32 + 1;
-                self.funcao = Some(self.achado.funcoes.len());
-                self.achado.funcoes.push(Funcao { chave, linha, decisoes: 0, de_teste: self.de_teste, com_erro: no.has_error() });
-                self.textos.push(Texto::default());
-                nome
+        let (nome, metodo) = match (self.gramatica.nomear)(no, self.texto, self.aqui.funcao.is_some()) {
+            Some(Nome::Funcao(nome)) => (nome, false),
+            Some(Nome::Metodo(nome)) => (nome, true),
+            Some(Nome::Modulo(nome)) => return self.abrir_escopo(&nome),
+            Some(Nome::Tipo(nome)) => {
+                self.aqui.num_tipo = true;
+                return self.abrir_escopo(&nome);
+            }
+            Some(Nome::Contrato(nome)) => {
+                (self.aqui.num_tipo, self.aqui.incerto) = (true, true);
+                return self.abrir_escopo(&nome);
             }
             None => {
-                if let Some(modulo) = linguagens::modulo_noutro_arquivo(no).filter(|_| self.de_teste) {
+                if let Some(modulo) = linguagens::modulo_noutro_arquivo(no).filter(|_| self.aqui.de_teste) {
                     self.achado.modulos_de_teste.push(self.texto[modulo.byte_range()].to_string());
                 }
                 return;
             }
         };
-        self.escopo.push_str(&nome);
+        let chave = self.chave_livre(&nome);
+        self.achado.funcoes.push(Funcao {
+            chave,
+            linha: no.start_position().row as u32 + 1,
+            decisoes: 0,
+            impressao: 0,
+            fichas: 0,
+            usa: Vec::new(),
+            livre: !metodo && !self.aqui.num_tipo && self.aqui.funcao.is_none(),
+            alcance: if self.aqui.incerto { Alcance::Incerto } else { Alcance::Projeto },
+            nome_unico: false,
+            de_teste: self.aqui.de_teste,
+            com_erro: no.has_error(),
+        });
+        self.nomes_das_funcoes.push(no.child_by_field_name("name").map_or(0, |nome| nome.id()));
+        self.anterior.push(self.aqui.funcao.replace(self.achado.funcoes.len() - 1));
+        self.abrir_escopo(&nome);
+    }
+
+    fn abrir_escopo(&mut self, nome: &str) {
+        self.escopo.push_str(nome);
         self.escopo.push_str(self.gramatica.separador);
     }
 
@@ -428,17 +463,32 @@ impl<'a> Percurso<'a> {
     }
 }
 
-/// Se o atributo de Rust (`#[…]` ou `#![…]`) deixa o item só na compilação dos testes: `#[test]` e os que acabam nele, e um
-/// `cfg` que fala de `test` sem o negar. O que está entre aspas (`feature = "test"`) não é ele.
+/// O nome de um atributo de Rust (`#[…]` ou `#![…]`).
+fn nome_do_atributo(atributo: &str) -> &str {
+    atributo.trim_start_matches(['#', '!', '[', ' ']).split(['(', ']', '=', ' ']).next().unwrap_or_default()
+}
+
+/// Se o atributo deixa o item só na compilação dos testes: `#[test]` e os que acabam nele, e um `cfg` que fala de `test` sem
+/// o negar. O que está entre aspas (`feature = "test"`) não é ele.
 fn e_de_teste(atributo: &str) -> bool {
-    let dentro = atributo.trim_start_matches(['#', '!', '[', ' ']);
-    let nome = dentro.split(['(', ']', '=', ' ']).next().unwrap_or_default();
+    let nome = nome_do_atributo(atributo);
     if nome != "cfg" {
         return matches!(nome.rsplit("::").next(), Some("test" | "bench" | "rstest" | "test_case"));
     }
-    let sem_aspas: String = dentro.split('"').step_by(2).collect();
-    let palavras: Vec<&str> = sem_aspas.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|p| !p.is_empty()).collect();
+    let sem_aspas: String = atributo.split('"').step_by(2).collect();
+    let palavras: Vec<&str> = palavras(&sem_aspas).collect();
     palavras.contains(&"test") && !palavras.contains(&"not")
+}
+
+/// Os atributos que não fazem ninguém chamar a função. De qualquer outro não se sabe: `#[no_mangle]`, `#[tauri::command]` e
+/// `#[wasm_bindgen]` a entregam a quem não cita o nome dela em Rust.
+fn conhecido(atributo: &str) -> bool {
+    let nome = nome_do_atributo(atributo);
+    let conhecidos = [
+        "allow", "warn", "deny", "forbid", "expect", "inline", "must_use", "cfg", "doc", "cold", "track_caller", "deprecated", "path",
+        "macro_use", "rustfmt::skip",
+    ];
+    conhecidos.contains(&nome)
 }
 
 #[cfg(test)]

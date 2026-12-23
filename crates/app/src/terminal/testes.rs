@@ -592,9 +592,10 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
 
 // Rota Saúde pelo app.
 
-const COPIADAS: &str = "Medidas copiadas.";
+const COPIADO: &str = "Copiado.";
 
-/// Um projeto TS em que `src/pedidos` depende de 11 pastas, acima do limite, aberto na rota Saúde com a CLI falsa.
+/// Um projeto de Go com uma função densa e outra escrita duas vezes, aberto na rota Saúde com a CLI falsa. Em Go, nenhuma
+/// ferramenta de fora roda.
 struct NaSaude {
     janela: WindowHandle<Root>,
     b: Entity<Bancada>,
@@ -604,10 +605,11 @@ struct NaSaude {
     _tmp: Tmp,
 }
 
-/// Faz `src/pedidos/criar.ts` importar `n` das pastas.
-fn importar(pasta: &std::path::Path, n: usize) {
-    let imports: String = (0..n).map(|i| format!("import {{ x as x{i} }} from '../m{i}/x';\n")).collect();
-    std::fs::write(pasta.join("src/pedidos/criar.ts"), imports).expect("criar");
+/// Grava `densa/d.go`, com uma função de `n` decisões.
+fn gravar_densa(pasta: &std::path::Path, n: usize) {
+    let decisoes = "\tif x > 1 {\n\t\tx--\n\t}\n".repeat(n);
+    std::fs::create_dir_all(pasta.join("densa")).expect("pasta");
+    std::fs::write(pasta.join("densa/d.go"), format!("package densa\nfunc Densa(x int) int {{\n{decisoes}\treturn x\n}}\n")).expect("densa");
 }
 
 fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
@@ -616,12 +618,12 @@ fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
     };
     let tmp = Tmp::new("gpui-term", tag);
     let pasta = tmp.0.join("projeto");
-    for i in 0..11 {
-        std::fs::create_dir_all(pasta.join(format!("src/m{i}"))).expect("pasta");
-        std::fs::write(pasta.join(format!("src/m{i}/x.ts")), "export const x = 1;\n").expect("x");
+    for pacote in ["a", "b"] {
+        std::fs::create_dir_all(pasta.join(pacote)).expect("pasta");
+        let soma = "func Soma(a, b, c, d int) int {\n\treturn a + b + c + d + 1 + 2 + 3\n}\n";
+        std::fs::write(pasta.join(pacote).join("soma.go"), format!("package {pacote}\n{soma}")).expect("soma");
     }
-    std::fs::create_dir_all(pasta.join("src/pedidos")).expect("pasta");
-    importar(&pasta, 11);
+    gravar_densa(&pasta, 20);
     iniciar_git(&pasta);
     let exes = cli::Exes::new(fake.display().to_string(), fake.display().to_string(), app.display().to_string());
     let (janela, b) = montar_com(cx, &tmp, exes);
@@ -630,7 +632,7 @@ fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
     let id = cx.update(|cx| b.read(cx).ativa.clone()).expect("ativa");
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, cx| window.click("nav-saude", cx)).expect("janela");
-    // A linha da pasta na lista é o sinal de que a análise terminou.
+    // Uma linha na lista é o sinal de que a análise terminou.
     esperar(cx, janela, Duration::from_secs(30), |cx| {
         cx.update_window(janela.into(), |_, w, _| w.try_find(("saude-item", 0_usize)).is_some()).expect("janela")
     });
@@ -638,8 +640,6 @@ fn na_saude(cx: &mut TestAppContext, tag: &str) -> NaSaude {
 }
 
 impl NaSaude {
-    /// "Copiar tudo". O cálculo roda em tarefa de fundo: até o próximo `run_until_parked` (o do `esperar`), nada foi
-    /// copiado.
     fn copiar_tudo(&self, cx: &mut TestAppContext) {
         cx.update_window(self.janela.into(), |_, window, cx| window.click("saude-tudo", cx)).expect("janela");
     }
@@ -680,7 +680,7 @@ fn textos_do_botao(cx: &mut TestAppContext, janela: WindowHandle<Root>, id: &'st
     .expect("janela")
 }
 
-/// O ícone da Saúde não leva número: com uma pasta na lista, o botão continua sem texto. O do Git, com um arquivo
+/// O ícone da Saúde não leva número: com tarefas na lista, o botão continua sem texto. O do Git, com um arquivo
 /// alterado, leva, o que mostra que o teste enxergaria o número se houvesse um.
 #[gpui_kit::test]
 fn a_barra_da_saude_nao_leva_numero(cx: &mut TestAppContext) {
@@ -691,50 +691,33 @@ fn a_barra_da_saude_nao_leva_numero(cx: &mut TestAppContext) {
 }
 
 /// A rota Saúde de ponta a ponta, sem Orquestrador aberto: a lista sai da análise, e "Copiar tudo" põe o texto na área de
-/// transferência e registra a partida no core.
+/// transferência e registra a cópia no core.
 #[gpui_kit::test]
-fn saude_copia_as_medidas_e_registra_a_partida(cx: &mut TestAppContext) {
+fn saude_copia_a_lista_e_registra_a_partida(cx: &mut TestAppContext) {
     let s = na_saude(cx, "saude");
     s.copiar_tudo(cx);
-    // Fechar a rota logo depois não larga a cópia, que o core mede por conta própria.
-    s.fechar_rota(cx);
-    s.esperar_aviso(cx, COPIADAS, 1);
+    s.esperar_aviso(cx, COPIADO, 1);
     let texto = copiado(cx);
-    assert!(texto.starts_with("Saúde do código: medidas de 1 módulo."), "{texto}");
-    // A última dependência, na ordem do motor.
-    assert!(texto.contains("src/m9 (mesmo pacote)"), "{texto}");
+    let lista = "JUNTAR       Soma ×2 · a/soma.go:2, b/soma.go:2\nSIMPLIFICAR  Densa · densa/d.go:2 · complexidade 21, meta abaixo de 15";
+    assert!(texto.starts_with("Limpeza: ") && texto.ends_with(lista), "{texto}");
     let secao = s.secao(cx);
-    assert!(secao.contains("src/pedidos: pastas externas 11 → 11; nomes externos 11 → 11; imports curinga 0 → 0; arquivos 1 → 1\n"), "{secao}");
-}
-
-/// O projeto que fecha no meio do cálculo não mexe na área de transferência.
-#[gpui_kit::test]
-fn saude_nao_copia_de_um_projeto_ja_fechado(cx: &mut TestAppContext) {
-    let s = na_saude(cx, "saude-fechado");
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("de antes".into()));
-    s.copiar_tudo(cx);
-    s.b.update(cx, |b, cx| b.fechar_confirmado(&s.id, cx));
-    cx.run_until_parked();
-    assert_eq!(copiado(cx), "de antes");
-    assert_eq!(avisos_com(cx, COPIADAS), 0);
+    assert!(secao.starts_with("--- SAÚDE ---\nResolvidos: 0 de 2\n"), "{secao}");
 }
 
 /// O caminho inteiro pelo app: "Copiar tudo", um lote delegado pelo orquestrador e, no resultado que ele recebe,
-/// a seção SAÚDE com os números de antes e de depois.
+/// a seção SAÚDE com o que saiu da lista.
 #[gpui_kit::test]
-fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
+fn saude_diz_o_que_saiu_da_lista_no_resultado_do_lote(cx: &mut TestAppContext) {
     let s = na_saude(cx, "saude-lote");
     let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
     let t = terminais(cx, &s.b);
     s.copiar_tudo(cx);
-    s.esperar_aviso(cx, COPIADAS, 1);
+    s.esperar_aviso(cx, COPIADO, 1);
     // A seção do resultado não depende da rota aberta.
     s.fechar_rota(cx);
 
-    // O trabalho: `pedidos` passa a depender de duas pastas e ganha um arquivo. Feito antes do lote, que assim não
-    // altera nada e dispensa o revisor.
-    importar(&s.pasta, 2);
-    std::fs::write(s.pasta.join("src/pedidos/outro.ts"), "export const y = 1;\n").expect("outro");
+    // O trabalho: a função densa fica simples. Feito antes do lote, que assim não altera nada e dispensa o revisor.
+    gravar_densa(&s.pasta, 3);
     v.update(cx, |v, _| v.escrever("!delegar 1\r"));
     let projeto = Some(s.id.clone());
     esperar(cx, s.janela, Duration::from_secs(60), |cx| {
@@ -747,8 +730,8 @@ fn saude_compara_antes_e_depois_no_resultado_do_lote(cx: &mut TestAppContext) {
     esperar(cx, s.janela, Duration::from_secs(120), |_| resultado.is_file());
     let texto = std::fs::read_to_string(&resultado).expect("resultado");
     let secao = "--- SAÚDE ---\n\
-        src/pedidos: pastas externas 11 → 2; nomes externos 11 → 2; imports curinga 0 → 0; arquivos 1 → 2\n\
-        Pastas que passaram a aparecer: nenhuma\n\
+        Resolvidos: 1 de 2\nAinda na lista:\n  JUNTAR       Soma ×2 · a/soma.go:2, b/soma.go:2\n\
+        Decisões do projeto: 20 → 3\n\
         --- REVISÃO ---\n";
     assert!(texto.contains(secao), "{texto}");
 }

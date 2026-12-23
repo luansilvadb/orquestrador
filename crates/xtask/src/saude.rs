@@ -1,14 +1,14 @@
-//! A rota Saúde sem interface: `cargo xtask saude` relata uma pasta, `cargo xtask medir saude` mede o motor.
+//! A rota Saúde sem interface: `cargo xtask saude` mostra a lista de uma pasta, `cargo xtask medir saude` mede o motor.
 //! A medição recompila o `xtask` em release e roda num processo à parte: o `cargo xtask` é de debug, o que falsearia o
 //! tempo, e a memória tem de ser só a da análise.
 use crate::medir::{git, mediana, win};
-use orquestrador_core::ide::saude::{com_funcoes, diagnostico_das_funcoes, texto_para_chat, Analisador, Config, Historico, Resultado};
+use orquestrador_core::ide::saude::{em_ordem, texto_para_chat, Analisador, Resultado};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const USO: &str = "uso: cargo xtask saude <pasta> [--limite N] [--corte N] [--excluir <pasta>]...";
-const USO_MEDIR: &str = "uso: cargo xtask medir saude <pasta> [--limite N] [--corte N] [--excluir <pasta>]... [--repeticoes N] [--alterar <arquivo>]";
+const USO: &str = "uso: cargo xtask saude <pasta> [--sem-ferramentas]";
+const USO_MEDIR: &str = "uso: cargo xtask medir saude <pasta> [--repeticoes N] [--alterar <arquivo>]";
 const MB: f64 = 1024. * 1024.;
 /// Rodadas de cada tipo (sem mudança, com um arquivo alterado) para a mediana.
 const RODADAS: usize = 5;
@@ -21,10 +21,8 @@ const CODIGO: [&str; 10] = ["rs", "go", "ts", "tsx", "mts", "cts", "js", "jsx", 
 #[derive(Debug, PartialEq)]
 struct Opcoes {
     pasta: PathBuf,
-    config: Config,
-    /// Os limites pedidos; sem eles, `saude` usa os automáticos, como a tela.
-    limite: Option<usize>,
-    corte: Option<usize>,
+    /// Só o que o próprio motor acha: o fallow e o Clippy demoram.
+    sem_ferramentas: bool,
     repeticoes: usize,
     /// Relativo à pasta; sem ele, o do meio da lista.
     alterar: Option<String>,
@@ -35,22 +33,14 @@ struct Opcoes {
 fn opcoes(args: &[String], medicao: bool) -> Result<Opcoes, String> {
     let uso = if medicao { USO_MEDIR } else { USO };
     let mut pasta = None;
-    let mut o = Opcoes { pasta: PathBuf::new(), config: Config::default(), limite: None, corte: None, repeticoes: 3, alterar: None, neste_processo: false };
+    let mut o = Opcoes { pasta: PathBuf::new(), sem_ferramentas: false, repeticoes: 3, alterar: None, neste_processo: false };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         // Um valor começado por "--" é a opção seguinte: o desta foi esquecido.
         let mut v = || it.next().filter(|v| !v.starts_with("--")).cloned().ok_or(format!("{a} sem valor\n{uso}"));
         let n = |s: String| s.parse::<usize>().map_err(|_| format!("{a}: número inválido\n{uso}"));
         match a.as_str() {
-            "--limite" => {
-                o.config.limite = n(v()?)?;
-                o.limite = Some(o.config.limite);
-            }
-            "--corte" => {
-                o.config.corte = n(v()?)?;
-                o.corte = Some(o.config.corte);
-            }
-            "--excluir" => o.config.excluidas.push(v()?),
+            "--sem-ferramentas" if !medicao => o.sem_ferramentas = true,
             "--repeticoes" if medicao => o.repeticoes = n(v()?)?.max(1),
             "--alterar" if medicao => o.alterar = Some(dentro(v()?)?),
             "--neste-processo" if medicao => o.neste_processo = true,
@@ -82,27 +72,31 @@ fn absoluta(pasta: &Path) -> Result<PathBuf, String> {
 pub fn run(args: &[String]) -> Result<(), String> {
     let o = opcoes(args, false)?;
     let pasta = absoluta(&o.pasta)?;
-    let mut analisador = Analisador::novo(&pasta);
-    let r = match o.limite {
-        Some(_) => analisador.analisar(&o.config, |_, _| {})?,
-        None => analisador.analisar_calibrado(&o.config.excluidas, |_, _| {})?,
-    };
-    if !r.linguagem_suportada {
-        println!("Nenhum arquivo de linguagem suportada: não há o que medir.");
+    let r = Analisador::novo(&pasta).analisar(|_, _| {})?;
+    if !r.linguagem_suportada() {
+        println!("Nenhum arquivo de linguagem suportada: não há o que verificar.");
+        return Ok(());
     }
-    let mut historico = Historico::novo(&pasta);
-    let mudancas = match o.corte {
-        Some(corte) => historico.cruzar(&r.complexas, corte).map(|m| (corte, m)),
-        None => historico.cruzar_calibrado(&r.complexas, r.violacoes.iter().map(|m| m.caminho.clone()).collect()),
-    };
-    let config = Config { limite: r.limite, corte: mudancas.as_ref().map_or(o.config.corte, |m| m.0), excluidas: o.config.excluidas };
-    let mudancas = mudancas.map(|m| m.1);
-    let funcoes = mudancas.as_ref().map_or(&[][..], |m| &m.funcoes);
-    print!("{}", texto_para_chat(&pasta, &config, &com_funcoes(&r.violacoes, funcoes)));
-    let de = |pedido: Option<usize>| if pedido.is_some() { "pedido" } else { "automático" };
-    println!("\nLimites: {} áreas ({}); complexidade × mudança a partir de {} ({})", config.limite, de(o.limite), config.corte, de(o.corte));
-    print!("\nDiagnóstico\n{}", r.diagnostico.texto());
-    print!("{}", diagnostico_das_funcoes(r.complexas.len(), mudancas.as_ref()));
+    let (mut itens, mut ressalvas) = (r.itens.clone(), r.ressalvas.clone());
+    let mut tempos = Vec::new();
+    for (ferramenta, _) in r.ferramentas.iter().filter(|_| !o.sem_ferramentas) {
+        let t = Instant::now();
+        match ferramenta.rodar(&pasta, &r.arquivos) {
+            Ok(achados) => itens.extend(achados),
+            Err(motivo) => ressalvas.push(ferramenta.nao_verificada(&motivo)),
+        }
+        tempos.push(format!("{ferramenta:?} {:.1} s", t.elapsed().as_secs_f64()));
+    }
+    print!("{}", texto_para_chat(&em_ordem(&itens), r.tem_testes));
+    println!("\n{} itens; {} decisões no projeto", itens.len(), r.decisoes);
+    for ressalva in ressalvas {
+        println!("{ressalva}");
+    }
+    let d = &r.diagnostico;
+    println!("{} arquivos de código, {} não lidos; fases (ms): {}; {}", d.analisados, d.pulados.len(), fases(&r), tempos.join(", "));
+    for (arquivo, motivo) in &d.pulados {
+        println!("  {arquivo}: {motivo}");
+    }
     Ok(())
 }
 
@@ -140,9 +134,9 @@ fn exe_release(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Uma análise e o tempo dela em ms.
-fn cronometrar(a: &mut Analisador, config: &Config) -> Result<(f64, Resultado), String> {
+fn cronometrar(a: &mut Analisador) -> Result<(f64, Resultado), String> {
     let t = Instant::now();
-    let r = a.analisar(config, |_, _| {})?;
+    let r = a.analisar(|_, _| {})?;
     Ok((t.elapsed().as_secs_f64() * 1000., r))
 }
 
@@ -163,37 +157,21 @@ struct Parada {
     fases_sem_mudanca: String,
 }
 
-fn parada(pasta: &Path, config: &Config) -> Result<Parada, String> {
+fn parada(pasta: &Path) -> Result<Parada, String> {
     let mut analisador = Analisador::novo(pasta);
-    let (primeira, r) = cronometrar(&mut analisador, config)?;
+    let (primeira, r) = cronometrar(&mut analisador)?;
     let d = &r.diagnostico;
-    let resumo = format!(
-        "{} arquivos de código, {} lidos, {} dependências, {} módulos na lista",
-        d.arquivos_analisados, d.arquivos_lidos, d.dependencias_resolvidas, r.violacoes.len()
-    );
+    let resumo = format!("{} arquivos de código, {} lidos, {} itens na lista", d.analisados, d.lidos, r.itens.len());
     let fases_primeira = fases(&r);
     drop(r);
     let (mut sem_mudanca, mut relidos, mut fases_sem_mudanca) = (Vec::new(), 0, String::new());
     for _ in 0..RODADAS {
-        let (ms, r) = cronometrar(&mut analisador, config)?;
+        let (ms, r) = cronometrar(&mut analisador)?;
         sem_mudanca.push(ms);
-        relidos = relidos.max(r.diagnostico.arquivos_lidos);
+        relidos = relidos.max(r.diagnostico.lidos);
         fases_sem_mudanca = fases(&r);
     }
     Ok(Parada { analisador, primeira, sem_mudanca, relidos, resumo, fases_primeira, fases_sem_mudanca })
-}
-
-/// O tempo em ms da complexidade × mudança num histórico novo e na rodada seguinte, sem commit nem mudança.
-fn cruzar(pasta: &Path, o: &Opcoes) -> Result<(Vec<(f64, f64)>, Historico), String> {
-    let complexas = Analisador::novo(pasta).analisar(&o.config, |_, _| {})?.complexas;
-    let mut historico = Historico::novo(pasta);
-    let mut tempo = || {
-        let t = Instant::now();
-        historico.cruzar(&complexas, o.config.corte).map_err(|e| e.texto())?;
-        Ok::<f64, String>(t.elapsed().as_secs_f64() * 1000.)
-    };
-    let tempos = (tempo()?, tempo()?);
-    Ok((vec![tempos], historico))
 }
 
 fn medir_aqui(o: &Opcoes) -> Result<(), String> {
@@ -204,26 +182,22 @@ fn medir_aqui(o: &Opcoes) -> Result<(), String> {
     let privada_antes = memoria()?.0;
 
     // A memória é lida aqui, antes que a cópia e as repetições mexam no processo.
-    let p = parada(&pasta, &o.config)?;
+    let p = parada(&pasta)?;
     let (privada, ws) = memoria()?;
     let (pico_ws, pico_privada) = picos()?;
     let Parada { analisador, primeira, mut sem_mudanca, mut relidos, resumo, fases_primeira, fases_sem_mudanca } = p;
     drop(analisador);
     println!("pasta: {}\n{resumo}", pasta.display());
 
-    let (mut cruzamentos, historico) = cruzar(&pasta, o)?;
-    let com_historico = memoria()?.0;
-    drop(historico);
     let alterado = com_um_alterado(&pasta, o)?;
     let (pico_ws_fim, pico_privada_fim) = picos()?;
 
     let mut primeiras = vec![primeira];
     for _ in 1..o.repeticoes {
-        let p = parada(&pasta, &o.config)?;
+        let p = parada(&pasta)?;
         primeiras.push(p.primeira);
         sem_mudanca.extend(p.sem_mudanca);
         relidos = relidos.max(p.relidos);
-        cruzamentos.extend(cruzar(&pasta, o)?.0);
     }
 
     let meta = |valor: f64, meta: f64| format!("meta em 10 mil arquivos: até {meta:.0} ms, {}", if valor <= meta { "ok" } else { "FALHOU" });
@@ -245,10 +219,6 @@ fn medir_aqui(o: &Opcoes) -> Result<(), String> {
     );
     println!("  fases (ms): {fases}");
     println!("  arquivo alterado, numa cópia com {analisados} arquivos de código: {arquivo}");
-    let (primeiros, seguintes): (Vec<f64>, Vec<f64>) = cruzamentos.into_iter().unzip();
-    println!("complexidade × mudança, à parte e depois da análise: {:.0} ms (mediana de {primeiros:.0?})", mediana(&mut primeiros.clone()));
-    println!("  sem commit nem mudança: {:.0} ms", mediana(&mut seguintes.clone()));
-    println!("  retida com o histórico vivo: {:.0} MB privados a mais que no começo", com_historico.saturating_sub(privada_antes) as f64 / MB);
     println!("pico de memória (working set / privada): {:.0} / {:.0} MB", pico_ws as f64 / MB, pico_privada as f64 / MB);
     println!("  com as rodadas de 1 arquivo alterado: {:.0} / {:.0} MB", pico_ws_fim as f64 / MB, pico_privada_fim as f64 / MB);
     println!(
@@ -289,23 +259,23 @@ fn com_um_alterado(pasta: &Path, o: &Opcoes) -> Result<Alterado, String> {
     let arquivos = copiar(pasta, &copia.0)?;
     let arquivo = match &o.alterar {
         Some(a) => a.clone(),
-        None => do_meio(&arquivos, &o.config.excluidas).ok_or("nenhum arquivo de código para alterar")?,
+        None => do_meio(&arquivos).ok_or("nenhum arquivo de código para alterar")?,
     };
     let mut analisador = Analisador::novo(&copia.0);
-    cronometrar(&mut analisador, &o.config)?;
+    cronometrar(&mut analisador)?;
     let mut sem_mudanca = Vec::new();
     for _ in 0..RODADAS {
-        sem_mudanca.push(cronometrar(&mut analisador, &o.config)?.0);
+        sem_mudanca.push(cronometrar(&mut analisador)?.0);
     }
     let (mut tempos, mut analisados, mut ultimas) = (Vec::new(), 0, String::new());
     for k in 1..=RODADAS {
         acrescentar(&copia.0.join(&arquivo), k)?;
-        let (ms, r) = cronometrar(&mut analisador, &o.config)?;
-        if r.diagnostico.arquivos_lidos == 0 {
+        let (ms, r) = cronometrar(&mut analisador)?;
+        if r.diagnostico.lidos == 0 {
             return Err(format!("{arquivo} não é analisado: escolha outro com --alterar"));
         }
         tempos.push(ms);
-        analisados = r.diagnostico.arquivos_analisados;
+        analisados = r.diagnostico.analisados;
         ultimas = fases(&r);
     }
     Ok(Alterado { arquivo, tempos, sem_mudanca, analisados, fases: ultimas })
@@ -360,13 +330,10 @@ fn percorrer(raiz: &Path, pasta: &str, achados: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
-/// O arquivo de código do meio da lista (em ordem), fora das pastas excluídas.
-fn do_meio(arquivos: &[String], excluidas: &[String]) -> Option<String> {
-    let prefixos: Vec<String> = excluidas.iter().map(|p| format!("{}/", p.replace('\\', "/").trim_end_matches('/'))).collect();
-    let codigo: Vec<&String> = arquivos
-        .iter()
-        .filter(|a| a.rsplit_once('.').is_some_and(|(_, e)| CODIGO.contains(&e)) && !prefixos.iter().any(|p| a.starts_with(p)))
-        .collect();
+/// O arquivo de código do meio da lista (em ordem), fora do que é de terceiros.
+fn do_meio(arquivos: &[String]) -> Option<String> {
+    let de_codigo = |a: &&String| a.rsplit_once('.').is_some_and(|(_, e)| CODIGO.contains(&e)) && !a.starts_with("vendor/");
+    let codigo: Vec<&String> = arquivos.iter().filter(de_codigo).collect();
     codigo.get(codigo.len() / 2).map(|a| a.to_string())
 }
 
@@ -391,22 +358,15 @@ mod testes {
     }
 
     #[test]
-    fn pasta_limite_e_varias_exclusoes() {
-        let o = opcoes(&args("proj --limite 3 --excluir vendor --excluir a/b/"), false).unwrap();
-        assert_eq!(o.pasta, PathBuf::from("proj"));
-        assert_eq!(o.config, Config { limite: 3, excluidas: vec!["vendor".into(), "a/b/".into()], ..Config::default() });
-        assert_eq!((o.limite, o.corte), (Some(3), None));
-        assert_eq!(opcoes(&args("proj"), false).unwrap().config, Config::default());
-    }
-
-    #[test]
     fn recusa_o_que_nao_entende() {
-        for linha in ["", "--limite 3", "a b", "a --limite", "a --limite x", "a --excluir --limite 3", "a --nada"] {
+        let o = opcoes(&args("proj --sem-ferramentas"), false).unwrap();
+        assert_eq!((o.pasta, o.sem_ferramentas), (PathBuf::from("proj"), true));
+        // As opções da medição não valem na lista, nem a da lista na medição.
+        for linha in ["", "--sem-ferramentas", "a b", "a --nada", "a --repeticoes 2", "a --alterar x.rs", "a --neste-processo"] {
             assert!(opcoes(&args(linha), false).is_err(), "{linha}");
         }
-        // As opções da medição não valem no relatório.
-        for linha in ["a --repeticoes 2", "a --alterar x.rs", "a --neste-processo"] {
-            assert!(opcoes(&args(linha), false).is_err(), "{linha}");
+        for linha in ["a --sem-ferramentas", "a --repeticoes", "a --repeticoes x", "a --alterar --repeticoes 2"] {
+            assert!(opcoes(&args(linha), true).is_err(), "{linha}");
         }
     }
 
@@ -426,9 +386,9 @@ mod testes {
     }
 
     #[test]
-    fn altera_o_arquivo_de_codigo_do_meio_fora_das_excluidas() {
+    fn altera_o_arquivo_de_codigo_do_meio_fora_do_de_terceiros() {
         let arquivos: Vec<String> = ["a.rs", "b.md", "c.go", "d.ts", "vendor/e.rs", "vendor/f.rs"].map(String::from).to_vec();
-        assert_eq!(do_meio(&arquivos, &["vendor".into()]).as_deref(), Some("c.go"));
-        assert_eq!(do_meio(&["b.md".to_string()], &[]), None);
+        assert_eq!(do_meio(&arquivos).as_deref(), Some("c.go"));
+        assert_eq!(do_meio(&["b.md".to_string()]), None);
     }
 }

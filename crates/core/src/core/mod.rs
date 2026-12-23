@@ -9,7 +9,6 @@ pub mod pty;
 mod saude;
 pub mod validacao;
 
-pub use saude::PartidaPendente;
 
 use crate::agents::cli::{self, Exes};
 use crate::agents::roles;
@@ -316,7 +315,7 @@ struct Fechamento {
     correcao: String,
     /// A seção VALIDAÇÃO da última rodada; vazia sem comandos.
     validacao: String,
-    /// A seção SAÚDE, medida depois da validação; vazia sem pasta registrada (`saude.rs`).
+    /// A seção SAÚDE, medida depois da validação; vazia sem cópia registrada (`saude.rs`).
     saude: String,
     /// Os comandos detectados no fim dos executores; valem para todas as rodadas do lote.
     comandos: Vec<String>,
@@ -2348,65 +2347,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "do revisor", "o app não desfaz o que o revisor fez");
     }
 
-    /// A análise do projeto como a tela Saúde a faria, e a cópia das `pastas` dela, ainda sem registrar.
-    fn calcular_copia(core: &Core, pastas: &[&str]) -> (String, PartidaPendente) {
-        use crate::ide::saude::{Analisador, Config};
-        let config = Config { limite: 1, ..Config::default() };
-        let r = Analisador::novo(core.repo().unwrap()).analisar(&config, |_, _| {}).unwrap();
-        core.preparar_saude(&config, r.violacoes.iter().filter(|m| pastas.contains(&m.caminho.as_str()))).unwrap()
+    /// A lista do projeto como a tela Saúde a mostraria, e a cópia dos itens com estes nomes.
+    fn copiar_da_saude(core: &Core, nomes: &[&str]) {
+        use crate::ide::saude::{Analisador, Partida};
+        let r = Analisador::novo(core.repo().unwrap()).analisar(|_, _| {}).unwrap();
+        let copiados: Vec<_> = r.itens.iter().filter(|i| nomes.contains(&i.nome.as_str())).cloned().collect();
+        assert_eq!(copiados.len(), nomes.len(), "{:?}", r.itens);
+        core.registrar_saude(Partida { copiados, todos: r.itens, verificadas: Vec::new(), decisoes: r.decisoes }).unwrap();
     }
 
-    /// Uma cópia feita.
-    fn copiar_da_saude(core: &Core, pastas: &[&str]) -> String {
-        let (texto, partida) = calcular_copia(core, pastas);
-        partida.registrar();
-        texto
-    }
-
+    /// Com algo copiado da lista, o resultado do lote diz o que saiu dela, e o revisor vê a mesma seção; sem cópia, ou com o
+    /// projeto fechado, não há seção.
     #[test]
-    fn a_saude_so_registra_o_que_foi_copiado() {
-        let (core, _root) = git_core("saude-pendente");
-        let repo = core.repo().unwrap();
-        write(&repo, "go.mod", "module ex.com/app\n");
-        write(&repo, "app/a.go", "package app\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\nfunc F() { x.F(); y.F() }\n");
-        write(&repo, "x/x.go", "package x\nfunc F() {}\n");
-        write(&repo, "y/y.go", "package y\nfunc F() {}\n");
-
-        // Calculado e largado sem copiar: nada a acompanhar.
-        drop(calcular_copia(&core, &["app"]));
-        assert_eq!(core.secao_saude(), "");
-
-        copiar_da_saude(&core, &["app"]);
-        let secao = core.secao_saude();
-        assert!(secao.contains("app: pastas externas 2 → 2; nomes externos 2 → 2; imports curinga 0 → 0; arquivos 1 → 1\n"), "{secao}");
-        // Uma segunda cópia que não termina deixa a partida da primeira.
-        write(&repo, "app/b.go", "package app\n");
-        drop(calcular_copia(&core, &["app"]));
-        let secao = core.secao_saude();
-        assert!(secao.contains("arquivos 1 → 2\n"), "{secao}");
-
-        // Projeto fechado entre o cálculo e a cópia: registrar já não alcança o projeto reaberto.
-        let (_, partida) = calcular_copia(&core, &["app"]);
-        core.close_project().unwrap();
-        core.set_project(&repo).unwrap();
-        partida.registrar();
-        assert_eq!(core.secao_saude(), "");
-    }
-
-    /// Com pasta copiada, o resultado do lote compara a partida com o projeto de agora, e o revisor vê a mesma
-    /// seção; sem registro, ou com o projeto fechado, não há seção.
-    #[test]
-    fn lote_compara_a_saude_das_pastas_copiadas() {
+    fn lote_diz_o_que_saiu_da_lista_da_saude() {
         let (core, root) = git_core("saude");
         let session = sessao(&core, &root.0);
         let repo = core.repo().unwrap();
         core.inner.lock().unwrap().detectar = |_| Vec::new();
-        write(&repo, "go.mod", "module ex.com/app\n");
-        let usa_x_e_y = |pacote: &str| format!("package {pacote}\nimport (\n\t\"ex.com/app/x\"\n\t\"ex.com/app/y\"\n)\nfunc F() {{ x.F(); y.F() }}\n");
-        write(&repo, "app/a.go", usa_x_e_y("app"));
-        write(&repo, "velha/v.go", usa_x_e_y("velha"));
-        write(&repo, "x/x.go", "package x\nfunc F() {}\n");
-        write(&repo, "y/y.go", "package y\nfunc F() {}\n");
+        let densa = |nome: &str| format!("func {nome}(x int) int {{\n{}\treturn x\n}}\n", "\tif x > 1 {\n\t\tx--\n\t}\n".repeat(20));
+        let repetida = "func Soma(a, b, c, d int) int {\n\treturn a + b + c + d + 1 + 2 + 3\n}\n";
+        write(&repo, "app/a.go", format!("package app\n{}{repetida}", densa("Densa")));
+        write(&repo, "x/x.go", format!("package x\n{repetida}"));
         commit_all(&repo, "go");
 
         let a = delegate::publish(&session, &["Sem registro".to_string()]).unwrap();
@@ -2415,24 +2376,19 @@ mod tests {
         let texto = fechar_lote(&core, &session, &a);
         assert!(!texto.contains("SAÚDE"), "{texto}");
 
-        let copiado = copiar_da_saude(&core, &["app", "velha"]);
-        assert!(copiado.contains("\napp\nPartida: pastas externas 2; nomes externos 2; imports curinga 0; arquivos 1\n"), "{copiado}");
+        copiar_da_saude(&core, &["Densa", "Soma"]);
+        assert_eq!(core.secao_saude(), "--- SAÚDE ---\nResolvidos: 0 de 2\nAinda na lista:\n  JUNTAR       Soma ×2 · app/a.go:65, x/x.go:2\n  \
+            SIMPLIFICAR  Densa · app/a.go:2 · complexidade 21, meta abaixo de 15\nDecisões do projeto: 20 → 20\n");
 
         let b = delegate::publish(&session, &["Mexa".to_string()]).unwrap();
         volta(&core);
-        // `app` absorve o `y`, `velha` sai e `nova` nasce violando.
-        write(&repo, "app/a.go", "package app\nimport \"ex.com/app/x\"\nfunc F() { x.F() }\n");
-        write(&repo, "app/y.go", "package app\nfunc G() {}\n");
-        std::fs::remove_dir_all(repo.join("velha")).unwrap();
-        write(&repo, "nova/n.go", usa_x_e_y("nova"));
+        // A cópia sai, a densa fica e nasce outra.
+        write(&repo, "x/x.go", "package x\n");
+        write(&repo, "nova/n.go", format!("package nova\n{}", densa("Nova").replace("x--", "x++")));
         concluir(&core, "Mexa", "feito");
         assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
-        let secao = "--- SAÚDE ---\n\
-            app: pastas externas 2 → 1; nomes externos 2 → 1; imports curinga 0 → 0; arquivos 1 → 2\n  \
-            maior função 1 (F) → 1 (F); decisões da pasta 0 → 0; decisões do projeto 0 → 0; decisões em macros 0 → 0; \
-            funções novas 1, chamadas uma vez só 0\n\
-            velha: não existe mais\n\
-            Pastas que passaram a aparecer: nova (acoplamento: pastas externas 0 → 2; nomes externos 0 → 2; imports curinga 0 → 0)\n";
+        let secao = "--- SAÚDE ---\nResolvidos: 1 de 2\nAinda na lista:\n  SIMPLIFICAR  Densa · app/a.go:2 · complexidade 21, meta abaixo de 15\n\
+            Apareceram desde a cópia:\n  SIMPLIFICAR  Nova · nova/n.go:2 · complexidade 21, meta abaixo de 15\nDecisões do projeto: 20 → 40\n";
         let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
         assert!(prompt.contains(secao.trim_end()), "{prompt}");
         let texto = fechar_lote(&core, &session, &b);

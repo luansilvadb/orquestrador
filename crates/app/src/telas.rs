@@ -3,8 +3,7 @@
 use crate::bancada::{Bancada, Rota};
 use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, Subscription, WeakEntity, Window};
 use orquestrador_arvore::{EventoArvore, Explorador};
-use orquestrador_core::core::PartidaPendente;
-use orquestrador_core::ide::saude::{Config, Modulo};
+use orquestrador_core::ide::saude::Partida;
 use orquestrador_editor::modelo::Escopo;
 use orquestrador_editor::{Abertura, Alvo, AreaEditor, EventoEditor, FabricaConteudo, Lado};
 use orquestrador_git::fonte::Estado;
@@ -578,45 +577,20 @@ impl Bancada {
     fn evento_saude(&mut self, p: &str, e: &EventoSaude, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.telas.get(p) else { return };
         match e {
-            EventoSaude::AbrirArquivo { caminho, linha, coluna, permanente } => {
-                let op = Abertura {
-                    permanente: *permanente,
-                    linha: Some(*linha as u64),
-                    coluna: Some(*coluna as u64),
-                    lado: None,
-                };
+            EventoSaude::AbrirArquivo { caminho, linha, permanente } => {
+                let op = Abertura { permanente: *permanente, linha: Some(*linha as u64), coluna: Some(1), lado: None };
                 t.editor.update(cx, |ed, cx| ed.abrir_arquivo(caminho, op, window, cx));
             }
-            EventoSaude::Copiar { config, violacoes } => self.copiar_saude(p, config.clone(), violacoes.clone(), cx),
-            EventoSaude::Aviso(texto) => avisos::mostrar(Aviso::sucesso(texto.clone(), 3000), cx),
+            EventoSaude::Copiar { texto, partida } => self.copiar_saude(p, texto, partida.clone(), cx),
         }
     }
 
-    /// "Copiar" da Saúde: o core mede as pastas e devolve o texto e a partida delas, pendente. Para isso analisa o projeto,
-    /// o que na primeira vez pode levar segundos: roda numa thread de fundo.
-    fn copiar_saude(&mut self, p: &str, config: Config, violacoes: Vec<Modulo>, cx: &mut Context<Self>) {
-        let (projetos, id) = (self.backend.projetos.clone(), p.to_string());
-        let tarefa = cx.background_spawn(async move { projetos.core(&id)?.preparar_saude(&config, &violacoes) });
-        let id = p.to_string();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let copia = tarefa.await;
-            let _ = this.update(cx, |this, cx| this.terminar_copia_da_saude(&id, copia, cx));
-        })
-        .detach();
-    }
-
-    /// O fim da cópia: põe o texto na área de transferência e registra a partida, ou mostra o erro.
-    fn terminar_copia_da_saude(&mut self, p: &str, copia: Result<(String, PartidaPendente), String>, cx: &mut Context<Self>) {
-        // Projeto fechado enquanto o core calculava: a área de transferência fica como estava.
-        let Some(t) = self.telas.get(p) else { return };
-        t.saude.update(cx, |s, cx| s.copia_terminada(cx));
-        match copia {
-            Ok((texto, partida)) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(texto.trim_end().to_string()));
-                // Aqui, na thread da janela: as partidas se registram na ordem em que foram copiadas.
-                partida.registrar();
-                avisos::mostrar(Aviso::sucesso("Medidas copiadas.", 3000), cx)
-            }
+    /// "Copiar" da Saúde: o texto vai para a área de transferência, e a cópia fica registrada no core, que no fim de cada lote
+    /// diz o que saiu da lista.
+    fn copiar_saude(&mut self, p: &str, texto: &str, partida: Partida, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(texto.trim_end().to_string()));
+        match self.backend.projetos.core(p).and_then(|core| core.registrar_saude(partida)) {
+            Ok(()) => avisos::mostrar(Aviso::sucesso("Copiado.", 3000), cx),
             Err(e) => avisos::mostrar(Aviso::erro(e, 7000), cx),
         }
     }

@@ -157,7 +157,7 @@ fn list_one(project: &Path, rel: &str) -> Result<Listagem, String> {
 }
 
 /// `nome` dentro da pasta `pasta` do projeto (com "/"; vazia é a raiz).
-fn juntar_rel(pasta: &str, nome: &str) -> String {
+pub(crate) fn juntar_rel(pasta: &str, nome: &str) -> String {
     if pasta.is_empty() {
         nome.to_string()
     } else {

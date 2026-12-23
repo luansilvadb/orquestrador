@@ -10,7 +10,7 @@ const AJUDA: &str = "uso: cargo xtask <comando>
   limpar-target             cargo clean se target passar do teto (ORQUESTRADOR_TARGET_MAX_GB, padrão 30)
   medir [opções]            medição de desempenho do orquestrador
   medir saude <pasta> ...   tempo e memória do motor da rota Saúde numa pasta
-  saude <pasta> [--limite N] [--corte N] [--excluir <pasta>]...   medidas e diagnóstico da Saúde de uma pasta; sem os limites, os automáticos
+  saude <pasta> [--sem-ferramentas]   a lista da Saúde de uma pasta; sem as ferramentas, só o que o próprio motor acha
   despejar <linhas> <tag> [linhas/s] [--esperar <arquivo>]   gerador de saída para as medições";
 
 fn raiz() -> PathBuf {
