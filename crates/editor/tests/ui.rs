@@ -1835,8 +1835,8 @@ fn teclado_outra_tecla_desfaz_o_acorde_e_segue_adiante(cx: &mut TestAppContext) 
     assert_eq!((grupos(cx, &a), clipboard(cx).as_str()), (1, "nada"));
 }
 
-/// Com o foco no texto, os atalhos do editor de texto vêm antes: o Shift+Enter quebra a linha (e o acorde fica de pé) e
-/// o Ctrl+Shift+\ vai ao par, sem dividir.
+/// Com o foco no texto, os atalhos do editor de texto vêm antes dos da área: o Ctrl+Shift+\ vai ao par, sem dividir. Já a
+/// segunda tecla do acorde é da área, mesmo com atalho próprio: o Shift+Enter fixa e desafixa sem quebrar a linha.
 #[gpui_kit::test]
 fn teclado_com_o_foco_no_texto(cx: &mut TestAppContext) {
     let (_tmp, j, a) = com_tres_abas(cx, "tec-texto");
@@ -1845,15 +1845,129 @@ fn teclado_com_o_foco_no_texto(cx: &mut TestAppContext) {
     assert_eq!(grupos(cx, &a), 1);
     teclas(cx, j, &e, "ctrl-k x");
     assert!(texto(cx, &a, "src/c.ts").contains('x'), "o que não é do acorde chega ao texto");
+    for fixa in [true, false] {
+        let antes = texto(cx, &a, "src/c.ts");
+        teclas(cx, j, &e, "ctrl-k shift-enter");
+        assert_eq!(focada(cx, &a), ("src/c.ts".into(), fixa));
+        assert_eq!(texto(cx, &a, "src/c.ts"), antes);
+        teclas(cx, j, &e, "w");
+        assert_eq!(texto(cx, &a, "src/c.ts").len(), antes.len() + 1, "o acorde acabou: o W é do texto");
+    }
+    assert_eq!(caminhos(cx, &a).len(), 3);
+}
+
+#[gpui_kit::test]
+fn teclado_no_texto_o_acorde_copia_o_caminho_e_fecha_tudo(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-texto-acorde");
+    let e = editor_ativo(cx, &a);
     let antes = texto(cx, &a, "src/c.ts");
-    teclas(cx, j, &e, "ctrl-k shift-enter");
-    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
-    assert_eq!(texto(cx, &a, "src/c.ts").len(), antes.len() + 1);
-    let antes = texto(cx, &a, "src/c.ts");
+    teclas(cx, j, &e, "ctrl-k ctrl-shift-c");
+    assert_eq!(clipboard(cx), "src\\c.ts");
+    assert_eq!(texto(cx, &a, "src/c.ts"), antes);
+    teclas(cx, j, &e, "ctrl-k w");
+    assert!(caminhos(cx, &a).is_empty());
+}
+
+/// A tecla com atalho próprio encerra o acorde e faz o de sempre: o W seguinte é do texto.
+#[gpui_kit::test]
+fn teclado_no_texto_atalho_proprio_encerra_o_acorde(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-texto-atalho");
+    let e = editor_ativo(cx, &a);
+    let selecionar = |cx: &mut TestAppContext, r: std::ops::Range<usize>| cx.update(|cx| e.update(cx, |s, cx| s.set_selected_range(r, cx)));
+    selecionar(cx, 0..0);
+    teclas(cx, j, &e, "ctrl-k right w");
+    assert_eq!(texto(cx, &a, "src/c.ts"), "ewxport const c = 3;\n");
+    selecionar(cx, 7..7);
+    teclas(cx, j, &e, "ctrl-k backspace w");
+    assert_eq!(texto(cx, &a, "src/c.ts"), "ewxporw const c = 3;\n");
+    selecionar(cx, 0..2);
+    teclas(cx, j, &e, "ctrl-k ctrl-c");
+    assert_eq!(clipboard(cx), "ew");
     teclas(cx, j, &e, "w");
-    assert!(cx.read(|cx| a.read(cx).nao_salvos()) == ["src/c.ts"], "sujo: fechar tudo pergunta antes");
-    assert_eq!(texto(cx, &a, "src/c.ts"), antes, "o W foi do acorde, não do texto");
-    assert!(existe(cx, j, "discard"));
+    assert_eq!(texto(cx, &a, "src/c.ts"), "wxporw const c = 3;\n");
+    assert_eq!(caminhos(cx, &a).len(), 3);
+}
+
+#[gpui_kit::test]
+fn teclado_no_texto_ctrl_w_depois_do_acorde(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-texto-ctrl-w");
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-k ctrl-w");
+    assert_eq!(caminhos(cx, &a).len(), 3, "logo depois do Ctrl+K não é atalho da área");
+    teclas(cx, j, &e, "ctrl-k right ctrl-w");
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "src/b.ts"], "passada a seta, volta a ser");
+}
+
+/// Um modificador apertado e solto sozinho não é a segunda tecla.
+#[gpui_kit::test]
+fn teclado_modificador_sozinho_mantem_o_acorde(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-modificador");
+    let e = editor_ativo(cx, &a);
+    for (modificador, fixa) in [(Modifiers::shift(), true), (Modifiers::control(), false)] {
+        teclas(cx, j, &e, "ctrl-k");
+        let mut vcx = VisualTestContext::from_window(j.into(), cx);
+        vcx.simulate_modifiers_change(modificador);
+        vcx.simulate_modifiers_change(Modifiers::none());
+        vcx.run_until_parked();
+        teclas(cx, j, &e, "shift-enter");
+        assert_eq!(focada(cx, &a), ("src/c.ts".into(), fixa));
+    }
+}
+
+#[gpui_kit::test]
+fn teclado_no_texto_com_o_acorde_vencido(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-texto-prazo");
+    let e = editor_ativo(cx, &a);
+    teclas(cx, j, &e, "ctrl-k");
+    esperar(cx, 1500);
+    let antes = texto(cx, &a, "src/c.ts");
+    teclas(cx, j, &e, "shift-enter");
+    assert_eq!(texto(cx, &a, "src/c.ts").len(), antes.len() + 1);
+    assert_eq!(focada(cx, &a), ("src/c.ts".into(), false));
+}
+
+/// O acorde é da área que tem o foco: noutra janela, ou sem foco nenhum, a tecla não é dele.
+#[gpui_kit::test]
+fn teclado_acorde_so_vale_com_o_foco_na_area(cx: &mut TestAppContext) {
+    let (_tmp, j, a) = com_tres_abas(cx, "tec-fora");
+    let (_tmp2, j2, b) = com_tres_abas(cx, "tec-outra");
+    let (e, e2) = (editor_ativo(cx, &a), editor_ativo(cx, &b));
+    let s = Sobras::observar(cx);
+    teclas(cx, j, &e, "ctrl-k");
+    teclas(cx, j2, &e2, "w");
+    assert!(texto(cx, &b, "src/c.ts").contains('w'), "o W entra no texto da outra área");
+    let antes = s.0.get();
+    cx.update_window(j.into(), |_, window, cx| {
+        window.blur(cx);
+        window.press("w", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(s.0.get() > antes, "sem foco, o W segue adiante");
+    assert_eq!(caminhos(cx, &a).len(), 3);
+    // O acorde continuava de pé: de volta ao texto, o W é dele.
+    teclas(cx, j, &e, "w");
+    assert!(caminhos(cx, &a).is_empty());
+    assert_eq!(caminhos(cx, &b).len(), 3);
+}
+
+/// No Preview vale o mesmo: o atalho dele (Ctrl+F abre a busca) roda e encerra o acorde.
+#[gpui_kit::test]
+fn teclado_no_preview_atalho_proprio_encerra_o_acorde(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("tec-preview");
+    let (j, a) = montar(cx, &tmp.raiz(), Rc::default());
+    for f in ["src/a.ts", "docs/guia.md"] {
+        com(cx, j, &a, |a, w, cx| a.abrir_arquivo(f, FIXA, w, cx));
+    }
+    clicar(cx, j, "md-preview");
+    desenhar(cx, j);
+    let p = cx.read(|cx| a.read(cx).previa_ativa()).expect("Preview da aba");
+    let mut vcx = VisualTestContext::from_window(j.into(), cx);
+    vcx.simulate_click(point(px(500.), px(400.)), Modifiers::default());
+    vcx.simulate_keystrokes("ctrl-k ctrl-f w");
+    vcx.run_until_parked();
+    assert!(cx.read(|cx| p.read(cx).busca_aberta()));
+    assert_eq!(caminhos(cx, &a), ["src/a.ts", "docs/guia.md"], "o W foi para a busca");
 }
 
 /// O prazo do Ctrl+K, no relógio falso: aos 1500 ms ele já venceu.

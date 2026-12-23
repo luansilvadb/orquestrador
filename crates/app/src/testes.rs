@@ -417,6 +417,52 @@ fn trocar_de_projeto_preserva_editor_e_vista(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| bancada.read(cx).telas[&a].editor.clone()), editor_a, "a mesma entidade, sem remontar");
 }
 
+/// Trocar de projeto não tira o foco da área que saiu da tela: a segunda tecla do Ctrl+K não pode valer nela.
+#[gpui_kit::test]
+fn acorde_do_editor_nao_vale_no_projeto_escondido(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "acorde");
+    let (janela, bancada, a) = com_projeto(cx, &tmp, "a");
+    abrir_pastas(cx, &bancada, &tmp, &["b"]);
+    desenhar(cx, janela);
+    let b = cx.update(|cx| bancada.read(cx).ativa.clone().expect("b ativa"));
+    let selecionar = |cx: &mut TestAppContext, id: &str| {
+        cx.update(|cx| bancada.update(cx, |x, cx| x.selecionar(id, cx)));
+        desenhar(cx, janela);
+    };
+    selecionar(cx, &a);
+    let editor = cx.update(|cx| bancada.read(cx).telas[&a].editor.clone());
+    cx.update_window(janela.into(), |_, window, cx| {
+        let op = orquestrador_editor::Abertura { permanente: true, ..Default::default() };
+        editor.update(cx, |e, cx| {
+            e.abrir_arquivo("README.md", op, window, cx);
+            e.abrir_arquivo("src/a.rs", op, window, cx);
+        });
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+    // O foco na própria área, como no clique no topo dela.
+    cx.update_window(janela.into(), |_, window, cx| {
+        let foco = editor.read(cx).foco.clone();
+        window.focus(&foco, cx);
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+
+    cx.simulate_keystrokes(janela.into(), "ctrl-k");
+    selecionar(cx, &b);
+    cx.update_window(janela.into(), |_, window, cx| assert!(editor.read(cx).foco.is_focused(window), "o foco não saiu de a"))
+        .expect("janela");
+    cx.simulate_keystrokes(janela.into(), "w");
+    desenhar(cx, janela);
+    assert_eq!(abertos(cx, &bancada, &a), ["README.md", "src/a.rs"], "a está escondido");
+
+    // Com a à vista, as mesmas teclas fecham as abas: elas chegam à área.
+    selecionar(cx, &a);
+    cx.simulate_keystrokes(janela.into(), "ctrl-k w");
+    desenhar(cx, janela);
+    assert!(abertos(cx, &bancada, &a).is_empty());
+}
+
 /// Abre README.md no editor do projeto e acrescenta texto, deixando-o sujo.
 fn sujar_readme(cx: &mut TestAppContext, janela: WindowHandle<Root>, bancada: &Entity<Bancada>, id: &str) {
     let editor = cx.update(|cx| bancada.read(cx).telas[id].editor.clone());

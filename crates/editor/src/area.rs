@@ -208,6 +208,8 @@ pub struct AreaEditor {
     arrasto_divisor: Option<(f32, f32, f32)>,
     largura: f32,
     acorde: Option<std::time::Instant>,
+    /// A tecla em curso é a segunda de um acorde, já resolvida antes dos atalhos: em [`Self::tecla`] não vale de novo.
+    segunda_em_curso: bool,
     armazenamento: Rc<RefCell<dyn Chaves>>,
     intocado: bool,
     ultimo_alvo: Option<Option<Alvo>>,
@@ -219,6 +221,7 @@ pub struct AreaEditor {
     pub foco: FocusHandle,
     tarefa_recuperacao: Option<Task<()>>,
     _consulta: Task<()>,
+    _interceptador: Subscription,
 }
 
 impl EventEmitter<EventoEditor> for AreaEditor {}
@@ -402,6 +405,10 @@ impl AreaEditor {
             cx.background_executor().timer(CONSULTA).await;
             let Ok(()) = this.update_in(cx, |a, window, cx| a.consultar_disco(window, cx)) else { break };
         });
+        let eu = cx.weak_entity();
+        let interceptador = cx.intercept_keystrokes(move |e, window, cx| {
+            let _ = eu.update(cx, |a, cx| a.antes_dos_atalhos(&e.keystroke, window, cx));
+        });
         let mut a = AreaEditor {
             projeto: String::new(),
             ativo: true,
@@ -427,6 +434,7 @@ impl AreaEditor {
             arrasto_divisor: None,
             largura: 0.,
             acorde: None,
+            segunda_em_curso: false,
             armazenamento,
             intocado: false,
             ultimo_alvo: None,
@@ -438,6 +446,7 @@ impl AreaEditor {
             foco: cx.focus_handle(),
             tarefa_recuperacao: None,
             _consulta: consulta,
+            _interceptador: interceptador,
         };
         a.carregar_projeto(projeto, window, cx);
         a
@@ -463,7 +472,7 @@ impl AreaEditor {
         self.carregar_projeto(projeto, window, cx);
     }
 
-    /// Área visível (a tela Arquivos ativa): liga a consulta ao disco.
+    /// Área à vista (a do projeto ativo, ou a sem projeto): liga a consulta ao disco e o acorde do Ctrl+K.
     pub fn definir_ativo(&mut self, ativo: bool) {
         self.ativo = ativo;
     }
@@ -1735,11 +1744,10 @@ impl AreaEditor {
 
     /// O que cada tecla pede está em [`teclado`]. A tecla atendida não segue para o resto da tela.
     fn tecla(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let k = &ev.keystroke;
-        if self.tecla_do_acorde(k, window, cx) {
+        if self.segunda_em_curso {
             return;
         }
-        let Some(atalho) = teclado::atalho(k, self.ws.aba_focada()) else { return };
+        let Some(atalho) = teclado::atalho(&ev.keystroke, self.ws.aba_focada()) else { return };
         cx.stop_propagation();
         match atalho {
             Atalho::IniciarAcorde => self.acorde = Some(cx.background_executor().now()),
@@ -1757,31 +1765,44 @@ impl AreaEditor {
         }
     }
 
-    /// Com um Ctrl+K pendente e no prazo, a tecla é do acorde e não vale para mais nada: devolve verdadeiro.
-    fn tecla_do_acorde(&mut self, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(inicio) = self.acorde.take() else { return false };
-        let agora = cx.background_executor().now();
-        if agora.duration_since(inicio) >= PRAZO_ACORDE {
-            return false;
+    /// Todo interceptador roda antes dos atalhos registrados, e estes antes de [`Self::tecla`]: só daqui o acorde vê a
+    /// tecla que tem atalho próprio (o Shift+Enter quebraria a linha). Ele ouve o app inteiro, e há uma área por projeto:
+    /// só age com um Ctrl+K pendente, no prazo, esta à vista e o foco nela. O foco sozinho não basta: a área que saiu da
+    /// tela continua com ele.
+    fn antes_dos_atalhos(&mut self, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        self.segunda_em_curso = false;
+        let Some(inicio) = self.acorde else { return };
+        let vencido = cx.background_executor().now().duration_since(inicio) >= PRAZO_ACORDE;
+        // Um modificador apertado e solto sozinho também chega aqui.
+        if !self.ativo || vencido || k.is_modifier_key() || !self.foco.contains_focused(window, cx) {
+            return;
         }
-        let Some(segunda) = teclado::segunda_do_acorde(k) else { return true };
-        cx.stop_propagation();
+        let segunda = teclado::segunda_do_acorde(k);
+        // O outro Ctrl+K segue até `tecla`, que recomeça o prazo. A bancada também precisa dele, para o acorde dela.
+        if segunda == Some(Segunda::Renovar) {
+            return;
+        }
+        self.acorde = None;
+        self.segunda_em_curso = true;
+        // A que não é do acorde só o encerra, e segue para o atalho próprio dela ou para o texto.
+        if segunda.is_some() {
+            cx.stop_propagation();
+        }
         match segunda {
-            Segunda::Renovar => self.acorde = Some(agora),
-            Segunda::FecharTodas => self.fechar(Escopo::Todas(self.ws.focus), window, cx),
-            Segunda::CopiarRelativo => {
+            Some(Segunda::FecharTodas) => self.fechar(Escopo::Todas(self.ws.focus), window, cx),
+            Some(Segunda::CopiarRelativo) => {
                 if let Some(f) = self.aba_focada() {
                     self.copiar_caminho(TipoCopia::Relativo, &f.alvo, cx);
                 }
             }
-            Segunda::AlternarFixa => {
+            Some(Segunda::AlternarFixa) => {
                 if let Some(f) = self.aba_focada() {
                     let ws = m::alternar_fixa(&self.ws, &f.id);
                     self.definir_ws(ws, cx);
                 }
             }
+            Some(Segunda::Renovar) | None => {}
         }
-        true
     }
 
     fn comando(&mut self, cmd: Comando, window: &mut Window, cx: &mut Context<Self>) {

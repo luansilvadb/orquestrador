@@ -1,8 +1,8 @@
 //! O que cada tecla da área do editor pede: só a decisão, sem janela e sem mexer em nada. Quem executa é a
 //! [`AreaEditor`](super::AreaEditor).
 //!
-//! São duas consultas, na ordem em que a área as faz: [`segunda_do_acorde`] (só com um Ctrl+K pendente e no prazo) e
-//! [`atalho`]. A tecla Win não entra na comparação em nenhuma delas.
+//! São duas consultas, na ordem em que a área as faz: [`segunda_do_acorde`] (só com um Ctrl+K pendente e no prazo, antes
+//! dos atalhos registrados) e [`atalho`]. A tecla Win não entra na comparação em nenhuma delas.
 use crate::modelo::{Aba, Alvo};
 use gpui::{Keystroke, Modifiers};
 
