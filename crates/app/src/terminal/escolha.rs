@@ -392,15 +392,10 @@ impl Render for FormEscolha {
         // Janela modal sobre tudo: a máscara escurece e, com cancelar, o clique fora fecha.
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
-                div()
-                    .id("escolha-mascara")
-                    .occlude()
-                    .w(janela.width)
-                    .h(janela.height)
+                orquestrador_ui::widgets::mascara("escolha-mascara", window)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(cor::mascara())
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancelar(cx)))
                     .child(caixa),
             ),

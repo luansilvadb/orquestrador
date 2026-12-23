@@ -450,12 +450,7 @@ impl Bancada {
         Some(
             deferred(
                 anchored().position(point(px(0.), px(0.))).child(
-                    div()
-                        .id("fechar-mascara")
-                        .w(window.viewport_size().width)
-                        .h(window.viewport_size().height)
-                        .occlude()
-                        .bg(cor::mascara())
+                    orquestrador_ui::widgets::mascara("fechar-mascara", window)
                         .flex()
                         .items_center()
                         .justify_center()

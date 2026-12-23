@@ -524,6 +524,33 @@ fn abrir_orquestrador(
     v
 }
 
+/// A janela de escolha é um modal como os outros: a dica dos botões da janela não fica por cima dela.
+#[gpui_kit::test]
+fn dica_da_janela_some_com_a_janela_de_escolha(cx: &mut TestAppContext) {
+    let Some((fake, app)) = falsos() else {
+        panic!("falta examples\\fake_cli.exe e o executável do app em target (rode `cargo test --workspace`)");
+    };
+    let tmp = Tmp::new("gpui-term", "dica-escolha");
+    let pasta = tmp.0.join("projeto");
+    std::fs::create_dir_all(&pasta).expect("pasta");
+    iniciar_git(&pasta);
+    let exes = cli::Exes::new(fake.display().to_string(), fake.display().to_string(), app.display().to_string());
+    let (janela, b) = montar_com(cx, &tmp, exes);
+    b.update(cx, |b, cx| b.abrir(pasta.clone(), cx));
+    esperar(cx, janela, Duration::from_secs(10), |cx| cx.update(|cx| b.read(cx).ativa.is_some()));
+    cx.update_window(janela.into(), |_, window, cx| window.click("abrir-terminal", cx)).expect("janela");
+    esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
+    cx.update_window(janela.into(), |_, window, cx| {
+        b.update(cx, |b, cx| {
+            b.dica_janela = Some(("Fechar", 0));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("dica-janela").bounds().size.height, px(0.), "a janela de escolha esconde a dica");
+    })
+    .expect("janela");
+}
+
 /// O fluxo inteiro com o CLI falso: abrir o orquestrador, escolher, ver os executores em abas aguardando a escolha, escolher
 /// e ver as abas fecharem com o lote entregue.
 #[gpui_kit::test]

@@ -371,7 +371,7 @@ impl VisaoDiff {
     }
 
     /// Descartar pede, além disso, que o arquivo não tenha rascunho aberto.
-    fn pode_descartar(&self) -> bool {
+    pub fn pode_descartar(&self) -> bool {
         self.livre() && !self.rascunho
     }
 

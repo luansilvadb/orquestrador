@@ -13,9 +13,9 @@ use gpui_kit::component::input::EditorState;
 use orquestrador_hunks::{self as hunks, Faixa, Trecho};
 use orquestrador_ui::tema;
 use gpui_kit::TestSupportExt as _;
+use orquestrador_core::core::Core;
 use orquestrador_ui::widgets::{icone, TooltipTexto};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Cores do VS Code Dark Modern (`editorGutter.*Background`).
@@ -62,20 +62,19 @@ pub trait FonteGutter: Send + Sync {
     fn gravar_indice(&self, caminho: &str, texto: &str, esperado: &str) -> Result<(), String>;
 }
 
-/// A fonte padrão: os comandos do core no repositório do projeto.
-pub(crate) struct FonteCore {
-    pub raiz: PathBuf,
-}
+/// Os comandos pelo `Core` do projeto. Ler a base nunca é travado; gravar o índice passa por `git_idle`, que recusa com
+/// executor trabalhando ou outra operação do Git em curso, e segura o próximo lote até terminar.
+pub struct FonteCore(pub Core);
 
 impl FonteGutter for FonteCore {
     fn base(&self, caminho: &str) -> Result<Option<BaseGit>, String> {
-        let b = orquestrador_core::ide::git::file_base(&self.raiz, caminho)?;
+        let b = orquestrador_core::ide::git::file_base(&self.0.repo()?, caminho)?;
         // Os textos chegam com o fim de linha do checkout; o editor trabalha com `\n`.
         let lf = |t: String| if t.contains('\r') { crate::armazem::normalizar_quebras(&t) } else { t };
         Ok(b.map(|b| BaseGit { head: b.head.map(lf), index: b.index.map(lf) }))
     }
     fn gravar_indice(&self, caminho: &str, texto: &str, esperado: &str) -> Result<(), String> {
-        orquestrador_core::ide::git::write_index(&self.raiz, caminho, texto, esperado)
+        self.0.git_idle(|dir| orquestrador_core::ide::git::write_index(dir, caminho, texto, esperado))
     }
 }
 

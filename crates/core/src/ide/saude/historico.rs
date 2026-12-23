@@ -317,7 +317,7 @@ impl Historico {
     /// O corte usado e as funções que chegam a ele.
     fn quentes(&mut self, complexas: &[Complexa], corte: &Corte) -> Result<(usize, Vec<Quente>), SemHistorico> {
         let Some(janela) = &self.janela else { return Ok((calibragem::CORTE_MINIMO, Vec::new())) };
-        let no_disco = self.no_disco("HEAD", &complexas.iter().map(|c| c.arquivo.as_str()).collect(), &[])?;
+        let no_disco = self.no_disco("HEAD", &complexas.iter().map(|c| c.arquivo.as_str()).collect())?;
         let mut achadas: Vec<(&Complexa, Vivida)> = Vec::new();
         for c in complexas {
             // O que está só no disco ainda não é mudança, mas pode já ter dado outro lugar à função.
@@ -364,20 +364,19 @@ impl Historico {
     }
 
     /// O que o disco tem de diferente de `commit`, como se fosse um commit só; vazio quando nenhum dos `arquivos` está
-    /// diferente. Com `pastas` (prefixos, como os de `excluido`), o que está fora delas não entra.
-    fn no_disco(&self, commit: &str, arquivos: &HashSet<&str>, pastas: &[String]) -> Result<Feito, SemHistorico> {
-        let mut pares = self.diferentes(commit)?;
-        if !pastas.is_empty() {
-            for par in &mut pares {
-                par.antes.take_if(|v| !excluido(pastas, &v.caminho));
-                par.depois.take_if(|v| !excluido(pastas, &v.caminho));
-            }
-        }
+    /// diferente.
+    fn no_disco(&self, commit: &str, arquivos: &HashSet<&str>) -> Result<Feito, SemHistorico> {
+        self.feito_se_tocam(&self.diferentes(commit)?, arquivos)
+    }
+
+    /// O que os `pares`, juntos como um commit só, fizeram às funções; vazio, sem ler as versões, quando nenhum dos
+    /// `arquivos` está na ponta de depois deles.
+    fn feito_se_tocam(&self, pares: &[Par], arquivos: &HashSet<&str>) -> Result<Feito, SemHistorico> {
         if !pares.iter().any(|p| p.depois.as_ref().is_some_and(|v| arquivos.contains(v.caminho.as_str()))) {
             return Ok(Feito::new());
         }
-        let corpos = self.corpos(&pares)?;
-        Ok(feito(&pares, &corpos))
+        let corpos = self.corpos(pares)?;
+        Ok(feito(pares, &corpos))
     }
 
     /// Os arquivos do disco que não são os de `commit`, com os que o Git ainda não acompanha.
@@ -400,7 +399,7 @@ impl Historico {
 
     /// Onde estava em `commit` cada uma das funções `lugares` do disco que lá tinha outro nome ou outro arquivo.
     pub(super) fn origens(&self, commit: &str, lugares: &[Lugar]) -> Result<HashMap<Lugar, Lugar>, SemHistorico> {
-        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect(), &[])?;
+        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect())?;
         let origem = |lugar: &Lugar| {
             let vivida = viver(lugar.clone(), [(&feito, "")]);
             (vivida.nasceu.is_none() && vivida.lugar != *lugar).then(|| (lugar.clone(), vivida.lugar))
@@ -408,10 +407,15 @@ impl Historico {
         Ok(lugares.iter().filter_map(origem).collect())
     }
 
-    /// Das funções `lugares` do disco, as que já havia em `commit` dentro das `pastas`: a que veio de fora delas conta
-    /// como nascida depois.
+    /// Das funções `lugares` do disco, as que já havia em `commit` dentro das `pastas` (prefixos, como os de `excluido`).
+    /// Do que mudou desde ele, o que está fora delas não entra: a que veio de lá conta como nascida depois.
     pub(super) fn ja_havia(&self, commit: &str, pastas: &[String], lugares: &[Lugar]) -> Result<HashSet<Lugar>, SemHistorico> {
-        let feito = self.no_disco(commit, &lugares.iter().map(|l| l.0.as_str()).collect(), pastas)?;
+        let mut pares = self.diferentes(commit)?;
+        for par in &mut pares {
+            par.antes.take_if(|v| !excluido(pastas, &v.caminho));
+            par.depois.take_if(|v| !excluido(pastas, &v.caminho));
+        }
+        let feito = self.feito_se_tocam(&pares, &lugares.iter().map(|l| l.0.as_str()).collect())?;
         Ok(lugares.iter().filter(|&lugar| viver(lugar.clone(), [(&feito, "")]).nasceu.is_none()).cloned().collect())
     }
 

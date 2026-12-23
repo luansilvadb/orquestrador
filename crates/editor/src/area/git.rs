@@ -2,23 +2,15 @@
 //! abrir, depois de gravar (o `raw` muda), a cada consulta com a aba visível e logo depois de preparar; a digitação
 //! recalcula os blocos na hora.
 use super::*;
-use crate::gutter_git::{self as gg, BaseGit, FonteCore, FonteGutter};
+use crate::gutter_git::{self as gg, BaseGit, FonteGutter};
 use std::sync::Arc;
 
 impl AreaEditor {
-    /// Troca de onde vêm a base do Git e a gravação do índice (padrão: o core no repositório do projeto). Relê as bases.
+    /// De onde vêm a base do Git e a gravação do índice; sem fonte, não há marcadores. Relê as bases.
     pub fn definir_fonte_git(&mut self, fonte: Arc<dyn FonteGutter>, cx: &mut Context<Self>) {
         self.fonte_git = Some(fonte);
         for d in self.docs.keys().cloned().collect::<Vec<_>>() {
             self.git_carregar(&d, cx);
-        }
-    }
-
-    fn fonte_git_efetiva(&self) -> Option<Arc<dyn FonteGutter>> {
-        match &self.fonte_git {
-            Some(f) => Some(f.clone()),
-            None if !self.projeto.is_empty() => Some(Arc::new(FonteCore { raiz: PathBuf::from(&self.projeto) })),
-            None => None,
         }
     }
 
@@ -41,7 +33,7 @@ impl AreaEditor {
     pub(super) fn git_carregar(&mut self, doc_id: &str, cx: &mut Context<Self>) {
         let Some(d) = self.doc(doc_id) else { return };
         let caminho = d.buffer.path.clone();
-        let fonte = self.fonte_git_efetiva().filter(|_| !caminho.is_empty() && !eh_absoluto(&caminho));
+        let fonte = self.fonte_git.clone().filter(|_| !caminho.is_empty() && !eh_absoluto(&caminho));
         let Some(fonte) = fonte else {
             self.git_definir_base(doc_id, None, cx);
             return;
@@ -132,7 +124,7 @@ impl AreaEditor {
 
     /// Prepara (ou tira do preparo) o bloco aberto com o texto do editor, mesmo não salvo, e relê a base na hora.
     fn git_preparar(&mut self, doc_id: &str, cx: &mut Context<Self>) {
-        let Some(fonte) = self.fonte_git_efetiva() else { return };
+        let Some(fonte) = self.fonte_git.clone() else { return };
         let Some(EstadoDoc { doc: Some(d), git: e, .. }) = self.docs.get_mut(doc_id) else { return };
         let caminho = d.buffer.path.clone();
         if e.ocupado {

@@ -26,12 +26,13 @@ texto do GPUI Kit com realce `syntect`/dark-plus, Markdown com Preview (busca, s
 | `fechar(Escopo, w, cx)`, `reabrir_fechada`, `dividir(id)`, `unir_grupos`, `ativar(id)` | Operações de aba. |
 | `remapear(de, para, cx)`, `remover(&[caminhos], cx)` | Depois de renomear/mover e de excluir. |
 | `nao_salvos()`, `descartar_tudo(w, cx)` | Guarda do fechamento da janela. |
+| `arquivo_nao_salvo(caminho)` | Há edição não salva na aba de arquivo (o rascunho da aba de conflito não conta): a bancada usa para segurar a gravação da resolução. |
 | `caminhos_abertos()`, `texto_selecionado(cx)`, `atualizar(w, cx)`, `gravar_recuperacao(cx)` | `openPaths`, `selectedText`, `refresh`, `flushRecovery`. |
 | `definir_projeto`, `definir_ativo`, `definir_layout` | Projeto ativo, tela visível (liga a consulta ao disco de 2,5 s), layout opaco da bancada. |
 | `definir_fabrica_conteudo(FabricaConteudo)` | Vista das abas de diff, commit, conflito e mídia (`Fn(&Alvo, &mut Window, &mut App) -> Option<AnyView>`). |
 | `editor_de(caminho)`, `pares_sob_cursor(caminho, cx)` | Estado do editor do documento aberto e as caixas do par de colchetes sob o cursor (`par.rs`). |
 | `colchetes_sem_par(caminho)` | Colchetes sob o cursor sem par, pintados de vermelho. |
-| `definir_fonte_git(Arc<dyn FonteGutter>, cx)` | De onde vêm a base do Git e a gravação do índice do git gutter (padrão: a fonte interna do crate, `pub(crate)`, que roda os comandos do core no projeto). A bancada passa a sua para serializar com a `GuardaGit`. |
+| `definir_fonte_git(Arc<dyn FonteGutter>, cx)` | De onde vêm a base do Git e a gravação do índice do git gutter. Sem fonte não há marcadores. A bancada passa `gutter_git::FonteCore` com o `Core` do projeto: a gravação passa por `git_idle`, que a recusa com executor trabalhando ou outra operação do Git em curso. |
 | `alteracoes_git(doc_id)`, `alteracao_aberta(doc_id)` | Blocos do Git do documento e o aberto. |
 | `pre_carregar(caminho, w, cx)`, `pre_carregado(caminho)` | Pré-leitura: árvore e pesquisa chamam ao passar o mouse ou apertar o botão num arquivo. Lê o texto e carrega a gramática; abrir usa o resultado. Vence 5 s depois de pedida ou 3 s depois de pronta, com teto de 16 entradas; mídia e arquivo aberto ficam de fora. |
 | `definir_rascunho_conflito(caminho, origem, texto, revisao, cx)`, `rascunho_conflito(caminho)` | Rascunho da aba de conflito: a bancada repassa cada `EventoConflito::Rascunho` (campo a campo) e a fábrica de conteúdo devolve o guardado (`armazem::RascunhoConflito`, convertido) ao criar a `VisaoConflito`. Sujo marca a aba, entra na recuperação e no "fechar com não salvos". |
@@ -60,7 +61,7 @@ Shift+Alt+F5, "Próxima/Anterior Alteração" do menu) abre o bloco: um widget e
 editor, as linhas antigas do HEAD em vermelho com a sintaxe do arquivo, as novas em verde e as ações Preparar/Tirar do
 preparo, Restaurar (edição normal, Ctrl+Z desfaz), anterior/próxima (dando a volta) e fechar (também Esc). A base é lida ao
 abrir, depois de gravar, a cada 2,5 s com a aba visível e logo depois de preparar; digitar recalcula na hora. Sem base
-(rascunho, arquivo fora do projeto, não rastreado) ou acima de 200 000 caracteres, nada aparece.
+(sem fonte, rascunho, arquivo fora do projeto, não rastreado) ou acima de 200 000 caracteres, nada aparece.
 
 ## Módulos puros
 

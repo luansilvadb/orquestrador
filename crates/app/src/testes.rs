@@ -802,11 +802,17 @@ fn arvore_e_pesquisa_pre_carregam_no_editor(cx: &mut TestAppContext) {
     });
 }
 
+/// Roda o Git na pasta e devolve a saída; o `merge` pode sair com erro, que é o conflito.
+fn git_em(pasta: &std::path::Path, args: &[&str]) -> String {
+    let s = std::process::Command::new("git").args(args).current_dir(pasta).output().expect("git");
+    assert!(s.status.success() || args[0] == "merge", "git {args:?}: {}", String::from_utf8_lossy(&s.stderr));
+    String::from_utf8_lossy(&s.stdout).into_owned()
+}
+
 /// Repositório com `x.txt` em conflito de merge.
 fn repo_em_conflito(pasta: &std::path::Path) {
     let git = |args: &[&str]| {
-        let s = std::process::Command::new("git").args(args).current_dir(pasta).output().expect("git");
-        assert!(s.status.success() || args[0] == "merge", "git {args:?}: {}", String::from_utf8_lossy(&s.stderr));
+        git_em(pasta, args);
     };
     git(&["init", "-q", "-b", "main"]);
     git(&["config", "user.email", "t@t"]);
@@ -1161,4 +1167,300 @@ fn botao_do_aviso_roda_a_acao_e_fecha_o_aviso(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(feitos.get(), 1);
     assert!(cx.update(|cx| avisos::visiveis(cx)).is_empty(), "o aviso fecha");
+}
+
+// ---------- proteções do editor, do diff e do conflito ----------
+
+/// Abre a pasta, já pronta no disco, numa bancada nova e desenhada.
+fn abrir_pasta(cx: &mut TestAppContext, tmp: &Tmp, pasta: std::path::PathBuf) -> (WindowHandle<Root>, Entity<Bancada>, String) {
+    let (janela, bancada) = montar(cx, tmp);
+    cx.update(|cx| bancada.update(cx, |b, cx| b.abrir(pasta, cx)));
+    cx.run_until_parked();
+    desenhar(cx, janela);
+    let id = cx.update(|cx| bancada.read(cx).ativa.clone().expect("aba ativa"));
+    (janela, bancada, id)
+}
+
+/// Repositório em `p` com o `README.md` commitado como "um" e alterado na pasta para "dois".
+fn com_repo_alterado(cx: &mut TestAppContext, tmp: &Tmp) -> (WindowHandle<Root>, Entity<Bancada>, String) {
+    let pasta = tmp.0.join("p");
+    std::fs::create_dir_all(&pasta).expect("pasta");
+    git_em(&pasta, &["init", "-q", "-b", "main"]);
+    for (chave, valor) in [("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")] {
+        git_em(&pasta, &["config", chave, valor]);
+    }
+    std::fs::write(pasta.join("README.md"), "um\n").expect("README");
+    git_em(&pasta, &["add", "."]);
+    git_em(&pasta, &["commit", "-qm", "base"]);
+    std::fs::write(pasta.join("README.md"), "dois\n").expect("README");
+    abrir_pasta(cx, tmp, pasta)
+}
+
+fn editor_do_projeto(cx: &mut TestAppContext, bancada: &Entity<Bancada>, id: &str) -> Entity<orquestrador_editor::AreaEditor> {
+    cx.update(|cx| bancada.read(cx).telas[id].editor.clone())
+}
+
+fn abrir_arquivo(
+    cx: &mut TestAppContext, janela: WindowHandle<Root>, editor: &Entity<orquestrador_editor::AreaEditor>, caminho: &str,
+) {
+    cx.update_window(janela.into(), |_, window, cx| {
+        let op = orquestrador_editor::Abertura { permanente: true, ..Default::default() };
+        editor.update(cx, |e, cx| e.abrir_arquivo(caminho, op, window, cx));
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+}
+
+fn abrir_alvo(
+    cx: &mut TestAppContext, janela: WindowHandle<Root>, editor: &Entity<orquestrador_editor::AreaEditor>,
+    alvo: orquestrador_editor::Alvo,
+) {
+    cx.update_window(janela.into(), |_, window, cx| {
+        let op = orquestrador_editor::Abertura { permanente: true, ..Default::default() };
+        editor.update(cx, |e, cx| e.abrir_alvo(alvo, op, window, cx));
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+}
+
+/// Troca a `faixa` do documento aberto em `caminho` por `texto`, como quem digita.
+fn editar(
+    cx: &mut TestAppContext, janela: WindowHandle<Root>, editor: &Entity<orquestrador_editor::AreaEditor>, caminho: &str,
+    faixa: std::ops::Range<usize>, texto: &str,
+) {
+    cx.update_window(janela.into(), |_, window, cx| {
+        let doc = editor.read(cx).editor_de(caminho).expect("documento aberto");
+        doc.update(cx, |s, cx| {
+            s.set_selected_range(faixa, cx);
+            s.replace(texto.to_string(), window, cx);
+        });
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+}
+
+fn avisou(cx: &mut TestAppContext, texto: &str) -> bool {
+    cx.update(|cx| orquestrador_ui::avisos::visiveis(cx)).iter().any(|a| a.titulo == texto)
+}
+
+#[gpui_kit::test]
+fn editor_do_projeto_marca_as_alteracoes_do_git(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "gutter");
+    let (janela, bancada, id) = com_repo_alterado(cx, &tmp);
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    abrir_arquivo(cx, janela, &editor, "README.md");
+    let marcadores = cx.update(|cx| {
+        let ed = editor.read(cx);
+        let doc = ed.workspace().aba_focada().and_then(|t| t.alvo.doc_id()).expect("aba de arquivo");
+        ed.alteracoes_git(doc)
+    });
+    assert!(!marcadores.is_empty(), "o editor montado pela bancada lê a base do Git");
+}
+
+#[gpui_kit::test]
+fn preparar_pelo_editor_passa_pela_trava_do_git(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "gutter-trava");
+    let (janela, bancada, id) = com_repo_alterado(cx, &tmp);
+    let pasta = tmp.0.join("p");
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    abrir_arquivo(cx, janela, &editor, "README.md");
+    // Alt+F5 abre o bloco, que tem o botão Preparar.
+    cx.update_window(janela.into(), |_, window, cx| {
+        let doc = editor.read(cx).editor_de("README.md").expect("documento aberto");
+        doc.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(orquestrador_editor::documento::ProximaAlteracao), cx);
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+    let preparar = |cx: &mut TestAppContext| {
+        cx.update_window(janela.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-hunk-preparar", cx);
+        })
+        .expect("janela");
+        cx.run_until_parked();
+        desenhar(cx, janela);
+    };
+    let no_indice = || git_em(&pasta, &["show", ":README.md"]);
+
+    let core = cx.update(|cx| bancada.read(cx).backend.projetos.core(&id)).expect("core do projeto");
+    core.git_idle(|_| {
+        preparar(cx);
+        Ok(())
+    })
+    .expect("trava livre");
+    assert_eq!(no_indice(), "um\n", "com outra operação do Git em curso o índice não muda");
+    assert!(avisou(cx, "Outra operação do Git está em andamento."));
+
+    preparar(cx);
+    assert_eq!(no_indice(), "dois\n", "fora dela, grava");
+}
+
+fn vista_do_diff(cx: &mut TestAppContext, bancada: &Entity<Bancada>, id: &str) -> Entity<orquestrador_git::VisaoDiff> {
+    use crate::telas::Conteudo;
+    cx.update(|cx| {
+        let c = bancada.read(cx).telas[id].conteudos.borrow();
+        c.iter().find_map(|(_, v)| if let Conteudo::Diff(w) = v { w.upgrade() } else { None }).expect("aba de diff")
+    })
+}
+
+fn diff_de(caminho: &str) -> orquestrador_editor::Alvo {
+    orquestrador_editor::Alvo::Diff { side: orquestrador_editor::Lado::Unstaged, path: caminho.into() }
+}
+
+#[gpui_kit::test]
+fn edicao_nao_salva_bloqueia_o_descarte_no_diff_aberto(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "diff-sujo");
+    let (janela, bancada, id) = com_repo_alterado(cx, &tmp);
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    abrir_arquivo(cx, janela, &editor, "README.md");
+    abrir_alvo(cx, janela, &editor, diff_de("README.md"));
+    let diff = vista_do_diff(cx, &bancada, &id);
+    let liberado = |cx: &mut TestAppContext| cx.update(|cx| diff.read(cx).pode_descartar());
+    assert!(liberado(cx), "sem edição pendente");
+
+    editar(cx, janela, &editor, "README.md", 0..0, "x");
+    assert!(!liberado(cx), "editar bloqueia");
+    cx.update_window(janela.into(), |_, window, cx| {
+        editor.update(cx, |e, cx| e.salvar_tudo(window, cx, |_, limpo, _, _| assert!(limpo, "salvou")));
+    })
+    .expect("janela");
+    desenhar(cx, janela);
+    assert!(liberado(cx), "salvar libera");
+
+    editar(cx, janela, &editor, "README.md", 0..0, "y");
+    assert!(!liberado(cx));
+    cx.update_window(janela.into(), |_, window, cx| editor.update(cx, |e, cx| e.descartar_tudo(window, cx))).expect("janela");
+    desenhar(cx, janela);
+    assert!(liberado(cx), "descartar a edição libera");
+}
+
+#[gpui_kit::test]
+fn diff_aberto_com_o_arquivo_ja_sujo_nasce_bloqueado(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "diff-nasce");
+    let (janela, bancada, id) = com_repo_alterado(cx, &tmp);
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    // Outra caixa no nome: no Windows é o mesmo arquivo.
+    abrir_arquivo(cx, janela, &editor, "readme.md");
+    editar(cx, janela, &editor, "readme.md", 0..0, "x");
+    abrir_alvo(cx, janela, &editor, diff_de("README.md"));
+    let diff = vista_do_diff(cx, &bancada, &id);
+    assert!(!cx.update(|cx| diff.read(cx).pode_descartar()));
+}
+
+/// Bancada com o projeto de [`repo_em_conflito`] em `p`.
+fn com_conflito(cx: &mut TestAppContext, tmp: &Tmp) -> (WindowHandle<Root>, Entity<Bancada>, String) {
+    let pasta = tmp.0.join("p");
+    std::fs::create_dir_all(&pasta).expect("pasta");
+    repo_em_conflito(&pasta);
+    abrir_pasta(cx, tmp, pasta)
+}
+
+/// Abre a aba de conflito do `x.txt` e espera a vista ler o texto.
+fn abrir_conflito(
+    cx: &mut TestAppContext, janela: WindowHandle<Root>, bancada: &Entity<Bancada>, id: &str,
+) -> Entity<orquestrador_git::VisaoConflito> {
+    use crate::telas::Conteudo;
+    let editor = editor_do_projeto(cx, bancada, id);
+    abrir_alvo(cx, janela, &editor, orquestrador_editor::Alvo::Conflict { path: "x.txt".into() });
+    let vista = cx.update(|cx| {
+        let c = bancada.read(cx).telas[id].conteudos.borrow();
+        c.iter().find_map(|(_, v)| if let Conteudo::Conflito(w) = v { w.upgrade() } else { None }).expect("aba de conflito")
+    });
+    let limite = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while cx.update(|cx| vista.read(cx).rascunho().is_none()) {
+        assert!(std::time::Instant::now() < limite, "conflito lido");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        desenhar(cx, janela);
+    }
+    vista
+}
+
+fn restaurar(cx: &mut TestAppContext, janela: WindowHandle<Root>, vista: &Entity<orquestrador_git::VisaoConflito>, texto: &str) {
+    cx.update_window(janela.into(), |_, window, cx| vista.update(cx, |v, cx| v.restaurar_lado(texto.into(), window, cx)))
+        .expect("janela");
+    desenhar(cx, janela);
+}
+
+fn salvar_resolucao(cx: &mut TestAppContext, janela: WindowHandle<Root>, vista: &Entity<orquestrador_git::VisaoConflito>) {
+    cx.update_window(janela.into(), |_, window, cx| vista.update(cx, |v, cx| v.salvar(false, window, cx))).expect("janela");
+    desenhar(cx, janela);
+}
+
+const RECUSA_DA_RESOLUCAO: &str = "Salve ou descarte a edição aberta deste arquivo antes de gravar a resolução.";
+
+#[gpui_kit::test]
+fn conflito_nao_grava_com_a_aba_de_arquivo_suja(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "conflito-sujo");
+    let (janela, bancada, id) = com_conflito(cx, &tmp);
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    let vista = abrir_conflito(cx, janela, &bancada, &id);
+    let na_pasta = || std::fs::read_to_string(tmp.0.join("p").join("x.txt")).expect("x.txt").replace("\r\n", "\n");
+
+    // Só o rascunho do próprio conflito está sujo: grava.
+    restaurar(cx, janela, &vista, "um\n");
+    salvar_resolucao(cx, janela, &vista);
+    assert_eq!(na_pasta(), "um\n");
+
+    abrir_arquivo(cx, janela, &editor, "x.txt");
+    editar(cx, janela, &editor, "x.txt", 0..0, "x");
+    restaurar(cx, janela, &vista, "dois\n");
+    salvar_resolucao(cx, janela, &vista);
+    assert_eq!(na_pasta(), "um\n", "a aba de arquivo suja segura a gravação");
+    assert!(avisou(cx, RECUSA_DA_RESOLUCAO));
+
+    // Desfeita a edição da aba de arquivo, grava.
+    editar(cx, janela, &editor, "x.txt", 0..1, "");
+    salvar_resolucao(cx, janela, &vista);
+    assert_eq!(na_pasta(), "dois\n");
+}
+
+#[gpui_kit::test]
+fn conflito_aberto_com_o_arquivo_ja_sujo_nasce_bloqueado(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "conflito-nasce");
+    let (janela, bancada, id) = com_conflito(cx, &tmp);
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    abrir_arquivo(cx, janela, &editor, "x.txt");
+    editar(cx, janela, &editor, "x.txt", 0..0, "x");
+    let vista = abrir_conflito(cx, janela, &bancada, &id);
+    let na_pasta = || std::fs::read_to_string(tmp.0.join("p").join("x.txt")).expect("x.txt").replace("\r\n", "\n");
+    let antes = na_pasta();
+    restaurar(cx, janela, &vista, "um\n");
+    salvar_resolucao(cx, janela, &vista);
+    assert_eq!(na_pasta(), antes);
+    assert!(avisou(cx, RECUSA_DA_RESOLUCAO));
+}
+
+#[gpui_kit::test]
+fn rascunho_do_conflito_bloqueia_o_descarte_no_diff(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "conflito-diff");
+    let (janela, bancada, id) = com_conflito(cx, &tmp);
+    let editor = editor_do_projeto(cx, &bancada, &id);
+    let vista = abrir_conflito(cx, janela, &bancada, &id);
+    abrir_alvo(cx, janela, &editor, diff_de("x.txt"));
+    let diff = vista_do_diff(cx, &bancada, &id);
+    assert!(cx.update(|cx| diff.read(cx).pode_descartar()), "sem edição pendente");
+    restaurar(cx, janela, &vista, "um\n");
+    assert!(!cx.update(|cx| diff.read(cx).pode_descartar()));
+}
+
+#[gpui_kit::test]
+fn dica_da_janela_some_com_o_dialogo_de_fechamento(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-teste", "dica-fechamento");
+    let (janela, bancada) = montar(cx, &tmp);
+    cx.update_window(janela.into(), |_, window, cx| {
+        bancada.update(cx, |b, cx| {
+            b.dica_janela = Some(("Fechar", 0));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("dica-janela").bounds().size.height > px(0.), "dica à vista");
+        bancada.update(cx, |b, cx| {
+            b.perguntar(crate::fechamento::Escopo::Janela, vec!["a.txt".into()], false, None, window, cx)
+        });
+        window.render_frame(cx);
+        assert!(window.find("fechar-confirmacao").visible());
+        assert_eq!(window.find("dica-janela").bounds().size.height, px(0.), "o diálogo esconde a dica");
+    })
+    .expect("janela");
 }

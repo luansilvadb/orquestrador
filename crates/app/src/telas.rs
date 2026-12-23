@@ -15,6 +15,7 @@ use orquestrador_midia::{EventoMidia, VisaoMidia};
 use orquestrador_pesquisa::{EventoPesquisa, TelaPesquisa};
 use orquestrador_saude::{EventoSaude, TelaSaude};
 use orquestrador_ui::avisos::{self, Aviso};
+use orquestrador_ui::caminhos::mesmo_caminho;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -286,7 +287,7 @@ impl Bancada {
         };
         let id = aba.id.clone();
         let raiz = aba.caminho.clone();
-        let fonte: Fonte = std::sync::Arc::new(FonteCore(core));
+        let fonte: Fonte = std::sync::Arc::new(FonteCore(core.clone()));
         let guarda = GuardaGit::new();
         let nome = crate::backend::nome_da_pasta(&raiz);
         let arvore = cx.new(|cx| Explorador::new(PathBuf::from(&raiz), nome, window, cx));
@@ -300,7 +301,8 @@ impl Bancada {
         let eu = cx.weak_entity();
         // Descartar o rascunho de um conflito relê a vista do zero.
         let cs = conteudos.clone();
-        editor.update(cx, |ed, _| {
+        editor.update(cx, |ed, cx| {
+            ed.definir_fonte_git(std::sync::Arc::new(orquestrador_editor::gutter_git::FonteCore(core)), cx);
             ed.definir_fabrica_conteudo(fabrica(ContextoFabrica {
                 raiz: raiz.clone(),
                 fonte: fonte.clone(),
@@ -658,10 +660,38 @@ impl Bancada {
             s.definir_abertos(abertos, cx);
             s.definir_alterados(sujos.into_iter().collect::<HashSet<_>>(), cx);
         });
+        self.repassar_sujos(p, cx);
     }
 
-    /// Mídia fora de vista pausa; diff à vista relê; conflito que volta a ser o atual relê o arquivo.
+    /// Diff e conflito abertos ficam sabendo da edição não salva do arquivo deles no editor do mesmo projeto. No diff
+    /// vale também o rascunho da aba de conflito; no conflito só a aba de arquivo, senão ele se bloquearia já na primeira
+    /// escolha.
+    fn repassar_sujos(&self, p: Option<&str>, cx: &mut Context<Self>) {
+        let Some(t) = self.telas_de(p) else { return };
+        for (alvo, c) in t.conteudos.borrow().iter() {
+            let Some(caminho) = alvo.caminho() else { continue };
+            match c {
+                Conteudo::Diff(w) => {
+                    if let Some(v) = w.upgrade() {
+                        let sujo = t.editor.read(cx).nao_salvos().iter().any(|s| mesmo_caminho(s, caminho));
+                        v.update(cx, |v, cx| v.definir_rascunho(sujo, cx));
+                    }
+                }
+                Conteudo::Conflito(w) => {
+                    if let Some(v) = w.upgrade() {
+                        let sujo = t.editor.read(cx).arquivo_nao_salvo(caminho);
+                        v.update(cx, |v, cx| v.definir_arquivo_sujo(sujo, cx));
+                    }
+                }
+                Conteudo::Midia(_) => {}
+            }
+        }
+    }
+
+    /// Mídia fora de vista pausa; diff à vista relê; conflito que volta a ser o atual relê o arquivo. A vista que acabou de
+    /// nascer passa por aqui e recebe a edição não salva que já havia.
     pub(crate) fn atualizar_visiveis(&mut self, p: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.repassar_sujos(p, cx);
         let Some(t) = self.telas_de(p) else { return };
         let ws = t.editor.read(cx).workspace();
         let visiveis: Vec<Alvo> = ws

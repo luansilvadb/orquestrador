@@ -1531,6 +1531,12 @@ impl AreaEditor {
         self.abas_sujas().iter().map(|a| a.caminho().map_or_else(|| nome_de(a), str::to_string)).collect()
     }
 
+    /// Há alteração não salva na aba de arquivo de `caminho` (sem diferença de caixa). O rascunho da aba de conflito não
+    /// conta aqui; em [`Self::nao_salvos`] ele entra.
+    pub fn arquivo_nao_salvo(&self, caminho: &str) -> bool {
+        self.docs.values().filter_map(|e| e.doc.as_ref()).any(|d| d.sujo() && mesmo_caminho(&d.buffer.path, caminho))
+    }
+
     /// Descarta todos os rascunhos (volta ao texto do disco).
     pub fn descartar_tudo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for alvo in self.abas_sujas() {

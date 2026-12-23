@@ -26,7 +26,8 @@ let tela = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
 
 `VisaoDiff::new(fonte, guarda, alvo, window, cx)` com `Alvo::Diff { lado, caminho }` (relido a cada 2,5 s enquanto ativa)
 ou `Alvo::Commit { hash, caminho }` (lido uma vez). Métodos: `definir_ativa`, `definir_travado`, `definir_rascunho`
-(rascunho aberto do arquivo bloqueia descartar), `alternar_modo`, `modo() -> diff::Modo` (`LadoALado`/`Unificado`; antes `DiffMode` do Kit),
+(edição não salva do arquivo no editor, na aba dele ou na de conflito, bloqueia descartar), `pode_descartar`,
+`alternar_modo`, `modo() -> diff::Modo` (`LadoALado`/`Unificado`; antes `DiffMode` do Kit),
 `passo`, `escolher`, `proporcao`/`definir_proporcao` (divisor, 15 a 85), `rolagem`, `faixa_atual`, `selecao`. Eventos `EventoDiff`: `AtualizarGit`,
 `AbrirLinha { caminho, linha }`.
 
@@ -40,7 +41,8 @@ régua.
 ## `VisaoConflito` (aba do editor)
 
 `VisaoConflito::new(fonte, guarda, caminho, rascunho, window, cx)`; `rascunho` vem da recuperação. Métodos: `mostrar`
-(a aba voltou a ser a atual), `definir_travado`, `definir_arquivo_sujo`, `rascunho()`. Eventos `EventoConflito`:
+(a aba voltou a ser a atual), `definir_travado`, `definir_arquivo_sujo` (edição não salva na aba de arquivo bloqueia
+gravar a resolução), `rascunho()`. Eventos `EventoConflito`:
 `Rascunho(RascunhoConflito)` (sujo e recuperação), `AtualizarGit`, `Fechar` (resolvido ou removido). O texto final usa o
 `Documento`, o `Minimapa` e a `BarraDoEditor` (por cima do minimapa) do `orquestrador-editor`.
 
