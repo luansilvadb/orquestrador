@@ -126,7 +126,6 @@ pub struct VisaoMidia {
     tipo: Option<TipoMidia>,
     corpo: Corpo,
     foco: FocusHandle,
-    visivel: bool,
     janela: AnyWindowHandle,
     _assinaturas: Vec<gpui_kit::Subscription>,
 }
@@ -163,7 +162,6 @@ impl VisaoMidia {
             tipo: None,
             corpo: Corpo::NaoMidia,
             foco: cx.focus_handle(),
-            visivel: true,
             janela: window.window_handle(),
             _assinaturas: Vec::new(),
         };
@@ -195,7 +193,6 @@ impl VisaoMidia {
 
     /// A bancada avisa quando a aba sai ou volta à vista (troca de aba, grupo oculto). Sair pausa; voltar não retoma.
     pub fn definir_visivel(&mut self, visivel: bool, cx: &mut Context<Self>) {
-        self.visivel = visivel;
         // Em picture-in-picture o vídeo continua tocando fora da aba, como no Chromium.
         if !visivel && !self.pip_aberta() {
             self.pausar(cx);

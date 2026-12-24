@@ -28,7 +28,7 @@ let tela = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
 ou `Alvo::Commit { hash, caminho }` (lido uma vez). Métodos: `definir_ativa`, `definir_travado`, `definir_rascunho`
 (edição não salva do arquivo no editor, na aba dele ou na de conflito, bloqueia descartar), `pode_descartar`,
 `alternar_modo`, `modo() -> diff::Modo` (`LadoALado`/`Unificado`; antes `DiffMode` do Kit),
-`passo`, `escolher`, `proporcao`/`definir_proporcao` (divisor, 15 a 85), `rolagem`, `faixa_atual`, `selecao`. Eventos `EventoDiff`: `AtualizarGit`,
+`passo`, `escolher`, `proporcao`/`definir_proporcao` (divisor, 15 a 85), `rolagem`, `faixa_atual`. Eventos `EventoDiff`: `AtualizarGit`,
 `AbrirLinha { caminho, linha }`.
 
 O corpo é o comparador próprio (módulo interno `comparador`), porte do `FileDiff` do `@pierre/diffs` 1.2.12 com esta

@@ -7,7 +7,6 @@ Tela Pesquisar, com busca, prévia e substituição pelo motor de `orquestrador_
 `TelaPesquisa` (`Entity` com `Render` e `Focusable`):
 
 - `TelaPesquisa::new(raiz: Option<PathBuf>, window, cx)`: `raiz` é a pasta do projeto (`core.repo()`).
-- `definir_raiz(raiz, cx)`: troca de projeto; refaz a busca.
 - `definir_abertos(Vec<String>, cx)`: caminhos com aba no editor, para "só nos editores abertos".
 - `definir_alterados(HashSet<String>, cx)`: caminhos com alteração não salva (marcados "alterado" e fora da substituição).
 - `focar(window, cx)`: Ctrl+Shift+F e entrada na tela; foca o campo com o texto selecionado.

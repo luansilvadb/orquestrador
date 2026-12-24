@@ -340,12 +340,18 @@ fn escrever<'a>(nos: &mut BTreeMap<String, Ligado<'a>>, pacote: &'a Pacote, escr
         let roda = escrito.e_funcao_solta() && DE_RODAR.iter().any(|comeco| escrito.nome.starts_with(comeco));
         usa.extend(roda.then(|| preparo(pacote)));
     }
-    let principal = escrito.e_funcao_solta() && escrito.nome == "main" && pacote.nome == "main";
-    let de_fora = publico && escrito.de.is_empty() && escrito.exportado();
-    let comeco = arquivo.gerado || principal || escrito.sem_corpo || de_fora || escrito.tem_efeito() && !de_teste && !sobra;
+    let comeco = comeca(pacote, escrito, publico, sobra);
     let preenche = escrito.preenche.iter().cloned().collect();
     let no = Ligado { nome: escrito.nome_com_o_tipo(), arquivo: &arquivo.nome, linha: escrito.linha, comeco, usa, preenche, campo_de: None };
     nos.insert(escrito.chave.clone(), no);
+}
+
+/// Se `escrito` se usa sem que se veja quem o chama.
+fn comeca(pacote: &Pacote, escrito: &Escrito, publico: bool, sobra: bool) -> bool {
+    let arquivo = &pacote.arquivos[escrito.arquivo];
+    let principal = escrito.e_funcao_solta() && escrito.nome == "main" && pacote.nome == "main";
+    let de_fora = publico && escrito.de.is_empty() && escrito.exportado();
+    arquivo.gerado || principal || escrito.sem_corpo || de_fora || escrito.tem_efeito() && !de_teste(arquivo) && !sobra
 }
 
 /// O que os testes do pacote fazem ao serem carregados: cada um passa por ele.

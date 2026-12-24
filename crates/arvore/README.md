@@ -28,7 +28,6 @@ Métodos para a bancada:
 | `definir_chat(bool)` | Orquestrador rodando: "Adicionar ao Chat" habilitado |
 | `definir_historico(bool)` | modo `repo`: o menu ganha "Histórico Git" |
 | `definir_ativa(bool, cx)` | tela à vista: liga a atualização periódica |
-| `atualizar(cx)` | rodada imediata (o `pokePolling('files')`) |
 | `revelar(caminho, window, cx)` | abre as pastas, seleciona e rola até o arquivo |
 | `expandir`, `selecionar`, `renomear`, `criar`, `excluir`, `abrir_menu_de_contexto` | os mesmos fluxos do mouse e do teclado |
 

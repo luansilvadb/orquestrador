@@ -86,9 +86,6 @@ pub mod cor {
     pub fn cursor() -> Hsla {
         gpui::rgb(0xaeafad).into()
     }
-    pub fn guia() -> Hsla {
-        gpui::rgb(0x404040).into()
-    }
 }
 
 /// Documento aberto.

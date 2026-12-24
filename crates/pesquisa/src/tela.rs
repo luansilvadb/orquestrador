@@ -314,14 +314,6 @@ impl TelaPesquisa {
 
     // ---------- API da bancada ----------
 
-    /// Troca o projeto: a busca atual é refeita na pasta nova.
-    pub fn definir_raiz(&mut self, raiz: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.raiz != raiz {
-            self.raiz = raiz;
-            self.buscar(Origem::Atualizacao, cx);
-        }
-    }
-
     /// Caminhos (relativos, com `/`) abertos no editor, para "só nos editores abertos".
     pub fn definir_abertos(&mut self, abertos: Vec<String>, cx: &mut Context<Self>) {
         let mudou = self.abertos != abertos;

@@ -91,7 +91,6 @@ pub struct VisaoDiff {
     ocupado: bool,
     travado: bool,
     rascunho: bool,
-    ativa: bool,
     tarde: bool,
     mostrado: Option<Mostrado>,
     /// Blocos do patch do índice, contados ao receber a leitura (o render consulta várias vezes por quadro).
@@ -132,7 +131,6 @@ impl VisaoDiff {
             ocupado: false,
             travado: false,
             rascunho: false,
-            ativa: false,
             tarde: false,
             mostrado: None,
             blocos: 0,
@@ -162,7 +160,6 @@ impl VisaoDiff {
 
     /// Aba visível e tela ativa: só então o diff do índice é relido. Ao voltar, relê na hora.
     pub fn definir_ativa(&mut self, ativa: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.ativa = ativa;
         if !matches!(self.alvo, Alvo::Diff { .. }) {
             return;
         }
@@ -217,11 +214,6 @@ impl VisaoDiff {
         let m = self.mostrado.as_ref()?;
         let e = m.estado.borrow();
         e.faixa(e.atual?)
-    }
-
-    /// Texto selecionado no comparador.
-    pub fn selecao(&self) -> Option<String> {
-        self.mostrado.as_ref().and_then(|m| m.estado.borrow().texto_selecionado())
     }
 
     /// Unidade atual (bloco no índice, trecho no commit), limitada à última.

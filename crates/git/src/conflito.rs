@@ -131,10 +131,6 @@ impl VisaoConflito {
         v
     }
 
-    pub fn caminho(&self) -> &str {
-        &self.caminho
-    }
-
     pub fn rascunho(&self) -> Option<&RascunhoConflito> {
         self.rascunho.as_ref()
     }

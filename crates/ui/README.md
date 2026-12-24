@@ -13,7 +13,7 @@ Cada tela (editor, árvore, mídia, pesquisa, Git) é um crate próprio que:
   `estado::ler::<S>(cx)` e `estado::gravar(&s, cx)`;
 - usa `tema::cor`, as medidas de `tema` e `tema::FONTE`; ícones novos entram em `assets/icons/` e em `recursos.rs`;
 - usa `FaixaAbas` e `ListaAbas` para abas;
-- usa `barra::lista*` (listas, painéis e diálogos) e `barra::codigo*` (editor e terminais) como barra de rolagem, último
+- usa `barra::lista*` (listas, painéis e diálogos) e `barra::codigo_vertical` (editor e terminais) como barra de rolagem, último
   filho de um `div().relative()` em volta da área rolável;
 - usa os menus do Kit (`PopupMenu`, com `widgets::item_menu` para rótulo e atalho);
 - usa `TooltipTexto::tooltip_texto` para dicas e `widgets::mascara` sob os modais; menu ou camada própria que deve

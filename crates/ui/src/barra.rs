@@ -1,6 +1,6 @@
 //! Barras de rolagem no estilo do VS Code Dark Modern: o `Scrollbar` do Kit nas duas larguras do app.
 //!
-//! - `codigo*` ([`LARGURA_CODIGO`], a do tema): editor de código e terminais.
+//! - [`codigo_vertical`] ([`LARGURA_CODIGO`], a do tema): editor de código e terminais.
 //! - `lista*` ([`LARGURA_LISTA`]): listas, painéis e diálogos.
 //!
 //! A barra fica por cima do conteúdo, sem reservar espaço: ponha-a como último filho de um `div().relative()` em volta
@@ -17,12 +17,6 @@ use gpui_kit::{px, Pixels};
 pub const LARGURA_CODIGO: Pixels = px(14.);
 /// Faixa das listas, painéis e diálogos.
 pub const LARGURA_LISTA: Pixels = px(10.);
-
-/// Vertical e horizontal, de 14 px (o canto é da vertical).
-#[track_caller]
-pub fn codigo<H: ScrollbarHandle + Clone>(rolagem: &H) -> Scrollbar {
-    Scrollbar::new(rolagem)
-}
 
 /// Vertical, de 14 px.
 #[track_caller]

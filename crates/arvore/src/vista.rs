@@ -445,11 +445,6 @@ impl Explorador {
         }
     }
 
-    /// Rodada imediata da atualização (o `pokePolling('files')`): depois de salvar, de um comando do Git etc.
-    pub fn atualizar(&mut self, cx: &mut Context<Self>) {
-        self.cutucar(cx);
-    }
-
     /// Abre as pastas de um arquivo de cima para baixo, seleciona-o e rola até ele.
     pub fn revelar(&mut self, caminho: String, window: &mut Window, cx: &mut Context<Self>) {
         let partes: Vec<&str> = caminho.split('/').collect();
@@ -520,10 +515,6 @@ impl Explorador {
     pub fn linhas(&mut self) -> Rc<Vec<Linha>> {
         self.garantir_linhas();
         self.linhas.clone()
-    }
-
-    pub fn raiz(&self) -> &std::path::Path {
-        &self.raiz
     }
 
     // ---------- estado ----------
