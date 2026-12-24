@@ -422,6 +422,39 @@ export default class { semNome(): void {} }
     assert_eq!(p.apagar(), esperado);
 }
 
+/// O arquivo por onde se começa entrega o que exporta, seja qual for a forma de exportar.
+#[test]
+fn em_typescript_o_que_se_entrega_de_qualquer_forma_fica() {
+    let principal = r#"import * as pecas from './pecas';
+import { Interna } from './interna';
+import { eixo } from './eixo';
+new Interna().usado();
+export { pecas, eixo };
+export * as outras from './outras';
+export { Roda as Aro } from './roda';
+export { default } from './padrao';
+export * from './repasse';
+"#;
+    let classe = |nome: &str, metodo: &str| format!("export class {nome} {{ {metodo}() {{}} }}\n");
+    let p = Projeto::sem_manifesto(
+        "ts-entregas",
+        &[
+            ("package.json", PACOTE),
+            ("src/main.ts", principal),
+            ("src/pecas.ts", &format!("{}export function solta() {{}}\n", classe("Peca", "girar"))),
+            ("src/outras.ts", &classe("Outra", "mover")),
+            ("src/roda.ts", &classe("Roda", "rodar")),
+            ("src/padrao.ts", "class Padrao { abrir() {} }\nexport default new Padrao();\n"),
+            ("src/repasse.ts", "export { Mola as Molinha } from './mola';\n"),
+            ("src/mola.ts", &classe("Mola", "esticar")),
+            ("src/eixo.ts", "class Eixo { travar() {} }\nexport const { eixo } = { eixo: new Eixo() };\n"),
+            // O nome de um arquivo inteiro também é o de uma função daqui.
+            ("src/interna.ts", "export class Interna { usado() { pecas(); } sobrando() {} }\nfunction pecas() {}\n"),
+        ],
+    );
+    assert_eq!(p.apagar(), ["Interna.sobrando · src/interna.ts:1 · ninguém usa"]);
+}
+
 #[test]
 fn em_typescript_o_import_calculado_nao_cala_o_projeto() {
     let principal = "import { ler } from './b';\nler();\nconst qual = process.argv[2];\nimport(qual).then(m => m.citada());\n";

@@ -5,6 +5,7 @@ use super::caminho::{ate_a_raiz, extensao, juntar, nome_de, pasta_de};
 use super::{clippy, de_terceiros, e_de_teste, fallow, gofix, grafo, oxlint, Etapa, Item};
 use super::lingua::Lingua;
 use crate::proc::{self, FalhaPrazo, Saida};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -90,6 +91,10 @@ impl Ferramenta {
     /// Roda a ferramenta no projeto em `dir`, cujos arquivos são `arquivos` (`Resultado::arquivos`). Demora: chame de uma
     /// thread de fundo.
     pub fn rodar(self, dir: &Path, arquivos: &[String]) -> Achados {
+        sem_derrubar(|| self.procurar(dir, arquivos))
+    }
+
+    fn procurar(self, dir: &Path, arquivos: &[String]) -> Achados {
         let raizes = self.raizes(arquivos);
         let mut itens = Vec::new();
         for raiz in &raizes {
@@ -108,6 +113,11 @@ impl Ferramenta {
     }
 }
 
+/// Um pânico numa thread de fundo fecharia o app, com o que estivesse por salvar: ele vira o motivo de não se ter verificado.
+fn sem_derrubar(procurar: impl FnOnce() -> Achados) -> Achados {
+    catch_unwind(AssertUnwindSafe(procurar)).unwrap_or_else(|_| Err("falha interna da Saúde".into()))
+}
+
 fn instalado(arquivo: &str) -> bool {
     arquivo.split('/').any(|pasta| pasta == "node_modules")
 }
@@ -119,5 +129,16 @@ pub(super) fn executar(cmd: Command, nome: &str, prazo: Duration) -> Result<Said
         Ok(saida) => Ok(saida),
         Err(FalhaPrazo::Iniciar(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("o {nome} não está instalado")),
         Err(FalhaPrazo::Iniciar(e) | FalhaPrazo::Aguardar(e) | FalhaPrazo::Ler(e)) => Err(format!("o {nome} não rodou ({e})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_falha_interna_de_uma_ferramenta_nao_fecha_o_app() {
+        assert_eq!(sem_derrubar(|| panic!("de propósito")), Err("falha interna da Saúde".into()));
+        assert_eq!(sem_derrubar(|| Ok(Vec::new())), Ok(Vec::new()));
     }
 }

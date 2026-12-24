@@ -92,6 +92,9 @@ pub(super) enum Traz {
     Tudo,
 }
 
+/// `export * as nome from`: quem o recebe usa o módulo como um valor, e chega a tudo o que ele exporta.
+const INTEIRO_ADIANTE: [Traz; 2] = [Traz::Tudo, Traz::Repassa];
+
 pub(super) struct Fonte {
     pub caminho: String,
     pub texto: String,
@@ -108,7 +111,7 @@ pub(super) struct Fonte {
     pub das_classes: Vec<(usize, String)>,
     /// De quem herda cada classe, pela posição dela em `pontos`.
     pub maes: HashMap<usize, Option<String>>,
-    /// Onde perguntar o tipo do que se exporta sem ser um dos `pontos`: `export default …`, `module.exports = …`.
+    /// Onde perguntar o tipo do que se exporta sem ser onde se escreve: `export default …`, `export { … }`, `module.exports = …`.
     pub exportados: Vec<usize>,
     /// Traz um arquivo que só se sabe qual é rodando.
     pub traz_qualquer: bool,
@@ -275,11 +278,16 @@ impl Leitor {
 
     fn nome(&mut self, no: Node) {
         self.citar(no, Como::Nome);
-        let inteiro = self.inteiros.iter().find(|(nome, ..)| no.kind() == "identifier" && nome == self.escrito(no));
         // Em `modulo.nome`, o compilador diz de quem é o nome.
-        if let Some((_, em, caminho)) = inteiro.filter(|_| !so_leva_a_um_nome(no)) {
-            self.fonte.modulos.push(Modulo { em: *em, onde: no.start_byte(), caminho: caminho.clone(), traz: Traz::Tudo });
+        if no.kind() == "identifier" && !so_leva_a_um_nome(no) {
+            self.usar_inteiro(no, &[Traz::Tudo]);
         }
+    }
+
+    /// Se `no` é o nome de um módulo inteiro (`import * as nome`), o que se faz com ele.
+    fn usar_inteiro(&mut self, no: Node, traz: &[Traz]) {
+        let Some((_, em, caminho)) = self.inteiros.iter().find(|(nome, ..)| nome == self.escrito(no)).cloned() else { return };
+        self.fonte.modulos.extend(traz.iter().map(|&traz| Modulo { em, onde: no.start_byte(), caminho: caminho.clone(), traz }));
     }
 
     fn trazer(&mut self, caminho: Node, onde: Node, traz: Traz) {
@@ -314,9 +322,12 @@ impl Leitor {
 
     /// O nome de um `import { … }` ou de um `export { … }`. Com outro nome, não se segue: conta como uso.
     fn especificador(&mut self, no: Node) {
-        let como = if no.kind() == "export_specifier" && no.child_by_field_name("alias").is_none() { Como::Exporta } else { Como::Nome };
-        if let Some(nome) = no.child_by_field_name("name") {
-            self.citar(nome, como);
+        let exporta = no.kind() == "export_specifier";
+        let Some(nome) = no.child_by_field_name("name") else { return };
+        self.citar(nome, if exporta && no.child_by_field_name("alias").is_none() { Como::Exporta } else { Como::Nome });
+        if exporta {
+            self.fonte.exportados.push(nome.start_byte());
+            self.usar_inteiro(nome, &INTEIRO_ADIANTE);
         }
     }
 
@@ -325,12 +336,12 @@ impl Leitor {
         let nomes = filho("export_clause");
         if let Some(caminho) = no.child_by_field_name("source") {
             self.fonte.de_fora.push(no.byte_range());
-            let traz = match nomes {
-                Some(_) => Traz::Nomes,
-                None if filho("namespace_export").is_some() => Traz::Tudo,
-                None => Traz::Repassa,
+            let traz: &[Traz] = match nomes {
+                Some(_) => &[Traz::Nomes],
+                None if filho("namespace_export").is_some() => &INTEIRO_ADIANTE,
+                None => &[Traz::Repassa],
             };
-            self.trazer(caminho, no, traz);
+            traz.iter().for_each(|&traz| self.trazer(caminho, no, traz));
         }
         self.fonte.exportados.extend(no.children(&mut no.walk()).find(|n| n.kind() == "default").map(|n| n.start_byte()));
         for nome in nomes.map_or(Vec::new(), filhos) {

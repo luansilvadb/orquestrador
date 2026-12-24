@@ -238,8 +238,11 @@ impl<'a> Ligacoes<'a> {
                 entregues.extend(alcancados(&self.nos, exportados.into_iter().chain([arquivo])));
                 continue;
             }
-            perguntas.extend(self.fontes[arquivo].exportados.iter().map(|&byte| (arquivo, self.fontes[arquivo].posicao(byte))));
-            perguntas.extend(exportados.into_iter().map(|no| {
+            for outro in self.repassados(arquivo) {
+                perguntas.extend(self.fontes[outro].exportados.iter().map(|&byte| (outro, self.fontes[outro].posicao(byte))));
+            }
+            // O que se exporta sem ser um ponto é o próprio arquivo, e já se perguntou por ele onde se exporta.
+            perguntas.extend(exportados.into_iter().filter(|&no| no >= self.fontes.len()).map(|no| {
                 let (arquivo, ponto) = self.ponto(no);
                 (arquivo, self.fontes[arquivo].posicao(ponto.nome_em))
             }));
@@ -406,12 +409,16 @@ impl<'a> Ligacoes<'a> {
 
     /// Tudo o que se tem ao trazer o arquivo inteiro.
     fn tudo_de(&self, arquivo: usize) -> HashSet<usize> {
-        let (mut falta, mut vistos, mut tudo) = (vec![arquivo], HashSet::from([arquivo]), HashSet::new());
+        self.repassados(arquivo).into_iter().flat_map(|i| &self.exporta[i]).copied().collect()
+    }
+
+    /// O arquivo e os que ele passa adiante.
+    fn repassados(&self, arquivo: usize) -> HashSet<usize> {
+        let (mut falta, mut vistos) = (vec![arquivo], HashSet::from([arquivo]));
         while let Some(i) = falta.pop() {
-            tudo.extend(&self.exporta[i]);
             falta.extend(self.repassa[i].iter().filter(|r| vistos.insert(**r)));
         }
-        tudo
+        vistos
     }
 
     /// As tarefas, na ordem dos arquivos.
