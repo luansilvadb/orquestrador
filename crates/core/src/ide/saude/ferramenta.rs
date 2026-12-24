@@ -1,6 +1,6 @@
-//! Os programas que já sabem achar o que o motor não procura: o fallow, o que ninguém importa em TypeScript e JavaScript; o
-//! compilador de Rust, o que o programa nunca alcança; e o Clippy, o que se escreve mais rápido. Demoram segundos: quem usa
-//! os roda à parte, quando muda o que eles leem.
+//! Os programas que já sabem achar o que o motor não procura: o compilador de cada linguagem, o que o programa nunca alcança; o
+//! fallow, o que ninguém importa em TypeScript e JavaScript; e o Clippy, o que se escreve mais rápido. Demoram segundos: quem
+//! usa os roda à parte, quando muda o que eles leem.
 use super::caminho::{ate_a_raiz, extensao, juntar, nome_de, pasta_de};
 use super::{clippy, de_terceiros, e_de_teste, fallow, grafo, Etapa, Item};
 use crate::proc::{self, FalhaPrazo, Saida};
@@ -14,15 +14,17 @@ pub type Achados = Result<Vec<Item>, String>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ferramenta {
     Fallow,
+    /// O compilador de TypeScript.
+    Tsc,
     /// O de Rust.
-    Compilador,
+    Rustc,
     Clippy,
 }
 
 impl Ferramenta {
     pub fn etapa(self) -> Etapa {
         match self {
-            Ferramenta::Fallow | Ferramenta::Compilador => Etapa::Apagar,
+            Ferramenta::Fallow | Ferramenta::Tsc | Ferramenta::Rustc => Etapa::Apagar,
             Ferramenta::Clippy => Etapa::Polir,
         }
     }
@@ -30,8 +32,8 @@ impl Ferramenta {
     /// A etapa e a linguagem, como a tela as diz.
     fn assunto(self) -> String {
         let lingua = match self {
-            Ferramenta::Fallow => " em TypeScript/JavaScript",
-            Ferramenta::Compilador => " em Rust",
+            Ferramenta::Fallow | Ferramenta::Tsc => " em TypeScript/JavaScript",
+            Ferramenta::Rustc => " em Rust",
             Ferramenta::Clippy => "",
         };
         format!("{}{lingua}", self.etapa().nome())
@@ -48,16 +50,16 @@ impl Ferramenta {
     /// O arquivo que diz onde o projeto começa para ela.
     pub(super) fn manifesto(self) -> &'static str {
         match self {
-            Ferramenta::Fallow => "package.json",
-            Ferramenta::Compilador | Ferramenta::Clippy => "Cargo.toml",
+            Ferramenta::Fallow | Ferramenta::Tsc => "package.json",
+            Ferramenta::Rustc | Ferramenta::Clippy => "Cargo.toml",
         }
     }
 
     /// Se o arquivo pode mudar o que ela responde.
     pub(super) fn le(self, arquivo: &str) -> bool {
         match self {
-            Ferramenta::Fallow => !matches!(extensao(arquivo).as_str(), "rs" | "go" | "md"),
-            Ferramenta::Compilador | Ferramenta::Clippy => {
+            Ferramenta::Fallow | Ferramenta::Tsc => !matches!(extensao(arquivo).as_str(), "rs" | "go" | "md"),
+            Ferramenta::Rustc | Ferramenta::Clippy => {
                 let de_configurar = ["Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml"];
                 extensao(arquivo) == "rs" || de_configurar.contains(&nome_de(arquivo)) || format!("/{arquivo}").contains("/.cargo/")
             }
@@ -75,11 +77,14 @@ impl Ferramenta {
     /// Roda a ferramenta no projeto em `dir`, cujos arquivos são `arquivos` (`Resultado::arquivos`). Demora: chame de uma
     /// thread de fundo.
     pub fn rodar(self, dir: &Path, arquivos: &[String]) -> Achados {
+        let raizes = self.raizes(arquivos);
         let mut itens = Vec::new();
-        for raiz in self.raizes(arquivos) {
+        for raiz in &raizes {
             itens.extend(match self {
+                // O projeto é um só para ele: um pacote usa o que está noutro.
+                Ferramenta::Tsc => return grafo::rodar_ts(dir, &raizes, arquivos),
                 Ferramenta::Fallow => fallow::rodar(dir, raiz, arquivos)?,
-                Ferramenta::Compilador => grafo::rodar(dir, raiz, arquivos)?,
+                Ferramenta::Rustc => grafo::rodar_rust(dir, raiz, arquivos)?,
                 Ferramenta::Clippy => clippy::rodar(dir, raiz, arquivos)?,
             });
         }

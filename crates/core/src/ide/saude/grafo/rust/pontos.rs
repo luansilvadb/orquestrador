@@ -1,6 +1,7 @@
 //! O que há num arquivo de Rust para o compilador dizer quem usa, e o que nele o compilador pode não ver.
 use super::dados::{constante, do_tipo, ja_obsoleto};
 use crate::ide::files;
+use crate::ide::saude::grafo::percorrer;
 use crate::ide::saude::funcoes::{e_de_teste, marca, nome_da_chave, nome_do_atributo, palavras, ultimo_nome, Alcance, Funcao, Funcoes};
 use crate::ide::saude::leitura::{self, em_paralelo};
 use crate::ide::saude::lingua::Lingua;
@@ -91,15 +92,18 @@ fn ler_um(caminho: &str, texto: String) -> Option<(Fonte, Funcoes)> {
     // O que um gerador escreveu não se arruma, mas usa o resto.
     let marcar = !gerado(&fonte.texto);
     let mut num_exemplo = false;
-    percorrer(raiz, |no| match no.kind() {
-        "use_declaration" => fonte.importacoes.push(no.byte_range()),
-        "function_item" => fonte.pontos.extend(por_inicio.get(&no.start_byte()).map(|f| ponto_da_funcao(f, marcar && !ja_obsoleto(no, &fonte.texto)))),
-        "const_item" | "static_item" => fonte.pontos.extend(constante(no, &fonte.texto, marcar)),
-        "field_declaration" if marcar => fonte.pontos.extend(do_tipo(no, &fonte.texto)),
-        "field_initializer" | "shorthand_field_initializer" => drop(fonte.escritas.insert(no.byte_range())),
-        "assignment_expression" => fonte.escritas.extend(no.child_by_field_name("left").map(|n| n.byte_range())),
-        "line_comment" | "block_comment" => fonte.condicionais.extend(exemplo(no, &fonte.texto, &mut num_exemplo)),
-        _ => fonte.condicionais.extend(condicional(no, &fonte.texto)),
+    percorrer(raiz, |no| {
+        match no.kind() {
+            "use_declaration" => fonte.importacoes.push(no.byte_range()),
+            "function_item" => fonte.pontos.extend(por_inicio.get(&no.start_byte()).map(|f| ponto_da_funcao(f, marcar && !ja_obsoleto(no, &fonte.texto)))),
+            "const_item" | "static_item" => fonte.pontos.extend(constante(no, &fonte.texto, marcar)),
+            "field_declaration" if marcar => fonte.pontos.extend(do_tipo(no, &fonte.texto)),
+            "field_initializer" | "shorthand_field_initializer" => drop(fonte.escritas.insert(no.byte_range())),
+            "assignment_expression" => fonte.escritas.extend(no.child_by_field_name("left").map(|n| n.byte_range())),
+            "line_comment" | "block_comment" => fonte.condicionais.extend(exemplo(no, &fonte.texto, &mut num_exemplo)),
+            _ => fonte.condicionais.extend(condicional(no, &fonte.texto)),
+        }
+        true
     });
     fonte.marcar(aceita_fim);
     Some((fonte, funcoes))
@@ -116,22 +120,6 @@ fn ponto_da_funcao(f: &Funcao, marcar: bool) -> Ponto {
         marcado: marcar && !f.com_erro && f.alcance != Alcance::Incerto && f.chave != "main",
         publico: f.alcance == Alcance::Publico,
         de_teste: f.de_teste,
-    }
-}
-
-/// Passa por todos os nós, cada um antes dos que estão dentro dele.
-fn percorrer<'a>(raiz: Node<'a>, mut ver: impl FnMut(Node<'a>)) {
-    let mut cursor = raiz.walk();
-    loop {
-        ver(cursor.node());
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return;
-            }
-        }
     }
 }
 

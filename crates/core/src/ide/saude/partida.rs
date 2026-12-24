@@ -68,6 +68,7 @@ impl Acompanhamento {
                 Err(motivo) => falhas.push(ferramenta.nao_verificada(&motivo)),
             }
         }
+        falhas.dedup();
         Some(texto(&partida, &em_ordem(&itens), &rodadas, &falhas, agora.decisoes))
     }
 }

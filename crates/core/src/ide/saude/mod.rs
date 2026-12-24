@@ -8,6 +8,7 @@
 //! O motor (`Analisador`) lê o disco e não tem interface: quem usa o chama de uma thread de fundo. O que outros programas já
 //! sabem achar vem deles (`Ferramenta`), à parte, porque demoram mais.
 mod apagar;
+mod baixado;
 mod caminho;
 mod cargo;
 mod clippy;
@@ -192,9 +193,10 @@ impl Analisador {
         itens.extend(complexas(&self.dir, &lidos));
 
         let ha = |de: fn(Lingua) -> bool| lidos.iter().any(|l| !l.fora && de(l.lingua));
+        let de_ts = ha(Lingua::e_ts);
         let de_rust = ha(|l| l == Lingua::Rust);
         let mut ferramentas = Vec::new();
-        for (ferramenta, pedida) in [(Ferramenta::Fallow, ha(Lingua::e_ts)), (Ferramenta::Compilador, de_rust), (Ferramenta::Clippy, de_rust)] {
+        for (ferramenta, pedida) in [(Ferramenta::Fallow, de_ts), (Ferramenta::Tsc, de_ts), (Ferramenta::Rustc, de_rust), (Ferramenta::Clippy, de_rust)] {
             if !pedida {
                 continue;
             }
@@ -204,6 +206,8 @@ impl Analisador {
                 ferramentas.push((ferramenta, assinatura(ferramenta, presentes)));
             }
         }
+        // Duas ferramentas podem cuidar do mesmo assunto.
+        ressalvas.dedup();
         if ha(|l| l == Lingua::Go) {
             ressalvas.push(format!("{} não é verificado em Go.", Etapa::Apagar.nome()));
         }

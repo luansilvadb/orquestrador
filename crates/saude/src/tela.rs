@@ -295,7 +295,9 @@ impl TelaSaude {
     /// O que não se verificou, e por quê: sem isto, a lista pareceria completa.
     fn observacoes(&self) -> Option<Div> {
         let do_motor = self.resultado.iter().flat_map(|r| r.ressalvas.iter().cloned());
-        let textos: Vec<String> = do_motor.chain(self.pedidos.iter().filter_map(Pedido::observacao)).collect();
+        let mut textos: Vec<String> = do_motor.chain(self.pedidos.iter().filter_map(Pedido::observacao)).collect();
+        // Duas ferramentas podem cuidar do mesmo assunto.
+        textos.dedup();
         let linha = |texto: String| {
             let texto = SharedString::from(texto);
             div().child(texto.clone()).test_text(texto)

@@ -10,10 +10,15 @@ struct Projeto(PathBuf);
 
 impl Projeto {
     fn novo(nome: &str, arquivos: &[(&str, &str)]) -> Projeto {
-        let p = Projeto(std::env::temp_dir().join(format!("orq-saude-{nome}-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&p.0);
+        let p = Projeto::sem_manifesto(nome, arquivos);
         p.escrever("Cargo.toml", MANIFESTO);
         p.escrever("Cargo.lock", "version = 4\n\n[[package]]\nname = \"prova\"\nversion = \"0.0.0\"\n");
+        p
+    }
+
+    fn sem_manifesto(nome: &str, arquivos: &[(&str, &str)]) -> Projeto {
+        let p = Projeto(std::env::temp_dir().join(format!("orq-saude-{nome}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&p.0);
         for (arquivo, texto) in arquivos {
             p.escrever(arquivo, texto);
         }
@@ -311,4 +316,97 @@ fn dois_projetos_de_mesmo_nome_na_mesma_target_nao_se_confundem() {
 fn o_projeto_que_nao_compila_nao_e_verificado() {
     let p = Projeto::novo("quebrado", &[("src/main.rs", "fn main() { nao_existe(); }\nfn morta() {}\n")]);
     assert_eq!(p.apagar(), ["morta · src/main.rs:2 · ninguém usa", "em Rust não verificado: o projeto não compila, ou o código cita um arquivo que o Git ignora."]);
+}
+
+const PACOTE: &str = r#"{"name": "prova", "version": "0.0.0", "private": true, "main": "src/main.ts"}"#;
+
+#[test]
+fn em_typescript_acha_o_que_o_programa_nunca_alcanca() {
+    let principal = "import { ler } from './a';\nimport { ler as outro } from './c';\nconst nova = ler();\nconsole.log(nova, outro());\n";
+    let a = "// ç: a posição é em bytes\nexport function ler() { return 1; }\nexport function nova() { return ajudante(); }\nfunction ajudante() { return LIMITE; }\nconst LIMITE = 3;\nexport interface Forma { lado: number }\n";
+    let b = "export function ler() { return ler; }\nexport function soNoTeste() { return 2; }\nexport function usada() { return estado; }\nlet estado = 0;\nexport function zerar() { estado = 0; }\n";
+    let c = "export { usada as ler } from './b';\n";
+    let teste = "import { soNoTeste, usada, zerar } from '../src/b';\nbeforeEach(() => zerar());\ntest('a', () => { usada(); });\n";
+    let so_dela = "import { soNoTeste } from '../src/b';\ntest('b', () => { soNoTeste(); });\n";
+    let p = Projeto::sem_manifesto(
+        "ts-alcance",
+        &[("package.json", PACOTE), ("src/main.ts", principal), ("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("tests/b.test.ts", teste), ("tests/so.test.ts", so_dela)],
+    );
+    let esperado = [
+        "nova · src/a.ts:3 · ninguém usa",
+        "ajudante · src/a.ts:4 · só o que também é para apagar usa",
+        "LIMITE · src/a.ts:5 · só o que também é para apagar usa",
+        "Forma · src/a.ts:6 · ninguém usa",
+        "ler · src/b.ts:1 · ninguém usa",
+        "soNoTeste · src/b.ts:2 · só os testes dela usam, apague junto",
+    ];
+    assert_eq!(p.apagar(), esperado);
+    assert_eq!(std::fs::read_to_string(p.0.join("src/a.ts")).unwrap(), a, "o código do projeto não é tocado");
+
+    // Feita a tarefa, ela sai.
+    p.escrever("src/a.ts", "export function ler() { return 1; }\n");
+    p.escrever("src/b.ts", "export function usada() { return estado; }\nlet estado = 0;\nexport function zerar() { estado = 0; }\n");
+    std::fs::remove_file(p.0.join("tests/so.test.ts")).unwrap();
+    p.escrever("tests/b.test.ts", &teste.replace("soNoTeste, ", ""));
+    assert_eq!(p.apagar(), [""; 0]);
+}
+
+/// Cada arquivo usa o que tem de um jeito que não se segue. A `morta` prova que se julgou.
+#[test]
+fn em_typescript_o_que_o_compilador_pode_nao_ter_visto_conta_como_uso() {
+    let principal = "import * as inteiro from './inteiro';\nimport './efeito';\nimport { deBarril } from './barril';\nimport velho from './velho.js';\n\
+        declare const solto: any;\nsolto.peloAny();\nsolto['peloTexto']();\nsolto.usar(inteiro);\ndeBarril();\nvelho();\nimport('./dinamico').then(m => solto(m));\n";
+    let efeito = "export function peloAny() {}\nexport function peloTexto() {}\nexport function naPagina() {}\nconst registro = registrar();\nfunction registrar() { return 1; }\n\
+        const _guarda = 1;\n@marcar\nclass Decorada {}\nfunction marcar(alvo: unknown) {}\nclass Estatica { static { registrar(); } }\nfunction morta() {}\n";
+    let velho = "const { doJs } = require('./antigo.js');\nmodule.exports = () => doJs();\n";
+    let p = Projeto::sem_manifesto(
+        "ts-duvida",
+        &[
+            ("package.json", PACOTE),
+            ("index.html", "<button onclick=\"naPagina()\">x</button>\n"),
+            ("src/main.ts", principal),
+            ("src/inteiro.ts", "export function doInteiro() {}\n"),
+            ("src/dinamico.ts", "export function doDinamico() {}\n"),
+            ("src/barril.ts", "export * from './fundo';\n"),
+            ("src/fundo.ts", "export function deBarril() {}\nexport function esquecida() {}\n"),
+            ("src/efeito.ts", efeito),
+            ("src/velho.js", velho),
+            ("src/antigo.js", "function doJs() {}\nmodule.exports = { doJs };\n"),
+        ],
+    );
+    assert_eq!(p.apagar(), ["morta · src/efeito.ts:11 · ninguém usa", "esquecida · src/fundo.ts:2 · ninguém usa"]);
+}
+
+/// O import que só se sabe rodando pode trazer qualquer arquivo: o que ele usa se vê pelo nome.
+#[test]
+fn em_typescript_o_import_calculado_nao_cala_o_projeto() {
+    let principal = "import { ler } from './b';\nler();\nconst qual = process.argv[2];\nimport(qual).then(m => m.citada());\n";
+    let a = "export function citada() {}\nexport function ler() {}\nexport function morta() {}\n";
+    let usa_a = "import { usada } from './a';\nusada();\nexport function ler() {}\n";
+    let p = Projeto::sem_manifesto(
+        "ts-calculado",
+        &[("package.json", PACOTE), ("src/main.ts", principal), ("src/a.ts", &format!("{a}export function usada() {{}}\n")), ("src/b.ts", usa_a)],
+    );
+    assert_eq!(p.apagar(), ["morta · src/a.ts:3 · ninguém usa"]);
+}
+
+/// Um pacote usa o que está noutro; e o que é feito para publicar é de quem está de fora.
+#[test]
+fn em_typescript_o_pacote_publicavel_e_de_quem_esta_de_fora() {
+    let lib = "export function doApp() {}\nexport function deFora() {}\nfunction interna() {}\n";
+    let manifesto = |privado: bool| format!(r#"{{"name": "@prova/lib", "version": "1.0.0", "private": {privado}, "main": "src/index.ts"}}"#);
+    let p = Projeto::sem_manifesto(
+        "ts-pacotes",
+        &[
+            ("package.json", r#"{"name": "raiz", "private": true, "workspaces": ["pacotes/*"]}"#),
+            ("pacotes/app/package.json", r#"{"name": "@prova/app", "private": true, "main": "src/main.ts", "dependencies": {"@prova/lib": "*"}}"#),
+            ("pacotes/app/src/main.ts", "import { doApp } from '../../lib/src/util';\ndoApp();\n"),
+            ("pacotes/lib/package.json", &manifesto(false)),
+            ("pacotes/lib/src/index.ts", "export {};\n"),
+            ("pacotes/lib/src/util.ts", lib),
+        ],
+    );
+    assert_eq!(p.apagar(), ["interna · pacotes/lib/src/util.ts:3 · ninguém usa"]);
+    p.escrever("pacotes/lib/package.json", &manifesto(true));
+    assert_eq!(p.apagar(), ["deFora · pacotes/lib/src/util.ts:2 · ninguém usa", "interna · pacotes/lib/src/util.ts:3 · ninguém usa"]);
 }

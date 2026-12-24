@@ -162,7 +162,7 @@ mod testes {
     #[test]
     fn o_que_dois_acharam_e_um_item_so() {
         let do_motor = item(Etapa::Apagar, "morta", &[("a.rs", 5)], "ninguém usa");
-        let do_compilador = Item { ferramenta: Some(Ferramenta::Compilador), ..do_motor.clone() };
+        let do_compilador = Item { ferramenta: Some(Ferramenta::Rustc), ..do_motor.clone() };
         let outra = item(Etapa::Apagar, "morta", &[("a.rs", 9)], "ninguém usa");
         assert_eq!(em_ordem(&[do_motor.clone(), do_compilador.clone(), outra.clone()]), [do_motor.clone(), outra]);
         assert!(do_motor.e_o_mesmo(&do_compilador));

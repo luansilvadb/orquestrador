@@ -221,7 +221,7 @@ fn a_ferramenta_roda_sozinha_e_so_quando_o_codigo_muda(cx: &mut TestAppContext) 
             let lugares = vec![Lugar { arquivo: "src/main.rs".into(), linha }];
             Item { etapa, nome: nome.into(), lugares, nota: String::new(), ferramenta: Some(ferramenta) }
         };
-        if ferramenta == Ferramenta::Compilador {
+        if ferramenta == Ferramenta::Rustc {
             // A que o motor também acha é uma linha só.
             return Ok(vec![item(Etapa::Apagar, "morta", 2), item(Etapa::Apagar, "escondida", 9)]);
         }
@@ -238,7 +238,7 @@ fn a_ferramenta_roda_sozinha_e_so_quando_o_codigo_muda(cx: &mut TestAppContext) 
     assert_eq!(rodadas(), 1, "nada mudou");
     clicar(vcx, "saude-tudo");
     let copiado = eventos.borrow().last().cloned();
-    assert!(matches!(&copiado, Some(EventoSaude::Copiar { partida, .. }) if partida.verificadas == [Ferramenta::Compilador, Ferramenta::Clippy]), "{copiado:?}");
+    assert!(matches!(&copiado, Some(EventoSaude::Copiar { partida, .. }) if partida.verificadas == [Ferramenta::Rustc, Ferramenta::Clippy]), "{copiado:?}");
 
     // Mudou: espera parar de mudar, e o motivo da falha vai para baixo da lista.
     projeto.escrever("src/main.rs", "fn main() { ;\n}\n");

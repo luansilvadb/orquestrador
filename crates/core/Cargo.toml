@@ -20,7 +20,7 @@ tree-sitter = "0.27.3"
 tree-sitter-rust = "0.24.2"
 tree-sitter-go = "0.25.0"
 tree-sitter-typescript = "0.23.2"
-# Confere o fallow que a Saúde baixa (`ide/saude/fallow`).
+# Confere os programas que a Saúde baixa (`ide/saude/baixado`).
 sha2 = "0.11"
 # Respostas HTTP de mídia com Range (`ide::files::serve_stream`).
 http = "1"

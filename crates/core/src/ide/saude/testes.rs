@@ -38,7 +38,7 @@ fn a_lista_vem_na_ordem_das_etapas_e_cada_item_sai_quando_e_feito() {
     ];
     assert_eq!(linhas(&r), esperado);
     assert_eq!((r.decisoes, r.tem_testes, r.linguagem_suportada(), r.ressalvas.len()), (15, false, true, 0));
-    assert_eq!(r.ferramentas.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [Ferramenta::Compilador, Ferramenta::Clippy]);
+    assert_eq!(r.ferramentas.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [Ferramenta::Rustc, Ferramenta::Clippy]);
 
     // Nada mudou: nada é relido, e a resposta é a mesma.
     let de_novo = motor.analisar(|_, _| {}).unwrap();
@@ -157,9 +157,9 @@ fn as_ferramentas_rodam_onde_comeca_o_projeto_e_so_quando_muda_o_que_elas_leem()
     assert_eq!(assinaturas("leia.md"), antes);
     assert_eq!(assinaturas("cmd/main.go"), antes);
     let com_ts = assinaturas("web/src/a.ts");
-    assert!(com_ts[0] != antes[0] && com_ts[1..] == antes[1..]);
+    assert!(com_ts[0] != antes[0] && com_ts[1] != antes[1] && com_ts[2..] == antes[2..]);
     let com_rs = assinaturas("motor/src/main.rs");
-    assert!(com_rs[0] == com_ts[0] && com_rs[1] != com_ts[1] && com_rs[2] != com_ts[2]);
+    assert!(com_rs[..2] == com_ts[..2] && com_rs[2] != com_ts[2] && com_rs[3] != com_ts[3]);
 }
 
 #[test]
