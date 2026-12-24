@@ -32,10 +32,17 @@ impl Drop for Tmp {
     }
 }
 
+/// Tenta de novo uma vez: com a máquina no limite, o Windows às vezes não abre por um instante uma pasta que existe, e o
+/// `create_dir_all` falha por ela já existir.
 fn arquivo(raiz: &Path, rel: &str, texto: &str) {
     let p = raiz.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, texto).unwrap();
+    let gravar = || std::fs::create_dir_all(p.parent().unwrap()).and_then(|()| std::fs::write(&p, texto));
+    gravar()
+        .or_else(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            gravar()
+        })
+        .unwrap();
 }
 
 /// A árvore de exemplo, sem Git.
@@ -203,6 +210,13 @@ impl Mesa {
     fn eventos(&mut self) -> Vec<EventoArvore> {
         std::mem::take(&mut *self.eventos.borrow_mut())
     }
+}
+
+/// Abre a pasta sem compartilhar: ela continua lá, mas ninguém lê o que tem dentro até soltar.
+fn travar_pasta(p: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).unwrap()
 }
 
 /// Abre o arquivo sem compartilhar: mover ou apagar falha até soltar.
@@ -628,6 +642,31 @@ fn pasta_grande_desenha_so_o_visivel_e_revelar_rola(cx: &mut TestAppContext) {
     m.esperar();
     assert!(m.tem("grande/item-419.md"), "Revelar rola até o item");
     assert_eq!(m.selecao(), ["grande/item-419.md"]);
+}
+
+/// A pasta que existe mas não se deixa ler por um instante continua aberta; a que saiu do disco fecha.
+#[gpui_kit::test]
+fn pasta_aberta_que_nao_se_le_por_um_instante_continua_aberta(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("presa");
+    exemplo(&tmp.0);
+    let mut m = montar(cx, &tmp.0);
+    m.expandir(&["docs"]);
+    // A janela de teste não tem foco: a rodada é a de 10 s.
+    let rodada = |m: &mut Mesa| {
+        m.cx.executor().advance_clock(Duration::from_secs(11));
+        m.esperar();
+    };
+    let presa = travar_pasta(&tmp.0.join("docs"));
+    assert!(std::fs::read_dir(tmp.0.join("docs")).is_err(), "o teste não prendeu a pasta");
+    rodada(&mut m);
+    assert!(m.tem("docs/apagado.md"), "a pasta presa fechou sozinha");
+    drop(presa);
+    arquivo(&tmp.0, "docs/novo.md", "");
+    rodada(&mut m);
+    assert!(m.tem("docs/novo.md"), "solta, a pasta volta a ser lida");
+    std::fs::remove_dir_all(tmp.0.join("docs")).unwrap();
+    rodada(&mut m);
+    assert!(!m.tem("docs") && !m.tem("docs/novo.md"), "a que saiu do disco sai da árvore");
 }
 
 #[gpui_kit::test]

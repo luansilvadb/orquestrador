@@ -77,6 +77,12 @@ impl Arvore {
         self.filhos.get(dir).is_some_and(|l| l.iter().any(|e| !e.dir && e.name == nome))
     }
 
+    /// Pasta na lista lida da pasta de cima.
+    pub fn tem_pasta(&self, caminho: &str) -> bool {
+        let (dir, nome) = dividir(caminho);
+        self.filhos.get(dir).is_some_and(|l| l.iter().any(|e| e.dir && e.name == nome))
+    }
+
     /// Fecha a pasta e as de dentro; a lista guardada fica para a próxima abertura.
     pub fn fechar(&mut self, caminho: &str) {
         self.abertas.retain(|p| resto_sob(caminho, p).is_none());
@@ -92,7 +98,8 @@ impl Arvore {
     }
 
     /// Aplica as respostas de uma consulta (uma por caminho, na ordem pedida) às pastas que continuam abertas: a que
-    /// fechou durante a consulta não se aplica, e a que não abre mais sai da árvore. Devolve se algo mudou.
+    /// fechou durante a consulta não se aplica. A que não se deixou ler só sai da árvore se a de cima já não a tem: ainda
+    /// lá, a falha é de um instante, e ela fica com a lista anterior até a consulta seguinte. Devolve se algo mudou.
     pub fn aplicar(&mut self, caminhos: &[String], resultados: &[Result<Vec<Entry>, String>]) -> bool {
         let abertas_antes = self.abertas.clone();
         let mut mudou = false;
@@ -110,6 +117,7 @@ impl Arvore {
                 }
             } else if abertas_antes.contains(caminho) {
                 match r {
+                    Err(_) if self.tem_pasta(caminho) => {}
                     Err(_) => {
                         self.tirar(caminho);
                         mudou = true;
@@ -587,15 +595,31 @@ mod testes {
     }
 
     #[test]
-    fn aplicar_ignora_fechada_e_tira_a_que_falhou() {
+    fn aplicar_ignora_fechada_e_tira_a_que_sumiu() {
         let mut a = exemplo();
         a.abertas = vec!["docs".into()];
         let caminhos = vec!["".to_string(), "docs".into(), "src".into()];
-        let mudou = a.aplicar(&caminhos, &[Ok(vec![e("docs", true)]), Err("sumiu".into()), Ok(vec![e("x", false)])]);
+        let mudou = a.aplicar(&caminhos, &[Ok(vec![e("src", true)]), Err("sumiu".into()), Ok(vec![e("x", false)])]);
         assert!(mudou);
-        assert!(!a.aberta("docs") && !a.filhos.contains_key("docs"), "a que não abre sai");
+        assert!(!a.aberta("docs") && !a.filhos.contains_key("docs"), "a que saiu da de cima sai");
         assert!(!a.filhos.contains_key("src"), "a fechada não recebe lista");
-        assert!(!a.aplicar(&["".into()], &[Ok(vec![e("docs", true)])]), "mesma lista não muda");
+        assert!(!a.aplicar(&["".into()], &[Ok(vec![e("src", true)])]), "mesma lista não muda");
+    }
+
+    #[test]
+    fn a_que_nao_se_le_mas_continua_na_de_cima_fica_como_estava() {
+        let caminhos = vec!["".to_string(), "docs".into()];
+        let presa = || Err("presa".to_string());
+        let mut a = exemplo();
+        a.abertas = vec!["docs".into()];
+        a.filhos.insert(String::new(), vec![e("docs", true)]);
+        let antes = a.clone();
+        assert!(!a.aplicar(&caminhos, &[Ok(vec![e("docs", true)]), presa()]), "nada mudou");
+        assert!(!a.aplicar(&caminhos, &[presa(), presa()]), "nem com a raiz presa junto");
+        assert_eq!(a, antes);
+        // Um arquivo com o nome dela no lugar: a pasta sumiu.
+        assert!(a.aplicar(&caminhos, &[Ok(vec![e("docs", false)]), presa()]));
+        assert!(!a.aberta("docs"));
     }
 
     #[test]

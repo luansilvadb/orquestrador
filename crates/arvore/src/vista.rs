@@ -621,7 +621,8 @@ impl Explorador {
         }
     }
 
-    /// Resultado da leitura de uma pasta pedida para abrir: abre já com o conteúdo, ou tira da árvore a que sumiu.
+    /// Resultado da leitura de uma pasta pedida para abrir: abre já com o conteúdo, ou tira da árvore a que sumiu. A que
+    /// não se deixou ler mas continua na de cima fica como estava.
     fn aplicar_abertura(&mut self, dir: &str, r: Result<Vec<DirListing>, String>, cx: &mut Context<Self>) -> bool {
         let ok = match r {
             Ok(mut v) if !v.is_empty() => match v.remove(0) {
@@ -633,7 +634,7 @@ impl Explorador {
             },
             _ => false,
         };
-        if !ok {
+        if !ok && !self.arvore.tem_pasta(dir) {
             self.arvore.tirar(dir);
         }
         self.mudou();

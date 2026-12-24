@@ -112,7 +112,7 @@ pub fn list_many(project: &Path, rels: &[String]) -> Result<Vec<DirListing>, Str
     for rel in rels {
         valid_rel(rel)?;
     }
-    let folders: Vec<Result<Listagem, String>> = rels.iter().map(|rel| list_one(project, rel)).collect();
+    let folders: Vec<Result<Listagem, String>> = rels.iter().map(|rel| insistir(|| list_one(project, rel))).collect();
     let all: Vec<String> = folders.iter().filter_map(|f| f.as_ref().ok()).flat_map(|(_, paths)| paths.iter().cloned()).collect();
     // Fora de um repositório (ou sem Git) o check-ignore falha, e nada fica apagado.
     let ignored = crate::proc::git_ignorados(project, &all).unwrap_or_default();
@@ -123,6 +123,22 @@ pub fn list_many(project: &Path, rels: &[String]) -> Result<Vec<DirListing>, Str
             Err(message) => DirListing::Error { message },
         })
         .collect())
+}
+
+/// Quantas vezes se lê a pasta que não abre, com `PAUSA` entre elas.
+const LEITURAS: u32 = 3;
+const PAUSA: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Lê de novo por um instante o que falhou: com a máquina no limite ou outro programa com a pasta presa, o Windows às
+/// vezes não abre uma pasta que está lá.
+fn insistir<T>(mut ler: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 1..LEITURAS {
+        if let Ok(lido) = ler() {
+            return Ok(lido);
+        }
+        std::thread::sleep(PAUSA);
+    }
+    ler()
 }
 
 /// Marca as entradas que o `check-ignore` apontou, na mesma ordem dos caminhos.
@@ -1313,6 +1329,22 @@ src/gerado/
         assert_eq!(entries(1), [("b.txt", false), ("c.log", true)].map(|(n, i)| (n.to_string(), i)));
         assert!(matches!(&listings[2], DirListing::Error { message } if message == "Pasta não encontrada: nao-existe"));
         assert_eq!(list_many(root, &["sub/..".into()]).unwrap_err(), "Caminho fora do projeto: sub/..");
+    }
+
+    #[test]
+    fn a_leitura_que_falha_por_um_instante_se_repete() {
+        let mut vezes = 0;
+        let passa_na = |n: u32, vezes: &mut u32| {
+            insistir(|| {
+                *vezes += 1;
+                if *vezes < n { Err(format!("falha {vezes}")) } else { Ok(*vezes) }
+            })
+        };
+        assert_eq!(passa_na(1, &mut vezes), Ok(1), "a que abre se lê uma vez só");
+        vezes = 0;
+        assert_eq!(passa_na(LEITURAS, &mut vezes), Ok(LEITURAS));
+        vezes = 0;
+        assert_eq!(passa_na(LEITURAS + 1, &mut vezes), Err(format!("falha {LEITURAS}")), "desiste com o último motivo");
     }
 
     #[test]
