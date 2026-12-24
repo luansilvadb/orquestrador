@@ -116,7 +116,7 @@ mod testes {
         let mut p = Pedido::novo(Ferramenta::Clippy);
         assert!(p.deve_rodar(1), "a primeira vez é já");
         p.rodando = true;
-        assert_eq!(p.observacao().as_deref(), Some("POLIR: verificando…"));
+        assert_eq!(p.observacao().as_deref(), Some("POLIR em Rust: verificando…"));
         assert!(!p.deve_rodar(2) && !p.deve_rodar(2), "uma por vez");
         (p.rodando, p.feita) = (false, Some((1, Ok(vec![item(Etapa::Polir)]))));
         assert_eq!((p.itens().len(), p.observacao()), (1, None));
@@ -125,6 +125,6 @@ mod testes {
         assert!(p.deve_rodar(3));
         p.feita = Some((3, Err("o projeto não compila".into())));
         assert!(!p.deve_rodar(3), "sem mudança, a resposta seria a mesma");
-        assert_eq!((p.itens().len(), p.observacao().as_deref()), (0, Some("POLIR não verificado: o projeto não compila.")));
+        assert_eq!((p.itens().len(), p.observacao().as_deref()), (0, Some("POLIR em Rust não verificado: o projeto não compila.")));
     }
 }

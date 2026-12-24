@@ -12,8 +12,8 @@ const NUNCA_LIDO: &str = "preenchido e nunca lido";
 pub(super) struct No {
     pub nome: String,
     pub lugar: Lugar,
-    /// Se é um campo: dar valor a ele não é precisar dele.
-    pub campo: bool,
+    /// Se é um campo, o tipo em que está. Dar valor a ele não é precisar dele.
+    pub campo_de: Option<usize>,
     pub de_teste: bool,
     /// O programa começa nele, ou alguém que não se vê pode usá-lo.
     pub comeco: bool,
@@ -49,16 +49,16 @@ impl Grafo {
 
         let usados_por = |i: usize| self.nos[i].usa.iter().copied().filter(move |&usado| usado != i);
         let pelos_testes: HashSet<usize> = todos().filter(|&i| self.nos[i].de_teste).flat_map(usados_por).collect();
-        // O campo de um tipo que ninguém cria não é a tarefa: o tipo é que sobra.
         let preenchidos: HashSet<usize> = vivos.iter().flat_map(|&i| &self.nos[i].preenche).copied().collect();
-        let e_tarefa = |i: &usize| !self.nos[*i].campo || (preenchidos.contains(i) && !pelos_testes.contains(i));
+        // O campo de um tipo que ninguém usa não é a tarefa: o tipo é que sobra.
+        let e_tarefa = |i: &usize| self.nos[*i].campo_de.is_none_or(|tipo| vivos.contains(&tipo) && !pelos_testes.contains(i));
         let candidatos = mortos.iter().copied().filter(e_tarefa).collect();
         let testes = self.o_que_os_testes_alcancam(&mortos, cita);
         let mut saem: Vec<usize> = self.so_os_que_podem_sair(&mortos, candidatos, &testes).into_iter().collect();
         saem.sort_unstable();
         let por_eles: HashSet<usize> = saem.iter().copied().flat_map(usados_por).collect();
         let nota = |i: usize| match (pelos_testes.contains(&i), por_eles.contains(&i)) {
-            _ if self.nos[i].campo => NUNCA_LIDO,
+            _ if preenchidos.contains(&i) => NUNCA_LIDO,
             (true, _) => SO_OS_TESTES,
             (_, true) => SO_O_QUE_SAI,
             _ => NINGUEM_USA,

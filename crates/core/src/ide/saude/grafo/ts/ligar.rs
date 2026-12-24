@@ -1,13 +1,13 @@
 //! O que o compilador respondeu, ligado ao que há em cada arquivo: daqui sai o grafo.
-use super::pontos::{Citado, Como, Fonte, Modulo, Papel, Traz};
-use crate::ide::files;
+use super::pontos::{de_nome, Citado, Como, Fonte, Modulo, Papel, Ponto, Traz};
+use super::tipos::Bibliotecas;
 use crate::ide::saude::caminho::{ate_a_raiz, nome_de, pasta_de};
 use crate::ide::saude::fallow::Imports;
+use crate::ide::saude::grafo::citados_em;
 use crate::ide::saude::grafo::julgar::{alcancados, Grafo, No};
 use crate::ide::saude::grafo::lsp::{Alvo, Conversa, Falha};
-use crate::ide::saude::leitura::{em_paralelo, ler};
 use crate::ide::saude::lingua::Lingua;
-use crate::ide::saude::{Ferramenta, Item, Lugar, TETO_DO_TEXTO};
+use crate::ide::saude::{Ferramenta, Item, Lugar};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -44,6 +44,10 @@ pub(super) struct Ligacoes<'a> {
     pacotes: Vec<String>,
     /// Se o programa, e se os testes, trazem inteiro um arquivo que não se sabe qual é.
     traz_qualquer: [bool; 2],
+    /// Quem do programa traz um módulo que não é do projeto, e o caminho dele.
+    de_bibliotecas: Vec<(usize, String)>,
+    /// Os arquivos do programa que alguém de fora traz, ou roda.
+    comecam: HashSet<usize>,
 }
 
 impl<'a> Ligacoes<'a> {
@@ -51,7 +55,7 @@ impl<'a> Ligacoes<'a> {
         let no = |nome: &str, fonte: &Fonte, linha: u32, comeco: bool, de_teste: bool| No {
             nome: nome.into(),
             lugar: Lugar { arquivo: fonte.caminho.clone(), linha },
-            campo: false,
+            campo_de: None,
             de_teste,
             comeco,
             visto: true,
@@ -62,8 +66,9 @@ impl<'a> Ligacoes<'a> {
         let (mut primeiro, mut exporta) = (Vec::with_capacity(fontes.len()), vec![HashSet::new(); fontes.len()]);
         let mut por_nome: HashMap<&str, Vec<usize>> = HashMap::new();
         for (arquivo, fonte) in fontes.iter().enumerate() {
-            primeiro.push(nos.len());
-            for ponto in &fonte.pontos {
+            let daqui = nos.len();
+            primeiro.push(daqui);
+            for (i, ponto) in fonte.pontos.iter().enumerate() {
                 if ponto.papel != Papel::Teste {
                     por_nome.entry(&ponto.nome).or_default().push(nos.len());
                 }
@@ -73,6 +78,15 @@ impl<'a> Ligacoes<'a> {
                 let mut novo = no(&ponto.nome, fonte, ponto.linha, ponto.papel == Papel::Fica, fonte.de_teste);
                 // O que o arquivo de teste prepara vale para cada teste dele.
                 novo.usa.extend((ponto.papel == Papel::Teste).then_some(arquivo));
+                if let Some(membro) = ponto.membro {
+                    let classe = daqui + membro.classe;
+                    novo.nome = format!("{}.{}", nos[classe].nome, ponto.nome);
+                    novo.campo_de = membro.campo.then_some(classe);
+                    novo.usa.insert(classe);
+                    if membro.nasce_preenchido && membro.campo {
+                        nos[classe].preenche.insert(daqui + i);
+                    }
+                }
                 nos.push(novo);
             }
         }
@@ -86,6 +100,8 @@ impl<'a> Ligacoes<'a> {
             traz: vec![HashSet::new(); fontes.len()],
             publicos: HashSet::new(),
             pacotes: Vec::new(),
+            de_bibliotecas: Vec::new(),
+            comecam: HashSet::new(),
             traz_qualquer: [false, true].map(|de_teste| fontes.iter().any(|f| f.traz_qualquer && f.de_teste == de_teste)),
             exporta,
             nos,
@@ -109,13 +125,7 @@ impl<'a> Ligacoes<'a> {
     fn procurar_noutros_textos(&mut self, dir: &Path, arquivos: &[String]) -> Result<(), String> {
         let lidos: HashSet<&str> = self.fontes.iter().map(|f| f.caminho.as_str()).collect();
         let outros: Vec<&String> = arquivos.iter().filter(|a| !lidos.contains(a.as_str()) && Ferramenta::Tsc.le(a)).collect();
-        let base = files::base_projeto(dir);
-        let citados = em_paralelo(&outros, |rel| {
-            let texto = ler(dir, &base, rel, TETO_DO_TEXTO).unwrap_or_default();
-            let palavras = texto.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'));
-            palavras.filter_map(|p| self.por_nome.get(p)).flatten().copied().collect::<HashSet<usize>>()
-        }, |_| {})?;
-        for i in citados.into_iter().flatten() {
+        for i in citados_em(dir, &outros, &self.por_nome)? {
             self.nos[i].comeco = true;
         }
         Ok(())
@@ -151,8 +161,13 @@ impl<'a> Ligacoes<'a> {
             }
         }
         let so_declara = |i: &usize| self.fontes[*i].so_declara;
+        let de_teste = self.fontes[arquivo].de_teste;
         let achou = if do_projeto.is_empty() { !self.pode_ser_daqui(modulo, alvos) } else { !do_projeto.iter().any(so_declara) };
-        self.traz_qualquer[usize::from(self.fontes[arquivo].de_teste)] |= !achou && modulo.traz == Traz::Tudo;
+        self.traz_qualquer[usize::from(de_teste)] |= !achou && modulo.traz == Traz::Tudo;
+        let de_biblioteca = !modulo.caminho.starts_with(['.', '/']) && e_de_codigo(&modulo.caminho);
+        if do_projeto.is_empty() && !de_teste && modulo.traz != Traz::Nada && de_biblioteca {
+            self.de_bibliotecas.push((arquivo, modulo.caminho.clone()));
+        }
     }
 
     /// Marca o que se usa de fora do que está escrito aqui.
@@ -164,7 +179,9 @@ impl<'a> Ligacoes<'a> {
         for i in do_programa {
             if imports.comecos.contains(&self.fontes[i].caminho) || self.publicos.contains(&i) {
                 de_fora.extend(self.tudo_de(i));
+                self.comecam.insert(i);
             } else if !importados.contains(&i) {
+                self.comecam.insert(i);
                 // Quem o traz usa um atalho que o compilador não entende, ou o acha pela pasta. O fallow pode saber quem é.
                 de_fora.extend(self.tudo_de(i).into_iter().filter(|no| !sem_uso(no)));
             }
@@ -177,15 +194,112 @@ impl<'a> Ligacoes<'a> {
     /// Pergunta de quem é cada nome que o programa cita, dos que se julgam.
     pub(super) fn programa(&mut self, conversa: &Conversa) -> Result<(), Falha> {
         let do_programa: Vec<usize> = (0..self.fontes.len()).filter(|&i| !self.fontes[i].de_teste).collect();
-        let comeco: Vec<bool> = self.nos.iter().map(|no| no.comeco).collect();
-        self.nomes(conversa, &do_programa, |citado, deste_nome| citado.como != Como::Exporta && deste_nome.iter().any(|&i| !comeco[i]))
+        // Do que já se sabe que fica, só interessa a classe de quem outra herda.
+        let maes: HashSet<&str> = self.fontes.iter().flat_map(|f| f.maes.values()).flatten().map(String::as_str).collect();
+        let interessa: Vec<bool> = self.nos.iter().map(|no| !no.comeco || maes.contains(no.nome.as_str())).collect();
+        self.nomes(conversa, &do_programa, |citado, deste_nome| citado.como != Como::Exporta && deste_nome.iter().any(|&i| interessa[i]))
+    }
+
+    /// Os módulos que o programa traz de fora do projeto.
+    pub(super) fn de_bibliotecas(&self) -> impl Iterator<Item = &str> {
+        self.de_bibliotecas.iter().map(|(_, caminho)| caminho.as_str())
+    }
+
+    /// Liga cada classe aos métodos públicos que alguém pode chamar nela sem que se veja: um objeto serve para tudo o que pede a
+    /// forma dele.
+    pub(super) fn ligar_membros(&mut self, conversa: &Conversa, bibliotecas: &Bibliotecas) -> Result<(), Falha> {
+        let pedidos: HashSet<&str> = self.fontes.iter().flat_map(|f| &f.pedidos).chain(&bibliotecas.pedidos).map(String::as_str).collect();
+        let mut classes: HashMap<&str, HashSet<(usize, usize)>> = HashMap::new();
+        for (arquivo, fonte) in self.fontes.iter().enumerate() {
+            for (classe, nome) in &fonte.das_classes {
+                classes.entry(nome).or_default().insert((arquivo, *classe));
+            }
+        }
+        let (entregues, sem_tipos) = (self.entregues(conversa)?, self.perto_de_uma_sem_tipos(bibliotecas));
+        for (arquivo, fonte) in self.fontes.iter().enumerate() {
+            for (i, ponto) in fonte.pontos.iter().enumerate() {
+                let Some(membro) = ponto.membro.filter(|m| !m.privado) else { continue };
+                let (classe, nome) = (self.primeiro[arquivo] + membro.classe, ponto.nome.as_str());
+                if entregues.contains(&classe) || sem_tipos.contains(&arquivo) || pedidos.contains(nome) || classes[nome].len() > 1 || self.herda_de_fora(classe) {
+                    self.nos[classe].usa.insert(self.primeiro[arquivo] + i);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// O que vai parar na mão de quem está de fora, que chama nele o que quiser: o que o tipo do que se exporta diz.
+    fn entregues(&self, conversa: &Conversa) -> Result<HashSet<usize>, Falha> {
+        let (mut entregues, mut perguntas) = (HashSet::new(), Vec::new());
+        for &arquivo in &self.comecam {
+            let exportados = self.tudo_de(arquivo);
+            if self.publicos.contains(&arquivo) {
+                // Quem usa o pacote chega a tudo o que ele devolve.
+                entregues.extend(alcancados(&self.nos, exportados.into_iter().chain([arquivo])));
+                continue;
+            }
+            perguntas.extend(self.fontes[arquivo].exportados.iter().map(|&byte| (arquivo, self.fontes[arquivo].posicao(byte))));
+            perguntas.extend(exportados.into_iter().map(|no| {
+                let (arquivo, ponto) = self.ponto(no);
+                (arquivo, self.fontes[arquivo].posicao(ponto.nome_em))
+            }));
+        }
+        let tipos = conversa.tipos(&perguntas)?;
+        let ditos = tipos.iter().flat_map(|tipo| tipo.split(|c| !de_nome(c)));
+        let mut falta: Vec<usize> = ditos.filter_map(|nome| self.por_nome.get(nome)).flatten().copied().collect();
+        while let Some(no) = falta.pop() {
+            if entregues.insert(no) && self.ponto(no).1.so_tipo {
+                falta.extend(self.nos[no].usa.iter().filter(|&&usado| usado >= self.fontes.len()));
+            }
+        }
+        Ok(entregues)
+    }
+
+    /// Se a classe herda de uma que não é do projeto, que pode chamar o que os tipos dela não dizem: o navegador chama o
+    /// `connectedCallback` de um `HTMLElement`.
+    fn herda_de_fora(&self, classe: usize) -> bool {
+        let (mut classe, mut vistas) = (classe, HashSet::new());
+        while vistas.insert(classe) {
+            let (arquivo, _) = self.ponto(classe);
+            let mae = match self.fontes[arquivo].maes.get(&(classe - self.primeiro[arquivo])) {
+                Some(None) => return false,
+                Some(Some(mae)) => self.por_nome.get(mae.as_str()),
+                None => None,
+            };
+            let Some(mae) = mae.and_then(|deste_nome| deste_nome.iter().find(|no| self.nos[classe].usa.contains(no))) else { return true };
+            classe = *mae;
+        }
+        true
+    }
+
+    /// O arquivo e o ponto de um nó que não é um arquivo.
+    fn ponto(&self, no: usize) -> (usize, &'a Ponto) {
+        let arquivo = self.primeiro.partition_point(|&primeiro| primeiro <= no) - 1;
+        (arquivo, &self.fontes[arquivo].pontos[no - self.primeiro[arquivo]])
+    }
+
+    /// Os arquivos a que chega uma biblioteca que não se sabe o que pede: os que têm algum caminho de imports até quem a traz.
+    fn perto_de_uma_sem_tipos(&self, bibliotecas: &Bibliotecas) -> HashSet<usize> {
+        let mut vizinhos: Vec<Vec<usize>> = vec![Vec::new(); self.fontes.len()];
+        for (i, trazidos) in self.traz.iter().enumerate().filter(|(i, _)| !self.fontes[*i].de_teste) {
+            for &trazido in trazidos {
+                vizinhos[i].push(trazido);
+                vizinhos[trazido].push(i);
+            }
+        }
+        let mut falta: Vec<usize> = self.de_bibliotecas.iter().filter(|(_, caminho)| !bibliotecas.conhece(caminho)).map(|(i, _)| *i).collect();
+        let mut perto: HashSet<usize> = falta.iter().copied().collect();
+        while let Some(i) = falta.pop() {
+            falta.extend(vizinhos[i].iter().filter(|v| perto.insert(**v)));
+        }
+        perto
     }
 
     /// Pergunta de quem é cada nome dos testes que podem alcançar algo que o programa não alcança: deles se quer saber tudo.
     pub(super) fn testes(&mut self, conversa: &Conversa) -> Result<(), Falha> {
         let vivos = alcancados(&self.nos, (0..self.nos.len()).filter(|&i| self.nos[i].comeco && !self.nos[i].de_teste));
         let morto = |i: &usize| !vivos.contains(i) && !self.nos[*i].de_teste;
-        let nomes: HashSet<&str> = (0..self.nos.len()).filter(morto).map(|i| self.nos[i].nome.as_str()).collect();
+        let nomes: HashSet<&str> = (0..self.nos.len()).filter(morto).map(|i| self.nos[i].nome.rsplit('.').next().unwrap_or_default()).collect();
         let cita = |f: &Fonte| f.citados.iter().any(|c| nomes.contains(&f.texto[c.trecho.clone()]));
         let usa = |i: usize| (i..=i).chain(self.primeiro[i]..self.primeiro[i] + self.fontes[i].pontos.len()).any(|no| self.nos[no].usa.iter().any(morto));
         let de_teste: Vec<usize> = (0..self.fontes.len()).filter(|&i| self.fontes[i].de_teste).collect();
@@ -240,11 +354,16 @@ impl<'a> Ligacoes<'a> {
             self.exporta[arquivo].extend(donos);
             return;
         }
+        let de = self.no_em(arquivo, citado.trecho.start);
+        if sabe && citado.preenche {
+            let (campos, outros): (Vec<usize>, Vec<usize>) = donos.into_iter().partition(|&i| self.nos[i].campo_de.is_some());
+            self.nos[de].preenche.extend(campos);
+            donos = outros;
+        }
         // Pode ser qualquer um com este nome, também quando se traz um arquivo que não se sabe qual é.
         if !sabe || self.traz_qualquer[usize::from(self.fontes[arquivo].de_teste)] {
             donos.extend(&self.por_nome[&self.fontes[arquivo].texto[citado.trecho.clone()]]);
         }
-        let de = self.no_em(arquivo, citado.trecho.start);
         self.nos[de].usa.extend(donos);
     }
 
@@ -254,9 +373,8 @@ impl<'a> Ligacoes<'a> {
         if let Some(alvo) = alvos.first() {
             return matches!(self.dono(alvo), Dono::NaoSabe);
         }
-        let de_codigo = !nome_de(caminho).contains('.') || Lingua::de(caminho).is_some();
         let do_projeto = caminho.starts_with(['.', '/', '~', '#']) || caminho.starts_with("@/") || self.de_um_pacote_daqui(caminho);
-        do_projeto && de_codigo
+        do_projeto && e_de_codigo(caminho)
     }
 
     fn de_um_pacote_daqui(&self, caminho: &str) -> bool {
@@ -300,6 +418,11 @@ impl<'a> Ligacoes<'a> {
     pub(super) fn julgar(self) -> Vec<Item> {
         Grafo { nos: self.nos, ferramenta: Ferramenta::Tsc }.julgar(|_| Vec::new())
     }
+}
+
+/// Se o caminho de um módulo pode ser de código: `./estilo.css` não é.
+fn e_de_codigo(caminho: &str) -> bool {
+    !nome_de(caminho).contains('.') || Lingua::de(caminho).is_some()
 }
 
 /// Se o pacote é feito para outros o usarem: o que o npm pede para publicar, sem o `private` que o proíbe, e o que se importa dele.

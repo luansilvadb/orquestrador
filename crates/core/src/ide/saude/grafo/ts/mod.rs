@@ -2,18 +2,22 @@
 //! ele está, com ou sem `tsconfig.json`, e diz de quem é cada nome.
 //!
 //! O que ele pode não ter visto é o nome de um valor sem tipo, o que está escrito dentro de um texto, os arquivos que ele não lê
-//! (`.vue`, `.html`, `.json`) e o que alguém de fora traz pelo nome do arquivo. As classes se julgam inteiras: um objeto serve
-//! para tudo o que pede a forma dele, e o compilador não diz quem chama cada método.
+//! (`.vue`, `.html`, `.json`) e o que alguém de fora traz pelo nome do arquivo. Um objeto serve para tudo o que pede a forma
+//! dele: o método público fica se algum tipo, daqui ou de uma biblioteca, pede um com o mesmo nome, e se o objeto vai parar na
+//! mão de quem está de fora. E o campo público que guarda um dado não se julga: `JSON.stringify` o lê sem dizer o nome.
 mod ligar;
 mod pontos;
+mod tipos;
 
 use super::lsp::{Aberto, Servidor};
+use super::metade_dos_nucleos;
 use crate::ide::files;
 use crate::ide::saude::baixado::Pacote;
 use crate::ide::saude::{fallow, Item};
 use crate::proc;
 use ligar::Ligacoes;
 use serde_json::json;
+use tipos::Bibliotecas;
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,10 +37,14 @@ pub(in crate::ide::saude) fn rodar(dir: &Path, raizes: &[&str], arquivos: &[Stri
     let fontes = pontos::ler(dir, arquivos)?;
     let mut ligacoes = Ligacoes::novas(dir, &fontes, arquivos)?;
 
-    let mut comando = proc::quiet(&TYPESCRIPT.programa()?.to_string_lossy());
-    // Metade dos núcleos: o usuário segue trabalhando.
-    let nucleos = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-    comando.args(["--lsp", "--stdio"]).env("GOMAXPROCS", nucleos.to_string());
+    let programa = TYPESCRIPT.programa()?;
+    let tsc = || {
+        let mut comando = proc::quiet(&programa.to_string_lossy());
+        comando.env("GOMAXPROCS", metade_dos_nucleos());
+        comando
+    };
+    let mut comando = tsc();
+    comando.args(["--lsp", "--stdio"]);
     // Sem isto, ele pede ao npm os tipos das bibliotecas que não os têm, e o projeto não é para sair daqui.
     let opcoes = json!({ "userPreferences": { "disableAutomaticTypeAcquisition": true, "automaticTypeAcquisitionEnabled": false } });
     let servidor = Servidor { comando, nome: "TypeScript", opcoes, prazo: PRAZO };
@@ -45,7 +53,14 @@ pub(in crate::ide::saude) fn rodar(dir: &Path, raizes: &[&str], arquivos: &[Stri
         ligacoes.modulos(conversa)?;
         ligacoes.comecar_por(&imports);
         ligacoes.programa(conversa)?;
-        ligacoes.testes(conversa)
-    })?;
+        if fontes.iter().flat_map(|f| &f.pontos).any(|p| p.membro.is_some_and(|m| !m.privado)) {
+            let nossos = fontes.iter().map(|f| f.caminho.as_str());
+            match Bibliotecas::ler(tsc, dir, nossos, ligacoes.de_bibliotecas()) {
+                Ok(bibliotecas) => ligacoes.ligar_membros(conversa, &bibliotecas)?,
+                Err(motivo) => return Ok(Err(motivo)),
+            }
+        }
+        ligacoes.testes(conversa).map(Ok)
+    })??;
     Ok(ligacoes.julgar())
 }

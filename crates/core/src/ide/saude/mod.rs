@@ -15,13 +15,17 @@ mod clippy;
 mod fallow;
 mod ferramenta;
 mod funcoes;
+mod gofix;
 mod grafo;
 mod item;
 mod leitura;
 mod lingua;
 mod mudancas;
 mod nomes;
+mod orfaos;
+mod oxlint;
 mod partida;
+mod polir;
 #[cfg(test)]
 mod testes;
 
@@ -195,8 +199,18 @@ impl Analisador {
         let ha = |de: fn(Lingua) -> bool| lidos.iter().any(|l| !l.fora && de(l.lingua));
         let de_ts = ha(Lingua::e_ts);
         let de_rust = ha(|l| l == Lingua::Rust);
+        let de_go = ha(|l| l == Lingua::Go);
         let mut ferramentas = Vec::new();
-        for (ferramenta, pedida) in [(Ferramenta::Fallow, de_ts), (Ferramenta::Tsc, de_ts), (Ferramenta::Rustc, de_rust), (Ferramenta::Clippy, de_rust)] {
+        let pedidas = [
+            (Ferramenta::Fallow, de_ts),
+            (Ferramenta::Tsc, de_ts),
+            (Ferramenta::Rustc, de_rust),
+            (Ferramenta::Go, de_go),
+            (Ferramenta::Clippy, de_rust),
+            (Ferramenta::GoFix, de_go),
+            (Ferramenta::Oxlint, de_ts),
+        ];
+        for (ferramenta, pedida) in pedidas {
             if !pedida {
                 continue;
             }
@@ -208,9 +222,6 @@ impl Analisador {
         }
         // Duas ferramentas podem cuidar do mesmo assunto.
         ressalvas.dedup();
-        if ha(|l| l == Lingua::Go) {
-            ressalvas.push(format!("{} não é verificado em Go.", Etapa::Apagar.nome()));
-        }
         Ok(Resultado {
             itens,
             ferramentas,

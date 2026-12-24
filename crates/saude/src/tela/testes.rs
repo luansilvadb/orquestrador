@@ -117,7 +117,7 @@ fn nomes(tela: &Entity<TelaSaude>, vcx: &mut VisualTestContext) -> Vec<String> {
     vcx.update(|_, cx| tela.read(cx).itens.iter().map(|i| i.nome.clone()).collect())
 }
 
-const EM_GO: &str = "APAGAR não é verificado em Go.";
+const EM_GO: &str = "APAGAR em Go não verificado: falta o go.mod.";
 
 #[gpui_kit::test]
 fn a_lista_mostra_cada_etapa_com_uma_linha_por_tarefa(cx: &mut TestAppContext) {
@@ -245,7 +245,7 @@ fn a_ferramenta_roda_sozinha_e_so_quando_o_codigo_muda(cx: &mut TestAppContext) 
     cutucar(&tela, vcx);
     cutucar(&tela, vcx);
     assert_eq!((nomes(&tela, vcx), rodadas()), (["morta", "escondida"].map(String::from).to_vec(), 2));
-    assert!(desenhou(vcx, &["POLIR não verificado: o projeto não compila."]));
+    assert!(desenhou(vcx, &["POLIR em Rust não verificado: o projeto não compila."]));
 
     // Reabrir a rota tenta de novo o que falhou.
     ativar(&tela, vcx, true, false);

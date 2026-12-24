@@ -1,4 +1,4 @@
-//! Quem usa quem em Rust: numa cópia do projeto, cada função, constante e campo leva uma marca de obsoleto, e o compilador avisa
+//! Quem usa quem em Rust: numa cópia do projeto, cada função, constante, tipo e campo leva uma marca de obsoleto, e o compilador avisa
 //! em cada lugar que os usa. O que ele pode não ter visto é o que só compila noutro sistema ou com outra configuração.
 mod compilador;
 mod copia;
@@ -10,7 +10,7 @@ pub use compilador::compilar;
 
 use crate::ide::saude::apagar::Pacotes;
 use crate::ide::saude::cargo::{self, Aviso, Projeto, Trecho};
-use crate::ide::saude::Item;
+use crate::ide::saude::{orfaos, Ferramenta, Item};
 use copia::Copia;
 use ligar::{Ligacoes, Uso, Visto};
 use std::path::Path;
@@ -32,8 +32,11 @@ pub(in crate::ide::saude) fn rodar(dir: &Path, raiz: &str, arquivos: &[String]) 
     for aviso in cargo::avisos(&saida) {
         anotar(&mut ligacoes, &aviso, &copia);
     }
+    let mut itens = orfaos::itens(dir, arquivos, ligacoes.sem_quem_declare(), Ferramenta::Rustc)?;
+    ligacoes.ignorar(&itens);
     let mut pacotes = Pacotes::novo(dir, arquivos);
-    Ok(ligacoes.julgar(|arquivo| pacotes.so_o_projeto_usa(arquivo)))
+    itens.extend(ligacoes.julgar(|arquivo| pacotes.so_o_projeto_usa(arquivo)));
+    Ok(itens)
 }
 
 /// Guarda o que o compilador disse.

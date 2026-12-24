@@ -121,14 +121,23 @@ impl Conversa {
     /// De quem é cada nome: uma resposta por pergunta, que é o número do arquivo entre os abertos e a posição do nome nele. Vazia
     /// é a do que o compilador não sabe.
     pub(super) fn de_quem(&self, perguntas: &[(usize, Posicao)]) -> Result<Vec<Vec<Alvo>>, Falha> {
+        self.perguntar("textDocument/definition", perguntas, |resultado| self.alvos(resultado))
+    }
+
+    /// O tipo de cada nome, como se escreve na linguagem. Vazio é o do que o compilador não sabe.
+    pub(super) fn tipos(&self, perguntas: &[(usize, Posicao)]) -> Result<Vec<String>, Falha> {
+        self.perguntar("textDocument/hover", perguntas, |resultado| resultado["contents"]["value"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn perguntar<R: Clone + Default>(&self, metodo: &str, perguntas: &[(usize, Posicao)], ler: impl Fn(&Value) -> R) -> Result<Vec<R>, Falha> {
         for (i, (arquivo, em)) in perguntas.iter().enumerate() {
             let params = json!({ "textDocument": { "uri": self.enderecos[*arquivo] }, "position": { "line": em.linha, "character": em.coluna } });
-            self.enviar(&json!({ "jsonrpc": "2.0", "id": i, "method": "textDocument/definition", "params": params }))?;
+            self.enviar(&json!({ "jsonrpc": "2.0", "id": i, "method": metodo, "params": params }))?;
         }
-        let mut respostas = vec![Vec::new(); perguntas.len()];
+        let mut respostas = vec![R::default(); perguntas.len()];
         for _ in perguntas {
             let (i, resultado) = self.resposta()?;
-            *respostas.get_mut(i).ok_or(Falha::Fim)? = self.alvos(&resultado);
+            *respostas.get_mut(i).ok_or(Falha::Fim)? = ler(&resultado);
         }
         Ok(respostas)
     }

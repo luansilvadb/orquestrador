@@ -1,5 +1,5 @@
 //! O que há num arquivo de Rust para o compilador dizer quem usa, e o que nele o compilador pode não ver.
-use super::dados::{constante, do_tipo, ja_obsoleto};
+use super::dados::{bloco, constante, do_tipo, ja_obsoleto, so_cumpre, tipo};
 use crate::ide::files;
 use crate::ide::saude::grafo::percorrer;
 use crate::ide::saude::funcoes::{e_de_teste, marca, nome_da_chave, nome_do_atributo, palavras, ultimo_nome, Alcance, Funcao, Funcoes};
@@ -15,16 +15,18 @@ use tree_sitter::Node;
 pub(super) const COMPILADO: &str = "saude_compilado";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Tipo {
+pub(super) enum Especie {
     Funcao,
     /// Também a estática.
     Constante,
+    /// Também o trait.
+    Tipo,
     Campo,
 }
 
-/// O que se julga: uma função, uma constante ou um campo do projeto.
+/// O que se julga: uma função, uma constante, um tipo ou um campo do projeto.
 pub(super) struct Ponto {
-    pub tipo: Tipo,
+    pub especie: Especie,
     pub nome: String,
     /// A marca do nome pelo qual se chama.
     pub marca: u32,
@@ -32,17 +34,34 @@ pub(super) struct Ponto {
     pub trecho: Range<usize>,
     /// Leva a marca de obsoleta. Sem ela, não se sabe quem o usa: o trait que ele cumpre, ou o que um atributo faz com ele.
     pub marcado: bool,
+    /// Se, sem marca, só o trait que cumpre pode usá-lo.
+    pub so_cumpre: bool,
     /// Também quem depende do pacote pode usar.
     pub publico: bool,
     pub de_teste: bool,
+}
+
+/// Um `impl` ou um trait: o que está nele vive com o tipo dele.
+pub(super) struct Bloco {
+    pub trecho: Range<usize>,
+    /// Onde está o nome do tipo; no trait, o dele mesmo.
+    pub nome: Range<usize>,
+    /// O que está nele cumpre um trait, e se chama sem que se veja.
+    pub de_trait: bool,
 }
 
 /// Um arquivo de Rust do projeto.
 pub(super) struct Fonte {
     pub caminho: String,
     pub texto: String,
+    pub de_teste: bool,
     /// Na ordem do texto; o de dentro vem depois do que está em volta.
     pub pontos: Vec<Ponto>,
+    pub blocos: Vec<Bloco>,
+    /// Os arquivos que ele declara (`mod nome;`).
+    pub modulos: Vec<String>,
+    /// O compilador diz se o leu, mesmo sem nenhum ponto marcado.
+    pub no_fim: bool,
     /// Os `use …;`: trazer um nome não é usá-lo.
     pub importacoes: Vec<Range<usize>>,
     /// Onde se dá valor a um campo, ao criar o tipo ou depois: preenchê-lo não é usá-lo.
@@ -66,6 +85,7 @@ pub(super) fn ler(dir: &Path, arquivos: &[String]) -> Result<Vec<Fonte>, String>
     marcar_testes(&mut lidos);
     let de_teste: Vec<bool> = lidos.iter().map(|l| l.fora).collect();
     for ((fonte, _), de_teste) in lidas.iter_mut().zip(de_teste) {
+        fonte.de_teste = de_teste;
         for ponto in &mut fonte.pontos {
             ponto.de_teste |= de_teste;
         }
@@ -81,7 +101,11 @@ fn ler_um(caminho: &str, texto: String) -> Option<(Fonte, Funcoes)> {
     let mut fonte = Fonte {
         caminho: caminho.into(),
         texto,
+        de_teste: false,
         pontos: Vec::new(),
+        blocos: Vec::new(),
+        modulos: Vec::new(),
+        no_fim: aceita_fim,
         importacoes: Vec::new(),
         escritas: HashSet::new(),
         condicionais: Vec::new(),
@@ -95,7 +119,14 @@ fn ler_um(caminho: &str, texto: String) -> Option<(Fonte, Funcoes)> {
     percorrer(raiz, |no| {
         match no.kind() {
             "use_declaration" => fonte.importacoes.push(no.byte_range()),
-            "function_item" => fonte.pontos.extend(por_inicio.get(&no.start_byte()).map(|f| ponto_da_funcao(f, marcar && !ja_obsoleto(no, &fonte.texto)))),
+            "mod_item" if no.child_by_field_name("body").is_none() => fonte.modulos.extend(no.child_by_field_name("name").map(|n| fonte.texto[n.byte_range()].to_string())),
+            "impl_item" => fonte.blocos.extend(bloco(no)),
+            "trait_item" => {
+                fonte.blocos.extend(bloco(no));
+                fonte.pontos.extend(tipo(no, &fonte.texto, marcar));
+            }
+            "struct_item" | "enum_item" | "union_item" | "type_item" => fonte.pontos.extend(tipo(no, &fonte.texto, marcar)),
+            "function_item" => fonte.pontos.extend(por_inicio.get(&no.start_byte()).map(|f| ponto_da_funcao(f, no, &fonte.texto, marcar))),
             "const_item" | "static_item" => fonte.pontos.extend(constante(no, &fonte.texto, marcar)),
             "field_declaration" if marcar => fonte.pontos.extend(do_tipo(no, &fonte.texto)),
             "field_initializer" | "shorthand_field_initializer" => drop(fonte.escritas.insert(no.byte_range())),
@@ -109,15 +140,16 @@ fn ler_um(caminho: &str, texto: String) -> Option<(Fonte, Funcoes)> {
     Some((fonte, funcoes))
 }
 
-fn ponto_da_funcao(f: &Funcao, marcar: bool) -> Ponto {
+fn ponto_da_funcao(f: &Funcao, no: Node, texto: &str, marcar: bool) -> Ponto {
     let nome = ultimo_nome(&f.chave);
     Ponto {
-        tipo: Tipo::Funcao,
+        especie: Especie::Funcao,
         nome: nome_da_chave(&f.chave),
         marca: marca(nome),
         linha: f.linha,
         trecho: f.trecho.clone(),
-        marcado: marcar && !f.com_erro && f.alcance != Alcance::Incerto && f.chave != "main",
+        marcado: marcar && !f.com_erro && f.alcance != Alcance::Incerto && f.chave != "main" && !ja_obsoleto(no, texto),
+        so_cumpre: marcar && so_cumpre(no, texto),
         publico: f.alcance == Alcance::Publico,
         de_teste: f.de_teste,
     }

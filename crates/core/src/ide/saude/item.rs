@@ -79,7 +79,8 @@ impl Item {
 }
 
 /// O que o motor e as ferramentas acharam, na ordem das etapas; em cada uma, na ordem em que veio. O que é para apagar não
-/// aparece nas outras: seria arrumar o que vai para o lixo. O que dois acharam é um item só, o do primeiro.
+/// aparece nas outras, nem o que está num arquivo que sai inteiro aparece à parte: seria arrumar o que vai para o lixo. O que
+/// dois acharam é um item só, o do primeiro.
 pub fn em_ordem<'a>(itens: impl IntoIterator<Item = &'a Item>) -> Vec<Item> {
     let mut itens: Vec<Item> = itens.into_iter().cloned().collect();
     itens.sort_by_key(|item| item.etapa);
@@ -94,7 +95,7 @@ pub fn em_ordem<'a>(itens: impl IntoIterator<Item = &'a Item>) -> Vec<Item> {
     }
     itens.retain_mut(|item| {
         if item.etapa == Etapa::Apagar {
-            return true;
+            return item.lugares.iter().all(|l| item.nome == nome_de(&l.arquivo) || !arquivos.contains(&l.arquivo));
         }
         item.lugares.retain(|lugar| !funcoes.contains(lugar) && !arquivos.contains(&lugar.arquivo));
         item.lugares.len() >= if item.etapa == Etapa::Juntar { 2 } else { 1 }
@@ -150,13 +151,15 @@ mod testes {
         let itens = [
             item(Etapa::Apagar, "morta", &[("a.ts", 5)], "ninguém usa"),
             item(Etapa::Apagar, "velho.ts", &[("x/velho.ts", 1)], "ninguém importa"),
+            item(Etapa::Apagar, "dentroDoVelho", &[("x/velho.ts", 4)], "ninguém usa"),
             item(Etapa::Juntar, "f", &[("a.ts", 9), ("b.ts", 1), ("x/velho.ts", 3)], ""),
             item(Etapa::Juntar, "g", &[("b.ts", 7), ("x/velho.ts", 8)], ""),
             item(Etapa::Simplificar, "morta", &[("a.ts", 5)], "complexidade 20"),
             item(Etapa::Simplificar, "viva", &[("a.ts", 9)], "complexidade 20"),
         ];
-        let restam: Vec<String> = em_ordem(&itens)[2..].iter().map(|i| format!("{} {}", i.titulo(), i.resumo())).collect();
-        assert_eq!(restam, ["f ×2 a.ts:9, b.ts:1", "viva a.ts:9 · complexidade 20"]);
+        let restam: Vec<String> = em_ordem(&itens).iter().map(|i| format!("{} {}", i.titulo(), i.resumo())).collect();
+        let esperado = ["morta a.ts:5 · ninguém usa", "velho.ts velho.ts:1 · ninguém importa", "f ×2 a.ts:9, b.ts:1", "viva a.ts:9 · complexidade 20"];
+        assert_eq!(restam, esperado);
     }
 
     #[test]

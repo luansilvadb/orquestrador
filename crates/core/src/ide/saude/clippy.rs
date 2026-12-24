@@ -1,9 +1,7 @@
-//! POLIR: o que o Clippy sabe trocar por algo que faz o mesmo com menos trabalho para a máquina. Só as regras de desempenho em
-//! que a troca é certa; as de estilo ficam de fora.
+//! O que o Clippy sabe trocar em Rust.
 use super::cargo::{self, Projeto};
 use super::ferramenta::Ferramenta;
-use super::{de_terceiros, e_de_teste, Etapa, Item, Lugar};
-use std::collections::HashSet;
+use super::{polir, Item};
 use std::path::Path;
 
 /// Cada regra e a troca que ela pede: as do grupo `perf` do Clippy 0.1.100. De fora dele não entra nenhuma: o que elas poupam
@@ -64,22 +62,14 @@ pub(super) fn rodar(dir: &Path, raiz: &str, arquivos: &[String]) -> Result<Vec<I
     }))
 }
 
-/// As tarefas da saída do Cargo, na ordem dos arquivos. `caminho` acerta o de cada uma, e `None` é o que não é do projeto.
+/// As tarefas da saída do Cargo. `caminho` acerta o de cada uma, e `None` é o que não é do projeto.
 fn ler(saida: &[u8], caminho: impl Fn(&str) -> Option<String>) -> Vec<Item> {
-    // O mesmo arquivo compila na biblioteca e nos testes dela, e o aviso vem uma vez de cada.
-    let mut vistos = HashSet::new();
-    let mut itens: Vec<Item> = cargo::avisos(saida)
-        .filter_map(|aviso| {
-            let (_, troca) = REGRAS.iter().find(|(regra, _)| aviso.codigo().strip_prefix("clippy::") == Some(regra))?;
-            let trecho = aviso.trecho()?;
-            let arquivo = caminho(&trecho.file_name).filter(|a| !de_terceiros(a) && !e_de_teste(a))?;
-            let lugares = vec![Lugar { arquivo, linha: trecho.line_start }];
-            Some(Item { etapa: Etapa::Polir, nome: troca.to_string(), lugares, nota: String::new(), ferramenta: Some(Ferramenta::Clippy) })
-        })
-        .filter(|item| vistos.insert(item.clone()))
-        .collect();
-    itens.sort_by(|a, b| (&a.lugares[0].arquivo, a.lugares[0].linha).cmp(&(&b.lugares[0].arquivo, b.lugares[0].linha)));
-    itens
+    let trocas = cargo::avisos(saida).filter_map(|aviso| {
+        let (_, troca) = REGRAS.iter().find(|(regra, _)| aviso.codigo().strip_prefix("clippy::") == Some(regra))?;
+        let trecho = aviso.trecho()?;
+        Some((*troca, caminho(&trecho.file_name)?, trecho.line_start))
+    });
+    polir::itens(trocas, Ferramenta::Clippy)
 }
 
 #[cfg(test)]

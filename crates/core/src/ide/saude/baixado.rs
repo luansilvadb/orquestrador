@@ -1,5 +1,5 @@
-//! Os programas que a Saúde baixa do npm na primeira vez que precisa deles: numa versão fixa, conferida pelo SHA-512 que o npm
-//! publica, para a pasta de dados do app.
+//! Os programas que a Saúde baixa na primeira vez que precisa deles, do npm ou de onde o projeto deles os publica: numa versão
+//! fixa, conferida pelo SHA-512, para a pasta de dados do app.
 use super::ferramenta::executar;
 use crate::{platform, proc};
 use sha2::{Digest, Sha512};
@@ -19,13 +19,18 @@ pub(super) struct Pacote {
     pub programa: &'static str,
 }
 
+/// Onde a Saúde guarda os programas de que precisa.
+fn pasta() -> Result<PathBuf, String> {
+    Ok(platform::pasta_local_do_usuario().ok_or("a variável LOCALAPPDATA não está definida")?.join("orquestrador").join("ferramentas"))
+}
+
 impl Pacote {
     /// O programa. Na primeira vez, baixa-o.
     pub(super) fn programa(&self) -> Result<PathBuf, String> {
         // Um download por vez: dois projetos abertos pedem o mesmo programa.
         static BAIXANDO: Mutex<()> = Mutex::new(());
         let _baixando = BAIXANDO.lock().unwrap_or_else(PoisonError::into_inner);
-        let ferramentas = platform::pasta_local_do_usuario().ok_or("a variável LOCALAPPDATA não está definida")?.join("orquestrador").join("ferramentas");
+        let ferramentas = pasta()?;
         let deste = format!("{}-", self.nome);
         let pasta = ferramentas.join(format!("{deste}{}", self.versao));
         let programa = pasta.join(self.programa);
@@ -65,9 +70,33 @@ impl Pacote {
         if conta != self.sha512 {
             return Err("o arquivo que veio não é o esperado".into());
         }
+        // O npm põe tudo numa pasta `package`; os outros, na raiz.
+        let conteudo = espera.join("package");
+        std::fs::create_dir_all(&conteudo).map_err(|e| e.to_string())?;
         let mut tar = do_windows("tar.exe");
-        tar.arg("-xf").arg(&pacote).arg("-C").arg(espera).arg("package");
+        tar.arg("-xf").arg(&pacote).arg("-C").arg(&conteudo);
+        if self.endereco.ends_with(".tgz") {
+            tar.arg("--strip-components=1");
+        }
         concluir(tar, "tar")?;
-        std::fs::rename(espera.join("package"), pasta).map_err(|e| e.to_string())
+        std::fs::rename(conteudo, pasta).map_err(|e| e.to_string())
     }
+}
+
+/// Guarda `texto` em `nome`, na pasta dos programas, para um deles ler.
+pub(super) fn gravar(nome: &str, texto: &str) -> Result<PathBuf, String> {
+    let pasta = pasta()?;
+    let arquivo = pasta.join(nome);
+    if std::fs::read_to_string(&arquivo).is_ok_and(|gravado| gravado == texto) {
+        return Ok(arquivo);
+    }
+    // Outro processo do app pode estar lendo: troca-se o arquivo inteiro de uma vez.
+    let novo = pasta.join(format!("{}-{nome}.tmp", std::process::id()));
+    let trocar = || {
+        std::fs::create_dir_all(&pasta)?;
+        std::fs::write(&novo, texto)?;
+        std::fs::rename(&novo, &arquivo)
+    };
+    trocar().map_err(|e| format!("não deu para gravar {} ({e})", arquivo.display()))?;
+    Ok(arquivo)
 }

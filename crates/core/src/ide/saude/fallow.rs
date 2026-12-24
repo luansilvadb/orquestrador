@@ -8,13 +8,11 @@
 use super::baixado::Pacote;
 use super::caminho::{juntar, nome_de, pasta_de};
 use super::ferramenta::{executar, Ferramenta};
-use super::leitura::{em_paralelo, ler};
-use super::{de_terceiros, e_de_teste, gerado, Etapa, Item, Lugar};
-use crate::ide::files;
+use super::{de_terceiros, e_de_teste, orfaos, Item};
 use crate::proc;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,9 +27,6 @@ const FALLOW: Pacote = Pacote {
 const PRAZO: Duration = Duration::from_secs(5 * 60);
 
 const SEM_COMECO: &str = "o fallow não achou por onde o programa começa";
-
-/// Até quantos bytes de cada arquivo do projeto se procura um nome.
-const TETO: u64 = 4 * 1024 * 1024;
 
 /// As pastas cujo conteúdo se roda à mão, ou é achado por estar nelas.
 const PASTAS_DE_CONVENCAO: [&str; 16] = [
@@ -121,36 +116,6 @@ fn perguntar<T: DeserializeOwned>(pasta: &Path, args: &[&str]) -> Result<T, Stri
     })
 }
 
-/// O alvo de quem cita um arquivo: o nome sem a extensão, ou a pasta do `index`. `None` quando não dá para procurar por ele.
-fn alvo(arquivo: &str) -> Option<&str> {
-    let nome = nome_de(arquivo);
-    let base = nome.rsplit_once('.').map_or(nome, |(antes, _)| antes);
-    let alvo = if base == "index" { nome_de(pasta_de(arquivo)) } else { base };
-    (!alvo.is_empty() && alvo.chars().all(de_nome)).then_some(alvo)
-}
-
-fn de_nome(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
-}
-
-/// Os nomes de arquivo que `texto` cita: com a extensão, em qualquer lugar; sem ela, só entre aspas ou barras.
-fn citados(texto: &str) -> impl Iterator<Item = &str> {
-    let mut resto = 0;
-    std::iter::from_fn(move || {
-        let inicio = resto + texto[resto..].find(de_nome)?;
-        let fim = texto[inicio..].find(|c| !de_nome(c)).map_or(texto.len(), |n| inicio + n);
-        resto = fim;
-        Some((inicio, fim))
-    })
-    .flat_map(move |(inicio, fim)| {
-        let nome = &texto[inicio..fim];
-        let (antes, depois) = (texto[..inicio].chars().next_back(), texto[fim..].chars().next());
-        let solto = matches!(antes, Some('"' | '\'' | '`' | '/')) && matches!(depois, Some('"' | '\'' | '`' | '/' | '?' | '#'));
-        let sem_extensao = nome.rsplit_once('.').filter(|(_, e)| matches!(*e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
-        [solto.then_some(nome), sem_extensao.map(|(antes, _)| antes)].into_iter().flatten()
-    })
-}
-
 fn de_convencao(arquivo: &str) -> bool {
     let nome = nome_de(arquivo);
     let de_pasta = |pasta: &str| pasta.starts_with('.') || PASTAS_DE_CONVENCAO.contains(&pasta.to_ascii_lowercase().as_str());
@@ -169,57 +134,13 @@ fn conferir(dir: &Path, raiz: &str, arquivos: &[String], relatorio: Relatorio) -
     };
     let sem_import: Vec<String> =
         relatorio.unused_files.iter().filter(|a| certo(&a.reachability_caveats)).map(|a| juntar(raiz, &a.path)).filter(|a| do_programa(a)).collect();
-    if sem_import.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ficam = os_que_ficam(dir, arquivos, &sem_import)?;
-    let item = |arquivo: &String| Item {
-        etapa: Etapa::Apagar,
-        nome: nome_de(arquivo).to_string(),
-        lugares: vec![Lugar { arquivo: arquivo.clone(), linha: 1 }],
-        nota: "ninguém importa".into(),
-        ferramenta: Some(Ferramenta::Fallow),
-    };
-    Ok(sem_import.iter().filter(|a| !ficam.contains(a.as_str())).map(item).collect())
-}
-
-/// De `sem_import`, os que outro arquivo cita, os que um gerador escreveu e os que não se sabe procurar.
-fn os_que_ficam<'a>(dir: &Path, arquivos: &[String], sem_import: &'a [String]) -> Result<HashSet<&'a str>, String> {
-    let mut por_alvo: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut ficam = HashSet::new();
-    for arquivo in sem_import {
-        match alvo(arquivo) {
-            Some(alvo) => por_alvo.entry(alvo).or_default().push(arquivo),
-            None => drop(ficam.insert(arquivo.as_str())),
-        }
-    }
-    let base = files::base_projeto(dir);
-    let deste = |arquivo: &String| {
-        let Ok(texto) = ler(dir, &base, arquivo, TETO) else { return Vec::new() };
-        let citados = citados(&texto).filter_map(|c| por_alvo.get(c)).flatten().copied().filter(|citado| citado != arquivo);
-        let gerado = sem_import.iter().map(String::as_str).filter(|a| a == arquivo && gerado(&texto));
-        citados.chain(gerado).collect::<Vec<_>>()
-    };
-    ficam.extend(em_paralelo(arquivos, deste, |_| {})?.into_iter().flatten());
-    Ok(ficam)
+    orfaos::itens(dir, arquivos, sem_import, Ferramenta::Fallow)
 }
 
 #[cfg(test)]
 mod testes {
     use super::*;
     use crate::testutil::{write, Tmp};
-
-    #[test]
-    fn um_arquivo_e_citado_com_a_extensao_ou_entre_aspas_e_barras() {
-        let de = |texto| citados(texto).collect::<Vec<_>>();
-        assert_eq!(de("import a from './x/botao-novo'; // botao"), [".", "x", "botao-novo"]);
-        assert_eq!(de("node server/main.js"), ["main"]);
-        assert_eq!(de("import './ação.js'"), [".", "ação.js", "ação"]);
-        assert_eq!(alvo("src/ui/index.ts"), Some("ui"));
-        assert_eq!(alvo("src/a.b.tsx"), Some("a.b"));
-        assert_eq!(alvo("index.ts"), None);
-        assert_eq!(alvo("app/[id].tsx"), None);
-    }
 
     #[test]
     fn so_sai_o_que_nenhum_texto_do_projeto_cita() {

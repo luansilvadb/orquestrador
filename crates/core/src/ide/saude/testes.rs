@@ -140,14 +140,15 @@ fn as_ferramentas_rodam_onde_comeca_o_projeto_e_so_quando_muda_o_que_elas_leem()
             ("vendor/x/Cargo.toml", ""),
             ("motor/Cargo.toml", ""),
             ("motor/src/main.rs", "fn main() {}\n"),
-            ("cmd/main.go", "package main\n"),
+            ("servico/go.mod", "module servico\n"),
+            ("servico/main.go", "package main\n"),
             ("leia.md", ""),
         ],
     );
     let mut motor = Analisador::novo(&t.0);
     let r = motor.analisar(|_, _| {}).unwrap();
     assert_eq!((Ferramenta::Fallow.raizes(&r.arquivos), Ferramenta::Clippy.raizes(&r.arquivos)), (vec!["web"], vec!["motor"]));
-    assert_eq!(r.ressalvas, ["APAGAR não é verificado em Go."]);
+    assert_eq!((Ferramenta::Go.raizes(&r.arquivos), r.ressalvas.len()), (vec!["servico"], 0));
     let mut assinaturas = |arquivo: &str| {
         write(&t.0, arquivo, "// mudou\n");
         let r = motor.analisar(|_, _| {}).unwrap();
@@ -155,11 +156,13 @@ fn as_ferramentas_rodam_onde_comeca_o_projeto_e_so_quando_muda_o_que_elas_leem()
     };
     let antes = r.ferramentas.iter().map(|(_, a)| *a).collect::<Vec<_>>();
     assert_eq!(assinaturas("leia.md"), antes);
-    assert_eq!(assinaturas("cmd/main.go"), antes);
+    // O fallow, o TypeScript, o Rust, o Go, o Clippy, o go fix e o oxlint. O Go também lê o que as páginas citam dele.
+    let mudaram = |a: &[u64], b: &[u64]| a.iter().zip(b).map(|(a, b)| a != b).collect::<Vec<_>>();
+    let com_go = assinaturas("servico/main.go");
+    assert_eq!(mudaram(&antes, &com_go), [false, false, false, true, false, true, false]);
     let com_ts = assinaturas("web/src/a.ts");
-    assert!(com_ts[0] != antes[0] && com_ts[1] != antes[1] && com_ts[2..] == antes[2..]);
-    let com_rs = assinaturas("motor/src/main.rs");
-    assert!(com_rs[..2] == com_ts[..2] && com_rs[2] != com_ts[2] && com_rs[3] != com_ts[3]);
+    assert_eq!(mudaram(&com_go, &com_ts), [true, true, false, true, false, false, true]);
+    assert_eq!(mudaram(&com_ts, &assinaturas("motor/src/main.rs")), [false, false, true, false, true, false, false]);
 }
 
 #[test]

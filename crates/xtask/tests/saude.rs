@@ -1,53 +1,8 @@
 //! O que a Saúde acha com o compilador, em projetos de verdade: o que ela aponta e, sobretudo, o que ela cala. Por fora, pelo
 //! `xtask`, porque é o próprio executável que fica no lugar do compilador.
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod projeto;
 
-const MANIFESTO: &str = "[package]\nname = \"prova\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
-
-/// Um projeto numa pasta temporária, apagado no fim.
-struct Projeto(PathBuf);
-
-impl Projeto {
-    fn novo(nome: &str, arquivos: &[(&str, &str)]) -> Projeto {
-        let p = Projeto::sem_manifesto(nome, arquivos);
-        p.escrever("Cargo.toml", MANIFESTO);
-        p.escrever("Cargo.lock", "version = 4\n\n[[package]]\nname = \"prova\"\nversion = \"0.0.0\"\n");
-        p
-    }
-
-    fn sem_manifesto(nome: &str, arquivos: &[(&str, &str)]) -> Projeto {
-        let p = Projeto(std::env::temp_dir().join(format!("orq-saude-{nome}-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&p.0);
-        for (arquivo, texto) in arquivos {
-            p.escrever(arquivo, texto);
-        }
-        p
-    }
-
-    fn escrever(&self, arquivo: &str, texto: &str) {
-        let caminho = self.0.join(arquivo);
-        std::fs::create_dir_all(caminho.parent().unwrap()).unwrap();
-        std::fs::write(caminho, texto).unwrap();
-    }
-
-    /// As linhas de APAGAR da lista, e a do que não se verificou.
-    fn apagar(&self) -> Vec<String> {
-        self.lista("APAGAR", &self.0.join("target"))
-    }
-
-    fn lista(&self, etapa: &str, target: &Path) -> Vec<String> {
-        let saida = Command::new(env!("CARGO_BIN_EXE_xtask")).arg("saude").arg(&self.0).env("CARGO_TARGET_DIR", target).output().unwrap();
-        let texto = String::from_utf8(saida.stdout).unwrap() + &String::from_utf8_lossy(&saida.stderr);
-        texto.lines().filter_map(|l| l.strip_prefix(etapa)).map(|l| l.trim().to_string()).collect()
-    }
-}
-
-impl Drop for Projeto {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use projeto::{Projeto, MANIFESTO};
 
 /// O nome comum engana quem só conta palavras: `nova` e `ler` aparecem em todo lugar, e aqui ninguém chama estas.
 #[test]
@@ -57,6 +12,7 @@ fn acha_o_que_o_programa_nunca_alcanca_mesmo_com_o_nome_citado() {
     let b = "// ç: a posição é em bytes\npub fn ler() -> u8 {\n    interna()\n}\nfn interna() -> u8 {\n    if false { interna() } else { 2 }\n}\n";
     let p = Projeto::novo("alcance", &[("src/main.rs", principal), ("src/a.rs", a), ("src/b.rs", b)]);
     let esperado = [
+        "A · src/a.rs:4 · só o que também é para apagar usa",
         "A::nova · src/a.rs:6 · ninguém usa",
         "ajudante · src/a.rs:11 · só o que também é para apagar usa",
         "ler · src/b.rs:2 · ninguém usa",
@@ -135,6 +91,7 @@ const CONFERIDA: u8 = 1;
         "Ficha.peso · src/dados.rs:5 · preenchido e nunca lido",
         "Ficha.cor · src/dados.rs:6 · preenchido e nunca lido",
         "Ficha::MINIMO · src/dados.rs:13 · ninguém usa",
+        "NuncaCriada · src/dados.rs:25 · ninguém usa",
         "SO_DA_MORTA · src/main.rs:5 · só o que também é para apagar usa",
         "MORTA · src/main.rs:6 · ninguém usa",
     ];
@@ -198,8 +155,8 @@ fn no_exemplo() {}
 const _: &str = "noutro_sistema neste_sistema ja_obsoleta no_exemplo x";
 "#;
     let p = Projeto::novo("silencio", &[("src/main.rs", principal), ("src/orfa_de_uso.rs", "use super::Dado;\n"), ("src/solto.rs", "fn x() { super::do_arquivo_solto(); }\n")]);
-    // A condicional que compila aqui é julgada como as outras.
-    assert_eq!(p.apagar(), ["neste_sistema · src/main.rs:19 · ninguém usa"]);
+    // A condicional que compila aqui é julgada como as outras, e o arquivo que nenhum `mod` declara não é do programa.
+    assert_eq!(p.apagar(), ["solto.rs · src/solto.rs:1 · ninguém importa", "neste_sistema · src/main.rs:19 · ninguém usa"]);
 }
 
 #[test]
@@ -378,6 +335,93 @@ fn em_typescript_o_que_o_compilador_pode_nao_ter_visto_conta_como_uso() {
 }
 
 /// O import que só se sabe rodando pode trazer qualquer arquivo: o que ele usa se vê pelo nome.
+/// Um objeto serve para tudo o que pede a forma dele, e quem o recebe de fora chama nele o que quiser.
+#[test]
+fn em_typescript_o_metodo_so_sai_quando_ninguem_pode_chama_lo() {
+    let principal = r#"import { Botao, Conta, Filha, type Forma } from './contas';
+import Padrao from './padrao';
+import { Servico } from './contas';
+customElements.define('x-botao', Botao);
+new Servico().atende();
+new Padrao().chamado();
+const conta = new Conta('a', 1);
+const forma: Forma = conta;
+const solta: any = conta;
+console.log(forma.area(), conta.usado(), solta.semTipo(), conta['entreColchetes'](), new Filha().usado());
+"#;
+    let contas = r#"export interface Forma { area(): number }
+export class Conta {
+  private lido = 1;
+  private preenchido = 0;
+  #oculto = 0;
+  private guarda = new Map<string, number>();
+  publico = 3;
+  constructor(private nome: string, private parametro: number) { this.preenchido = 2; this.#oculto = 4; }
+  usado(): string { return this.nome + this.lido; }
+  esquecido(): void { this.interno(); }
+  private interno(): void {}
+  semTipo(): number { return 1; }
+  entreColchetes(): number { return 2; }
+  area(): number { return 3; }
+  toJSON(): number { return 4; }
+  emDuas(): number { return 5; }
+  naPagina(): number { return 6; }
+}
+export class Filha extends Conta {
+  constructor() { super('b', 2); }
+  quemHerda(): void {}
+  private soMeu(): void {}
+  emDuas(): number { return 7; }
+}
+export class Botao extends HTMLElement {
+  connectedCallback(): void {}
+}
+const marcada = (classe: unknown, _: unknown) => console.log(classe);
+@marcada
+export class Servico {
+  atende(): void {}
+  @marcada pelaMarca(): void {}
+  parado(): void {}
+}
+export default class { semNome(): void {} }
+"#;
+    let padrao = "export default class Padrao {\n  chamado(): void {}\n  parado2(): void {}\n}\n";
+    // O `apply` quem chama é a ferramenta, que recebe o objeto da configuração, mesmo montado noutro arquivo.
+    let ferramenta = "const { criar } = require('./plugins');\nclass Daqui { apply() {} }\nmodule.exports = { plugins: [criar(), new Daqui()] };\n";
+    let plugins = "class Plugin { apply() {} }\nexports.criar = () => new Plugin();\n";
+    // Só aqui não se sabe o que a biblioteca pede. O `fs` é do Node, e o motor sabe o que ele pede.
+    let ilha = "const { app } = require('electron');\nclass Janela { abrir() {} fechar() {} }\nconst janela = new Janela();\njanela.abrir();\napp.on(janela);\n";
+    let outra = "const fs = require('fs');\nclass Disco { ler() { return fs.readFileSync('a'); } apagar() {} }\nnew Disco().ler();\n";
+    let p = Projeto::sem_manifesto(
+        "ts-metodos",
+        &[
+            ("package.json", r#"{ "name": "prova", "private": true, "main": "src/main.ts", "scripts": { "disco": "node disco.js", "ilha": "node ilha.js" } }"#),
+            ("src/main.ts", principal),
+            ("src/contas.ts", contas),
+            ("src/padrao.ts", padrao),
+            ("webpack.config.js", ferramenta),
+            ("plugins.js", plugins),
+            ("ilha.js", ilha),
+            ("disco.js", outra),
+            // O texto que cita a classe não chama os métodos dela.
+            ("textos/pt.json", r#"{ "Conta": "a sua conta", "naPagina": "x" }"#),
+        ],
+    );
+    let esperado = [
+        "Disco.apagar · disco.js:2 · ninguém usa",
+        "Conta.preenchido · src/contas.ts:4 · preenchido e nunca lido",
+        "Conta.#oculto · src/contas.ts:5 · preenchido e nunca lido",
+        "Conta.parametro · src/contas.ts:8 · preenchido e nunca lido",
+        "Conta.esquecido · src/contas.ts:10 · ninguém usa",
+        "Conta.interno · src/contas.ts:11 · só o que também é para apagar usa",
+        "Filha.quemHerda · src/contas.ts:21 · ninguém usa",
+        "Filha.soMeu · src/contas.ts:22 · ninguém usa",
+        "Servico.parado · src/contas.ts:33 · ninguém usa",
+        "Padrao.parado2 · src/padrao.ts:3 · ninguém usa",
+    ];
+    assert_eq!(p.apagar(), esperado);
+}
+
 #[test]
 fn em_typescript_o_import_calculado_nao_cala_o_projeto() {
     let principal = "import { ler } from './b';\nler();\nconst qual = process.argv[2];\nimport(qual).then(m => m.citada());\n";
@@ -409,4 +453,82 @@ fn em_typescript_o_pacote_publicavel_e_de_quem_esta_de_fora() {
     assert_eq!(p.apagar(), ["interna · pacotes/lib/src/util.ts:3 · ninguém usa"]);
     p.escrever("pacotes/lib/package.json", &manifesto(true));
     assert_eq!(p.apagar(), ["deFora · pacotes/lib/src/util.ts:2 · ninguém usa", "interna · pacotes/lib/src/util.ts:3 · ninguém usa"]);
+}
+
+#[test]
+fn em_go_acha_o_que_o_programa_nunca_alcanca() {
+    let principal = "package main\n\nimport \"prova/util\"\n\nfunc main() {\n\tnova := util.Ler()\n\tprintln(nova, util.Usada())\n}\n\nfunc Ler() int { return ajudante() }\n\nfunc ajudante() int { return limite }\n\nconst limite = 3\n";
+    let util = "// ç: o nome igual não é o mesmo\npackage util\n\ntype Conta struct{ total int }\n\nfunc (c *Conta) Somar(n int) { c.total += n }\n\nfunc (c *Conta) Zerar() { c.total = 0 }\n\n\
+        func Ler() int {\n\tc := Conta{}\n\tsoma := c.Somar\n\tsoma(1)\n\treturn c.total\n}\n\nfunc Usada() int { return estado }\n\nvar estado int\n\nfunc zerar() { estado = 0 }\n\nfunc SoNoTeste() int { return 2 }\n\ntype Forma interface{ Lado() int }\n";
+    let teste = "package util\n\nimport \"testing\"\n\nfunc TestUsada(t *testing.T) {\n\tzerar()\n\tif Usada() != 0 {\n\t\tt.Fatal()\n\t}\n}\n";
+    let so_dela = "package util_test\n\nimport (\n\t\"prova/util\"\n\t\"testing\"\n)\n\nfunc TestSo(t *testing.T) { util.SoNoTeste() }\n";
+    let p = Projeto::sem_manifesto(
+        "go-alcance",
+        &[("go.mod", "module prova\n\ngo 1.18\n"), ("main.go", principal), ("util/util.go", util), ("util/util_test.go", teste), ("util/so_test.go", so_dela)],
+    );
+    let esperado = [
+        "Ler · main.go:10 · ninguém usa",
+        "ajudante · main.go:12 · só o que também é para apagar usa",
+        "limite · main.go:14 · só o que também é para apagar usa",
+        "Conta.Zerar · util/util.go:8 · ninguém usa",
+        "SoNoTeste · util/util.go:23 · só os testes dela usam, apague junto",
+        "Forma · util/util.go:25 · ninguém usa",
+    ];
+    assert_eq!(p.apagar(), esperado);
+    assert_eq!(std::fs::read_to_string(p.0.join("util/util.go")).unwrap(), util, "o código do projeto não é tocado");
+}
+
+/// Cada arquivo usa o que tem de um jeito que não se segue. A `morta` prova que se julgou.
+#[test]
+fn em_go_o_que_o_compilador_pode_nao_ter_visto_conta_como_uso() {
+    let principal = "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"text/template\"\n)\n\ntype Forma interface{ Area() int }\n\ntype Quadrado struct{}\n\nfunc (Quadrado) Area() int { return 1 }\n\n\
+        func (Quadrado) String() string { return \"q\" }\n\nfunc (Quadrado) NaPagina() int { return 1 }\n\nfunc (Quadrado) NoTexto() int { return 1 }\n\nvar registro = registrar()\n\nfunc registrar() int { return 1 }\n\n\
+        const (\n\tUm = iota\n\tDois\n)\n\nconst (\n\tTres = iota + 3\n\tQuatro\n)\n\nfunc main() {\n\tvar f Forma = Quadrado{}\n\tfmt.Println(f.Area(), f, Dois)\n\t\
+        template.Must(template.New(\"x\").Parse(\"{{.NoTexto}}\")).Execute(os.Stdout, f)\n}\n\nfunc doLinux() {}\n\nfunc morta() {}\n";
+    let conferida = "package main\n\ntype pedida interface{ Fazer() }\n\ntype cumpre struct{}\n\nfunc (cumpre) Fazer() {}\n\nvar _ pedida = cumpre{}\n";
+    let p = Projeto::sem_manifesto(
+        "go-duvida",
+        &[
+            ("go.mod", "module github.com/prova/prova\n\ngo 1.22\n"),
+            ("main.go", principal),
+            ("conferida.go", conferida),
+            ("so_linux.go", "//go:build linux\n\npackage main\n\nfunc init() { doLinux() }\n"),
+            ("pagina.tmpl", "{{.NaPagina}}\n"),
+            ("gerado.go", "// Code generated por algo. DO NOT EDIT.\n\npackage main\n\nfunc gerada() {}\n"),
+        ],
+    );
+    let esperado = [
+        "pedida · conferida.go:3 · só o que também é para apagar usa",
+        "cumpre · conferida.go:5 · só o que também é para apagar usa",
+        "cumpre.Fazer · conferida.go:7 · só o que também é para apagar usa",
+        "Tres · main.go:31 · só o que também é para apagar usa",
+        "Quatro · main.go:32 · só o que também é para apagar usa",
+        "morta · main.go:43 · ninguém usa",
+    ];
+    assert_eq!(p.apagar(), esperado);
+}
+
+/// Um módulo que se pode baixar, sem ser um programa, é de quem está de fora, menos o que ele guarda em `internal`.
+#[test]
+fn em_go_o_modulo_que_se_pode_baixar_e_de_quem_esta_de_fora() {
+    let p = Projeto::sem_manifesto(
+        "go-modulos",
+        &[
+            ("app/go.mod", "module app\n\ngo 1.22\n\nrequire exemplo.com/lib v0.0.0\n\nreplace exemplo.com/lib => ../lib\n"),
+            ("app/main.go", "package main\n\nimport \"exemplo.com/lib/nucleo\"\n\nfunc main() { nucleo.DoApp() }\n"),
+            ("lib/go.mod", "module exemplo.com/lib\n\ngo 1.22\n"),
+            ("lib/nucleo/n.go", "package nucleo\n\nfunc DoApp() {}\n\nfunc DeFora() {}\n"),
+            ("lib/internal/i/i.go", "package i\n\nfunc DeFora() {}\n\nfunc interna() {}\n\nfunc Usada() {}\n"),
+            ("lib/lib.go", "package lib\n\nimport \"exemplo.com/lib/internal/i\"\n\nfunc DeFora() { i.Usada() }\n\nfunc interna() {}\n"),
+        ],
+    );
+    let esperado = ["DeFora · lib/internal/i/i.go:3 · ninguém usa", "interna · lib/internal/i/i.go:5 · ninguém usa", "interna · lib/lib.go:7 · ninguém usa"];
+    assert_eq!(p.apagar(), esperado);
+}
+
+#[test]
+fn em_go_o_projeto_que_nao_compila_nao_e_verificado() {
+    let p = Projeto::sem_manifesto("go-quebrado", &[("go.mod", "module prova\n"), ("main.go", "package main\n\nfunc main() { naoExiste() }\n")]);
+    let [linha] = p.apagar().try_into().unwrap();
+    assert!(linha.starts_with("em Go não verificado: o Go não compilou o projeto (") && linha.contains("naoExiste"), "{linha}");
 }

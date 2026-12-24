@@ -6,6 +6,7 @@ use crate::ide::saude::leitura::{self, em_paralelo};
 use crate::ide::saude::lingua::Lingua;
 use crate::ide::saude::{de_terceiros, e_de_teste, extensao, gerado};
 use crate::ide::search::{reason_text, SkipReason};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use tree_sitter::Node;
@@ -24,6 +25,23 @@ pub(super) struct Ponto {
     pub nome_em: usize,
     pub papel: Papel,
     pub exportado: bool,
+    /// Só diz a forma de algo: uma `interface` ou um `type`.
+    pub so_tipo: bool,
+    /// Só no que é de uma classe e se julga à parte dela.
+    pub membro: Option<Membro>,
+}
+
+/// Um método ou um campo de uma classe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Membro {
+    /// A posição da classe em `Fonte::pontos`.
+    pub classe: usize,
+    /// Guarda um dado. O que guarda uma função é um método.
+    pub campo: bool,
+    /// Só a própria classe o usa.
+    pub privado: bool,
+    /// Criar a classe já lhe dá valor.
+    pub nasce_preenchido: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +56,8 @@ pub(super) enum Papel {
 pub(super) struct Citado {
     pub trecho: Range<usize>,
     pub como: Como,
+    /// Só lhe dá valor: `isto.nome = valor`.
+    pub preenche: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +102,14 @@ pub(super) struct Fonte {
     pub modulos: Vec<Modulo>,
     /// Os trechos que falam do que está escrito noutro lugar: os imports e os `declare`.
     pub de_fora: Vec<Range<usize>>,
+    /// O que os tipos escritos aqui pedem de quem os cumpre.
+    pub pedidos: Vec<String>,
+    /// O nome de cada membro de cada classe, com o começo dela.
+    pub das_classes: Vec<(usize, String)>,
+    /// De quem herda cada classe, pela posição dela em `pontos`.
+    pub maes: HashMap<usize, Option<String>>,
+    /// Onde perguntar o tipo do que se exporta sem ser um dos `pontos`: `export default …`, `module.exports = …`.
+    pub exportados: Vec<usize>,
     /// Traz um arquivo que só se sabe qual é rodando.
     pub traz_qualquer: bool,
     /// Só declara o que está escrito noutro arquivo (`.d.ts`).
@@ -116,6 +144,10 @@ impl Fonte {
             citados: Vec::new(),
             modulos: Vec::new(),
             de_fora: Vec::new(),
+            pedidos: Vec::new(),
+            das_classes: Vec::new(),
+            maes: HashMap::new(),
+            exportados: Vec::new(),
             traz_qualquer: false,
             so_declara: [".d.ts", ".d.mts", ".d.cts"].iter().any(|fim| caminho.ends_with(fim)),
             linhas: std::iter::once(0).chain(texto.match_indices('\n').map(|(i, _)| i + 1)).collect(),
@@ -183,9 +215,22 @@ impl Leitor {
                 self.chamada(no);
                 return true;
             }
+            "assignment_expression" => {
+                let recebe = no.child_by_field_name("left").filter(|esquerda| {
+                    let escrito = self.escrito(*esquerda);
+                    escrito.starts_with("module.exports") || escrito.starts_with("exports.")
+                });
+                self.fonte.exportados.extend(recebe.and_then(|esquerda| esquerda.child_by_field_name("property")).map(|nome| nome.start_byte()));
+                return true;
+            }
             "string_fragment" => self.texto(no.byte_range()),
-            "identifier" | "type_identifier" | "property_identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern" => {
+            "identifier" | "type_identifier" | "property_identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern"
+            | "private_property_identifier" => {
                 self.nome(no);
+            }
+            "property_signature" | "method_signature" | "abstract_method_signature" => {
+                self.fonte.pedidos.extend(no.child_by_field_name("name").map(|nome| self.fonte.texto[nome.byte_range()].to_string()));
+                return true;
             }
             _ => {
                 self.declaracao(no);
@@ -200,7 +245,7 @@ impl Leitor {
     }
 
     fn citar(&mut self, no: Node, como: Como) {
-        self.fonte.citados.push(Citado { trecho: no.byte_range(), como });
+        self.fonte.citados.push(Citado { trecho: no.byte_range(), como, preenche: so_da_valor(no) });
     }
 
     /// Cada palavra do trecho pode ser um nome.
@@ -209,7 +254,7 @@ impl Leitor {
         for parte in self.fonte.texto[trecho].split_inclusive(|c: char| !de_nome(c)) {
             let palavra = parte.trim_end_matches(|c: char| !de_nome(c));
             if !palavra.is_empty() {
-                self.fonte.citados.push(Citado { trecho: inicio..inicio + palavra.len(), como: Como::Texto });
+                self.fonte.citados.push(Citado { trecho: inicio..inicio + palavra.len(), como: Como::Texto, preenche: false });
             }
             inicio += parte.len();
         }
@@ -287,6 +332,7 @@ impl Leitor {
             };
             self.trazer(caminho, no, traz);
         }
+        self.fonte.exportados.extend(no.children(&mut no.walk()).find(|n| n.kind() == "default").map(|n| n.start_byte()));
         for nome in nomes.map_or(Vec::new(), filhos) {
             self.especificador(nome);
         }
@@ -312,6 +358,8 @@ impl Leitor {
                 nome_em: no.start_byte(),
                 papel: Papel::Teste,
                 exportado: false,
+                so_tipo: false,
+                membro: None,
             });
         }
     }
@@ -327,37 +375,151 @@ impl Leitor {
             _ => return,
         };
         let Some(nome) = no.child_by_field_name("name") else { return };
-        let mut nomes = Vec::new();
-        if nome.kind().ends_with("_pattern") {
-            percorrer(nome, |n| {
-                nomes.extend(matches!(n.kind(), "identifier" | "shorthand_property_identifier_pattern").then_some(n));
-                true
-            });
-        }
-        let desmontado = !nomes.is_empty();
-        if !desmontado {
-            nomes.push(nome);
-        }
+        let nomes = nomes_em(nome);
+        let desmontado = nomes[0].id() != nome.id();
         let exportacao = std::iter::successors(no.parent(), |n| n.parent()).take(2).find(|n| n.kind() == "export_statement");
         let padrao = exportacao.is_some_and(|e| e.children(&mut e.walk()).any(|n| n.kind() == "default"));
-        let num_outro = |tipo: &str| std::iter::successors(no.parent(), |n| n.parent()).any(|n| n.kind() == tipo);
+        let num_modulo = std::iter::successors(no.parent(), |n| n.parent()).any(|n| matches!(n.kind(), "internal_module" | "module"));
         let de_fora = self.fonte.de_fora.iter().any(|t| t.contains(&no.start_byte()));
-        let julgado = self.julga && sem_efeito && !desmontado && !padrao && !de_fora && !num_outro("internal_module") && !num_outro("module");
+        let julgado = self.julga && sem_efeito && !desmontado && !padrao && !de_fora && !num_modulo;
         for nome in nomes {
             let escrito = &self.fonte.texto[nome.byte_range()];
             // Quem começa por `_` diz que não é para usar.
             let papel = if julgado && !escrito.starts_with('_') { Papel::Julgado } else { Papel::Fica };
             let linha = no.start_position().row as u32 + 1;
-            self.fonte.pontos.push(Ponto { nome: escrito.into(), linha, trecho: no.byte_range(), nome_em: nome.start_byte(), papel, exportado: exportacao.is_some() });
+            self.fonte.pontos.push(Ponto {
+                nome: escrito.into(),
+                linha,
+                trecho: no.byte_range(),
+                nome_em: nome.start_byte(),
+                papel,
+                exportado: exportacao.is_some(),
+                so_tipo: matches!(no.kind(), "interface_declaration" | "type_alias_declaration"),
+                membro: None,
+            });
+        }
+        if let Some(corpo) = no.child_by_field_name("body").filter(|corpo| corpo.kind() == "class_body") {
+            self.membros(no, corpo, self.julga && !de_fora);
         }
     }
+
+    /// O que há na classe, que acaba de entrar em `pontos`. O que não vira um ponto faz parte dela. A classe que fica também tem
+    /// métodos que ninguém chama.
+    fn membros(&mut self, classe: Node, corpo: Node, julga: bool) {
+        let texto = &self.fonte.texto;
+        let nome_de = |membro: Node| membro.child_by_field_name("name").map(|nome| &texto[nome.byte_range()]);
+        let nomes: Vec<&str> = filhos(corpo).into_iter().filter_map(nome_de).collect();
+        let indice = self.fonte.pontos.len() - 1;
+        let heranca = filhos(classe).into_iter().filter(|n| n.kind() == "class_heritage").flat_map(filhos).find(|n| n.kind() != "implements_clause");
+        // `extends Mae` em TypeScript tem um nó em volta; em JavaScript, não.
+        let mae = heranca.map(|n| n.child_by_field_name("value").unwrap_or(n)).map(|n| texto[n.byte_range()].to_string());
+        let mut novos = Vec::new();
+        if julga {
+            // Dois com o mesmo nome são um só: as formas de chamar um método, ou ler e escrever um valor.
+            let unico = |membro: &Node| nome_de(*membro).is_some_and(|nome| nomes.iter().filter(|outro| **outro == nome).count() == 1);
+            for no in filhos(corpo).into_iter().filter(unico) {
+                if nome_de(no) == Some("constructor") {
+                    let parametros = no.child_by_field_name("parameters").map_or(Vec::new(), filhos);
+                    novos.extend(parametros.into_iter().filter_map(|p| do_construtor(p, indice, texto)));
+                } else {
+                    novos.extend(membro(no, indice, texto));
+                }
+            }
+        }
+        let das_classes: Vec<_> = nomes.iter().map(|nome| (classe.start_byte(), nome.to_string())).collect();
+        self.fonte.pontos.extend(novos);
+        self.fonte.das_classes.extend(das_classes);
+        self.fonte.maes.insert(indice, mae);
+    }
+}
+
+/// Os nomes que uma declaração cria: `nome`, ou os que há nele quando ele desmonta um valor (`const { a, b } = …`).
+fn nomes_em(nome: Node) -> Vec<Node> {
+    let mut nomes = Vec::new();
+    if nome.kind().ends_with("_pattern") {
+        percorrer(nome, |n| {
+            nomes.extend(matches!(n.kind(), "identifier" | "shorthand_property_identifier_pattern").then_some(n));
+            true
+        });
+    }
+    if nomes.is_empty() {
+        nomes.push(nome);
+    }
+    nomes
+}
+
+/// O método ou o campo de `no`, se dá para julgá-lo.
+fn membro(no: Node, classe: usize, texto: &str) -> Option<Ponto> {
+    let nome = no.child_by_field_name("name").filter(|n| matches!(n.kind(), "property_identifier" | "private_property_identifier"))?;
+    // O decorador de um campo está nele; o de um método, antes dele.
+    let antes = std::iter::successors(no.prev_named_sibling(), |n| n.prev_named_sibling()).find(|n| n.kind() != "comment");
+    let decorado = antes.is_some_and(|n| n.kind() == "decorator");
+    let de_outro = decorado || no.children(&mut no.walk()).any(|n| matches!(n.kind(), "abstract" | "declare" | "override_modifier" | "decorator"));
+    let valor = no.child_by_field_name("value");
+    let privado = nome.kind() == "private_property_identifier" || e_privado(no, texto);
+    let campo = match no.kind() {
+        "method_definition" => false,
+        "public_field_definition" => !valor.is_some_and(|v| e_funcao(v.kind())),
+        _ => return None,
+    };
+    // O dado que não é privado pode ser lido sem que ninguém diga o nome dele: `JSON.stringify(x)`, `{ ...x }`.
+    let so_quem_cita = !campo || privado && guarda_so_valor(no, texto);
+    let julga = so_quem_cita && !de_outro && valor.is_none_or(|v| valor_sem_efeito(v, texto));
+    julga.then(|| do_membro(no, nome, texto, Membro { classe, campo, privado, nasce_preenchido: valor.is_some() }))
+}
+
+/// O campo que um parâmetro do construtor declara: `constructor(private nome: string)`.
+fn do_construtor(no: Node, classe: usize, texto: &str) -> Option<Ponto> {
+    let nome = no.child_by_field_name("pattern").filter(|n| n.kind() == "identifier" && e_privado(no, texto) && guarda_so_valor(no, texto))?;
+    Some(do_membro(no, nome, texto, Membro { classe, campo: true, privado: true, nasce_preenchido: true }))
+}
+
+fn do_membro(no: Node, nome: Node, texto: &str, membro: Membro) -> Ponto {
+    Ponto {
+        nome: texto[nome.byte_range()].into(),
+        linha: no.start_position().row as u32 + 1,
+        trecho: no.byte_range(),
+        nome_em: nome.start_byte(),
+        papel: Papel::Julgado,
+        exportado: false,
+        so_tipo: false,
+        membro: Some(membro),
+    }
+}
+
+fn e_privado(no: Node, texto: &str) -> bool {
+    no.children(&mut no.walk()).any(|n| n.kind() == "accessibility_modifier" && &texto[n.byte_range()] == "private")
+}
+
+/// Se o campo guarda só um valor: deixar de guardá-lo não solta nada nem avisa ninguém.
+fn guarda_so_valor(no: Node, texto: &str) -> bool {
+    fn tipo(no: Node, texto: &str) -> bool {
+        match no.kind() {
+            "predefined_type" => matches!(&texto[no.byte_range()], "string" | "number" | "boolean" | "bigint"),
+            "literal_type" => true,
+            "union_type" | "array_type" | "parenthesized_type" | "readonly_type" => filhos(no).into_iter().all(|n| tipo(n, texto)),
+            _ => false,
+        }
+    }
+    match (no.child_by_field_name("type"), no.child_by_field_name("value")) {
+        (Some(anotacao), _) => filhos(anotacao).into_iter().all(|n| tipo(n, texto)),
+        (None, Some(valor)) => matches!(valor.kind(), "string" | "number" | "true" | "false" | "template_string"),
+        _ => false,
+    }
+}
+
+/// Se `no` é o nome em `isto.nome = valor`, que não o lê.
+fn so_da_valor(no: Node) -> bool {
+    let Some(acesso) = no.parent().filter(|a| a.kind() == "member_expression" && a.child_by_field_name("property").is_some_and(|p| p.id() == no.id())) else { return false };
+    let atribuicao = acesso.parent().filter(|a| a.kind() == "assignment_expression");
+    atribuicao.and_then(|a| a.child_by_field_name("left")).is_some_and(|esquerda| esquerda.id() == acesso.id())
 }
 
 fn filhos<'a>(no: Node<'a>) -> Vec<Node<'a>> {
     no.named_children(&mut no.walk()).collect()
 }
 
-fn de_nome(c: char) -> bool {
+pub(super) fn de_nome(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 

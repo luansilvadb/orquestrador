@@ -1,10 +1,15 @@
-//! As constantes e os campos: o que neles se pode marcar, pela gramática.
-use super::pontos::{Ponto, Tipo};
+//! As constantes, os tipos e os campos: o que neles se pode marcar, pela gramática.
+use super::pontos::{Bloco, Especie, Ponto};
 use crate::ide::saude::funcoes::{conhecido, e_de_teste, marca, nome_da_chave, nome_do_atributo};
 use tree_sitter::Node;
 
 /// Os `derive` que não leem o campo para o programa. Os outros (`PartialEq`, `Serialize`) leem, e o compilador não avisa.
 const NAO_LEEM: [&str; 4] = ["Debug", "Clone", "Copy", "Default"];
+
+/// Os `derive` que só cumprem um trait para o tipo. De outro não se sabe: pode entregar o tipo a quem não o cita.
+const SO_CUMPREM: [&str; 11] = ["Debug", "Clone", "Copy", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Serialize", "Deserialize"];
+/// E os atributos que só mudam como o tipo se guarda.
+const DE_TIPO: [&str; 3] = ["repr", "non_exhaustive", "serde"];
 
 /// Os tipos que são só um valor: deixar de guardar um deles não solta nada nem avisa ninguém.
 const SO_VALOR: [&str; 6] = ["String", "str", "PathBuf", "Path", "Duration", "Instant"];
@@ -26,11 +31,45 @@ pub(super) fn constante(no: Node, texto: &str, marcar: bool) -> Option<Ponto> {
         marca: marca(nome),
         linha: no.start_position().row as u32 + 1,
         trecho: no.byte_range(),
-        tipo: Tipo::Constante,
+        especie: Especie::Constante,
         marcado: marcar && do_projeto != Some(false) && !no.has_error() && em_volta(no, texto).all(conhecido) && !ja_obsoleto(no, texto),
+        so_cumpre: marcar && so_cumpre(no, texto),
         publico: e_publico(no, texto),
         de_teste: em_volta(no, texto).any(e_de_teste),
     })
+}
+
+/// O tipo ou o trait de `no`; o que se diz de um tipo dentro de um `impl` faz parte do `impl`.
+pub(super) fn tipo(no: Node, texto: &str, marcar: bool) -> Option<Ponto> {
+    let nome = campo(no, "name", texto)?;
+    let so_do_codigo = |a: &str| conhecido(a) || DE_TIPO.contains(&nome_do_atributo(a)) || so_deriva(a, &SO_CUMPREM);
+    let de_fora = acima(no).take_while(|a| a.kind() != "function_item").any(|a| matches!(a.kind(), "impl_item" | "trait_item" | "foreign_mod_item"));
+    (!de_fora).then(|| Ponto {
+        nome: format!("{}{nome}", escopo(no, texto)),
+        marca: marca(nome),
+        linha: no.start_position().row as u32 + 1,
+        trecho: no.byte_range(),
+        especie: Especie::Tipo,
+        marcado: marcar && !no.has_error() && em_volta(no, texto).all(so_do_codigo) && !ja_obsoleto(no, texto),
+        so_cumpre: false,
+        publico: e_publico(no, texto),
+        de_teste: em_volta(no, texto).any(e_de_teste),
+    })
+}
+
+/// O que está escrito num `impl` ou num trait.
+pub(super) fn bloco(no: Node) -> Option<Bloco> {
+    let (nome, de_trait) = match no.kind() {
+        "trait_item" => (no.child_by_field_name("name")?, true),
+        _ => (no.child_by_field_name("type")?, no.child_by_field_name("trait").is_some()),
+    };
+    let nome = nome.child_by_field_name("type").unwrap_or(nome);
+    Some(Bloco { trecho: no.byte_range(), nome: nome.byte_range(), de_trait })
+}
+
+/// Se só o trait que cumpre faz de `no` algo que não se sabe quem usa.
+pub(super) fn so_cumpre(no: Node, texto: &str) -> bool {
+    !no.has_error() && atributos(no, texto).all(conhecido)
 }
 
 /// O campo de `no`, quando o que ele guarda é só um valor e nada além do código escrito pode lê-lo.
@@ -46,8 +85,9 @@ pub(super) fn do_tipo(no: Node, texto: &str) -> Option<Ponto> {
         marca: marca(nome),
         linha: no.start_position().row as u32 + 1,
         trecho: no.byte_range(),
-        tipo: Tipo::Campo,
+        especie: Especie::Campo,
         marcado: true,
+        so_cumpre: false,
         publico: e_publico(no, texto),
         de_teste: em_volta(no, texto).any(e_de_teste),
     })
@@ -59,13 +99,14 @@ pub(super) fn ja_obsoleto(no: Node, texto: &str) -> bool {
 }
 
 fn nao_le(atributo: &str) -> bool {
-    match nome_do_atributo(atributo) {
-        "derive" => {
-            let lista = atributo.split_once('(').map_or("", |(_, lista)| lista);
-            lista.split([',', ')', ']']).map(str::trim).filter(|d| !d.is_empty()).all(|d| NAO_LEEM.contains(&d))
-        }
-        _ => conhecido(atributo),
-    }
+    conhecido(atributo) || so_deriva(atributo, &NAO_LEEM)
+}
+
+/// Se `atributo` é um `derive` só do que há em `lista`.
+fn so_deriva(atributo: &str, lista: &[&str]) -> bool {
+    let Some((_, derivados)) = atributo.split_once('(').filter(|_| nome_do_atributo(atributo) == "derive") else { return false };
+    let mut nomes = derivados.split([',', ')', ']']).map(|d| d.rsplit("::").next().unwrap_or_default().trim()).filter(|d| !d.is_empty());
+    nomes.all(|d| lista.contains(&d))
 }
 
 fn so_valor(tipo: Node, texto: &str) -> bool {
