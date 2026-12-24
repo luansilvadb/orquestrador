@@ -1,7 +1,8 @@
-//! Os programas que já sabem achar o que o motor não procura: o fallow, o que ninguém importa em TypeScript e JavaScript, e o
-//! Clippy, o que se escreve mais rápido em Rust. Demoram segundos: quem usa os roda à parte, quando muda o que eles leem.
+//! Os programas que já sabem achar o que o motor não procura: o fallow, o que ninguém importa em TypeScript e JavaScript; o
+//! compilador de Rust, o que o programa nunca alcança; e o Clippy, o que se escreve mais rápido. Demoram segundos: quem usa
+//! os roda à parte, quando muda o que eles leem.
 use super::caminho::{ate_a_raiz, extensao, juntar, nome_de, pasta_de};
-use super::{clippy, de_terceiros, e_de_teste, fallow, Etapa, Item};
+use super::{clippy, de_terceiros, e_de_teste, fallow, grafo, Etapa, Item};
 use crate::proc::{self, FalhaPrazo, Saida};
 use std::path::Path;
 use std::process::Command;
@@ -13,13 +14,15 @@ pub type Achados = Result<Vec<Item>, String>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ferramenta {
     Fallow,
+    /// O de Rust.
+    Compilador,
     Clippy,
 }
 
 impl Ferramenta {
     pub fn etapa(self) -> Etapa {
         match self {
-            Ferramenta::Fallow => Etapa::Apagar,
+            Ferramenta::Fallow | Ferramenta::Compilador => Etapa::Apagar,
             Ferramenta::Clippy => Etapa::Polir,
         }
     }
@@ -28,6 +31,7 @@ impl Ferramenta {
     fn assunto(self) -> String {
         let lingua = match self {
             Ferramenta::Fallow => " em TypeScript/JavaScript",
+            Ferramenta::Compilador => " em Rust",
             Ferramenta::Clippy => "",
         };
         format!("{}{lingua}", self.etapa().nome())
@@ -45,7 +49,7 @@ impl Ferramenta {
     pub(super) fn manifesto(self) -> &'static str {
         match self {
             Ferramenta::Fallow => "package.json",
-            Ferramenta::Clippy => "Cargo.toml",
+            Ferramenta::Compilador | Ferramenta::Clippy => "Cargo.toml",
         }
     }
 
@@ -53,7 +57,7 @@ impl Ferramenta {
     pub(super) fn le(self, arquivo: &str) -> bool {
         match self {
             Ferramenta::Fallow => !matches!(extensao(arquivo).as_str(), "rs" | "go" | "md"),
-            Ferramenta::Clippy => {
+            Ferramenta::Compilador | Ferramenta::Clippy => {
                 let de_configurar = ["Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml"];
                 extensao(arquivo) == "rs" || de_configurar.contains(&nome_de(arquivo)) || format!("/{arquivo}").contains("/.cargo/")
             }
@@ -75,6 +79,7 @@ impl Ferramenta {
         for raiz in self.raizes(arquivos) {
             itens.extend(match self {
                 Ferramenta::Fallow => fallow::rodar(dir, raiz, arquivos)?,
+                Ferramenta::Compilador => grafo::rodar(dir, raiz, arquivos)?,
                 Ferramenta::Clippy => clippy::rodar(dir, raiz, arquivos)?,
             });
         }

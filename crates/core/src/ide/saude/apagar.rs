@@ -17,7 +17,7 @@ pub(super) fn candidatas<'a>(dir: &Path, arquivos: &[String], lidos: &'a [Lido<'
     let chamavel = |f: &Funcao| f.nome_unico && f.alcance != Alcance::Incerto && ultimo_nome(&f.chave) != "main";
     let mut achadas: Vec<Candidata> = do_programa(lidos).filter(|(l, f)| l.lingua == Lingua::Rust && chamavel(f)).collect();
     so_as_citadas(&mut achadas, lidos.iter().map(|l| &l.funcoes.nomes), 1);
-    let mut pacotes = Pacotes { dir, arquivos, tem_programa: None, publicos: HashMap::new() };
+    let mut pacotes = Pacotes::novo(dir, arquivos);
     achadas.retain(|(l, f)| f.alcance == Alcance::Projeto || pacotes.so_o_projeto_usa(l.caminho));
     achadas
 }
@@ -51,7 +51,7 @@ fn so_as_citadas<'a>(funcoes: &mut Vec<Candidata>, arquivos: impl Iterator<Item 
 }
 
 /// Quem mais pode chamar o que é `pub`.
-struct Pacotes<'a> {
+pub(super) struct Pacotes<'a> {
     dir: &'a Path,
     arquivos: &'a [String],
     tem_programa: Option<bool>,
@@ -59,10 +59,14 @@ struct Pacotes<'a> {
     publicos: HashMap<String, bool>,
 }
 
-impl Pacotes<'_> {
+impl<'a> Pacotes<'a> {
+    pub(super) fn novo(dir: &'a Path, arquivos: &'a [String]) -> Pacotes<'a> {
+        Pacotes { dir, arquivos, tem_programa: None, publicos: HashMap::new() }
+    }
+
     /// Se o que é `pub` em `arquivo` só pode ser usado daqui: o projeto faz um programa, e o pacote não é feito para ser
     /// publicado. Uma biblioteca sem programa existe para quem está de fora.
-    fn so_o_projeto_usa(&mut self, arquivo: &str) -> bool {
+    pub(super) fn so_o_projeto_usa(&mut self, arquivo: &str) -> bool {
         let manifestos = || self.arquivos.iter().filter(|a| *a == "Cargo.toml" || a.ends_with("/Cargo.toml"));
         let tem_programa = *self.tem_programa.get_or_insert_with(|| {
             let e_programa = |a: &String| format!("/{a}").ends_with("/src/main.rs") || format!("/{a}").contains("/src/bin/");
@@ -73,17 +77,27 @@ impl Pacotes<'_> {
         }
         let tem = |manifesto: &String| self.arquivos.binary_search(manifesto).is_ok();
         let Some(manifesto) = ate_a_raiz(pasta_de(arquivo)).map(|pasta| juntar(pasta, "Cargo.toml")).find(tem) else { return false };
-        !*self.publicos.entry(manifesto).or_insert_with_key(|manifesto| ler(self.dir, manifesto).is_none_or(|t| publicavel(&t)))
+        !*self.publicos.entry(manifesto).or_insert_with_key(|manifesto| ler(self.dir, manifesto).is_none_or(|t| publicavel(&t, || herdado(self.dir, manifesto))))
     }
+}
+
+/// O `publish` que os pacotes de um workspace herdam: o do primeiro `Cargo.toml` com `[workspace]`, de `manifesto` para cima.
+fn herdado(dir: &Path, manifesto: &str) -> Option<toml::Value> {
+    let workspace = ate_a_raiz(pasta_de(manifesto)).find_map(|pasta| ler(dir, &juntar(pasta, "Cargo.toml"))?.remove("workspace"))?;
+    workspace.get("package")?.get("publish").cloned()
 }
 
 fn ler(dir: &Path, manifesto: &str) -> Option<toml::Table> {
     std::fs::read_to_string(dir.join(manifesto)).ok()?.parse().ok()
 }
 
-/// O que o crates.io pede para publicar, sem o `publish = false` que o proíbe.
-fn publicavel(manifesto: &toml::Table) -> bool {
+/// O que o crates.io pede para publicar, sem o `publish = false` que o proíbe; `herdado` é o do workspace.
+fn publicavel(manifesto: &toml::Table, herdado: impl FnOnce() -> Option<toml::Value>) -> bool {
     let Some(pacote) = manifesto.get("package").and_then(|p| p.as_table()) else { return true };
-    let proibido = pacote.get("publish").and_then(|p| p.as_bool()) == Some(false);
+    let publish = match pacote.get("publish") {
+        Some(p) if p.get("workspace").is_some() => herdado(),
+        outro => outro.cloned(),
+    };
+    let proibido = publish.is_some_and(|p| p.as_bool() == Some(false) || p.as_array().is_some_and(Vec::is_empty));
     !proibido && pacote.contains_key("description") && (pacote.contains_key("license") || pacote.contains_key("license-file"))
 }

@@ -26,6 +26,10 @@ use gpui_kit::{px, size, AppContext, Bounds, TitlebarOptions, WindowBackgroundAp
 use std::rc::Rc;
 
 fn main() {
+    // Chamado pelo Cargo no lugar do compilador, a pedido da Saúde, ele só compila e sai.
+    if let Some(codigo) = orquestrador_core::ide::saude::compilar() {
+        std::process::exit(codigo);
+    }
     // Chamado pelos CLIs dos executores, o executável só faz o serviço do hook e sai, sem janela.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

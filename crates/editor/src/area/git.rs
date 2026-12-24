@@ -10,7 +10,6 @@ impl AreaEditor {
     pub fn definir_fonte_git(&mut self, fonte: Arc<dyn FonteGutter>, cx: &mut Context<Self>) {
         self.fonte_git = Some(fonte);
         // Copiadas antes: `git_carregar` pede o `self` inteiro, e percorrer direto manteria `docs` emprestado.
-        #[allow(clippy::needless_collect)]
         for d in self.docs.keys().cloned().collect::<Vec<_>>() {
             self.git_carregar(&d, cx);
         }

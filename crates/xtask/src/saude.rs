@@ -21,7 +21,7 @@ const CODIGO: [&str; 10] = ["rs", "go", "ts", "tsx", "mts", "cts", "js", "jsx", 
 #[derive(Debug, PartialEq)]
 struct Opcoes {
     pasta: PathBuf,
-    /// Só o que o próprio motor acha: o fallow e o Clippy demoram.
+    /// Só o que o próprio motor acha: as ferramentas demoram.
     sem_ferramentas: bool,
     repeticoes: usize,
     /// Relativo à pasta; sem ele, o do meio da lista.
@@ -87,7 +87,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         tempos.push(format!("{ferramenta:?} {:.1} s", t.elapsed().as_secs_f64()));
     }
-    print!("{}", texto_para_chat(&em_ordem(&itens), r.tem_testes));
+    let itens = em_ordem(&itens);
+    print!("{}", texto_para_chat(&itens, r.tem_testes));
     println!("\n{} itens; {} decisões no projeto", itens.len(), r.decisoes);
     for ressalva in ressalvas {
         println!("{ressalva}");

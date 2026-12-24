@@ -9,10 +9,12 @@
 //! sabem achar vem deles (`Ferramenta`), à parte, porque demoram mais.
 mod apagar;
 mod caminho;
+mod cargo;
 mod clippy;
 mod fallow;
 mod ferramenta;
 mod funcoes;
+mod grafo;
 mod item;
 mod leitura;
 mod lingua;
@@ -23,6 +25,7 @@ mod partida;
 mod testes;
 
 pub use ferramenta::{Achados, Ferramenta};
+pub use grafo::compilar;
 pub use item::{em_ordem, texto_para_chat, Etapa, Item, Lugar};
 pub(crate) use partida::Acompanhamento;
 pub use partida::Partida;
@@ -189,8 +192,9 @@ impl Analisador {
         itens.extend(complexas(&self.dir, &lidos));
 
         let ha = |de: fn(Lingua) -> bool| lidos.iter().any(|l| !l.fora && de(l.lingua));
+        let de_rust = ha(|l| l == Lingua::Rust);
         let mut ferramentas = Vec::new();
-        for (ferramenta, pedida) in [(Ferramenta::Fallow, ha(Lingua::e_ts)), (Ferramenta::Clippy, ha(|l| l == Lingua::Rust))] {
+        for (ferramenta, pedida) in [(Ferramenta::Fallow, ha(Lingua::e_ts)), (Ferramenta::Compilador, de_rust), (Ferramenta::Clippy, de_rust)] {
             if !pedida {
                 continue;
             }

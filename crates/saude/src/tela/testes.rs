@@ -216,32 +216,39 @@ fn a_ferramenta_roda_sozinha_e_so_quando_o_codigo_muda(cx: &mut TestAppContext) 
     let vezes = Arc::new(AtomicUsize::new(0));
     let conta = vezes.clone();
     let responder = move |ferramenta: Ferramenta, _: &Path, arquivos: &[String]| {
-        assert_eq!((ferramenta, arquivos), (Ferramenta::Clippy, &["Cargo.toml".to_string(), "src/main.rs".to_string()][..]));
+        assert_eq!(arquivos, ["Cargo.toml", "src/main.rs"]);
+        let item = |etapa, nome: &str, linha| {
+            let lugares = vec![Lugar { arquivo: "src/main.rs".into(), linha }];
+            Item { etapa, nome: nome.into(), lugares, nota: String::new(), ferramenta: Some(ferramenta) }
+        };
+        if ferramenta == Ferramenta::Compilador {
+            // A que o motor também acha é uma linha só.
+            return Ok(vec![item(Etapa::Apagar, "morta", 2), item(Etapa::Apagar, "escondida", 9)]);
+        }
         if conta.fetch_add(1, Ordering::Relaxed) == 1 {
             return Err("o projeto não compila".to_string());
         }
-        let lugares = vec![Lugar { arquivo: "src/main.rs".into(), linha: 1 }];
-        Ok(vec![Item { etapa: Etapa::Polir, nome: "a → b".into(), lugares, nota: String::new(), ferramenta: Some(ferramenta) }])
+        Ok(vec![item(Etapa::Polir, "a → b", 1)])
     };
     vcx.update(|_, cx| tela.update(cx, |t, _| t.rodar = Arc::new(responder)));
     let rodadas = || vezes.load(Ordering::Relaxed);
     ativar(&tela, vcx, true, true);
-    assert_eq!((nomes(&tela, vcx), rodadas()), (vec!["morta".to_string(), "a → b".to_string()], 1));
+    assert_eq!((nomes(&tela, vcx), rodadas()), (["morta", "escondida", "a → b"].map(String::from).to_vec(), 1));
     passar_o_tempo(&tela, vcx);
     assert_eq!(rodadas(), 1, "nada mudou");
     clicar(vcx, "saude-tudo");
     let copiado = eventos.borrow().last().cloned();
-    assert!(matches!(&copiado, Some(EventoSaude::Copiar { partida, .. }) if partida.verificadas == [Ferramenta::Clippy]), "{copiado:?}");
+    assert!(matches!(&copiado, Some(EventoSaude::Copiar { partida, .. }) if partida.verificadas == [Ferramenta::Compilador, Ferramenta::Clippy]), "{copiado:?}");
 
     // Mudou: espera parar de mudar, e o motivo da falha vai para baixo da lista.
     projeto.escrever("src/main.rs", "fn main() { ;\n}\n");
     cutucar(&tela, vcx);
     cutucar(&tela, vcx);
-    assert_eq!((nomes(&tela, vcx).len(), rodadas()), (0, 2));
-    assert!(desenhou(vcx, &[logica::LIMPO, "POLIR não verificado: o projeto não compila."]));
+    assert_eq!((nomes(&tela, vcx), rodadas()), (["morta", "escondida"].map(String::from).to_vec(), 2));
+    assert!(desenhou(vcx, &["POLIR não verificado: o projeto não compila."]));
 
     // Reabrir a rota tenta de novo o que falhou.
     ativar(&tela, vcx, true, false);
     ativar(&tela, vcx, true, true);
-    assert_eq!((nomes(&tela, vcx), rodadas()), (vec!["a → b".to_string()], 3));
+    assert_eq!((nomes(&tela, vcx), rodadas()), (["morta", "escondida", "a → b"].map(String::from).to_vec(), 3));
 }

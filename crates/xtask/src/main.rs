@@ -18,6 +18,10 @@ fn raiz() -> PathBuf {
 }
 
 fn main() {
+    // Chamado pelo Cargo no lugar do compilador, a pedido do motor da Saúde.
+    if let Some(codigo) = orquestrador_core::ide::saude::compilar() {
+        std::process::exit(codigo);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let resto = args.get(1..).unwrap_or(&[]);
     let r: Result<(), String> = match args.first().map(String::as_str) {

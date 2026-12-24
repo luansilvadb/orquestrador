@@ -73,15 +73,18 @@ impl Item {
     /// Se é a mesma tarefa que `outro`, vista noutra hora: as linhas andam, e uma das cópias pode já ter saído.
     pub(super) fn e_o_mesmo(&self, outro: &Item) -> bool {
         let em_comum = || self.lugares.iter().any(|a| outro.lugares.iter().any(|b| a.arquivo == b.arquivo));
-        (self.etapa, &self.nome, self.ferramenta) == (outro.etapa, &outro.nome, outro.ferramenta) && em_comum()
+        // Quem achou não conta: o motor passa a ver sozinho o que só o compilador via, quando some o último que cita o nome.
+        (self.etapa, &self.nome) == (outro.etapa, &outro.nome) && em_comum()
     }
 }
 
 /// O que o motor e as ferramentas acharam, na ordem das etapas; em cada uma, na ordem em que veio. O que é para apagar não
-/// aparece nas outras: seria arrumar o que vai para o lixo.
+/// aparece nas outras: seria arrumar o que vai para o lixo. O que dois acharam é um item só, o do primeiro.
 pub fn em_ordem<'a>(itens: impl IntoIterator<Item = &'a Item>) -> Vec<Item> {
     let mut itens: Vec<Item> = itens.into_iter().cloned().collect();
     itens.sort_by_key(|item| item.etapa);
+    let mut vistos = HashSet::new();
+    itens.retain(|item| item.etapa != Etapa::Apagar || vistos.insert((item.nome.clone(), item.lugares.clone())));
     let (mut funcoes, mut arquivos) = (HashSet::new(), HashSet::new());
     for lugar in itens.iter().filter(|i| i.etapa == Etapa::Apagar).flat_map(|i| i.lugares.iter().map(move |l| (&i.nome, l))) {
         match lugar {
@@ -154,6 +157,15 @@ mod testes {
         ];
         let restam: Vec<String> = em_ordem(&itens)[2..].iter().map(|i| format!("{} {}", i.titulo(), i.resumo())).collect();
         assert_eq!(restam, ["f ×2 a.ts:9, b.ts:1", "viva a.ts:9 · complexidade 20"]);
+    }
+
+    #[test]
+    fn o_que_dois_acharam_e_um_item_so() {
+        let do_motor = item(Etapa::Apagar, "morta", &[("a.rs", 5)], "ninguém usa");
+        let do_compilador = Item { ferramenta: Some(Ferramenta::Compilador), ..do_motor.clone() };
+        let outra = item(Etapa::Apagar, "morta", &[("a.rs", 9)], "ninguém usa");
+        assert_eq!(em_ordem(&[do_motor.clone(), do_compilador.clone(), outra.clone()]), [do_motor.clone(), outra]);
+        assert!(do_motor.e_o_mesmo(&do_compilador));
     }
 
     #[test]

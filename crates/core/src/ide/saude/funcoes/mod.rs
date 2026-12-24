@@ -15,6 +15,7 @@ pub(super) use origens::{Origens, TUDO};
 
 use super::caminho::{juntar, nome_de, pasta_de};
 use std::collections::HashSet;
+use std::ops::Range;
 use tree_sitter::{Language, Node};
 
 /// Uma função com nome.
@@ -24,6 +25,8 @@ pub(super) struct Funcao {
     pub chave: String,
     /// A partir de 1.
     pub linha: u32,
+    /// Onde ela está no texto, sem os atributos.
+    pub trecho: Range<usize>,
     pub decisoes: u32,
     /// O que ela é por dentro: os parâmetros, o retorno e o corpo, sem o nome, a visibilidade, os comentários, os espaços e as
     /// vírgulas. Igual em duas, elas são a mesma função.
@@ -433,6 +436,7 @@ impl Percurso<'_> {
         self.achado.funcoes.push(Funcao {
             chave,
             linha: no.start_position().row as u32 + 1,
+            trecho: no.byte_range(),
             decisoes: 0,
             impressao: 0,
             fichas: 0,
@@ -464,13 +468,13 @@ impl Percurso<'_> {
 }
 
 /// O nome de um atributo de Rust (`#[…]` ou `#![…]`).
-fn nome_do_atributo(atributo: &str) -> &str {
+pub(super) fn nome_do_atributo(atributo: &str) -> &str {
     atributo.trim_start_matches(['#', '!', '[', ' ']).split(['(', ']', '=', ' ']).next().unwrap_or_default()
 }
 
 /// Se o atributo deixa o item só na compilação dos testes: `#[test]` e os que acabam nele, e um `cfg` que fala de `test` sem
 /// o negar. O que está entre aspas (`feature = "test"`) não é ele.
-fn e_de_teste(atributo: &str) -> bool {
+pub(super) fn e_de_teste(atributo: &str) -> bool {
     let nome = nome_do_atributo(atributo);
     if nome != "cfg" {
         return matches!(nome.rsplit("::").next(), Some("test" | "bench" | "rstest" | "test_case"));
@@ -482,7 +486,7 @@ fn e_de_teste(atributo: &str) -> bool {
 
 /// Os atributos que não fazem ninguém chamar a função. De qualquer outro não se sabe: `#[no_mangle]`, `#[tauri::command]` e
 /// `#[wasm_bindgen]` a entregam a quem não cita o nome dela em Rust.
-fn conhecido(atributo: &str) -> bool {
+pub(super) fn conhecido(atributo: &str) -> bool {
     let nome = nome_do_atributo(atributo);
     let conhecidos = [
         "allow", "warn", "deny", "forbid", "expect", "inline", "must_use", "cfg", "doc", "cold", "track_caller", "deprecated", "path",

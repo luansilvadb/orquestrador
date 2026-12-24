@@ -38,7 +38,7 @@ fn a_lista_vem_na_ordem_das_etapas_e_cada_item_sai_quando_e_feito() {
     ];
     assert_eq!(linhas(&r), esperado);
     assert_eq!((r.decisoes, r.tem_testes, r.linguagem_suportada(), r.ressalvas.len()), (15, false, true, 0));
-    assert_eq!(r.ferramentas.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [Ferramenta::Clippy]);
+    assert_eq!(r.ferramentas.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [Ferramenta::Compilador, Ferramenta::Clippy]);
 
     // Nada mudou: nada é relido, e a resposta é a mesma.
     let de_novo = motor.analisar(|_, _| {}).unwrap();
@@ -85,6 +85,11 @@ fn o_que_e_pub_so_e_apontado_quando_ninguem_de_fora_pode_usar() {
     assert_eq!(nomes(&[raiz, app, programa, so_nome, biblioteca]), ["aberta", "fechada"]);
     assert_eq!(nomes(&[raiz, app, programa, fechada, biblioteca]), ["aberta", "fechada"]);
     assert_eq!(nomes(&[raiz, app, programa, publicada, biblioteca]), ["fechada"]);
+    let herda = ("lib/Cargo.toml", "[package]\nname = \"lib\"\ndescription = \"x\"\nlicense = \"MIT\"\npublish.workspace = true\n");
+    let proibe = ("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n[workspace.package]\npublish = false\n");
+    let deixa = ("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n[workspace.package]\npublish = true\n");
+    assert_eq!(nomes(&[proibe, app, programa, herda, biblioteca]), ["aberta", "fechada"], "o `publish` vem da raiz do workspace");
+    assert_eq!(nomes(&[deixa, app, programa, herda, biblioteca]), ["fechada"]);
     assert_eq!(nomes(&[so_nome, biblioteca]), ["fechada"], "sem programa, a biblioteca é para os outros");
     assert_eq!(nomes(&[("lib/Cargo.toml", "[package]\nname = \"lib\"\n[[bin]]\nname = \"b\"\npath = \"b.rs\"\n"), biblioteca]), ["aberta", "fechada"]);
 }
@@ -152,9 +157,9 @@ fn as_ferramentas_rodam_onde_comeca_o_projeto_e_so_quando_muda_o_que_elas_leem()
     assert_eq!(assinaturas("leia.md"), antes);
     assert_eq!(assinaturas("cmd/main.go"), antes);
     let com_ts = assinaturas("web/src/a.ts");
-    assert!(com_ts[0] != antes[0] && com_ts[1] == antes[1]);
+    assert!(com_ts[0] != antes[0] && com_ts[1..] == antes[1..]);
     let com_rs = assinaturas("motor/src/main.rs");
-    assert!(com_rs[0] == com_ts[0] && com_rs[1] != com_ts[1]);
+    assert!(com_rs[0] == com_ts[0] && com_rs[1] != com_ts[1] && com_rs[2] != com_ts[2]);
 }
 
 #[test]
