@@ -97,6 +97,8 @@ const PROPRIOS: &[(&str, &[u8])] = embutidos![
     "icons/gauge.svg",
     // Saúde (crate orquestrador-saude).
     "icons/heart-pulse.svg",
+    // Esteira do orquestrador.
+    "icons/list-checks.svg",
 ];
 
 pub struct Recursos;
@@ -126,6 +128,7 @@ pub mod icone {
     pub const PESQUISAR: &str = "icons/search.svg";
     pub const GIT: &str = "icons/source-control.svg";
     pub const SAUDE: &str = "icons/heart-pulse.svg";
+    pub const ESTEIRA: &str = "icons/list-checks.svg";
     pub const PASTA: &str = "icons/folder.svg";
     pub const MAIS: &str = "icons/plus.svg";
     pub const FECHAR: &str = "icons/x.svg";

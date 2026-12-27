@@ -11,8 +11,8 @@ use std::time::Duration;
 const PRAZO: Duration = Duration::from_secs(5 * 60);
 
 /// Faz o commit das mudanças desta sessão em `dir` com `mensagem`, gravada em `arquivo_msg` para o `-F`. Devolve o texto
-/// para o orquestrador e a foto depois do commit; `Err` diz por que não houve commit.
-pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) -> Result<(String, Git), String> {
+/// para o orquestrador; `Err` diz por que não houve commit.
+pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) -> Result<String, String> {
     let antes = match sessao {
         Git::Repo(antes) => antes,
         Git::Sem(motivo) => {
@@ -57,15 +57,11 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
             None => return Err(format!("git {} não respondeu a tempo; confira com git status e git log.", args[0])),
         }
     }
-    let depois = foto::fotografar(dir, foto_prazo());
-    let head = match &depois {
-        Git::Repo(f) => foto::curto(&f.head).to_string(),
-        Git::Sem(_) => "(desconhecido)".to_string(),
-    };
+    let head = proc::git_saida(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
     let (mostrados, excedente) = foto::cortar(&incluir);
     let lista: String = mostrados.iter().map(|p| foto::linha(&agora, p)).collect();
     let resto = if excedente > 0 { format!("(… e mais {excedente})\n") } else { String::new() };
-    Ok((format!("Commit {head} com {} arquivo(s):\n{lista}{resto}{nota}", incluir.len()), depois))
+    Ok(format!("Commit {} com {} arquivo(s):\n{lista}{resto}{nota}", foto::curto(head.trim()), incluir.len()))
 }
 
 fn foto_prazo() -> Duration {
@@ -101,13 +97,12 @@ mod tests {
         write(d, "a.txt", "pendente e mexido");
         write(d, "b.txt", "da sessão");
         write(d, "novo dir/n.txt", "novo");
-        let (texto, depois) = commitar(d, &sessao, "Sessão: b e n\n\ncorpo", &d.join(".git").join("msg")).unwrap();
+        let texto = commitar(d, &sessao, "Sessão: b e n\n\ncorpo", &d.join(".git").join("msg")).unwrap();
         assert!(texto.starts_with("Commit ") && texto.contains("com 2 arquivo(s):\n M b.txt\n?? novo dir/n.txt\n"), "{texto}");
         assert!(texto.ends_with("não incluídos, pendentes de antes da sessão e mexidos nela: a.txt\n"), "{texto}");
         assert_eq!(git(d, &["log", "-1", "--format=%B"]).trim(), "Sessão: b e n\n\ncorpo");
         assert_eq!(git(d, &["show", "--name-only", "--format=", "HEAD"]).trim(), "b.txt\nnovo dir/n.txt");
         assert_eq!(git(d, &["status", "--porcelain"]), " M a.txt\nM  c.txt\n", "o pendente e o índice de antes ficam");
-        assert!(matches!(depois, Git::Repo(f) if !f.sujos.contains_key("b.txt")));
     }
 
     #[test]
@@ -115,7 +110,7 @@ mod tests {
         let r = repo("apagado");
         let sessao = foto::fotografar(&r.0, foto_prazo());
         std::fs::remove_file(r.0.join("b.txt")).unwrap();
-        let (texto, _) = commitar(&r.0, &sessao, "Apaga b", &r.0.join(".git").join("msg")).unwrap();
+        let texto = commitar(&r.0, &sessao, "Apaga b", &r.0.join(".git").join("msg")).unwrap();
         assert!(texto.contains(" D b.txt\n"), "{texto}");
         assert_eq!(git(&r.0, &["status", "--porcelain"]), "");
     }

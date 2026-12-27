@@ -1,0 +1,477 @@
+//! A esteira de um projeto: os lotes em andamento, os que esperam, os guardados (que não entraram na pasta do projeto, com a
+//! cópia deles) e os últimos que terminaram. Os guardados e os terminados ficam num arquivo ao lado das cópias e sobrevivem ao
+//! app: o que estava rodando quando ele fechou volta como guardado, e o orquestrador continua dali.
+//!
+//! O que o orquestrador e a tela mostram sai daqui (`Core::esteira`), sem passar por CLI nenhum.
+use super::lote::{interrompido, Batch, Fase};
+use super::*;
+use crate::agents::delegate::Manifesto;
+use crate::core::copia::{self, Copia};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Quantos lotes terminados a esteira lembra.
+const TERMINADOS: usize = 50;
+/// Quantos deles o orquestrador recebe em `esteira`: a lista inteira só gastaria o contexto dele.
+const TERMINADOS_NO_TEXTO: usize = 10;
+
+/// Como terminou um lote que não ficou guardado.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Situacao {
+    Entregue,
+    SemMudancas,
+    /// Parado numa pasta sem Git: não há cópia, o que ele fez está na pasta.
+    Parado,
+    Descartado,
+}
+
+/// Um lote que não entrou na pasta do projeto e pode continuar.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Guardado {
+    pub nome: String,
+    pub tasks: Vec<String>,
+    pub outcomes: Vec<Option<Outcome>>,
+    /// `None` quando ele não chegou a começar.
+    pub copia: Option<Copia>,
+    pub motivo: String,
+    /// Em segundos Unix.
+    quando: u64,
+}
+
+impl Guardado {
+    fn de(b: &Batch, motivo: String) -> Guardado {
+        Guardado { nome: b.nome.clone(), tasks: b.tasks.to_vec(), outcomes: b.outcomes.clone(), copia: b.copia.clone(), motivo, quando: agora() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Terminado {
+    nome: String,
+    titulo: String,
+    tarefas: usize,
+    situacao: Situacao,
+    quando: u64,
+}
+
+/// O arquivo da esteira.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Arquivo {
+    /// O número do próximo lote: um nome não se repete no projeto.
+    proximo: u64,
+    guardados: Vec<Guardado>,
+    terminados: Vec<Terminado>,
+}
+
+#[derive(Default)]
+pub(super) struct Esteira {
+    /// Onde ficam o arquivo e as cópias deste projeto.
+    pub pasta: PathBuf,
+    arquivo: Arquivo,
+    /// Algo mudou desde a última gravação.
+    pub mudou: bool,
+    versao: u64,
+    /// A versão que está no disco. O lock ordena as gravações, que são feitas fora do lock do `Core`.
+    gravada: Arc<Mutex<u64>>,
+}
+
+/// O conteúdo da esteira a gravar, já fora do lock do `Core`.
+pub(super) struct Retrato {
+    pasta: PathBuf,
+    bytes: Vec<u8>,
+    versao: u64,
+    gravada: Arc<Mutex<u64>>,
+}
+
+impl Retrato {
+    pub(super) fn gravar(self) -> Result<(), String> {
+        let mut gravada = self.gravada.lock().unwrap_or_else(|e| e.into_inner());
+        // Sem projeto não há onde gravar.
+        if self.versao <= *gravada || self.pasta.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let file = self.pasta.join("esteira.json");
+        std::fs::create_dir_all(&self.pasta).and_then(|()| publicar(&file, &self.bytes)).map_err(|e| format!("a esteira não pôde ser gravada em {}: {e}", file.display()))?;
+        *gravada = self.versao;
+        Ok(())
+    }
+}
+
+fn agora() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn desde(quando: u64) -> Duration {
+    Duration::from_secs(agora().saturating_sub(quando))
+}
+
+impl Esteira {
+    /// A esteira do `projeto`, com o que ficou no disco. As cópias que nenhum lote guardado usa são apagadas numa thread: são
+    /// restos de um app que caiu.
+    pub(super) fn abrir(copias: &Path, projeto: &str) -> Esteira {
+        let resumo = Sha256::digest(projeto.to_lowercase().as_bytes());
+        let nome: String = resumo.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        let pasta = copias.join(nome);
+        let nova = |arquivo| Esteira { pasta: pasta.clone(), arquivo, ..Esteira::default() };
+        let lido = match std::fs::read(pasta.join("esteira.json")) {
+            Ok(bytes) => serde_json::from_slice::<Arquivo>(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return nova(Arquivo::default()),
+            Err(e) => Err(e.to_string()),
+        };
+        match lido {
+            Ok(arquivo) => {
+                let usadas: HashSet<PathBuf> = arquivo.guardados.iter().filter_map(|g| g.copia.as_ref()).map(|c| c.dir.clone()).collect();
+                let (pasta, projeto) = (pasta.clone(), PathBuf::from(projeto));
+                let sobras: Vec<PathBuf> = std::fs::read_dir(&pasta).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && !usadas.contains(p)).collect();
+                if !sobras.is_empty() {
+                    std::thread::spawn(move || sobras.iter().for_each(|dir| copia::apagar(&projeto, dir)));
+                }
+                nova(arquivo)
+            }
+            // Sem saber o que as cópias são, nada é apagado: a pasta inteira sai do caminho e fica para quem quiser olhar.
+            Err(e) => {
+                let longe = pasta.with_extension(format!("ilegivel-{}", agora()));
+                eprintln!("Aviso: a esteira em {} está ilegível ({e}); ela e as cópias foram para {}", pasta.display(), longe.display());
+                let _ = std::fs::rename(&pasta, longe);
+                nova(Arquivo::default())
+            }
+        }
+    }
+
+    pub(super) fn novo_nome(&mut self) -> String {
+        self.arquivo.proximo += 1;
+        self.mudou = true;
+        format!("L{}", self.arquivo.proximo)
+    }
+
+    pub(super) fn guardar(&mut self, b: &Batch, motivo: String) {
+        self.arquivo.guardados.push(Guardado::de(b, motivo));
+        self.mudou = true;
+    }
+
+    pub(super) fn guardado(&self, nome: &str) -> Option<&Guardado> {
+        self.arquivo.guardados.iter().find(|g| g.nome.eq_ignore_ascii_case(nome))
+    }
+
+    /// Tira o lote `nome` dos guardados.
+    pub(super) fn retirar(&mut self, nome: &str) -> Option<Guardado> {
+        let i = self.arquivo.guardados.iter().position(|g| g.nome.eq_ignore_ascii_case(nome))?;
+        self.mudou = true;
+        Some(self.arquivo.guardados.remove(i))
+    }
+
+    pub(super) fn terminou(&mut self, nome: &str, tasks: &[String], situacao: Situacao) {
+        let titulo = tasks.first().map(|t| title(t)).unwrap_or_default();
+        self.arquivo.terminados.push(Terminado { nome: nome.into(), titulo, tarefas: tasks.len(), situacao, quando: agora() });
+        let sobra = self.arquivo.terminados.len().saturating_sub(TERMINADOS);
+        self.arquivo.terminados.drain(..sobra);
+        self.mudou = true;
+    }
+
+    pub(super) fn terminado(&self, nome: &str) -> bool {
+        self.arquivo.terminados.iter().any(|t| t.nome.eq_ignore_ascii_case(nome))
+    }
+
+    /// O que gravar agora. Os lotes `abertos` vão como guardados: é o que eles serão se o app cair.
+    pub(super) fn retrato(&mut self, abertos: &[Batch]) -> Retrato {
+        let mut guardados = self.arquivo.guardados.clone();
+        guardados.extend(abertos.iter().filter(|b| !b.entregue).map(|b| Guardado::de(b, fechou(b))));
+        let arquivo = Arquivo { proximo: self.arquivo.proximo, guardados, terminados: self.arquivo.terminados.clone() };
+        self.mudou = false;
+        self.versao += 1;
+        Retrato { pasta: self.pasta.clone(), bytes: serde_json::to_vec(&arquivo).unwrap_or_default(), versao: self.versao, gravada: self.gravada.clone() }
+    }
+
+    /// Fim da sessão: os lotes `abertos` ficam guardados, e o que já tinha entrado na pasta conta como entregue.
+    pub(super) fn recolher(&mut self, abertos: Vec<Batch>) {
+        for b in &abertos {
+            if b.entregue {
+                self.terminou(&b.nome, &b.tasks, Situacao::Entregue);
+            } else {
+                self.guardar(b, fechou(b));
+            }
+        }
+    }
+}
+
+/// Por que um lote aberto está guardado depois que a sessão acaba.
+fn fechou(b: &Batch) -> String {
+    let motivo = if b.fase == Fase::Esperando { "a sessão fechou antes de ele começar" } else { "a sessão fechou com ele em andamento" };
+    motivo.into()
+}
+
+/// Um executor na esteira.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecutorDaEsteira {
+    pub id: String,
+    pub titulo: String,
+    pub estado: NodeState,
+    /// Há quanto tempo ele não escreve nada na tela; só de quem está rodando.
+    pub silencio: Option<Duration>,
+    /// Quieto há tempo demais para quem trabalha.
+    pub travado: bool,
+}
+
+/// Em que ponto um lote está.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Etapa {
+    /// O que ele faz agora, em palavras.
+    Andando(&'static str),
+    NaFila,
+    /// Não entrou na pasta do projeto, por este motivo.
+    Guardado(String),
+    Terminado(Situacao),
+}
+
+/// Um lote como a tela e o orquestrador o veem.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoteDaEsteira {
+    pub nome: String,
+    /// A primeira linha da primeira tarefa.
+    pub titulo: String,
+    pub tarefas: usize,
+    /// Quantas delas já concluíram.
+    pub feitas: usize,
+    pub etapa: Etapa,
+    /// Há quanto tempo ele está nesse ponto.
+    pub ha: Duration,
+    pub executores: Vec<ExecutorDaEsteira>,
+}
+
+/// "5 s", "12 min", "3 h 05 min", "2 d".
+pub fn duracao(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..60 => format!("{s} s"),
+        s @ 60..3_600 => format!("{} min", s / 60),
+        s @ 3_600..86_400 => format!("{} h {:02} min", s / 3_600, s / 60 % 60),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+impl Fase {
+    fn em_palavras(self) -> &'static str {
+        match self {
+            Fase::Esperando => "na fila",
+            Fase::Preparando => "preparando a cópia",
+            Fase::Executores => "trabalhando",
+            Fase::Validando => "validando",
+            Fase::Corrigindo => "corrigindo a validação",
+            Fase::Revisando => "em revisão",
+            Fase::Fechando => "fechando",
+        }
+    }
+}
+
+impl Situacao {
+    pub fn em_palavras(self) -> &'static str {
+        match self {
+            Situacao::Entregue => "entregue",
+            Situacao::SemMudancas => "concluído, sem alterar arquivos",
+            Situacao::Parado => "parado",
+            Situacao::Descartado => "descartado",
+        }
+    }
+}
+
+fn feitas(outcomes: &[Option<Outcome>]) -> usize {
+    outcomes.iter().flatten().filter(|o| o.ok).count()
+}
+
+fn lotes(inner: &Inner) -> Vec<LoteDaEsteira> {
+    let titulo = |tasks: &[String]| tasks.first().map(|t| title(t)).unwrap_or_default();
+    let executores = |b: &Batch| {
+        let dele = inner.nodes.iter().filter(|n| n.info.batch == b.id && !n.info.state.is_final());
+        dele.map(|n| {
+            let silencio = (n.info.state == NodeState::Running).then(|| inner.slots.get(&n.info.id).and_then(Slot::ultima)).flatten().map(|u| u.elapsed());
+            let travado = silencio.is_some_and(|s| s >= inner.silencio);
+            ExecutorDaEsteira { id: n.info.id.clone(), titulo: n.info.title.clone(), estado: n.info.state, silencio, travado }
+        }).collect::<Vec<_>>()
+    };
+    let aberto = |b: &Batch| {
+        let executores = executores(b);
+        let algum = |estado| executores.iter().any(|e| e.estado == estado);
+        let etapa = match b.fase {
+            Fase::Esperando => Etapa::NaFila,
+            _ if algum(NodeState::AwaitingChoice) => Etapa::Andando("esperando a escolha dos executores"),
+            _ if algum(NodeState::Queued) && !algum(NodeState::Running) => Etapa::Andando("esperando memória livre"),
+            fase => Etapa::Andando(fase.em_palavras()),
+        };
+        LoteDaEsteira {
+            nome: b.nome.clone(), titulo: titulo(&b.tasks), tarefas: b.tasks.len(), feitas: feitas(&b.outcomes), etapa, ha: b.desde.elapsed(), executores,
+        }
+    };
+    let (fila, andando): (Vec<_>, Vec<_>) = inner.batches.iter().map(aberto).partition(|l| l.etapa == Etapa::NaFila);
+    let guardados = inner.esteira.arquivo.guardados.iter().map(|g| LoteDaEsteira {
+        nome: g.nome.clone(), titulo: titulo(&g.tasks), tarefas: g.tasks.len(), feitas: feitas(&g.outcomes),
+        etapa: Etapa::Guardado(g.motivo.clone()), ha: desde(g.quando), executores: Vec::new(),
+    });
+    let terminados = inner.esteira.arquivo.terminados.iter().rev().map(|t| LoteDaEsteira {
+        nome: t.nome.clone(), titulo: t.titulo.clone(), tarefas: t.tarefas, feitas: t.tarefas, etapa: Etapa::Terminado(t.situacao),
+        ha: desde(t.quando), executores: Vec::new(),
+    });
+    andando.into_iter().chain(fila).chain(guardados).chain(terminados).collect()
+}
+
+/// A esteira em texto, para o orquestrador.
+fn texto(lotes: &[LoteDaEsteira]) -> String {
+    let mut out = String::new();
+    let mut secao = |titulo: &str, quais: Vec<&LoteDaEsteira>| {
+        if quais.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "{titulo}");
+        for l in quais {
+            let tarefas = if l.tarefas == 1 { String::new() } else { format!(" ({} de {} tarefas concluídas)", l.feitas, l.tarefas) };
+            let estado = match &l.etapa {
+                Etapa::Andando(fase) => format!("{fase} há {}", duracao(l.ha)),
+                Etapa::NaFila => format!("espera há {}", duracao(l.ha)),
+                Etapa::Guardado(motivo) => format!("{motivo}, há {}", duracao(l.ha)),
+                Etapa::Terminado(s) => format!("{} há {}", s.em_palavras(), duracao(l.ha)),
+            };
+            let _ = writeln!(out, "- {}: {}{tarefas}: {estado}", l.nome, l.titulo);
+            for e in &l.executores {
+                let estado = match (e.estado, e.silencio) {
+                    (NodeState::Running, Some(s)) if e.travado => format!("PARECE TRAVADO, sem escrever nada há {}", duracao(s)),
+                    (NodeState::Running, Some(s)) => format!("rodando, última saída há {}", duracao(s)),
+                    (NodeState::Running, None) => "rodando".into(),
+                    (NodeState::AwaitingChoice, _) => "espera o usuário escolher o modelo dos executores no app".into(),
+                    _ => "espera memória livre".into(),
+                };
+                let _ = writeln!(out, "  - {}: {}: {estado}", e.id, e.titulo);
+            }
+        }
+    };
+    let quais = |f: fn(&Etapa) -> bool| lotes.iter().filter(|l| f(&l.etapa)).collect::<Vec<_>>();
+    secao("EM ANDAMENTO", quais(|e| matches!(e, Etapa::Andando(_))));
+    secao("NA FILA", quais(|e| *e == Etapa::NaFila));
+    secao("GUARDADOS (fora da pasta do projeto; `delegar` com `lote` continua, `parar` com `descartar` apaga)", quais(|e| matches!(e, Etapa::Guardado(_))));
+    secao("ÚLTIMOS TERMINADOS", quais(|e| matches!(e, Etapa::Terminado(_))).into_iter().take(TERMINADOS_NO_TEXTO).collect());
+    if out.is_empty() { "A esteira está vazia.\n".into() } else { out }
+}
+
+impl Core {
+    /// A esteira agora: os lotes em andamento, os da fila, os guardados e os terminados, do mais novo para o mais velho.
+    pub fn esteira(&self) -> Result<Vec<LoteDaEsteira>, String> {
+        Ok(lotes(&*self.lock()?))
+    }
+
+    pub(super) fn texto_da_esteira(&self, inner: &Inner) -> String {
+        texto(&lotes(inner))
+    }
+
+    /// Um lote lido de `requests` entra na esteira. O que não pode entrar não roda nada, e o motivo vai no lugar do resultado,
+    /// para o `delegar` que espera não ficar pendurado.
+    pub(super) fn accept(&self, inner: &mut Inner, id: String, lido: Result<Manifesto, String>) {
+        let feito = match lido {
+            Ok(m) => self.entrar(inner, &id, m),
+            Err(why) => Err(format!("O lote não pôde ser lido e nada foi executado: {why}\nDelegue as tarefas de novo.")),
+        };
+        match feito {
+            Ok(None) => {}
+            Ok(Some(texto)) | Err(texto) => self.publish(inner, id, format!("{texto}\n{FIM}")),
+        }
+    }
+
+    /// Põe o lote na esteira: um novo, tarefas a mais num que ainda trabalha ou a continuação de um guardado. O texto, quando
+    /// vem, é a resposta inteira deste pedido.
+    fn entrar(&self, inner: &mut Inner, id: &str, m: Manifesto) -> Result<Option<String>, String> {
+        inner.esteira.mudou = true;
+        let recusa = |motivo: String| Err(format!("Nada foi executado: {motivo}"));
+        let Some(alvo) = m.lote.as_deref().map(str::trim).filter(|l| !l.is_empty()) else {
+            let nome = inner.esteira.novo_nome();
+            inner.batches.push(Batch::new(id.into(), nome, m.tarefas));
+            return Ok(None);
+        };
+        if let Some(b) = inner.batches.iter_mut().find(|b| b.nome.eq_ignore_ascii_case(alvo)) {
+            let nome = b.nome.clone();
+            if m.tarefas.is_empty() {
+                return recusa(format!("o lote {nome} ainda está na esteira ({}); o resultado dele chega sozinho.", b.fase.em_palavras()));
+            }
+            if !matches!(b.fase, Fase::Esperando | Fase::Preparando | Fase::Executores) {
+                // Os executores dele já terminaram: as tarefas viram outro lote, que parte de onde este acabar.
+                let novo = inner.esteira.novo_nome();
+                let mut lote = Batch::new(id.into(), novo, m.tarefas);
+                lote.continua = Some(nome);
+                inner.batches.push(lote);
+                return Ok(None);
+            }
+            let (lote, trabalhando, primeira) = (b.id.clone(), b.fase == Fase::Executores, b.acrescentar(m.tarefas));
+            let quantas = b.tasks.len() - primeira;
+            if trabalhando {
+                self.abrir_executores(inner, &lote, &(primeira..primeira + quantas).collect::<Vec<_>>());
+            }
+            return Ok(Some(format!("{quantas} tarefa(s) entraram no lote {nome}, que já estava na esteira. O resultado delas vem no dele.")));
+        }
+        match inner.esteira.guardado(alvo) {
+            Some(g) if m.entregar && g.copia.is_none() => return recusa(format!("o lote {} não chegou a começar: não há o que entregar.", g.nome)),
+            Some(_) => {}
+            None if !inner.esteira.terminado(alvo) => return recusa(format!("não há lote {alvo}. Veja `esteira`.")),
+            None if m.tarefas.is_empty() => return recusa(format!("o lote {alvo} já terminou.")),
+            None => {}
+        }
+        let Some(g) = inner.esteira.retirar(alvo) else {
+            // Já entrou na pasta do projeto: as tarefas partem dela.
+            let nome = inner.esteira.novo_nome();
+            inner.batches.push(Batch::new(id.into(), nome, m.tarefas));
+            return Ok(None);
+        };
+        let mut lote = Batch::new(id.into(), g.nome.clone(), Vec::new());
+        lote.forcado = m.entregar;
+        lote.continuar(g, m.tarefas);
+        inner.batches.push(lote);
+        Ok(None)
+    }
+
+    /// Para o `alvo`, um executor ou um lote, a pedido do orquestrador. Com `descartar`, apaga também a cópia do lote.
+    pub(super) fn parar(&self, inner: &mut Inner, alvo: &str, descartar: bool) -> Result<String, String> {
+        inner.esteira.mudou = true;
+        if let Some(i) = inner.nodes.iter().position(|n| n.info.id.eq_ignore_ascii_case(alvo) && !n.info.state.is_final()) {
+            let info = inner.nodes[i].info.clone();
+            self.finish(inner, i, NodeState::Stopped, interrompido());
+            let nome = inner.batches.iter().find(|b| b.id == info.batch).map(|b| b.nome.clone()).unwrap_or_default();
+            return Ok(format!("{} ({}) parado. O lote {nome} segue com os outros executores, se houver, e o resultado dele chega em seguida.", info.id, info.title));
+        }
+        if let Some(b) = inner.batches.iter().find(|b| b.nome.eq_ignore_ascii_case(alvo)) {
+            let (id, nome, fase) = (b.id.clone(), b.nome.clone(), b.fase);
+            return match fase {
+                Fase::Esperando | Fase::Preparando => {
+                    let fim = if descartar { lote::Fim::Descartado } else { lote::Fim::Guardado("parado pelo orquestrador antes de começar".into()) };
+                    self.encerrar(inner, &id, fim, format!("O lote {nome} saiu da fila antes de começar.\n{FIM}"));
+                    Ok(format!("O lote {nome} saiu da fila.{}", if descartar { "" } else { " As tarefas dele ficaram guardadas." }))
+                }
+                Fase::Fechando => Err(format!("O lote {nome} já está fechando; o resultado sai em instantes.")),
+                _ if b.entregue => {
+                    // O trabalho já entrou: só há o revisor para parar, se ele chegou a abrir.
+                    if let Some(i) = inner.nodes.iter().position(|n| n.info.batch == id && !n.info.state.is_final()) {
+                        self.finish(inner, i, NodeState::Stopped, interrompido());
+                    }
+                    Ok(format!("O trabalho do lote {nome} já está na pasta do projeto; só a revisão foi parada."))
+                }
+                _ => {
+                    self.interromper(inner, &id, "parado pelo orquestrador".into(), descartar);
+                    Ok(format!("Lote {nome} parado. {}", if descartar { "A cópia com o trabalho dele será apagada." } else { "O trabalho dele fica guardado na cópia." }))
+                }
+            };
+        }
+        match inner.esteira.guardado(alvo).map(|g| g.nome.clone()) {
+            Some(nome) if descartar => {
+                if let Some(g) = inner.esteira.retirar(&nome) {
+                    inner.esteira.terminou(&nome, &g.tasks, Situacao::Descartado);
+                    self.apagar_copia(inner, g.copia);
+                }
+                Ok(format!("O lote {nome} e a cópia dele foram descartados."))
+            }
+            Some(nome) => Err(format!("O lote {nome} já está parado e guardado. Com `descartar`, a cópia dele é apagada.")),
+            None => Err(format!("Não há lote nem executor {alvo} em andamento. Veja `esteira`.")),
+        }
+    }
+
+    /// Apaga a cópia numa thread: ela pode ter dezenas de milhares de arquivos.
+    pub(super) fn apagar_copia(&self, inner: &Inner, copia: Option<Copia>) {
+        if let Some(c) = copia {
+            let projeto = PathBuf::from(inner.project.clone().unwrap_or_default());
+            std::thread::spawn(move || c.apagar(&projeto));
+        }
+    }
+}

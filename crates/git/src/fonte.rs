@@ -40,8 +40,8 @@ pub trait FonteGit: Send + Sync + 'static {
 
 pub type Fonte = Arc<dyn FonteGit>;
 
-/// Os comandos pelo `Core` do projeto: mutações que mexem em branch ou índice de forma exclusiva passam por
-/// `git_idle`.
+/// Os comandos pelo `Core` do projeto. Receber e trocar de branch passam por `git_idle`, que espera os lotes; o que mexe só
+/// nos arquivos e no índice, por `git_pasta`, que não espera.
 pub struct FonteCore(pub Core);
 
 impl FonteGit for FonteCore {
@@ -82,16 +82,16 @@ impl FonteGit for FonteCore {
         git::review_diff(&self.0.repo()?, caminho, staged)
     }
     fn stage_hunk(&self, bloco: &HunkRef) -> Result<(), String> {
-        self.0.git_idle(|dir| git::stage_hunk(dir, bloco))
+        self.0.git_pasta(|dir| git::stage_hunk(dir, bloco))
     }
     fn unstage_hunk(&self, bloco: &HunkRef) -> Result<(), String> {
-        self.0.git_idle(|dir| git::unstage_hunk(dir, bloco))
+        self.0.git_pasta(|dir| git::unstage_hunk(dir, bloco))
     }
     fn discard_hunk(&self, bloco: &HunkRef) -> Result<(), String> {
-        self.0.git_idle(|dir| git::discard_hunk(dir, bloco))
+        self.0.git_pasta(|dir| git::discard_hunk(dir, bloco))
     }
     fn discard_file(&self, caminho: &str, revisao: &str) -> Result<(), String> {
-        self.0.git_idle(|dir| git::discard_file(dir, caminho, revisao))
+        self.0.git_pasta(|dir| git::discard_file(dir, caminho, revisao))
     }
     fn history(&self, limite: usize, pular: usize, caminho: Option<&str>) -> Result<Vec<GraphCommit>, String> {
         git::history(&self.0.repo()?, limite, pular, caminho)
@@ -112,10 +112,10 @@ impl FonteGit for FonteCore {
         git::conflict(&self.0.repo()?, caminho)
     }
     fn write_resolution(&self, caminho: &str, texto: &str, revisao: &str, resolvido: bool) -> Result<(), String> {
-        self.0.git_idle(|dir| git::write_resolution(dir, caminho, texto, revisao, resolvido))
+        self.0.git_pasta(|dir| git::write_resolution(dir, caminho, texto, revisao, resolvido))
     }
     fn accept_deletion(&self, caminho: &str, revisao: &str) -> Result<(), String> {
-        self.0.git_idle(|dir| git::accept_deletion(dir, caminho, revisao))
+        self.0.git_pasta(|dir| git::accept_deletion(dir, caminho, revisao))
     }
     fn abrir_url(&self, url: &str) -> Result<(), String> {
         orquestrador_core::platform::open_url(url).map_err(|e| e.to_string())

@@ -7,8 +7,9 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
 
-/// Quanto uma chamada espera o lote antes de devolver `--- EM ANDAMENTO ---`.
+/// Quanto uma chamada espera o lote antes de devolver `--- EM ANDAMENTO ---`, quando o CLI não diz a janela dele (`cli.rs`).
 pub const WINDOW: Duration = Duration::from_secs(840);
 const POLL: Duration = Duration::from_millis(250);
 const NOT_ACTIVE: &str = "A pasta não é uma sessão ativa do orquestrador.";
@@ -22,7 +23,7 @@ pub enum Waited {
     Result { id: String, text: String },
     Running,
     Taken,
-    /// A resposta de uma ferramenta que não entrega lote (`commitar`).
+    /// A resposta de uma ferramenta que não entrega lote (`pedido.rs`).
     Texto(String),
 }
 
@@ -130,28 +131,78 @@ fn check_tasks(tasks: &[String], empty: &str, blank: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Publica as tarefas como um lote novo, na ordem em que vieram, exatamente como vieram, num arquivo só.
-pub fn publish(session: &Path, tasks: &[String]) -> Result<String, String> {
-    check_tasks(tasks, "Nenhuma tarefa: `tarefas` precisa ter pelo menos um texto.", "Tarefa vazia.")?;
+/// O que o arquivo de um lote traz.
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Manifesto {
+    pub tarefas: Vec<String>,
+    /// O lote em que elas entram, ou cuja cópia continuam. Só com ele as `tarefas` podem vir vazias: refaz as que faltaram.
+    pub lote: Option<String>,
+    /// Leva o que está na cópia do `lote` para a pasta do projeto como está, sem validar.
+    pub entregar: bool,
+}
+
+impl Manifesto {
+    /// Um lote novo com estas tarefas.
+    pub fn novo(tarefas: &[String]) -> Manifesto {
+        Manifesto { tarefas: tarefas.to_vec(), ..Manifesto::default() }
+    }
+}
+
+/// Publica o lote, com as tarefas na ordem em que vieram, exatamente como vieram, num arquivo só.
+pub fn publish(session: &Path, manifesto: &Manifesto) -> Result<String, String> {
+    if !(manifesto.tarefas.is_empty() && manifesto.lote.is_some()) {
+        check_tasks(&manifesto.tarefas, "Nenhuma tarefa: `tarefas` precisa ter pelo menos um texto.", "Tarefa vazia.")?;
+    }
     let id = hook::unique();
     let file = request_file(session, &id);
-    let manifest = serde_json::to_vec(tasks).map_err(|e| format!("Não foi possível publicar o lote: {e}"))?;
+    let manifest = serde_json::to_vec(manifesto).map_err(|e| format!("Não foi possível publicar o lote: {e}"))?;
     publicar(&file, &manifest).map_err(|e| format!("Não foi possível publicar o lote em {}: {e}", file.display()))?;
     Ok(id)
 }
 
 /// Lê e valida o arquivo de um lote publicado. Quem chama recusa o lote inteiro se houver erro.
-pub fn read_manifest(file: &Path) -> Result<Vec<String>, String> {
+pub fn read_manifest(file: &Path) -> Result<Manifesto, String> {
     let bytes = std::fs::read(file).map_err(|e| format!("não foi possível abrir {}: {e}", file.display()))?;
-    let tasks: Vec<String> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("o manifesto não é uma lista de textos: {e}"))?;
-    check_tasks(&tasks, "o lote chegou sem tarefas", "o lote tem tarefa vazia")?;
-    Ok(tasks)
+    let manifesto: Manifesto = serde_json::from_slice(&bytes).map_err(|e| format!("o manifesto está fora do formato: {e}"))?;
+    if !(manifesto.tarefas.is_empty() && manifesto.lote.is_some()) {
+        check_tasks(&manifesto.tarefas, "o lote chegou sem tarefas", "o lote tem tarefa vazia")?;
+    }
+    Ok(manifesto)
 }
 
 /// A marca de entregue do lote `id`, gravada depois que a resposta sai.
 pub fn marker(session: &Path, id: &str) -> PathBuf {
     pasta_results(session).join(format!("{id}.delivered"))
+}
+
+/// O id do aviso `n` do lote `id`: algo que o orquestrador precisa saber antes do fim dele. Tem arquivo de resultado e marca de
+/// entregue como um lote, e quem espera o lote o recebe.
+pub fn aviso(id: &str, n: u64) -> String {
+    format!("{id}.aviso{n}")
+}
+
+/// Os avisos já gravados dos lotes `ids`.
+fn avisos(session: &Path, ids: &[&String]) -> Vec<String> {
+    let mut avisos: Vec<String> = std::fs::read_dir(pasta_results(session))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".txt").map(String::from))
+        .filter(|nome| nome.split_once(".aviso").is_some_and(|(lote, _)| ids.iter().any(|id| *id == lote)))
+        .collect();
+    avisos.sort();
+    avisos
+}
+
+/// Os resultados e avisos que ninguém recebeu, gravados há mais de `idade`: nenhuma chamada os espera.
+pub fn esquecidos(session: &Path, idade: Duration) -> Vec<String> {
+    let abertos: Vec<String> = requests(session).into_iter().filter(|id| !marker(session, id).exists()).collect();
+    let avisos = avisos(session, &abertos.iter().collect::<Vec<_>>());
+    let velho = |id: &String| {
+        std::fs::metadata(result_file(session, id)).and_then(|m| m.modified()).is_ok_and(|em| em.elapsed().unwrap_or_default() >= idade)
+    };
+    abertos.into_iter().chain(avisos.into_iter().filter(|id| !marker(session, id).exists())).filter(velho).collect()
 }
 
 /// Os lotes que `aguardar` espera: os publicados que ainda não foram entregues, do mais antigo ao mais novo.
@@ -163,8 +214,8 @@ pub fn pending(session: &Path, claims: &Claims) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
-/// Espera por até `window` (ou até `stop`) o resultado de um dos lotes `ids` e o devolve inteiro: o mais antigo já
-/// pronto, ou o primeiro que ficar pronto, sem que um lote que não termina esconda outro. O lote é reservado no mesmo
+/// Espera por até `window` (ou até `stop`) o resultado de um dos lotes `ids`, ou um aviso deles, e o devolve inteiro: o mais
+/// antigo já pronto, ou o primeiro que ficar pronto, sem que um lote que não termina esconda outro. O lote é reservado no mesmo
 /// passo em que é visto pronto; quem recebe `Result` e não responde o solta. Lote reservado por outra chamada é
 /// pulado, e o que ela entregou sai do conjunto. A sessão que morre encerra a espera com erro.
 pub fn wait(session: &Path, ids: &[String], window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
@@ -174,12 +225,13 @@ pub fn wait(session: &Path, ids: &[String], window: Duration, stop: &dyn Fn() ->
         if left.is_empty() {
             return Some(Ok(Waited::Taken));
         }
-        let id = left.into_iter().find(|id| result(id).is_file() && claims.claim(id))?;
-        Some(match std::fs::read_to_string(result(id)) {
-            Ok(text) => Ok(Waited::Result { id: id.clone(), text }),
+        let avisos = avisos(session, &left).into_iter().filter(|id| !claims.delivered(session, id));
+        let id = left.iter().map(|id| id.to_string()).chain(avisos).find(|id| result(id).is_file() && claims.claim(id))?;
+        Some(match std::fs::read_to_string(result(&id)) {
+            Ok(text) => Ok(Waited::Result { id, text }),
             Err(e) => {
-                claims.release(id);
-                Err(format!("Não foi possível ler {}: {e}", result(id).display()))
+                claims.release(&id);
+                Err(format!("Não foi possível ler {}: {e}", result(&id).display()))
             }
         })
     })?;
@@ -225,11 +277,11 @@ mod tests {
     fn lote_sai_inteiro_num_arquivo_com_o_texto_exato() {
         let dir = &session("orq-delegar", "publica", true).0;
         let tasks = ["Tarefa A\nlinha 2 d'água", "Diga \"oi\" e \\\"tchau\\\" e a barra \\", "{\"a\":\"b\\\"c\"}"];
-        let id = publish(dir, &tasks.map(String::from)).unwrap();
+        let id = publish(dir, &Manifesto::novo(&tasks.map(String::from))).unwrap();
         let file = request_file(dir, &id);
-        let manifest: Vec<String> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(manifest, tasks, "o texto exato, na ordem, no arquivo do lote");
-        assert_eq!(read_manifest(&file).unwrap(), tasks, "o leitor devolve o que o escritor gravou");
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(manifest["tarefas"], serde_json::json!(tasks), "o texto exato, na ordem, no arquivo do lote");
+        assert_eq!(read_manifest(&file).unwrap().tarefas, tasks, "o leitor devolve o que o escritor gravou");
         assert_eq!(names(&dir.join("requests")), [format!("{id}.json")], "o lote é um arquivo só, sem temporário");
         assert_eq!(requests(dir), [id]);
     }
@@ -239,19 +291,19 @@ mod tests {
         let dir = &session("orq-delegar", "teto", true).0;
         let file = request_file(dir, "direto");
         let mut tasks: Vec<_> = (1..=MAX_TASKS_PER_BATCH).map(|n| format!("Tarefa {n}")).collect();
-        std::fs::write(&file, serde_json::to_vec(&tasks).unwrap()).unwrap();
-        assert_eq!(read_manifest(&file).unwrap(), tasks);
+        std::fs::write(&file, serde_json::to_vec(&Manifesto::novo(&tasks)).unwrap()).unwrap();
+        assert_eq!(read_manifest(&file).unwrap().tarefas, tasks);
 
         tasks.push("Tarefa extra".into());
-        std::fs::write(&file, serde_json::to_vec(&tasks).unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&Manifesto::novo(&tasks)).unwrap()).unwrap();
         assert_eq!(read_manifest(&file).unwrap_err(), "O lote tem 1001 tarefas. O máximo por lote é 1000.");
     }
 
     #[test]
     fn tarefa_invalida_nao_publica_nada() {
         let dir = &session("orq-delegar", "invalida", true).0;
-        assert!(publish(dir, &[]).unwrap_err().contains("Nenhuma tarefa"));
-        assert!(publish(dir, &["ok".into(), "  \n".into()]).unwrap_err().contains("Tarefa vazia"));
+        assert!(publish(dir, &Manifesto::novo(&[])).unwrap_err().contains("Nenhuma tarefa"));
+        assert!(publish(dir, &Manifesto::novo(&["ok".into(), "  \n".into()])).unwrap_err().contains("Tarefa vazia"));
         assert_eq!(std::fs::read_dir(dir.join("requests")).unwrap().count(), 0);
     }
 

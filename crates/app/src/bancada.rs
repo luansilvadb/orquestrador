@@ -28,6 +28,7 @@ pub enum Rota {
     Pesquisa,
     Git,
     Saude,
+    Esteira,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -262,8 +263,9 @@ impl Bancada {
             Evento::Core { nome, payload } => {
                 self.terminais.update(cx, |t, cx| t.receber(&nome, &payload, cx));
                 let projeto = payload.get("project").and_then(|v| v.as_str());
-                // Executor que terminou e orquestrador que saiu podem ter mexido no repositório.
+                // Executor que terminou, lote que entrou na pasta e orquestrador que saiu podem ter mexido no repositório.
                 let terminou = match nome.as_str() {
+                    "esteira" => true,
                     "node-state" => payload.get("state").and_then(|v| v.as_str()).is_some_and(finalizado),
                     "orchestrator-exit" => true,
                     _ => false,

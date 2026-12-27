@@ -1,7 +1,7 @@
 // CLI falso para os testes (tests/lote.rs): faz o papel do claude e do codex sem chamar modelo.
 // Como executor, entrega o fim de rodada pelo mesmo caminho dos CLIs reais (o manipulador
 // `orquestrador.exe --hook`) e fica aberto, como um CLI interativo. O comportamento vem do texto
-// da tarefa: FALHAR sai com 3 sem sinal; DORMIR nunca termina; PERGUNTA pede confirmação de um comando
+// da tarefa: FALHAR sai com 3 sem sinal; DORMIR nunca termina; ESCREVER <arquivo>, na última linha, o cria onde ele roda; PERGUNTA pede confirmação de um comando
 // ao hook `PermissionRequest` da configuração, como o Claude Code faz, e termina a rodada com a decisão.
 // No Claude, SEGUNDO PLANO manda dois `Stop` como os medidos no Claude Code 2.1.336 (o primeiro com a tarefa em
 // segundo plano rodando, o segundo da rodada que ele abre sozinho quando ela acaba), e AGENDADO manda um `Stop` só
@@ -39,6 +39,9 @@ fn main() {
     // Só o orquestrador recebe o servidor MCP do app: `--mcp-config` no Claude, `mcp_servers.` no Codex.
     if args.iter().any(|a| a == "--mcp-config" || a.starts_with("mcp_servers.")) {
         orchestrator();
+    }
+    if let Some(arquivo) = prompt.lines().last().and_then(|l| l.strip_prefix("ESCREVER ")) {
+        std::fs::write(arquivo, "escrito pelo executor falso\n").unwrap();
     }
     if prompt.contains("FALHAR") {
         std::process::exit(3);

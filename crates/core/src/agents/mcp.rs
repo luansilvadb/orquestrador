@@ -1,9 +1,9 @@
 //! O servidor MCP do orquestrador: `orquestrador.exe --mcp <pasta da sessão>`. O CLI do orquestrador o abre como
 //! servidor stdio e fala com ele em JSON-RPC 2.0, uma mensagem por linha, pela entrada e pela saída padrão. As
-//! ferramentas são `delegar` e `aguardar`, que agem sobre os lotes da sessão (`delegate.rs`), e `commitar`, que pede ao
-//! app o commit do que é desta sessão (`commit.rs`).
-use crate::agents::commit;
-use crate::agents::delegate::{self, Claims, Waited};
+//! ferramentas são `delegar`, `entregar` e `aguardar`, que agem sobre os lotes da sessão (`delegate.rs`), e `esteira`, `parar`,
+//! `executor` e `commitar`, que pedem ao app a gestão dos lotes e o commit do que é desta sessão (`pedido.rs`).
+use crate::agents::delegate::{self, Claims, Manifesto, Waited};
+use crate::agents::pedido::{self, Pedido};
 use crate::core::{RELATO_MAX, TENTATIVAS};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -16,17 +16,18 @@ use std::time::Duration;
 /// A versão do protocolo que o servidor responde quando o cliente não pede uma.
 const PROTOCOL: &str = "2025-06-18";
 /// O prazo acabou sem resultado.
-const RUNNING: &str = "Os lotes pendentes seguem em andamento, e cancelar esta chamada não os interrompe; chame aguardar para receber o resultado.\n--- EM ANDAMENTO ---\n";
+const RUNNING: &str = "O que foi delegado está na esteira e roda sem esta chamada. Siga a conversa, sem esperar nem consultar em laço: o app avisa aqui quando houver resultado, e então chame aguardar.\n--- EM ANDAMENTO ---\n";
 /// Os lotes esperados saíram na resposta de outra chamada simultânea. Não é erro.
 const TAKEN: &str = "O resultado esperado já foi entregue em outra chamada.";
 
-/// Ponto de entrada: `args` são os argumentos depois de `--mcp`, e o primeiro é a pasta da sessão. Responde até a
+/// Ponto de entrada: `args` são os argumentos depois de `--mcp`: a pasta da sessão e a janela da espera, em segundos. Responde até a
 /// entrada padrão fechar, e sai com 0. Uma chamada que ainda espera o lote morre junto com o processo, sem marca de
 /// entregue: `aguardar` a pega quando o CLI reabre o servidor (reconexão do MCP). Se o próprio CLI sai, o app apaga
 /// a sessão (`teardown`) e o lote vai junto.
 pub fn serve(args: &[String]) -> i32 {
     let session = PathBuf::from(args.first().map(String::as_str).unwrap_or_default());
-    serve_io(std::io::stdin().lock(), std::io::stdout(), session, delegate::WINDOW);
+    let janela = args.get(1).and_then(|s| s.parse().ok()).map_or(delegate::WINDOW, Duration::from_secs);
+    serve_io(std::io::stdin().lock(), std::io::stdout(), session, janela);
     0
 }
 
@@ -133,27 +134,70 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 
 /// As ferramentas do orquestrador, com o que cada uma recebe.
 fn tools() -> Value {
+    let delegar = format!(
+        "Põe um lote de tarefas na esteira. Cada tarefa roda num executor novo, sem o contexto desta conversa, que recebe só o texto dela. Cada lote trabalha na própria cópia do projeto, já com o que lá ainda não tem commit, e os lotes rodam ao mesmo tempo, conforme a memória da máquina; as tarefas de um mesmo lote dividem a cópia. Um assunto independente é outro lote: não precisa esperar nenhum acabar, mesmo mexendo nos mesmos arquivos. Com `lote`, as tarefas entram num lote que ainda está em execução ou continuam de onde parou um que ficou guardado.\n\n\
+         Quando os executores do lote terminam, o app traz para a cópia o que mudou na pasta do projeto, roda a validação que o manifesto da raiz sugere (se falha, abre um corretor, até {TENTATIVAS} vezes) e, se ela passa, leva o resultado para a pasta do projeto, sem commit. Depois abre um revisor, que tenta refutar o trabalho; o que ele aponta já está na pasta e se corrige com outro lote. O que falha na validação, conflita com o que mudou na pasta ou tem tarefa que não terminou não entra: fica guardado na cópia, com o motivo na seção ENTREGA.\n\n\
+         O resultado traz o relato de cada executor (inteiro até {}.{:03} caracteres; acima disso, o começo e o caminho do relato completo) e as seções GIT, CORREÇÃO, VALIDAÇÃO, ENTREGA e REVISÃO. Ele chega sozinho quando o lote termina: siga a conversa com o usuário. Cancelar a chamada não interrompe o lote; quem interrompe é `parar`. Numa pasta sem Git não há cópia: os lotes rodam um de cada vez, na própria pasta.",
+        RELATO_MAX / 1000, RELATO_MAX % 1000
+    );
     json!([
         {
             "name": "delegar",
-            "description": format!("Delega um lote de tarefas aos executores e espera o resultado dele. Cada tarefa roda num executor novo, sem o contexto desta conversa, que recebe o texto da tarefa literalmente; as tarefas de um lote rodam em paralelo, na mesma pasta, conforme as vagas da fila. Os lotes rodam um de cada vez, na ordem em que chegam; os processos de cada executor são encerrados quando a rodada dele termina. O resultado traz o relato de cada executor (inteiro até {}.{:03} caracteres; acima disso, o começo e o caminho do relato completo) e a seção GIT, com o que o lote alterou (pelas fotos do Git do começo e do fim do lote), o que já estava pendente antes da sessão e se o HEAD, o índice ou os remotos mudaram durante o lote. Quando o lote altera arquivos, o app roda a validação que o manifesto da raiz do projeto sugere e, se ela falha, abre um executor corretor, até {TENTATIVAS} vezes, que conserta só o que o lote causou, sem alterar testes: a seção CORREÇÃO traz o relato e o que cada corretor alterou, e a seção VALIDAÇÃO, o estado final. Depois o app abre um executor revisor, que recebe as tarefas e o resultado e tenta refutar o trabalho sem alterar nada; o veredito vem na seção REVISÃO. Passado o prazo, devolve EM ANDAMENTO: o lote segue rodando, e cancelar a chamada não o interrompe.", RELATO_MAX / 1000, RELATO_MAX % 1000),
+            "description": delegar,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tarefas": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "minItems": 1,
                         "maxItems": delegate::MAX_TASKS_PER_BATCH,
-                        "description": "Uma tarefa por item, com o texto completo dela.",
+                        "description": "Uma tarefa por item, com o texto completo dela. Só pode faltar com o `lote` de um que ficou guardado: refaz as que não terminaram e tenta a entrega de novo.",
                     },
+                    "lote": { "type": "string", "description": "O lote em que as tarefas entram ou que elas continuam, como `L3` (veja `esteira`). Sem ele, abre um lote novo." },
                 },
-                "required": ["tarefas"],
+            },
+        },
+        {
+            "name": "esteira",
+            "description": "Mostra a esteira agora: os lotes em andamento, com cada executor, há quanto tempo está sem escrever nada na tela e se parece travado; os que esperam vaga; os guardados, que não entraram na pasta do projeto ou vieram de uma sessão anterior; e os últimos que terminaram.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "entregar",
+            "description": "Leva para a pasta do projeto, como está, o que ficou na cópia de um lote guardado, sem rodar a validação. É para quando você viu que o motivo de ele não ter entrado não é culpa dele, como um teste que já falhava antes. Conflito não resolvido continua barrando. Depois da entrega o revisor abre, como em `delegar`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "lote": { "type": "string", "description": "O lote guardado, como `L3`." } },
+                "required": ["lote"],
+            },
+        },
+        {
+            "name": "parar",
+            "description": "Para na hora um lote ou um executor, ou tira da fila um lote que ainda espera. O trabalho de um lote parado não vai para a pasta do projeto: fica guardado na cópia, e `delegar` com `lote` continua dali. Com um executor só, os outros do lote seguem até o fim, e o lote fica guardado em vez de entrar.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "alvo": { "type": "string", "description": "O lote (`L3`) ou o executor (`exec-7`), como aparecem em `esteira`." },
+                    "descartar": { "type": "boolean", "description": "Apaga de vez a cópia do lote, com o trabalho que não entrou. Vale também para um lote já guardado." },
+                },
+                "required": ["alvo"],
+            },
+        },
+        {
+            "name": "executor",
+            "description": "Mostra a tela de um executor, como o terminal dele está agora. Com `teclas`, digita antes: para responder ao que o prendeu ou mandar um ajuste a quem está trabalhando.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "O executor, como `exec-7` (veja `esteira`)." },
+                    "teclas": { "type": "array", "items": { "type": "string" }, "description": "Na ordem. `enter`, `esc`, `tab`, `espaco`, `cima`, `baixo`, `esquerda`, `direita` e `ctrl+c` são teclas; qualquer outro item é digitado como texto. Para mandar uma mensagem: o texto e depois `enter`." },
+                },
+                "required": ["id"],
             },
         },
         {
             "name": "commitar",
-            "description": "Faz o commit das mudanças desta sessão com a mensagem dada. O app leva exatamente os arquivos que estavam sem alteração quando a sessão abriu e estão alterados, criados ou apagados agora; os que já estavam alterados antes da sessão ficam fora e são listados na resposta. Recusa com lote em andamento ou sem nada da sessão para commitar. Não faz push.",
+            "description": "Faz o commit das mudanças desta sessão com a mensagem dada. O app leva exatamente os arquivos da pasta do projeto que estavam sem alteração quando a sessão abriu e estão alterados, criados ou apagados agora; os que já estavam alterados antes da sessão ficam fora e são listados na resposta. O que ainda está na cópia de um lote não entra, e os lotes em andamento seguem rodando. Não faz push.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "mensagem": { "type": "string", "description": "A mensagem do commit." } },
@@ -162,41 +206,52 @@ fn tools() -> Value {
         },
         {
             "name": "aguardar",
-            "description": "Espera os lotes ainda não entregues, sem publicar nada, e devolve o resultado de um deles: o mais antigo já pronto ou, sem nenhum pronto, o primeiro que ficar pronto. Pode não ser o último delegado; chame de novo para os demais.",
+            "description": "Devolve o resultado de um lote ainda não entregue: o mais antigo já pronto ou, sem nenhum pronto, o primeiro que ficar pronto. Não publica nada. Use quando o app avisar que há resultado, ou depois de cancelar um `delegar`; chame de novo para os demais.",
             "inputSchema": { "type": "object", "properties": {} },
         },
     ])
 }
 
-/// Roda a ferramenta `name` e espera por até `window`, ou até `stop`: `delegar` espera o lote que publicou,
-/// `aguardar`, os lotes ainda não entregues, e `commitar`, a resposta do app.
+/// Roda a ferramenta `name` e espera até `stop`: `delegar` espera por até `window` o lote que publicou, `aguardar`, os lotes
+/// ainda não entregues, e as outras, a resposta do app.
 fn dispatch(session: &Path, name: &str, args: &Value, window: Duration, stop: &dyn Fn() -> bool, claims: &Claims) -> Result<Waited, String> {
-    let ativa = || delegate::check_session(session);
+    // O texto do argumento `chave`, aparado; em branco é como se faltasse.
+    let texto = |chave: &str| args[chave].as_str().map(str::trim).filter(|t| !t.is_empty());
+    let pedir = |pedido: Pedido| {
+        delegate::check_session(session)?;
+        pedido::pedir(session, &pedido, pedido::PRAZO, stop).map(Waited::Texto)
+    };
     let ids = match name {
         "delegar" => {
-            ativa()?;
-            vec![delegate::publish(session, &tasks(args)?)?]
+            delegate::check_session(session)?;
+            vec![delegate::publish(session, &Manifesto { tarefas: textos(args, "tarefas")?, lote: texto("lote").map(String::from), entregar: false })?]
+        }
+        "entregar" => {
+            delegate::check_session(session)?;
+            let lote = texto("lote").ok_or("Falta o `lote`.")?;
+            vec![delegate::publish(session, &Manifesto { lote: Some(lote.into()), entregar: true, ..Manifesto::default() })?]
         }
         "aguardar" => {
-            ativa()?;
+            delegate::check_session(session)?;
             delegate::pending(session, claims)?
         }
-        "commitar" => {
-            ativa()?;
-            // A `mensagem` que falta é recusada pelo próprio `commitar`.
-            return commit::commitar(session, args["mensagem"].as_str().unwrap_or_default(), window, stop).map(Waited::Texto);
-        }
+        "commitar" => return pedir(Pedido::Commitar { mensagem: args["mensagem"].as_str().filter(|m| !m.trim().is_empty()).ok_or("Falta a `mensagem` do commit.")?.into() }),
+        "esteira" => return pedir(Pedido::Esteira),
+        "parar" => return pedir(Pedido::Parar { alvo: texto("alvo").ok_or("Falta o `alvo`: um lote ou um executor.")?.into(), descartar: args["descartar"] == true }),
+        "executor" => return pedir(Pedido::Executor { id: texto("id").ok_or("Falta o `id` do executor.")?.into(), teclas: textos(args, "teclas")? }),
         _ => return Err(format!("Ferramenta desconhecida: {name}.")),
     };
     delegate::wait(session, &ids, window, stop, claims)
 }
 
-fn tasks(args: &Value) -> Result<Vec<String>, String> {
-    let items = args["tarefas"].as_array().ok_or("Falta a lista `tarefas`, com pelo menos uma tarefa.")?;
-    items
-        .iter()
-        .map(|item| item.as_str().map(String::from).ok_or_else(|| "`tarefas` tem de ser uma lista de textos.".to_string()))
-        .collect()
+/// A lista de textos do argumento `chave`; vazia sem ele.
+fn textos(args: &Value, chave: &str) -> Result<Vec<String>, String> {
+    let fora = || format!("`{chave}` tem de ser uma lista de textos.");
+    match &args[chave] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => items.iter().map(|item| item.as_str().map(String::from).ok_or_else(fora)).collect(),
+        _ => Err(fora()),
+    }
 }
 
 /// O `id` de uma mensagem que o serde recusou pelo conteúdo (escape `\ud800` sem par, aninhamento além de 128): sem
@@ -334,10 +389,8 @@ mod tests {
         let got = talk("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}\n", s);
         let tools = got[0]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["delegar", "commitar", "aguardar"]);
+        assert_eq!(names, ["delegar", "esteira", "entregar", "parar", "executor", "commitar", "aguardar"]);
         assert!(tools.iter().all(|t| t["description"].is_string() && t["inputSchema"]["type"] == "object"));
-        assert_eq!(tools[0]["inputSchema"]["required"], json!(["tarefas"]));
-        assert_eq!(tools[0]["inputSchema"]["properties"]["tarefas"]["minItems"], 1);
         assert_eq!(tools[0]["inputSchema"]["properties"]["tarefas"]["maxItems"], 1_000);
     }
 
@@ -414,7 +467,7 @@ mod tests {
         assert_eq!(text_of(&got[0]), (RUNNING.into(), false));
         let requests = s.join("requests");
         let batch = std::fs::read_dir(&requests).unwrap().next().unwrap().unwrap().path();
-        assert_eq!(delegate::read_manifest(&batch).unwrap(), tasks);
+        assert_eq!(delegate::read_manifest(&batch).unwrap(), Manifesto::novo(&tasks));
 
         tasks.push("Tarefa extra".into());
         let got = talk(&call(31, "delegar", json!({ "tarefas": tasks })), s);
@@ -439,7 +492,7 @@ mod tests {
         let (text, is_error) = text_of(&got[0]);
         assert!(!is_error);
         assert_eq!(text, RUNNING);
-        assert!(text.ends_with("--- EM ANDAMENTO ---\n") && text.contains("cancelar esta chamada não os interrompe; chame aguardar"));
+        assert!(text.ends_with("--- EM ANDAMENTO ---\n") && text.contains("o app avisa aqui quando houver resultado, e então chame aguardar"));
         let id = delegate::requests(s).pop().unwrap();
         assert!(!delegate::marker(s, &id).exists(), "em andamento não entrega nada");
         // O app grava o resultado; `aguardar` o pega, e só então o lote fica entregue.
@@ -465,6 +518,21 @@ mod tests {
         // Pelo laço, a marca entra depois da resposta escrita.
         let _ = talk(&call(18, "aguardar", json!({})), s);
         assert!(marker.exists());
+    }
+
+    /// Um aviso do lote sai no `aguardar` sem dar o lote por entregue; o resultado sai no seguinte.
+    #[test]
+    fn aviso_do_lote_sai_antes_do_resultado_dele() {
+        let s = &session("orq-mcp", "aviso", true).0;
+        std::fs::write(delegate::request_file(s, "B1"), "{}").unwrap();
+        std::fs::write(delegate::result_file(s, &delegate::aviso("B1", 3)), "parece travado\n").unwrap();
+        assert_eq!(delegate::esquecidos(s, Duration::ZERO), ["B1.aviso3"]);
+        let aguardar = |id| text_of(&talk(&call(id, "aguardar", json!({})), s)[0]);
+        assert_eq!(aguardar(20), ("parece travado\n".into(), false));
+        assert_eq!(aguardar(21), (RUNNING.into(), false), "o aviso sai uma vez, e o lote segue esperado");
+        std::fs::write(delegate::result_file(s, "B1"), "fim\n").unwrap();
+        assert_eq!(aguardar(22), ("fim\n".into(), false));
+        assert!(delegate::esquecidos(s, Duration::ZERO).is_empty());
     }
 
     /// O cliente cancela o `delegar` (a chamada interrompida ou cortada por tempo): a chamada não responde nem grava a

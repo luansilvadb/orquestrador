@@ -16,7 +16,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION,
     FILETIME, HANDLE, POINT, STILL_ACTIVE,
 };
-use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, FILE_SHARE_READ};
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -26,10 +26,13 @@ use windows_sys::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
     CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -77,6 +80,43 @@ pub fn spawn_com_prazo(cmd: &mut Command) -> io::Result<(std::process::Child, Jo
         return Err(error);
     }
     Ok((child, job))
+}
+
+/// Cria a junção `link` para a pasta `alvo` (absoluta), que não pede privilégio como o link simbólico. A `junction_point` da
+/// biblioteca padrão ainda é instável.
+pub fn juncao(link: &Path, alvo: &Path) -> io::Result<()> {
+    let alvo = alvo.to_string_lossy();
+    let alvo = alvo.strip_prefix(r"\\?\").unwrap_or(&alvo);
+    let caminho: Vec<u16> = format!(r"\??\{alvo}").encode_utf16().collect();
+    let bytes = |n: usize| u16::try_from(n * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename));
+    let tamanho = bytes(caminho.len())?;
+    // REPARSE_DATA_BUFFER de ponto de montagem: os quatro campos de posição, o caminho e o nome para exibir (vazio), cada um
+    // terminado em nulo.
+    let dados: Vec<u16> = [0, tamanho, tamanho + 2, 0].into_iter().chain(caminho.iter().copied()).chain([0, 0]).collect();
+    let mut buffer = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
+    buffer.extend(bytes(dados.len())?.to_le_bytes());
+    buffer.extend([0, 0]);
+    buffer.extend(dados.iter().flat_map(|n| n.to_le_bytes()));
+    std::fs::create_dir(link)?;
+    let feita = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)
+        .and_then(|pasta| {
+            let mut lidos = 0;
+            // SAFETY: o handle é o de `pasta`, aberta durante a chamada, e o tamanho é o de `buffer`.
+            let ok = unsafe {
+                DeviceIoControl(
+                    pasta.as_raw_handle(), FSCTL_SET_REPARSE_POINT, buffer.as_ptr().cast(), buffer.len() as u32,
+                    std::ptr::null_mut(), 0, &mut lidos, std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        });
+    if feita.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    feita
 }
 
 /// Job do Windows: tudo o que o processo criar morre junto, no `kill` ou quando o app fecha o

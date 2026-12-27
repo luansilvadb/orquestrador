@@ -89,7 +89,6 @@ pub struct VisaoDiff {
     lado: bool,
     atual: usize,
     ocupado: bool,
-    travado: bool,
     rascunho: bool,
     tarde: bool,
     mostrado: Option<Mostrado>,
@@ -129,7 +128,6 @@ impl VisaoDiff {
             lado: true,
             atual: 0,
             ocupado: false,
-            travado: false,
             rascunho: false,
             tarde: false,
             mostrado: None,
@@ -168,12 +166,6 @@ impl VisaoDiff {
         } else if !ativa {
             self.sondagem = None;
         }
-    }
-
-    /// Executores vivos: as mutações ficam desligadas.
-    pub fn definir_travado(&mut self, travado: bool, cx: &mut Context<Self>) {
-        self.travado = travado;
-        cx.notify();
     }
 
     /// Há rascunho aberto deste arquivo no editor: descartar fica bloqueado.
@@ -360,9 +352,9 @@ impl VisaoDiff {
         }));
     }
 
-    /// Pode agir: sem executores vivos e sem outra ação desta aba em curso.
+    /// Pode agir: sem outra ação desta aba em curso.
     fn livre(&self) -> bool {
-        !self.travado && !self.ocupado
+        !self.ocupado
     }
 
     /// Descartar pede, além disso, que o arquivo não tenha rascunho aberto.

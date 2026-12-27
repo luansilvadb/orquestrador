@@ -10,7 +10,7 @@ use gpui_kit::TestSupportExt;
 use gpui_kit::{div, prelude::*, px, Context, FontWeight, MouseButton, Window};
 
 /// Título de seção da faixa lateral: 36 px, 12 px a 500 em texto secundário (explorer.tsx).
-fn cabecalho(titulo: &'static str) -> impl IntoElement {
+pub(crate) fn cabecalho(titulo: &'static str) -> gpui_kit::Div {
     div()
         .flex()
         .items_center()
@@ -77,6 +77,7 @@ fn item_status(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
 impl Bancada {
     pub(crate) fn nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alterados = self.telas_ativas().and_then(|t| t.resumo()).map_or(0, |g| g.alterados);
+        let abertos = self.telas_ativas().map_or(0, |t| t.esteira.read(cx).abertos());
         div()
             .id("nav")
             .flex()
@@ -94,6 +95,7 @@ impl Bancada {
             .child(self.botao_nav("nav-git", Rota::Git, ic::GIT, alterados, None, cx))
             // Sem número: a Saúde mostra medidas, e uma contagem na barra pareceria pendência.
             .child(self.botao_nav("nav-saude", Rota::Saude, ic::SAUDE, 0, Some("Saúde do código"), cx))
+            .child(self.botao_nav("nav-esteira", Rota::Esteira, ic::ESTEIRA, abertos, Some("Esteira do orquestrador"), cx))
             // Os anéis de uso, que se encostam embaixo.
             .child(self.uso.clone())
     }
@@ -159,12 +161,14 @@ impl Bancada {
             Rota::Pesquisa => t.pesquisa.clone().into_any_element(),
             Rota::Git => t.git.clone().into_any_element(),
             Rota::Saude => t.saude.clone().into_any_element(),
+            Rota::Esteira => t.esteira.clone().into_any_element(),
         });
         let (id, titulo, convite) = match self.vista.rota {
             Rota::Arquivos => ("tela-arquivos", "Arquivos", "Abra uma pasta para explorar os arquivos."),
             Rota::Pesquisa => ("tela-pesquisa", "Pesquisar", "Abra uma pasta para pesquisar nos arquivos."),
             Rota::Git => ("tela-git", "Git", "Abra uma pasta para usar o Git."),
             Rota::Saude => ("tela-saude", "Saúde", "Abra uma pasta para ver a saúde do código."),
+            Rota::Esteira => ("tela-esteira", "Esteira", "Abra uma pasta para ver a esteira do orquestrador."),
         };
         div()
             .relative()

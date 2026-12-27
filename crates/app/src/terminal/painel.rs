@@ -50,10 +50,6 @@ fn menor_livre(ocupado: impl Fn(usize) -> bool) -> usize {
     n
 }
 
-fn cancelavel(estado: &str) -> bool {
-    matches!(estado, "queued" | "running")
-}
-
 /// Texto da camada que cobre o terminal do executor, por estado.
 fn texto_da_capa(estado: &str) -> Option<&'static str> {
     match estado {
@@ -575,19 +571,6 @@ impl Terminais {
         .detach();
     }
 
-    fn parar(&mut self, projeto: Option<String>, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let projetos = self.backend.projetos.clone();
-        let tarefa = cx.background_spawn(async move {
-            projetos.core(projeto.as_deref().unwrap_or_default())?.stop_executor(&id)
-        });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Err(e) = tarefa.await {
-                let _ = cx.update(|window, cx| super::vista::avisar(e, window, cx));
-            }
-        })
-        .detach();
-    }
-
     fn escolher_aba(&mut self, projeto: &Option<String>, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.projeto(projeto).aba.clone_from(&id);
         if id == ORCHESTRATOR {
@@ -959,7 +942,6 @@ impl Terminais {
             match &no {
                 Some(n) => {
                     let (rotulo, icone, cor_estado) = estado_info(&n.estado);
-                    let (pp, id) = (projeto.clone(), n.id.clone());
                     base.when(n.estado != "running", |d| {
                         d.child(
                             div()
@@ -981,14 +963,6 @@ impl Terminais {
                     .child(div().flex_none().font_family(super::vista::FONTE).text_color(cor::text_secondary()).child(format!("#{}", n.n)))
                     .child(div().flex_1().min_w(px(64.)).truncate().child(n.titulo.clone()))
                     .when_some(n.escolha.clone(), |d, c| d.child(texto_da_escolha(&c, true)))
-                    .when(cancelavel(&n.estado), |d| {
-                        d.child(
-                            ui::botao_pequeno("parar-executor")
-                                .child(ui::icone("icons/square.svg", 12., cor::text_primary()))
-                                .child("Parar")
-                                .on_click(cx.listener(move |this, _, window, cx| this.parar(pp.clone(), id.clone(), window, cx))),
-                        )
-                    })
                 }
                 None => {
                     let pp = projeto.clone();

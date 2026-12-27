@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub struct Buffer {
     pub seq: u64,
     pub data: Vec<u8>,
+    /// Quando o último pedaço chegou.
+    pub ultima: Option<Instant>,
 }
 
 pub type Shared = Arc<Mutex<Buffer>>;
@@ -118,6 +120,7 @@ impl Term {
                 }
                 buf.data.extend_from_slice(&batch);
                 buf.seq += 1;
+                buf.ultima = Some(Instant::now());
                 let seq = buf.seq;
                 // O IPC sai sem o lock: o retrato não espera o envio. Um retrato no meio já contém o pedaço, e o `seq` o descarta no frontend.
                 drop(buf);

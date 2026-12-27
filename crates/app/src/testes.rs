@@ -1304,7 +1304,7 @@ fn editor_do_projeto_marca_as_alteracoes_do_git(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn preparar_pelo_editor_passa_pela_trava_do_git(cx: &mut TestAppContext) {
+fn preparar_pelo_editor_espera_a_vez_da_pasta(cx: &mut TestAppContext) {
     let tmp = Tmp::new("gpui-teste", "gutter-trava");
     let (janela, bancada, id) = com_repo_alterado(cx, &tmp);
     let pasta = tmp.0.join("p");

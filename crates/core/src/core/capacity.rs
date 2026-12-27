@@ -1,4 +1,4 @@
-//! Admissão de executores com teto de CPU por lote e orçamento global de memória.
+//! Admissão de executores com teto de CPU por lote, orçamento global de memória e a vaga para o lote com menos gente.
 //! ponytail: orçamento aproximado, não a medida do peso de cada tarefa. Cada executor conta como 1 GiB, e o
 //! sistema e o app ficam com 2 GiB antes disso. Recém-aberto ainda não alocou: durante a partida, conta como já alocado.
 use std::collections::{HashMap, VecDeque};
@@ -143,10 +143,13 @@ fn schedule(weak: Weak<Global>) {
             for (executor, _) in &queue.active {
                 *counts.entry((executor.owner.as_str(), executor.batch.as_str())).or_insert(0) += 1;
             }
-            queue.waiting.iter().position(|job| {
-                let key = (job.executor.owner.as_str(), job.executor.batch.as_str());
-                counts.get(&key).copied().unwrap_or(0) < limit
-            })
+            // A vaga é do lote com menos executores abertos e, no empate, de quem chegou antes: um lote grande não segura os
+            // outros até acabar.
+            queue.waiting.iter().enumerate()
+                .map(|(i, job)| (counts.get(&(job.executor.owner.as_str(), job.executor.batch.as_str())).copied().unwrap_or(0), i))
+                .filter(|(abertos, _)| *abertos < limit)
+                .min()
+                .map(|(_, i)| i)
         } else {
             None
         };
@@ -317,6 +320,30 @@ mod tests {
         let (owner, id, _a2) = next();
         assert_eq!((owner, id), ("A", "2"));
         drop(a3);
+    }
+
+    /// Com um lote grande enchendo a fila, a vaga que abre é do lote que chegou depois e ainda não tem ninguém.
+    #[test]
+    fn vaga_vai_para_o_lote_com_menos_executores() {
+        use std::sync::mpsc;
+
+        let global = Global::new(Resources { cpus: Some(32), memory: Arc::new(|| mem(4, 64)) }); // duas vagas
+        let (tx, rx) = mpsc::channel();
+        let pedir = |batch: &'static str, id: &'static str| {
+            let tx = tx.clone();
+            global.request("A", batch, id, move |grant| tx.send((id, grant)).unwrap());
+        };
+        for id in ["g1", "g2", "g3", "g4"] {
+            pedir("grande", id);
+        }
+        let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (g1, _g2) = (next(), next());
+        pedir("novo", "n1");
+        drop(g1);
+        let n1 = next();
+        assert_eq!(n1.0, "n1");
+        drop(n1);
+        assert_eq!(next().0, "g3", "sem outro lote esperando, segue a ordem de chegada");
     }
 
     /// A partida conta de quando o `start` volta (o processo já abriu), não de quando a vaga foi concedida: um

@@ -61,7 +61,6 @@ pub struct VisaoConflito {
     erro: String,
     ocupado: bool,
     marcando: bool,
-    travado: bool,
     arquivo_sujo: bool,
     documento: Documento,
     /// A barra de rolagem do editor, desenhada por cima do minimapa.
@@ -115,7 +114,6 @@ impl VisaoConflito {
             erro: String::new(),
             ocupado: false,
             marcando: false,
-            travado: false,
             arquivo_sujo: false,
             documento,
             barra,
@@ -145,12 +143,6 @@ impl VisaoConflito {
         self.conflito.as_ref().map(|c| c.revision.clone())
     }
 
-    pub fn definir_travado(&mut self, travado: bool, cx: &mut Context<Self>) {
-        self.travado = travado;
-        self.aplicar_somente_leitura(cx);
-        cx.notify();
-    }
-
     /// O arquivo também está aberto no editor com alterações: gravar a resolução fica bloqueado.
     pub fn definir_arquivo_sujo(&mut self, sujo: bool, cx: &mut Context<Self>) {
         self.arquivo_sujo = sujo;
@@ -162,9 +154,9 @@ impl VisaoConflito {
         self.carregar(false, window, cx);
     }
 
-    /// Executores vivos ou uma gravação em andamento: nada mexe no rascunho nem na pasta.
+    /// Uma gravação em andamento: nada mexe no rascunho nem na pasta.
     fn bloqueado(&self) -> bool {
-        self.travado || self.ocupado
+        self.ocupado
     }
 
     /// Guarda uma tarefa viva e solta as que já terminaram.
@@ -174,7 +166,7 @@ impl VisaoConflito {
     }
 
     fn aplicar_somente_leitura(&mut self, cx: &mut Context<Self>) {
-        let ro = self.travado || self.marcando;
+        let ro = self.marcando;
         self.documento.editor.update(cx, |e, cx| e.set_readonly(ro, cx));
     }
 

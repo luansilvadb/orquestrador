@@ -62,8 +62,8 @@ pub trait FonteGutter: Send + Sync {
     fn gravar_indice(&self, caminho: &str, texto: &str, esperado: &str) -> Result<(), String>;
 }
 
-/// Os comandos pelo `Core` do projeto. Ler a base nunca é travado; gravar o índice passa por `git_idle`, que recusa com
-/// executor trabalhando ou outra operação do Git em curso, e segura o próximo lote até terminar.
+/// Os comandos pelo `Core` do projeto. Ler a base nunca é travado; gravar o índice passa por `git_pasta`, que
+/// espera a vez da pasta: com lotes rodando ou não, só um a usa por vez.
 pub struct FonteCore(pub Core);
 
 impl FonteGutter for FonteCore {
@@ -74,7 +74,7 @@ impl FonteGutter for FonteCore {
         Ok(b.map(|b| BaseGit { head: b.head.map(lf), index: b.index.map(lf) }))
     }
     fn gravar_indice(&self, caminho: &str, texto: &str, esperado: &str) -> Result<(), String> {
-        self.0.git_idle(|dir| orquestrador_core::ide::git::write_index(dir, caminho, texto, esperado))
+        self.0.git_pasta(|dir| orquestrador_core::ide::git::write_index(dir, caminho, texto, esperado))
     }
 }
 

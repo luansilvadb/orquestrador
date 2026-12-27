@@ -48,7 +48,7 @@ fn leitores_mudos() -> Leitores {
 
 /// O backend com a sessão, a config e o `interface.json` dentro de `tmp`.
 pub fn backend(cx: &mut TestAppContext, tmp: &Tmp, exes: cli::Exes, leitores: Leitores) -> (Rc<Backend>, Receptor) {
-    let places = session::Places { temp: tmp.0.join("temp"), codex_rules: tmp.0.join("rules") };
+    let places = session::Places { temp: tmp.0.join("temp"), codex_rules: tmp.0.join("rules"), copias: tmp.0.join("copias") };
     for p in [&places.temp, &places.codex_rules] {
         std::fs::create_dir_all(p).expect("pasta da sessão");
     }

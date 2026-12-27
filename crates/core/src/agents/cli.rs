@@ -1,18 +1,25 @@
 //! As linhas de comando dos dois CLIs nos dois papéis, e o único lugar das permissões deles: flags, settings e env.
 //! O único bloqueio do app são as ferramentas de edição do orquestrador Claude (`CLAUDE_SEM_EDICAO`). No resto não há
 //! sandbox, `deny` nem hook `PreToolUse`: o que cada papel faz vem dos textos de `roles.rs`.
-use crate::agents::delegate;
-use crate::agents::roles::{self, EXECUTOR};
+use crate::agents::pedido;
+use crate::agents::roles;
 use crate::agents::session::Session;
 use crate::config::{strs, Choice};
 use serde_json::{json, Value};
 use crate::clis::{self, Caminhos};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-/// O prazo, em segundos, de uma chamada ao servidor MCP do orquestrador, nos dois CLIs: a espera do lote
-/// (`delegate::WINDOW`) e uma folga.
-const PRAZO_MCP_S: u64 = delegate::WINDOW.as_secs() + 60;
+/// Quanto o `delegar` e o `aguardar` esperam o lote em cada CLI. O Claude passa a chamada demorada para segundo plano, segue a
+/// conversa e recebe o resultado quando ela acaba: um dia. O Codex prende a conversa enquanto a chamada não volta: só o
+/// bastante para um erro voltar na hora, e o app avisa no terminal quando há resultado (`core/esteira.rs`).
+const JANELA_CLAUDE: Duration = Duration::from_secs(24 * 60 * 60);
+const JANELA_CODEX: Duration = Duration::from_secs(3);
+/// A folga do prazo que o CLI dá a uma chamada sobre o que o servidor pode demorar para responder.
+const FOLGA: Duration = Duration::from_secs(60);
+/// Quando o Claude passa uma chamada de MCP para segundo plano; sem isto, o começo de todo lote prende a conversa por 2 min.
+const SEGUNDO_PLANO_MS: &str = "5000";
 
 /// Os executáveis: os dois CLIs e o próprio app, que serve de servidor MCP do orquestrador (`--mcp`) e de
 /// manipulador dos hooks. Os caminhos dos CLIs são compartilhados entre as cópias: a etapa da abertura
@@ -117,32 +124,42 @@ fn claude_settings(app: &str, mut extra: Value) -> String {
 
 /// O settings do orquestrador Claude. Sem `CLAUDE_CODE_USE_POWERSHELL_TOOL`, o Claude Code 2.1.296 não expõe o
 /// PowerShell no Windows com Git Bash (medido com um stub que mostra a lista de ferramentas enviada ao modelo), e o
-/// orquestrador ficaria no Git Bash. `MCP_TOOL_TIMEOUT` dá às chamadas ao servidor do orquestrador os 15 minutos, que
-/// cobrem a espera de 14 minutos de uma chamada. As duas entram só por este arquivo: o ambiente do usuário e o dos
-/// executores não mudam.
+/// orquestrador ficaria no Git Bash. As variáveis entram só por este arquivo: o ambiente do usuário e o dos executores não
+/// mudam.
 pub fn orchestrator_settings(app: &str) -> String {
-    let prazo_ms = (PRAZO_MCP_S * 1000).to_string();
-    claude_settings(app, json!({ "env": { "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "MCP_TOOL_TIMEOUT": prazo_ms } }))
+    claude_settings(app, json!({ "env": { "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": SEGUNDO_PLANO_MS } }))
+}
+
+/// O `mcp.json` do orquestrador Claude: o app em modo `--mcp`, com a pasta da sessão e a janela da espera. O `timeout` do
+/// servidor cobre a espera e só vale para ele: os MCPs do usuário ficam com os prazos deles.
+pub fn mcp_json(app: &str, dir: &str) -> String {
+    let servidor = json!({ "command": app, "args": mcp_args(dir, JANELA_CLAUDE), "timeout": (JANELA_CLAUDE + FOLGA).as_millis() as u64 });
+    serde_json::to_string_pretty(&json!({ "mcpServers": { "orquestrador": servidor } })).unwrap()
+}
+
+/// Os argumentos do app como servidor MCP da sessão `dir`, com a janela da espera em segundos.
+fn mcp_args(dir: &str, janela: Duration) -> [String; 3] {
+    ["--mcp".into(), dir.into(), janela.as_secs().to_string()]
 }
 
 /// O servidor MCP do orquestrador pela configuração do Codex, só para este processo: o app em modo `--mcp`, com a
-/// pasta da sessão. `approve` libera as duas ferramentas: medido no Codex 0.162.1, sem ele toda chamada MCP é
+/// pasta da sessão. `approve` libera as ferramentas: medido no Codex 0.162.1, sem ele toda chamada MCP é
 /// negada com `approval_policy` `never`, e os outros valores não liberam; se o bypass de `codex_base` o dispensa
-/// não foi medido, então fica. O prazo cobre a espera de 14 minutos de uma chamada.
+/// não foi medido, então fica. O prazo cobre o pedido mais demorado (um commit com hooks).
 fn codex_mcp(app: &str, dir: &str) -> Vec<String> {
     let server = "mcp_servers.orquestrador";
     [
         format!("{server}.command={}", toml(app)),
-        format!("{server}.args=[{},{}]", toml("--mcp"), toml(dir)),
+        format!("{server}.args=[{}]", mcp_args(dir, JANELA_CODEX).map(|a| toml(&a)).join(",")),
         format!("{server}.default_tools_approval_mode={}", toml("approve")),
-        format!("{server}.tool_timeout_sec={PRAZO_MCP_S}"),
+        format!("{server}.tool_timeout_sec={}", (pedido::PRAZO + FOLGA).as_secs()),
     ]
     .into_iter()
     .flat_map(|setting| ["-c".to_string(), setting])
     .collect()
 }
 
-/// O orquestrador: o CLI interativo, mais o servidor MCP do próprio app (`delegar`, `aguardar` e `commitar`). Em
+/// O orquestrador: o CLI interativo, mais o servidor MCP do próprio app (`agents/mcp.rs`). Em
 /// qualquer CLI, inicia na pasta do projeto, como os executores, e carrega o contexto dele pelo próprio CLI
 /// (instruções, skills, settings, MCPs e hooks); a pasta da sessão guarda só o funcionamento interno, e o papel vai
 /// pela linha de comando.
@@ -186,12 +203,6 @@ pub fn shell(program: &str, project: &str) -> Spawn {
     Spawn { program: program.to_string(), args: strs(&["-NoLogo"]), cwd: project.to_string(), env: vec![] }
 }
 
-/// O prompt inicial de um executor: o texto de `roles::EXECUTOR`, com quantos `outros` executores do lote dividem a
-/// pasta, seguido da tarefa.
-pub fn executor_prompt(task: &str, outros: usize) -> String {
-    format!("{}\n{}", EXECUTOR.replace("{{OUTROS}}", &roles::outros(outros)).trim_end(), task.trim())
-}
-
 /// Onde o hook do executor de pasta `node_dir` grava o sinal de fim de rodada.
 pub fn hook_dir(node_dir: &Path) -> PathBuf {
     node_dir.join("hook")
@@ -202,7 +213,7 @@ pub fn settings_file(node_dir: &Path) -> PathBuf {
     node_dir.join("settings.json")
 }
 
-/// O executor: o CLI interativo com permissão total, sem diálogo de início e com o sinal de fim de rodada
+/// O executor, que trabalha em `project` (a cópia do lote ou a pasta do projeto): o CLI interativo com permissão total, sem diálogo de início e com o sinal de fim de rodada
 /// entregue em `node_dir\hook`. Devolve também o conteúdo do arquivo de settings que o Claude lê
 /// (`node_dir\settings.json`), quando há.
 ///
@@ -215,6 +226,10 @@ pub fn settings_file(node_dir: &Path) -> PathBuf {
 /// e não relata o mouse, e a tela alternativa não tem histórico no terminal: a roda não rolava nada.
 /// `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` volta ao renderizador clássico, na tela principal, como o `--no-alt-screen`
 /// do Codex. O orquestrador fica no de tela cheia: lá a roda chega ao Claude.
+///
+/// Ninguém digita num executor, então nada pode ficar esperando uma tecla. `crossSessionInbound` recusa a mensagem de outra
+/// sessão do Claude, que em bypassPermissions fica presa até alguém aprovar; `denyInsteadOfPrompting` tira as ferramentas que
+/// perguntam (o hook `PermissionRequest` responde antes dele, e o que ele aceita continua rodando).
 pub fn executor(exes: &Exes, choice: &Choice, project: &str, node_dir: &Path, prompt: &str) -> (Spawn, Option<String>) {
     let hook = hook_dir(node_dir).to_string_lossy().to_string();
     let mut spawn = Spawn { program: String::new(), args: vec![], cwd: project.to_string(), env: vec![] };
@@ -232,7 +247,11 @@ pub fn executor(exes: &Exes, choice: &Choice, project: &str, node_dir: &Path, pr
         spawn.args.extend(["--settings".to_string(), settings_file(node_dir).to_string_lossy().to_string()]);
         spawn.env.extend(claude_env());
         spawn.env.push(("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".into(), "1".into()));
-        Some(claude_settings(&exes.app, json!({ "hooks": { "Stop": [app_hook(&exes.app, &["--hook", &hook])] } })))
+        Some(claude_settings(&exes.app, json!({
+            "crossSessionInbound": "refuse",
+            "permissions": { "denyInsteadOfPrompting": true },
+            "hooks": { "Stop": [app_hook(&exes.app, &["--hook", &hook])] },
+        })))
     };
     spawn.args.extend(choice.cli_args());
     spawn.args.push(prompt.to_string());
@@ -293,7 +312,7 @@ mod tests {
         let got = orchestrator(&exes(), &Choice::new("codex", "gpt-5.5", "high"), r"C:\proj", &s);
         assert_eq!(got.program, "codex");
         assert_eq!(got.cwd, r"C:\proj");
-        let mcp_args = format!("mcp_servers.orquestrador.args=[\"--mcp\",{}]", serde_json::to_string(&dir).unwrap());
+        let mcp_args = format!("mcp_servers.orquestrador.args=[\"--mcp\",{},\"3\"]", serde_json::to_string(&dir).unwrap());
         let role = std::fs::read_to_string(s.dir.join("AGENTS.md")).unwrap();
         let instructions = format!("developer_instructions={}", serde_json::to_string(&role).unwrap());
         assert_eq!(
@@ -354,7 +373,7 @@ mod tests {
         assert_eq!(got.args[3], project);
         assert!(got.args.contains(&format!("projects={{{}={{trust_level=\"trusted\"}}}}", toml(project))));
         assert!(got.args.contains(&format!("mcp_servers.orquestrador.command={}", toml(app))));
-        assert!(got.args.contains(&format!("mcp_servers.orquestrador.args=[{},{}]", toml("--mcp"), toml(&dir))));
+        assert!(got.args.contains(&format!("mcp_servers.orquestrador.args=[{},{},{}]", toml("--mcp"), toml(&dir), toml("3"))));
         assert!(got.args.contains(&format!("developer_instructions={}", toml(&roles::orchestrator(project)))));
         assert!(dir.contains("temp com espaço, açaí e it's"));
         let claude = orchestrator(&exes, &Choice::new("claude", "", ""), project, &s);
@@ -381,7 +400,9 @@ mod tests {
         assert!(!got.args.iter().any(|a| a == "--disallowedTools"), "o executor edita arquivos");
         let v: serde_json::Value = serde_json::from_str(&settings.unwrap()).unwrap();
         assert_eq!(v["skipDangerousModePermissionPrompt"], true);
-        assert!(v.get("permissions").is_none() && v["hooks"].get("PreToolUse").is_none(), "nenhum comando barrado pelo app");
+        assert_eq!(v["permissions"], serde_json::json!({ "denyInsteadOfPrompting": true }), "nenhum comando barrado pelo app");
+        assert!(v["hooks"].get("PreToolUse").is_none());
+        assert_eq!(v["crossSessionInbound"], "refuse", "mensagem de outra sessão não prende o executor");
         let stop = &v["hooks"]["Stop"][0]["hooks"][0];
         assert_eq!(stop["command"], r"C:\Program Files\Orq\o'rq.exe");
         assert_eq!(stop["args"], serde_json::json!(["--hook", r"C:\tmp\s\exec\exec-1\hook"]));
@@ -414,10 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn prompt_do_executor_seguido_da_tarefa() {
-        let p = executor_prompt("  Faça X.\nPronto quando: Y.\n", 3);
-        assert!(p.starts_with("Outros 3 executores deste lote trabalham nesta mesma pasta"), "{p}");
-        assert!(p.contains("\n\nNão execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\nFaça X.\nPronto quando: Y."), "{p}");
-        assert!(executor_prompt("X", 0).starts_with("Você é o único executor deste lote nesta pasta.\n"));
+    fn prompt_do_executor_diz_onde_ele_esta_e_termina_na_tarefa() {
+        let p = roles::executor(&roles::Pasta::default(), "  Faça X.\nPronto quando: Y.\n");
+        assert_eq!(p, "Outros executores podem trabalhar nesta mesma pasta ao mesmo tempo que você.\n\n\
+            Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\nFaça X.\nPronto quando: Y.");
+        let copia = roles::Pasta { projeto: r"C:\proj".into(), faltou: vec!["target".into()], retomada: true };
+        let p = roles::executor(&copia, "X");
+        assert!(p.starts_with(r"Esta pasta é uma cópia de `C:\proj`") && p.contains("cache: target.") && p.contains("continue dali."), "{p}");
     }
 }

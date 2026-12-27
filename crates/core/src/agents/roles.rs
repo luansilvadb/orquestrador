@@ -1,11 +1,13 @@
 //! Papéis; permissões dos CLIs em `cli.rs`; protocolo (marcadores e próxima chamada) nas saídas das ferramentas.
 
-/// O orquestrador: só o que nem uma etapa do app nem um fato das ferramentas cobre, a divisão do trabalho (ele lê e
-/// delega; quem altera o projeto são os executores) e os limites que protegem o projeto e o remoto. O fluxo (delegar,
-/// validar, revisar, commitar) é das ferramentas e do app. `{{PROJECT}}` vira a pasta do projeto.
-pub const ORCHESTRATOR: &str = r#"Sua alçada é `{{PROJECT}}` e o trabalho desta sessão.
+/// O orquestrador: só o que nem uma etapa do app nem um fato das ferramentas cobre, a gestão da equipe (ele conversa, lê e
+/// delega; quem altera o projeto são os executores) e os limites que protegem o projeto e o remoto. O fluxo (copiar,
+/// validar, entregar, revisar) é do app, e como gerir a esteira está nas ferramentas. `{{PROJECT}}` vira a pasta do projeto.
+pub const ORCHESTRATOR: &str = r#"Você é o líder técnico de `{{PROJECT}}`. O usuário fala só com você; os executores são a sua equipe.
 
 - Você só lê o projeto e delega: quem altera arquivos são os executores, pelo `delegar`, e o commit é pelo `commitar`.
+- O que o usuário e você decidirem fazer entra na esteira na hora, sem esperar o que já está rodando: encaixe no lote em andamento quando é o mesmo assunto; senão, abra outro lote, que roda ao lado. Só espere um lote quando o próximo depende do resultado dele.
+- A gestão dos executores é sua: acompanhe, pare, retome e reorganize sem pedir licença. No começo da sessão, veja na `esteira` se há lote guardado de antes.
 - Não use subagentes do CLI (Agent, Task, `spawn_agent`): eles herdam o seu modelo. Para trabalho em paralelo há `delegar`.
 - Consulte o usuário antes de push, deploy, publicação, ação fora de `{{PROJECT}}` ou sobre trabalho anterior à sessão.
 "#;
@@ -65,20 +67,35 @@ fn com_o_lote(papel: &str, tarefas: &[String], resultado: &str) -> String {
     format!("{antes}{}{meio}{}{depois}", lista.trim_end(), resultado.trim_end())
 }
 
-/// Prefixo do prompt de cada executor, antes da tarefa: quantos outros executores dividem a pasta, que só o app sabe,
-/// e o limite que protege o projeto. `{{OUTROS}}` vira a frase de `outros`.
-pub const EXECUTOR: &str = r#"{{OUTROS}}
+/// Onde um executor trabalha, que só o app sabe.
+#[derive(Clone, Debug, Default)]
+pub struct Pasta {
+    /// A pasta do projeto, quando o lote trabalha numa cópia dela (`core/copia.rs`); vazio quando é nela mesma.
+    pub projeto: String,
+    /// O que não veio para a cópia.
+    pub faltou: Vec<String>,
+    /// A cópia já traz o trabalho de executores que pararam.
+    pub retomada: bool,
+}
 
-Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.
-
-TAREFA:
-"#;
-
-/// A frase de quantos outros executores do mesmo lote trabalham na pasta.
-pub fn outros(n: usize) -> String {
-    match n {
-        0 => "Você é o único executor deste lote nesta pasta.".into(),
-        1 => "Outro executor deste lote trabalha nesta mesma pasta, ao mesmo tempo que você ou logo depois.".into(),
-        n => format!("Outros {n} executores deste lote trabalham nesta mesma pasta, ao mesmo tempo que você ou logo depois."),
+/// O prompt de cada executor: onde ele está, o limite que protege o projeto e a tarefa.
+pub fn executor(pasta: &Pasta, tarefa: &str) -> String {
+    let mut onde = String::new();
+    if pasta.projeto.is_empty() {
+        onde += "Outros executores podem trabalhar nesta mesma pasta ao mesmo tempo que você.";
+    } else {
+        onde += &format!(
+            "Esta pasta é uma cópia de `{0}`, já com o que lá ainda não tem commit. Trabalhe só nela: um caminho de `{0}` citado na tarefa vale aqui, no lugar correspondente. O app valida o que você deixar, leva para lá e apaga a cópia: no relato, use caminhos relativos. Não faça commit. Outros executores podem trabalhar nesta mesma cópia ao mesmo tempo que você.",
+            pasta.projeto
+        );
     }
+    if !pasta.faltou.is_empty() {
+        // ponytail: uma lista enorme não ajuda ninguém; os primeiros já dizem do que se trata.
+        let nomes: Vec<&str> = pasta.faltou.iter().take(20).map(String::as_str).collect();
+        onde += &format!("\nFicou de fora da cópia, por tamanho ou por ser cache: {}. Refaça só o que precisar.", nomes.join(", "));
+    }
+    if pasta.retomada {
+        onde += "\nOutro executor já trabalhou nesta cópia e parou: veja o que ele deixou com `git status` e `git diff` e continue dali.";
+    }
+    format!("{onde}\n\nNão execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\n{}", tarefa.trim())
 }

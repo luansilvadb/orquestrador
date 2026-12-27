@@ -250,7 +250,7 @@ mod tests {
         let emit: Emit = Arc::new(move |event, payload| drop(tx.send((event.to_string(), payload))));
         let fake = "fake".to_string();
         let exes = Exes::new(fake.clone(), fake.clone(), fake);
-        let places = Places { temp: root.0.join("temp"), codex_rules: root.0.join("rules") };
+        let places = Places { temp: root.0.join("temp"), codex_rules: root.0.join("rules"), copias: root.0.join("copias") };
         let resources = Resources {
             cpus: Some(4),
             memory: Arc::new(|| Some(Memory { total: 64 << 30, available: 64 << 30, commit: u64::MAX })),

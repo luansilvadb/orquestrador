@@ -1,6 +1,7 @@
-//! As telas de cada projeto (árvore, editor, pesquisa, Git e Saúde) e as ligações entre elas, como `src/App.tsx` faz com
+//! As telas de cada projeto (árvore, editor, pesquisa, Git, Saúde e esteira) e as ligações entre elas, como `src/App.tsx` faz com
 //! `GitFilesScreen`, `SearchScreen`, `GitSidebar` e `EditorWorkspace`.
 use crate::bancada::{Bancada, Rota};
+use crate::esteira::TelaEsteira;
 use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, Subscription, WeakEntity, Window};
 use orquestrador_arvore::{EventoArvore, Explorador};
 use orquestrador_core::ide::saude::Partida;
@@ -14,7 +15,7 @@ use orquestrador_midia::{EventoMidia, VisaoMidia};
 use orquestrador_pesquisa::{EventoPesquisa, TelaPesquisa};
 use orquestrador_saude::{EventoSaude, TelaSaude};
 use orquestrador_ui::avisos::{self, Aviso};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,21 +28,6 @@ pub enum Conteudo {
     Conflito(gpui_kit::WeakEntity<VisaoConflito>),
 }
 
-impl Conteudo {
-    /// Com executores no projeto, o diff e o conflito não gravam; a mídia só mostra.
-    fn definir_travado(&self, travado: bool, cx: &mut App) {
-        match self {
-            Conteudo::Midia(_) => {}
-            Conteudo::Diff(w) => {
-                let _ = w.update(cx, |v, cx| v.definir_travado(travado, cx));
-            }
-            Conteudo::Conflito(w) => {
-                let _ = w.update(cx, |v, cx| v.definir_travado(travado, cx));
-            }
-        }
-    }
-}
-
 /// O que a bancada aplicou por último às telas, para só repassar mudanças.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Aplicado {
@@ -49,6 +35,7 @@ struct Aplicado {
     arquivos: bool,
     git: bool,
     saude: bool,
+    /// Executores vivos: receber e trocar de branch esperam.
     travado: bool,
     chat: bool,
 }
@@ -60,6 +47,7 @@ pub struct Telas {
     pub pesquisa: Entity<TelaPesquisa>,
     pub git: Entity<TelaGit>,
     pub saude: Entity<TelaSaude>,
+    pub esteira: Entity<TelaEsteira>,
     pub guarda: GuardaGit,
     pub fonte: Fonte,
     /// O último estado que a tela Git publicou (badge, barra de status, árvore).
@@ -69,8 +57,6 @@ pub struct Telas {
     pub grupos: usize,
     pub sincronizando: bool,
     pub conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>,
-    /// Executores vivos no projeto, lido pelas abas de diff e conflito que nascem depois.
-    travado: Rc<Cell<bool>>,
     aplicado: Option<Aplicado>,
     /// Últimas abas e sujos repassados à árvore e à pesquisa.
     abas_sujos: (Vec<String>, Vec<String>),
@@ -117,10 +103,6 @@ impl Telas {
         }
         if mudou(|a| a.travado) {
             self.git.update(cx, |g, cx| g.definir_travado(novo.travado, cx));
-            self.travado.set(novo.travado);
-            for (_, c) in self.conteudos.borrow().iter() {
-                c.definir_travado(novo.travado, cx);
-            }
         }
         if mudou(|a| a.projeto_ativo) {
             self.editor.update(cx, |ed, _| ed.definir_ativo(novo.projeto_ativo));
@@ -189,7 +171,6 @@ struct ContextoFabrica {
     editor: WeakEntity<AreaEditor>,
     git: WeakEntity<TelaGit>,
     conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>>,
-    travado: Rc<Cell<bool>>,
     bancada: WeakEntity<Bancada>,
     projeto: String,
 }
@@ -236,8 +217,6 @@ fn fabrica(ctx: ContextoFabrica) -> FabricaConteudo {
             Alvo::Diff { .. } | Alvo::Commit { .. } => {
                 let g = para_git(alvo)?;
                 let v = cx.new(|cx| VisaoDiff::new(ctx.fonte.clone(), ctx.guarda.clone(), g, window, cx));
-                let trav = ctx.travado.get();
-                v.update(cx, |v, cx| v.definir_travado(trav, cx));
                 let c = ctx.clone();
                 cx.subscribe(&v, move |_, e: &EventoDiff, cx| match e {
                     EventoDiff::AtualizarGit => cutucar(cx),
@@ -267,8 +246,6 @@ fn fabrica(ctx: ContextoFabrica) -> FabricaConteudo {
                     let v = cx.new(|cx| {
                         VisaoConflito::new(c.fonte.clone(), c.guarda.clone(), caminho.clone(), guardado, window, cx)
                     });
-                    let trav = c.travado.get();
-                    v.update(cx, |v, cx| v.definir_travado(trav, cx));
                     let ctx = c.clone();
                     cx.subscribe(&v, move |_, e: &EventoConflito, cx| match e {
                         EventoConflito::AtualizarGit => cutucar(cx),
@@ -339,8 +316,8 @@ impl Bancada {
         let pesquisa = cx.new(|cx| TelaPesquisa::new(Some(PathBuf::from(&raiz)), window, cx));
         let git = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
         let saude = cx.new(|cx| TelaSaude::new(PathBuf::from(&raiz), cx));
+        let esteira = cx.new(|cx| TelaEsteira::new(core.clone(), cx));
         let conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>> = Default::default();
-        let travado: Rc<Cell<bool>> = Default::default();
         let eu = cx.weak_entity();
         // Descartar o rascunho de um conflito relê a vista do zero.
         let cs = conteudos.clone();
@@ -353,7 +330,6 @@ impl Bancada {
                 editor: editor.downgrade(),
                 git: git.downgrade(),
                 conteudos: conteudos.clone(),
-                travado: travado.clone(),
                 bancada: eu,
                 projeto: id.clone(),
             }));
@@ -384,6 +360,14 @@ impl Bancada {
         subs.push(cx.subscribe_in(&saude, window, move |this, _, e: &EventoSaude, window, cx| {
             this.evento_saude(&p, e, window, cx)
         }));
+        // O número na navegação é da bancada.
+        let mut abertos = 0;
+        subs.push(cx.observe(&esteira, move |_, e, cx| {
+            let agora = e.read(cx).abertos();
+            if std::mem::replace(&mut abertos, agora) != agora {
+                cx.notify();
+            }
+        }));
         subs.extend(self.ligar_editor(Some(id.clone()), &editor, window, cx));
         self.telas.insert(
             id,
@@ -394,6 +378,7 @@ impl Bancada {
                 pesquisa,
                 git,
                 saude,
+                esteira,
                 guarda,
                 fonte,
                 estado_git: None,
@@ -401,7 +386,6 @@ impl Bancada {
                 grupos: 1,
                 sincronizando: false,
                 conteudos,
-                travado,
                 aplicado: None,
                 abas_sujos: Default::default(),
                 _subs: subs,

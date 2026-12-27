@@ -221,6 +221,39 @@ pub fn git_saida(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_falha(dir, args).map_err(String::from)
 }
 
+/// As opções dos comandos que montam, juntam e entregam as cópias dos lotes (`core/copia.rs`): sem os hooks do projeto (o
+/// `worktree add` rodaria o `post-checkout`), com caminho longo e sem recusar fim de linha misturado.
+const DA_COPIA: [&str; 6] = ["-c", "core.hooksPath=/dev/null", "-c", "core.longpaths=true", "-c", "core.safecrlf=false"];
+
+/// O Git das cópias dos lotes. Com `indice`, ele usa esse arquivo no lugar do índice da pasta, que fica como o usuário
+/// deixou. Os commits que ele cria são do app, não do usuário.
+pub fn git_da_copia(dir: &Path, indice: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    let mut cmd = comando(dir, &DA_COPIA, args);
+    if let Some(indice) = indice {
+        cmd.env("GIT_INDEX_FILE", indice);
+    }
+    for papel in ["AUTHOR", "COMMITTER"] {
+        cmd.env(format!("GIT_{papel}_NAME"), "orquestrador").env(format!("GIT_{papel}_EMAIL"), "orquestrador@localhost");
+    }
+    let out = ate_o_fim(cmd, None)?;
+    if out.status.success() { Ok(texto_de(out.stdout)) } else { Err(motivo(out.status, &out.stderr, &[])) }
+}
+
+/// Junta `nosso` e `deles`, que partiram de `base`, sem tocar em pasta nenhuma: a árvore junta e os arquivos em conflito, que
+/// saem nela com as marcas.
+pub fn git_juntar(dir: &Path, base: &str, nosso: &str, deles: &str) -> Result<(String, Vec<String>), String> {
+    let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", &format!("--merge-base={base}"), nosso, deles];
+    let out = ate_o_fim(comando(dir, &DA_COPIA, &args), None)?;
+    // 1 é conflito; o resto acima de 0 é falha.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(motivo(out.status, &out.stderr, &out.stdout));
+    }
+    let texto = texto_de(out.stdout);
+    let mut partes = texto.split('\0').map(str::to_string).filter(|p| !p.is_empty());
+    let arvore = partes.next().ok_or("o Git não devolveu a árvore junta")?;
+    Ok((arvore, partes.collect()))
+}
+
 /// Igual a `git_saida`, mas a falha diz se o Git nem começou (`Ausente`) ou se ele recusou (`Erro`).
 pub fn git_falha(dir: &Path, args: &[&str]) -> Result<String, Falha> {
     run(dir, args, None).map(|(out, _)| texto_de(out))

@@ -443,7 +443,7 @@ mod bancada {
     #[ignore]
     fn bancada_latencia() {
         let tmp = std::env::temp_dir().join(format!("orq-bancada-{}", std::process::id()));
-        let places = session::Places { temp: tmp.join("temp"), codex_rules: tmp.join("rules") };
+        let places = session::Places { temp: tmp.join("temp"), codex_rules: tmp.join("rules"), copias: tmp.join("copias") };
         std::fs::create_dir_all(&places.temp).unwrap();
         let despejar = xtask();
         // O PSReadLine grava no histórico real do usuário; o que esta bancada acrescentar é desfeito no fim.

@@ -1,7 +1,6 @@
-//! As fotos do Git que o app tira na abertura da sessão, no começo e no fim de cada lote. Comparadas, elas dizem o que
-//! cada lote mudou sem depender do relato de ninguém: o que já estava pendente antes da sessão, o que o lote alterou, o
-//! que mudou fora de lote e se o HEAD, o índice ou os remotos mudaram durante ele. Os lotes rodam um de cada vez
-//! (`core/mod.rs`), então o que muda entre o começo e o fim de um lote é dele, salvo edição à mão no meio.
+//! As fotos do Git que o app tira do projeto na abertura da sessão e da cópia de cada lote (`copia.rs`) no começo e no fim
+//! dele. Comparadas, elas dizem o que é da sessão e o que cada lote mudou, sem depender do relato de ninguém: só aquele lote
+//! trabalha na cópia, então o que muda nela é dele.
 use crate::ide::git;
 use crate::proc;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +35,6 @@ impl Sujo {
 pub struct Foto {
     /// O hash do HEAD; vazio sem commit.
     pub head: String,
-    /// O índice em relação ao HEAD: caminho -> `status hash` de `git diff --cached --raw`.
-    pub indice: BTreeMap<String, String>,
     /// `refs/remotes/*` -> hash.
     pub remotos: BTreeMap<String, String>,
     /// Os arquivos que o `git status` dá como alterados, pelo caminho relativo com "/".
@@ -96,7 +93,6 @@ fn ler(dir: &Path, rodar: Rodar) -> Option<Result<Foto, String>> {
     };
     // Sem commit, o `rev-parse` falha: o HEAD fica vazio.
     let head = rodar(&["rev-parse", "-q", "--verify", "HEAD"], b"")?.map(|h| h.trim().to_string()).unwrap_or_default();
-    let indice = rodar(&["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames"], b"")?.map(|s| parse_indice(&s)).unwrap_or_default();
     let remotos = rodar(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes"], b"")?
         .map(|s| s.lines().filter_map(|l| l.split_once(' ')).map(|(r, h)| (r.to_string(), h.to_string())).collect())
         .unwrap_or_default();
@@ -129,7 +125,7 @@ fn ler(dir: &Path, rodar: Rodar) -> Option<Result<Foto, String>> {
             sujo.conteudo = PASTA.into();
         }
     }
-    Some(Ok(Foto { head, indice, remotos, sujos }))
+    Some(Ok(Foto { head, remotos, sujos }))
 }
 
 /// `XY caminho` de cada registro do `status --porcelain=v1 -z --no-renames`. A pasta de um repositório aninhado vem com
@@ -138,20 +134,6 @@ fn parse_status(out: &str) -> Vec<(String, String)> {
     out.split('\0')
         .filter(|r| r.len() > 3)
         .map(|r| (r[..2].to_string(), r[3..].trim_end_matches('/').to_string()))
-        .collect()
-}
-
-/// `:modo modo hash hash status\0caminho\0` de cada arquivo do `diff --cached --raw -z`: caminho -> `status hash`.
-fn parse_indice(out: &str) -> BTreeMap<String, String> {
-    let partes: Vec<&str> = out.split('\0').collect();
-    partes
-        .chunks(2)
-        .filter_map(|par| {
-            let [meta, path] = par else { return None };
-            let campos: Vec<&str> = meta.split(' ').collect();
-            let [_, _, _, hash, status] = campos[..] else { return None };
-            Some((path.to_string(), format!("{status} {hash}")))
-        })
         .collect()
 }
 
@@ -201,17 +183,6 @@ fn lista<'a>(agora: &Foto, paths: impl Iterator<Item = &'a String>) -> String {
     out
 }
 
-/// O que mudou na pasta entre o fim do lote anterior (ou a abertura da sessão) e o começo deste lote: o trabalho do
-/// orquestrador ou o seu. `None` quando nada mudou ou quando falta uma das fotos.
-pub fn fora_de_lote(antes: &Git, agora: &Git) -> Option<String> {
-    let (antes, agora) = (antes.foto()?, agora.foto()?);
-    let paths = mudados(antes, agora);
-    if paths.is_empty() {
-        return None;
-    }
-    Some(format!("alterados fora de lote, antes de este lote começar (pelo orquestrador ou por você):\n{}", lista(agora, paths.iter())))
-}
-
 /// Os arquivos cujo conteúdo mudou entre as duas fotos, numa linha (`a, b`); `None` sem mudança ou sem uma das fotos.
 pub fn alterados_entre(antes: &Git, depois: &Git) -> Option<String> {
     let paths = mudados(antes.foto()?, depois.foto()?);
@@ -227,18 +198,6 @@ pub fn lote_alterou(inicio: &Git, fim: &Git) -> bool {
     }
 }
 
-/// O que um executor do app (um corretor ou o revisor) alterou entre a foto antes dele e a de depois: os arquivos e o
-/// HEAD, numa linha. `None` se nada ou sem uma das fotos.
-pub fn alteracoes(antes: &Git, depois: &Git) -> Option<String> {
-    let mut partes: Vec<String> = alterados_entre(antes, depois).into_iter().collect();
-    if let (Some(a), Some(d)) = (antes.foto(), depois.foto()) {
-        if a.head != d.head {
-            partes.push(format!("o HEAD (de {} para {})", curto(&a.head), curto(&d.head)));
-        }
-    }
-    (!partes.is_empty()).then(|| partes.join("; "))
-}
-
 pub(super) fn curto(hash: &str) -> &str {
     if hash.is_empty() { "(sem commit)" } else { &hash[..hash.len().min(7)] }
 }
@@ -247,9 +206,8 @@ fn arquivos(n: usize) -> String {
     if n == 1 { "1 arquivo".into() } else { format!("{n} arquivos") }
 }
 
-/// A seção GIT do resultado de um lote: a foto da `sessao` separa o trabalho anterior a ela, e as do `inicio` e do
-/// `fim` dizem o que o lote mudou. `fora` é o que `fora_de_lote` achou quando o lote começou.
-pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> String {
+/// A seção GIT do resultado de um lote: as fotos do `inicio` e do `fim` dizem o que ele mudou.
+pub fn secao(inicio: &Git, fim: &Git) -> String {
     let mut out = String::from("--- GIT ---\n");
     let depois = match fim {
         Git::Repo(depois) => depois,
@@ -262,38 +220,13 @@ pub fn secao(sessao: &Git, inicio: &Git, fim: &Git, fora: Option<&str>) -> Strin
             return out + &lista(depois, depois.sujos.keys());
         }
     };
-    // Sem a foto da sessão (o projeto virou repositório no meio dela), nada conta como anterior à sessão.
-    let vazia = Foto::default();
-    let anterior = sessao.foto().unwrap_or(&vazia);
     let do_lote = mudados(antes, depois);
-    let (de_antes, deste): (Vec<&String>, Vec<&String>) = do_lote.iter().partition(|p| anterior.sujos.contains_key(*p));
     out += "alterados por este lote:\n";
-    out += &if deste.is_empty() { "(nada)\n".to_string() } else { lista(depois, deste.into_iter()) };
-    if !de_antes.is_empty() {
-        out += "pendentes de antes da sessão, mexidos por este lote:\n";
-        out += &lista(depois, de_antes.into_iter());
-    }
-    let intocados = |de_antes: bool| depois.sujos.keys().filter(|p| !do_lote.contains(*p) && anterior.sujos.contains_key(*p) == de_antes).count();
-    let (pendentes, anteriores) = (intocados(true), intocados(false));
-    if pendentes > 0 {
-        let _ = writeln!(out, "pendentes de antes da sessão, intocados: {}", arquivos(pendentes));
-    }
+    out += &if do_lote.is_empty() { "(nada)\n".to_string() } else { lista(depois, do_lote.iter()) };
+    // A cópia de um lote retomado já vem com o trabalho de antes.
+    let anteriores = depois.sujos.keys().filter(|p| !do_lote.contains(*p)).count();
     if anteriores > 0 {
-        let _ = writeln!(out, "alterados antes deste lote, nesta sessão, intocados: {}", arquivos(anteriores));
-    }
-    if let Some(fora) = fora {
-        out += fora;
-    }
-    if antes.head == depois.head {
-        out += "HEAD: inalterado\n";
-        // Com o HEAD parado, o índice só muda por stage ou unstage.
-        let indice: Vec<&String> = diferentes(&antes.indice, &depois.indice).into_iter().collect();
-        if !indice.is_empty() {
-            let nomes: Vec<&str> = cortar(&indice).0.iter().map(|p| p.as_str()).collect();
-            let _ = writeln!(out, "índice: mudou durante o lote em {}", nomes.join(", "));
-        }
-    } else {
-        let _ = writeln!(out, "HEAD: mudou durante o lote, de {} para {}", curto(&antes.head), curto(&depois.head));
+        let _ = writeln!(out, "já alterados nesta cópia antes de este lote continuar, intocados: {}", arquivos(anteriores));
     }
     let remotos: Vec<String> = diferentes(&antes.remotos, &depois.remotos)
         .into_iter()
@@ -332,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn foto_traz_head_sujos_com_hash_indice_e_remotos() {
+    fn foto_traz_head_sujos_com_hash_e_remotos() {
         let r = repo("partes");
         let d = &r.0;
         write(d, "a.txt", "a2");
@@ -347,7 +280,6 @@ mod tests {
         assert_eq!(xy, [("a.txt", " M"), ("b.txt", "M "), ("c.txt", " D"), ("novo.txt", "??")]);
         assert_eq!(f.sujos["a.txt"].conteudo, git(d, &["hash-object", "a.txt"]).trim());
         assert_eq!(f.sujos["c.txt"].conteudo, "", "apagado não tem conteúdo");
-        assert_eq!(f.indice.keys().collect::<Vec<_>>(), ["b.txt"]);
         assert_eq!(f.remotos.keys().collect::<Vec<_>>(), ["refs/remotes/origin/main"]);
     }
 
@@ -356,28 +288,23 @@ mod tests {
         let tmp = Tmp::new("orq-foto", "sem-repo");
         let fim = foto(&tmp.0);
         assert_eq!(fim, Git::Sem("(sem Git: a pasta não é um repositório Git)".into()));
-        assert_eq!(secao(&fim, &fim, &fim, None), "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n");
+        assert_eq!(secao(&fim, &fim), "--- GIT ---\n(sem Git: a pasta não é um repositório Git)\n");
     }
 
-    /// O que já estava pendente antes da sessão não conta como do lote; o que o lote mexeu, sim, inclusive num arquivo
-    /// que já estava alterado.
+    /// O que a cópia já trazia não conta como do lote; o que ele mexeu, sim, inclusive num arquivo que já estava alterado.
     #[test]
-    fn secao_separa_o_lote_do_que_ja_estava_pendente() {
+    fn secao_separa_o_lote_do_que_a_copia_ja_trazia() {
         let r = repo("secao");
         let d = &r.0;
-        write(d, "a.txt", "pendente");
-        write(d, "b.txt", "pendente");
-        let sessao = foto(d);
-        write(d, "c.txt", "lote anterior");
+        write(d, "a.txt", "de antes");
+        write(d, "b.txt", "de antes");
         let inicio = foto(d);
-        write(d, "b.txt", "pendente e mexido");
+        write(d, "b.txt", "de antes e mexido");
         write(d, "novo.txt", "n");
-        let fim = foto(d);
         assert_eq!(
-            secao(&sessao, &inicio, &fim, None),
-            "--- GIT ---\nalterados por este lote:\n?? novo.txt\npendentes de antes da sessão, mexidos por este lote:\n M b.txt\n\
-             pendentes de antes da sessão, intocados: 1 arquivo\nalterados antes deste lote, nesta sessão, intocados: 1 arquivo\n\
-             HEAD: inalterado\n"
+            secao(&inicio, &foto(d)),
+            "--- GIT ---\nalterados por este lote:\n M b.txt\n?? novo.txt\n\
+             já alterados nesta cópia antes de este lote continuar, intocados: 1 arquivo\n"
         );
     }
 
@@ -385,13 +312,13 @@ mod tests {
     fn lote_sem_mudanca_diz_nada() {
         let r = repo("nada");
         let f = foto(&r.0);
-        assert_eq!(secao(&f, &f, &f, None), "--- GIT ---\nalterados por este lote:\n(nada)\nHEAD: inalterado\n");
+        assert_eq!(secao(&f, &f), "--- GIT ---\nalterados por este lote:\n(nada)\n");
     }
 
-    /// Commit, stage e push durante o lote aparecem como fatos, sem barrar nada.
+    /// Um push durante o lote aparece como fato, sem barrar nada.
     #[test]
-    fn commit_stage_e_push_durante_o_lote_aparecem() {
-        let r = repo("desvios");
+    fn push_durante_o_lote_aparece() {
+        let r = repo("push");
         let d = &r.0;
         git(d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let inicio = foto(d);
@@ -400,15 +327,8 @@ mod tests {
         commit_all(d, "do executor");
         let depois = git(d, &["rev-parse", "HEAD"]).trim().to_string();
         git(d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        let texto = secao(&inicio, &inicio, &foto(d), None);
-        assert!(texto.contains(&format!("HEAD: mudou durante o lote, de {} para {}\n", &antes[..7], &depois[..7])), "{texto}");
+        let texto = secao(&inicio, &foto(d));
         assert!(texto.contains(&format!("remotos: mudaram durante o lote: origin/main {} -> {}\n", &antes[..7], &depois[..7])), "{texto}");
-
-        let inicio = foto(d);
-        write(d, "b.txt", "b2");
-        git(d, &["add", "b.txt"]);
-        let texto = secao(&inicio, &inicio, &foto(d), None);
-        assert!(texto.contains("alterados por este lote:\nM  b.txt\nHEAD: inalterado\níndice: mudou durante o lote em b.txt\n"), "{texto}");
     }
 
     #[test]
@@ -418,22 +338,8 @@ mod tests {
         write(d, "a.txt", "pendente");
         let inicio = foto(d);
         write(d, "a.txt", "a");
-        let texto = secao(&inicio, &inicio, &foto(d), None);
-        assert!(texto.contains("pendentes de antes da sessão, mexidos por este lote:\n-- a.txt (sem alteração agora)\n"), "{texto}");
-    }
-
-    #[test]
-    fn fora_de_lote_lista_o_que_mudou_entre_as_fotos() {
-        let r = repo("fora");
-        let d = &r.0;
-        let antes = foto(d);
-        assert_eq!(fora_de_lote(&antes, &antes), None);
-        write(d, "a.txt", "do orquestrador");
-        let agora = foto(d);
-        let fora = fora_de_lote(&antes, &agora).unwrap();
-        assert_eq!(fora, "alterados fora de lote, antes de este lote começar (pelo orquestrador ou por você):\n M a.txt\n");
-        assert!(secao(&antes, &agora, &agora, Some(&fora)).contains(&fora));
-        assert_eq!(fora_de_lote(&Git::Sem("x".into()), &agora), None);
+        let texto = secao(&inicio, &foto(d));
+        assert!(texto.contains("alterados por este lote:\n-- a.txt (sem alteração agora)\n"), "{texto}");
     }
 
     #[test]
@@ -441,7 +347,7 @@ mod tests {
         let r = repo("sem-inicio");
         write(&r.0, "a.txt", "a2");
         let fim = foto(&r.0);
-        let texto = secao(&fim, &Git::Sem(SEM_RESPOSTA.into()), &fim, None);
+        let texto = secao(&Git::Sem(SEM_RESPOSTA.into()), &fim);
         assert_eq!(texto, "--- GIT ---\ngit status agora (sem a foto do começo do lote: (o Git não respondeu a tempo)):\n M a.txt\n");
     }
 
@@ -452,17 +358,13 @@ mod tests {
         for n in 0..203 {
             write(&r.0, &format!("n{n:03}.txt"), "x");
         }
-        let texto = secao(&inicio, &inicio, &foto(&r.0), None);
+        let texto = secao(&inicio, &foto(&r.0));
         assert!(texto.contains("?? n199.txt\n(… e mais 3 arquivos; rode git status para ver todos)\n"), "{texto}");
         assert!(!texto.contains("n200.txt"));
     }
 
     #[test]
-    fn indice_e_status_cru_sao_lidos_pelo_formato() {
+    fn status_cru_e_lido_pelo_formato() {
         assert_eq!(parse_status(" M a.txt\0?? sub/\0"), [(" M".to_string(), "a.txt".to_string()), ("??".into(), "sub".into())]);
-        let raw = ":100644 100644 aaa bbb M\0x y.txt\0:000000 100644 000 ccc A\0n.txt\0";
-        let idx = parse_indice(raw);
-        assert_eq!(idx["x y.txt"], "M bbb");
-        assert_eq!(idx["n.txt"], "A ccc");
     }
 }

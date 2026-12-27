@@ -162,7 +162,7 @@ fn bench(tag: &str, temp: &str, cpus: Option<usize>) -> Bench {
     });
     let fake = fake.to_string_lossy().to_string();
     let exes = Exes::new(fake.clone(), fake, env!("CARGO_BIN_EXE_orquestrador"));
-    let places = Places { temp: root.join(temp), codex_rules: root.join("rules") };
+    let places = Places { temp: root.join(temp), codex_rules: root.join("rules"), copias: root.join("copias") };
     let (tx, events) = channel();
     let emit: Emit = Arc::new(move |event, payload| drop(tx.send((event.to_string(), payload))));
     let total = Arc::new(AtomicU64::new(64 * GIB));
@@ -346,15 +346,17 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     b.core.term_write(ORCHESTRATOR, "oi\r").unwrap();
     until("o eco do orquestrador", || b.screen(ORCHESTRATOR).contains("eco:oi"));
 
-    b.core.stop_executor(&bb).unwrap();
+    let (texto, is_error) = m.call("parar", json!({ "alvo": bb }));
+    assert!(!is_error, "{texto}");
     b.state(&bb, "stopped");
     let (out, is_error) = m.done(run);
     assert!(!is_error, "{out}");
     let expected = "--- EXECUTOR 1/3 ---\nTarefa A: ação\nfeito: linha 2 d'água\nexecutor_exit: 0\n\
-        --- EXECUTOR 2/3 ---\nDORMIR B\ninterrompido pelo usuário\nexecutor_exit: interrompido (FALHOU)\n\
+        --- EXECUTOR 2/3 ---\nDORMIR B\ninterrompido pelo orquestrador\nexecutor_exit: interrompido (FALHOU)\n\
         --- EXECUTOR 3/3 ---\nFALHAR C\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n\
-        --- GIT ---\nalterados por este lote:\n(nada)\npendentes de antes da sessão, intocados: 1 arquivo\nHEAD: inalterado\n\
-        --- REVISÃO ---\n(sem revisão: o lote não alterou arquivos)\n--- FIM ---\n";
+        --- GIT ---\nalterados por este lote:\n(nada)\n\
+        --- ENTREGA ---\nLote L1 NÃO entregue: 2 de 3 tarefas não terminaram. A pasta do projeto não mudou, e o trabalho ficou guardado \
+        na cópia dele: `delegar` com `lote` \"L1\" continua dali.\n--- FIM ---\n";
     assert_eq!(out, expected);
     // O executor concluído já saiu: o slot foi tirado junto com o estado final, e a tela não fica guardada.
     assert_eq!(b.core.term_snapshot(&a).unwrap().seq, 0, "o slot do executor concluído saiu");
@@ -380,9 +382,10 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     let mut m = b.mcp();
     let waiting = m.start("aguardar", json!({}));
     std::thread::sleep(Duration::from_millis(1500));
-    b.core.stop_executor(&d).unwrap();
+    let (texto, is_error) = m.call("parar", json!({ "alvo": d }));
+    assert!(!is_error, "{texto}");
     let (out, is_error) = m.done(waiting);
-    assert!(!is_error && out.starts_with("--- EXECUTOR 1/1 ---\nDORMIR D\ninterrompido pelo usuário\n") && out.ends_with("--- FIM ---\n"), "{out}");
+    assert!(!is_error && out.starts_with("--- EXECUTOR 1/1 ---\nDORMIR D\ninterrompido pelo orquestrador\n") && out.ends_with("--- FIM ---\n"), "{out}");
     assert_eq!(b.requests(), before, "aguardar não publica lote novo");
 
     // Entregue: não há mais o que aguardar. Os erros voltam com isError e o texto do motivo, sem --- FIM ---.
@@ -429,7 +432,7 @@ fn publica_e_confere(b: &Bench, tasks: &[String]) {
     assert!(!is_error, "{out}");
     let batch = b.last_batch();
     let published = delegate::read_manifest(&batch).unwrap();
-    assert_eq!(published.as_slice(), tasks, "as tarefas chegaram diferentes do pedido");
+    assert_eq!(published.tarefas.as_slice(), tasks, "as tarefas chegaram diferentes do pedido");
     for (n, task) in tasks.iter().enumerate() {
         assert_eq!(nodes[n]["title"], title(task), "título da tarefa {}", n + 1);
     }
@@ -579,6 +582,32 @@ fn executor_codex_que_sai_antes_do_sinal_conclui() {
     assert_eq!(b.core.term_snapshot(&node).unwrap().seq, 0, "o slot do executor concluído saiu");
 }
 
+/// Uma ideia nova não espera a tarefa longa: o segundo lote trabalha na cópia dele, entra na pasta do projeto e fica pronto com o
+/// primeiro ainda rodando. O orquestrador vê os dois na esteira, vê a tela do executor e para o que quiser.
+#[test]
+fn lote_novo_entra_na_pasta_com_o_longo_ainda_rodando() {
+    let b = bench("paralelo", "temp", Some(8));
+    b.pronto();
+    let mut m = b.mcp();
+    let longo = m.start("delegar", json!({ "tarefas": ["DORMIR a noite toda"] }));
+    let a = id(&b.added(1)[0]);
+    until("o longo desenhar", || b.screen(&a).contains("dormindo"));
+
+    let (out, is_error) = m.call("delegar", json!({ "tarefas": ["ESCREVER ideia.txt"] }));
+    assert!(!is_error && out.contains("--- ENTREGA ---\nLote L2 entregue") && out.contains("ideia.txt"), "{out}");
+    assert!(b.root.join("repo").join("ideia.txt").is_file(), "o trabalho está na pasta do projeto");
+    let (texto, _) = m.call("esteira", json!({}));
+    let (andando, terminados) = texto.split_once("ÚLTIMOS TERMINADOS\n").expect("os dois lados");
+    assert!(andando.starts_with("EM ANDAMENTO\n- L1: DORMIR a noite toda") && terminados.starts_with("- L2: ESCREVER ideia.txt: entregue"), "{texto}");
+    let (tela, is_error) = m.call("executor", json!({ "id": a }));
+    assert!(!is_error && tela.contains("dormindo"), "{tela}");
+
+    let (texto, is_error) = m.call("parar", json!({ "alvo": "L1", "descartar": true }));
+    assert!(!is_error, "{texto}");
+    let (out, _) = m.done(longo);
+    assert!(out.contains("interrompido pelo orquestrador") && out.contains("A cópia com o trabalho dele foi apagada."), "{out}");
+}
+
 /// Pouca memória livre deixa um executor só. O resto espera, e a fila só anda quando a memória volta; quem já
 /// rodava segue vivo.
 #[test]
@@ -615,7 +644,7 @@ fn reducao_de_memoria_nao_mata_vivos_e_a_retomada_abre_a_fila() {
     b.pronto();
     let mut m = b.mcp();
 
-    // RAM total de 5 GiB: teto 3. Os lotes rodam um de cada vez, então o quarto vem no mesmo lote e fica na fila.
+    // RAM total de 5 GiB: teto 3, e o quarto fica na fila.
     b.memoria(5 * GIB, 5 * GIB);
     let _run = m.start("delegar", json!({ "tarefas": ["DORMIR A", "DORMIR B", "DORMIR C", "DORMIR D"] }));
     let nodes = b.added(4);

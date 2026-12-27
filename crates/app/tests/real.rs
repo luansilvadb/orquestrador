@@ -1,5 +1,5 @@
 //! Medição com os CLIs reais (chama modelo, por isso `#[ignore]`): o orquestrador delega um lote
-//! de duas tarefas, o app manda revisar e o resultado volta sozinho. Uso, num repositório Git descartável
+//! de duas tarefas, o app o leva para a pasta do projeto, manda revisar e avisa o orquestrador, que busca o resultado. Uso, num repositório Git descartável
 //! e novo a cada rodada (sem `e2e-a.txt`):
 //!   $env:ORQ_REAL_REPO = 'C:\caminho\repo'; $env:ORQ_REAL = 'codex,claude'   # orquestrador,executor
 //!   cargo test --test real -- --ignored --nocapture
@@ -39,7 +39,9 @@ fn lote_real() {
     // O slot do executor sai quando ele termina, então o log dele é montado dos pedaços que a saída entrega.
     let logs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
     let sink = logs.clone();
-    let core = Core::new(exes, Places::real(), std::env::temp_dir().join("orq-real-config.json"), emit)
+    // As cópias dos lotes ficam fora das do app instalado.
+    let places = Places { copias: std::env::temp_dir().join("orq-real-copias"), ..Places::real() };
+    let core = Core::new(exes, places, std::env::temp_dir().join("orq-real-config.json"), emit)
         .with_term_out(Arc::new(move |id, _, bytes| sink.lock().unwrap().entry(id.to_string()).or_default().extend_from_slice(bytes)));
     core.set_project(Path::new(&repo)).unwrap();
     core.start_orchestrator(cheap(orchestrator), 120, 40).unwrap();
@@ -49,7 +51,7 @@ fn lote_real() {
 
     // O orquestrador é o único terminal em que alguém digita; o app já o abre sem o diálogo de confiança na pasta.
     std::thread::sleep(Duration::from_secs(8));
-    core.term_write(ORCHESTRATOR, "Sem perguntas e sem skills: use a ferramenta delegar agora, numa única chamada, com um lote de duas tarefas: (1) Crie o arquivo e2e-a.txt contendo a palavra maçã. (2) Conte os arquivos versionados do repositório com git ls-files e responda só o número, sem tentar alternativas. Quando a ferramenta voltar, responda so RECEBIDO e o executor_exit de cada uma.").unwrap();
+    core.term_write(ORCHESTRATOR, "Sem perguntas e sem skills: use a ferramenta delegar agora, numa única chamada, com um lote de duas tarefas: (1) Crie o arquivo e2e-a.txt contendo a palavra maçã. (2) Conte os arquivos versionados do repositório com git ls-files e responda só o número, sem tentar alternativas. Quando o resultado do lote chegar, responda so RECEBIDO e o executor_exit de cada uma.").unwrap();
     std::thread::sleep(Duration::from_millis(800));
     core.term_write(ORCHESTRATOR, "\r").unwrap();
 
@@ -85,6 +87,7 @@ fn lote_real() {
     let (tarefas, resto) = text.split_once("--- GIT ---\n").expect("sem a seção GIT");
     assert!(tarefas.contains("--- EXECUTOR 1/2 ---\n") && tarefas.contains("--- EXECUTOR 2/2 ---\n"), "o lote não tem as duas tarefas");
     assert_eq!(tarefas.matches("\nexecutor_exit: 0\n").count(), 2, "um executor não concluiu");
+    assert!(text.contains("--- ENTREGA ---\nLote L1 entregue") && Path::new(&repo).join("e2e-a.txt").is_file(), "o lote não entrou na pasta do projeto");
     let (git, revisao) = resto.split_once("--- REVISÃO ---\n").expect("sem a seção REVISÃO");
     assert!(git.contains("e2e-a.txt"), "a seção GIT não mostra o arquivo criado");
     assert!(!revisao.starts_with("(sem revisão") && !revisao.starts_with("(o revisor não concluiu"), "o lote não foi revisado");

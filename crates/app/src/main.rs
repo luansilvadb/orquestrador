@@ -8,6 +8,7 @@ mod atualizacao;
 mod backend;
 mod bancada;
 mod estado;
+mod esteira;
 mod fechamento;
 mod instancia;
 mod medir;

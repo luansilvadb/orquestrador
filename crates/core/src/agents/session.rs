@@ -2,11 +2,10 @@
 //! de delegação e o settings do Claude, a limpeza e a recuperação das sobras de sessões mortas, inclusive das
 //! regras do Codex que versões antigas deixavam em CODEX_HOME.
 use crate::agents::cli::{self, toml};
-use crate::agents::{commit, delegate, roles};
+use crate::agents::{delegate, pedido, roles};
 use crate::config::Config;
 use crate::platform::start_time;
 use crate::proc::{owner_state, Owner};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +20,9 @@ pub struct Places {
     /// Onde versões antigas punham a regra do Codex da sessão. A sessão não escreve mais nada aqui; só
     /// `recover_orphans` olha, para tirar o que sobrou.
     pub codex_rules: PathBuf,
+    /// Onde ficam a esteira guardada e as cópias dos lotes de cada projeto (`core/esteira.rs`). Fora da sessão: elas
+    /// sobrevivem a ela.
+    pub copias: PathBuf,
 }
 
 impl Places {
@@ -29,6 +31,7 @@ impl Places {
         let codex_home = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
         Places {
             temp: std::env::temp_dir(),
+            copias: crate::platform::pasta_local_do_usuario().unwrap_or_else(std::env::temp_dir).join("orquestrador").join("copias"),
             codex_rules: codex_home.unwrap_or_else(|| home.join(".codex")).join("rules"),
         }
     }
@@ -92,7 +95,7 @@ impl Session {
     fn fill(&self, name: &str, app: &str, project: &str, cfg: &Config) -> std::io::Result<()> {
         let d = &self.dir;
         std::fs::create_dir(d)?;
-        for sub in [delegate::pasta_requests(d), delegate::pasta_results(d), self.exec(), commit::pasta(d)] {
+        for sub in [delegate::pasta_requests(d), delegate::pasta_results(d), self.exec(), pedido::pasta(d)] {
             std::fs::create_dir(sub)?;
         }
         let pid = std::process::id();
@@ -101,8 +104,7 @@ impl Session {
         // O Codex não leva nada além disso: o servidor dele vai na linha de comando, em `cli.rs`, e sem sandbox não
         // há regra de comando a escrever (a regra é global em CODEX_HOME e liberaria o mesmo a qualquer codex).
         if cfg.orchestrator.tool != "codex" {
-            let mcp = json!({ "mcpServers": { "orquestrador": { "command": app, "args": ["--mcp", d.to_string_lossy()] } } });
-            std::fs::write(self.mcp_json(), serde_json::to_string_pretty(&mcp).unwrap())?;
+            std::fs::write(self.mcp_json(), cli::mcp_json(app, &d.to_string_lossy()))?;
             std::fs::write(self.claude_settings(), cli::orchestrator_settings(app))?;
         }
         Ok(())
@@ -159,7 +161,7 @@ pub fn owner_of(dir: &Path) -> Declared {
 
 /// A sessão desta pasta acabou: a pasta (ou o `owner` dela) sumiu, ou o dono está comprovadamente morto. O que não
 /// pôde ser lido agora (o `owner` ilegível, uma consulta ao processo que falhou) não encerra a sessão, como em
-/// `recover_orphans`: a espera de 840 s consulta o dono umas 3.000 vezes, e uma falha passageira não pode virar "a
+/// `recover_orphans`: a espera de um lote consulta o dono quatro vezes por segundo, e uma falha passageira não pode virar "a
 /// sessão terminou" com o app vivo.
 pub fn owner_gone(dir: &Path) -> bool {
     match owner_of(dir) {
@@ -233,6 +235,7 @@ pub fn recover_orphans(places: &Places) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use serde_json::json;
     use crate::config::Choice;
     use crate::testutil::Tmp;
 
@@ -277,7 +280,7 @@ pub mod tests {
         let tmp = Tmp::new("orq-ses", tag);
         let root = &tmp.0;
         std::fs::create_dir_all(root.join("temp")).unwrap();
-        let p = Places { temp: root.join("temp"), codex_rules: root.join("codex").join("rules") };
+        let p = Places { temp: root.join("temp"), codex_rules: root.join("codex").join("rules"), copias: root.join("copias") };
         (tmp, p)
     }
 
@@ -321,17 +324,17 @@ pub mod tests {
         assert!(!agents.contains("{{") && agents.contains("`delegar`"), "{agents}");
         let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(s.dir.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["orquestrador"]["command"], APP);
-        assert_eq!(mcp["mcpServers"]["orquestrador"]["args"], json!(["--mcp", s.dir.to_string_lossy()]));
+        assert_eq!(mcp["mcpServers"]["orquestrador"]["args"], json!(["--mcp", s.dir.to_string_lossy(), "86400"]));
         assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1, "só o orquestrador");
         let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(s.dir.join("claude-settings.json")).unwrap()).unwrap();
         assert_eq!(
             settings,
             json!({
                 "skipDangerousModePermissionPrompt": true,
-                "env": { "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "MCP_TOOL_TIMEOUT": "900000" },
+                "env": { "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "5000" },
                 "hooks": { "PermissionRequest": [{ "hooks": [{ "type": "command", "command": APP, "args": ["--allow"] }] }] },
             }),
-            "sem lista de permissões: o aviso do bypass desligado, o PowerShell, o prazo do lote e o aceite do que o bypass pergunta"
+            "sem lista de permissões: o aviso do bypass desligado, o PowerShell, o lote em segundo plano e o aceite do que o bypass pergunta"
         );
         assert!(!p.codex_rules.exists());
         assert_eq!(remove_dir(&s.dir), None);
