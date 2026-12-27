@@ -437,8 +437,11 @@ mod tests {
     #[test]
     fn prompt_do_executor_diz_onde_ele_esta_e_termina_na_tarefa() {
         let p = roles::executor(&roles::Pasta::default(), "  Faça X.\nPronto quando: Y.\n");
-        assert_eq!(p, "Outros executores podem trabalhar nesta mesma pasta ao mesmo tempo que você.\n\n\
-            Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\nFaça X.\nPronto quando: Y.");
+        assert!(p.starts_with("Outros executores podem trabalhar nesta mesma pasta ao mesmo tempo que você.\n\nOutros lotes compilam"), "{p}");
+        assert!(p.ends_with("Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\nFaça X.\nPronto quando: Y."), "{p}");
+        // Quem escreve a tarefa e quem a faz recebem a mesma regra dos testes.
+        let orquestrador = roles::orchestrator(r"C:\proj");
+        assert!([&p, &orquestrador].iter().all(|t| t.contains("num só, `tests/all/main.rs`")) && !orquestrador.contains("{{"), "{orquestrador}");
         let copia = roles::Pasta { projeto: r"C:\proj".into(), faltou: vec!["target".into()], retomada: true };
         let p = roles::executor(&copia, "X");
         assert!(p.starts_with(r"Esta pasta é uma cópia de `C:\proj`") && p.contains("cache: target.") && p.contains("continue dali."), "{p}");
