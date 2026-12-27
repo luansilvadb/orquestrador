@@ -3,7 +3,7 @@
 /// Como compilar e testar sem ocupar a máquina à toa: quem escreve a tarefa e quem a faz recebem o mesmo texto, em todo projeto,
 /// porque num novo é o primeiro lote que decide onde os testes ficam. Medido num projeto com 248 arquivos soltos em `tests/`: metade
 /// da CPU da compilação era deles; e a revisão que compilava numa pasta à parte levava em média 26 min, e as outras, 4.
-const COMPILAR: &str = "Compile na pasta de compilação padrão do projeto, sem criar outra (`CARGO_TARGET_DIR`, `--target-dir`) nem apagar a que existe: assim só o que mudou é recompilado, também por quem revisa. Em Rust, cada arquivo solto em `tests/` vira um programa compilado à parte: os testes de integração de um crate ficam num só, `tests/all/main.rs`, com um módulo por assunto; onde já há arquivos soltos, use um que exista em vez de criar outro.";
+const COMPILAR: &str = "Compile na pasta de compilação padrão do projeto, sem criar outra (`CARGO_TARGET_DIR`, `--target-dir`) nem apagar a que existe: assim só o que mudou é recompilado, também por quem revisa. Teste novo entra no programa de testes que o projeto já tem, no arquivo do assunto dele: não crie outro programa, projeto ou configuração de testes sem necessidade, porque cada um é compilado e iniciado à parte. Em Rust, por exemplo, cada arquivo solto em `tests/` é um programa: use um só `tests/all/main.rs` por crate, com um módulo por assunto, e, onde já há arquivos soltos, um que exista em vez de criar outro.";
 
 /// O orquestrador: só o que nem uma etapa do app nem um fato das ferramentas cobre, a gestão da equipe (ele conversa, lê e
 /// delega; quem altera o projeto são os executores) e os limites que protegem o projeto e o remoto. O fluxo (copiar,

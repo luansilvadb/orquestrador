@@ -441,7 +441,7 @@ mod tests {
         assert!(p.ends_with("Não execute ação irreversível sem pedido expresso na tarefa; pare e relate.\n\nTAREFA:\nFaça X.\nPronto quando: Y."), "{p}");
         // Quem escreve a tarefa e quem a faz recebem a mesma regra dos testes.
         let orquestrador = roles::orchestrator(r"C:\proj");
-        assert!([&p, &orquestrador].iter().all(|t| t.contains("num só, `tests/all/main.rs`")) && !orquestrador.contains("{{"), "{orquestrador}");
+        assert!([&p, &orquestrador].iter().all(|t| t.contains("Teste novo entra no programa de testes que o projeto já tem")) && !orquestrador.contains("{{"), "{orquestrador}");
         let copia = roles::Pasta { projeto: r"C:\proj".into(), faltou: vec!["target".into()], retomada: true };
         let p = roles::executor(&copia, "X");
         assert!(p.starts_with(r"Esta pasta é uma cópia de `C:\proj`") && p.contains("cache: target.") && p.contains("continue dali."), "{p}");
