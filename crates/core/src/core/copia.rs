@@ -150,6 +150,8 @@ struct Conteudo {
     pastas: Vec<PathBuf>,
     arquivos: Vec<PathBuf>,
     links: Vec<PathBuf>,
+    /// As subpastas que não vão: cache ou outro repositório.
+    fora: Vec<PathBuf>,
 }
 
 /// Copia para `destino` o que o `.gitignore` esconde em `projeto`, até `limite` bytes no total, e devolve o que ficou de fora:
@@ -164,6 +166,7 @@ fn copiar_ignorados(projeto: &Path, destino: &Path, limite: u64) -> Result<Vec<S
                 tudo.pastas.extend(conteudo.pastas);
                 tudo.arquivos.extend(conteudo.arquivos);
                 tudo.links.extend(conteudo.links);
+                faltou.extend(conteudo.fora.iter().map(|f| f.to_string_lossy().replace('\\', "/")));
             }
             None => faltou.push(item.to_string()),
         }
@@ -194,8 +197,9 @@ fn copiar_ignorados(projeto: &Path, destino: &Path, limite: u64) -> Result<Vec<S
     Ok(faltou)
 }
 
-/// O conteúdo de `item` e quantos bytes ele tem, ou `None` se ele não deve ir: passa de `livre`, é cache ou tem outro
-/// repositório dentro (copiado, ele continuaria ligado ao original).
+/// O conteúdo de `item` e quantos bytes ele tem, ou `None` se ele não deve ir: passa de `livre`, é cache ou é outro repositório
+/// (copiado, ele continuaria ligado ao original). A subpasta que é uma dessas duas fica de fora sozinha e não conta nos bytes: o
+/// Vitest guarda o cache dele dentro do `node_modules`.
 fn levantar(projeto: &Path, item: &Path, livre: u64) -> Option<(Conteudo, u64)> {
     let (mut c, mut bytes, mut fila) = (Conteudo::default(), 0u64, vec![item.to_path_buf()]);
     while let Some(rel) = fila.pop() {
@@ -205,7 +209,11 @@ fn levantar(projeto: &Path, item: &Path, livre: u64) -> Option<(Conteudo, u64)> 
         } else if meta.is_dir() {
             let caminho = projeto.join(&rel);
             if caminho.join("CACHEDIR.TAG").exists() || caminho.join(".git").exists() {
-                return None;
+                if rel == item {
+                    return None;
+                }
+                c.fora.push(rel);
+                continue;
             }
             fila.extend(std::fs::read_dir(caminho).ok()?.flatten().map(|e| rel.join(e.file_name())));
             c.pastas.push(rel);
@@ -400,13 +408,31 @@ mod tests {
         assert!(!dir.exists() && fora.join("f.txt").exists() && c.projeto.join("ign/pacote/i.js").exists());
     }
 
-    /// Outro repositório dentro de uma pasta ignorada não é copiado: ele continuaria ligado ao original.
+    /// O cache dentro de uma pasta ignorada, como o do Vitest no `node_modules`, fica de fora sozinho, sem contar no limite, e é
+    /// dito. A pasta que é cache inteira, como a `target`, não vai.
+    #[test]
+    fn cache_dentro_do_ignorado_fica_de_fora_sozinho() {
+        let c = cena("cache-dentro");
+        write(&c.projeto, "ign/pacote/i.js", "x");
+        write(&c.projeto, "ign/.vite/deps/d.js", "x");
+        write(&c.projeto, "ign/.vite/vitest/CACHEDIR.TAG", "");
+        write(&c.projeto, "ign/.vite/vitest/r.json", vec![0u8; 4096]);
+        write(&c.projeto, "cache/CACHEDIR.TAG", "");
+        write(&c.projeto, "cache/c.bin", "x");
+        let dir = c.copias.join("L1");
+        assert_eq!(copiar_ignorados(&c.projeto, &dir, 2048).unwrap(), ["cache", "ign/.vite/vitest"]);
+        assert!(dir.join("ign/pacote/i.js").exists() && dir.join("ign/.vite/deps/d.js").exists());
+        assert!(!dir.join("ign/.vite/vitest").exists() && !dir.join("cache").exists());
+    }
+
+    /// Outro repositório dentro de uma pasta ignorada não é copiado: ele continuaria ligado ao original. O resto dela vai.
     #[test]
     fn repositorio_dentro_do_ignorado_nao_vai() {
         let c = cena("aninhado");
         write(&c.projeto, "ign/outro/.git", "gitdir: C:/x");
+        write(&c.projeto, "ign/pacote/i.js", "x");
         let (copia, faltou) = c.copiar("L1");
-        assert_eq!(faltou, ["ign"]);
-        assert!(!copia.dir.join("ign").exists());
+        assert_eq!(faltou, ["ign/outro"]);
+        assert!(!copia.dir.join("ign/outro").exists() && copia.dir.join("ign/pacote/i.js").exists());
     }
 }
