@@ -28,7 +28,7 @@ pub enum Rota {
     Pesquisa,
     Git,
     Saude,
-    Esteira,
+    Concluidos,
 }
 
 #[derive(Clone, Debug, PartialEq)]

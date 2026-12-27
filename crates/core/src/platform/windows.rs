@@ -22,9 +22,10 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -155,6 +156,16 @@ impl Job {
 
     pub fn kill(&self) {
         unsafe { TerminateJobObject(self.0, 1) };
+    }
+
+    /// A CPU que os processos do job já gastaram, os que saíram inclusive.
+    pub fn cpu(&self) -> Option<std::time::Duration> {
+        let mut conta: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let tamanho = std::mem::size_of_val(&conta) as u32;
+        let lida = unsafe { QueryInformationJobObject(self.0, JobObjectBasicAccountingInformation, &mut conta as *mut _ as *mut _, tamanho, std::ptr::null_mut()) };
+        // Em unidades de 100 ns.
+        let total = u64::try_from(conta.TotalUserTime + conta.TotalKernelTime).ok()?;
+        (lida != 0).then(|| std::time::Duration::from_micros(total / 10))
     }
 
     /// Os PIDs que estão no job agora. `None` se a lista não couber ou não puder ser lida.

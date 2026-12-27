@@ -19,6 +19,8 @@ pub(super) struct Batch {
     pub id: String,
     /// Como o orquestrador e a tela o chamam: `L3`.
     pub nome: String,
+    /// O assunto dele, para a tela: o que o orquestrador deu ou, sem isso, a primeira linha da primeira tarefa.
+    pub titulo: String,
     /// Compartilhadas: as fases as levam para fora do lock sem copiar o texto.
     pub tasks: Arc<[String]>,
     pub outcomes: Vec<Option<Outcome>>,
@@ -73,6 +75,7 @@ pub(super) enum Fim {
 /// O que o lote leva de uma fase para a seguinte depois dos executores.
 struct Fechamento {
     nome: String,
+    titulo: String,
     tasks: Arc<[String]>,
     items: Vec<(String, Outcome)>,
     copia: Option<Copia>,
@@ -135,6 +138,11 @@ fn relato(quem: &str, o: &Outcome) -> String {
     }
 }
 
+/// O assunto de um lote que veio sem ele.
+pub(super) fn titulo_das_tarefas(tasks: &[String]) -> String {
+    tasks.first().map(|t| title(t)).unwrap_or_default()
+}
+
 /// O fim de quem foi parado pelo orquestrador.
 pub(super) fn interrompido() -> Outcome {
     Outcome { text: "interrompido pelo orquestrador".into(), exit: "interrompido".into(), ok: false }
@@ -143,17 +151,22 @@ pub(super) fn interrompido() -> Outcome {
 impl Batch {
     pub(super) fn new(id: String, nome: String, tasks: Vec<String>) -> Batch {
         Batch {
-            id, nome, outcomes: vec![None; tasks.len()], tasks: tasks.into(), fase: Fase::Esperando, continua: None, copia: None,
+            id, nome, titulo: titulo_das_tarefas(&tasks), outcomes: vec![None; tasks.len()], tasks: tasks.into(), fase: Fase::Esperando, continua: None, copia: None,
             pasta: roles::Pasta::default(), inicio: None, entregue: false, forcado: false, fechamento: None, vez: 0, desde: Instant::now(),
         }
     }
 
-    /// Acrescenta tarefas e devolve o índice da primeira.
-    pub(super) fn acrescentar(&mut self, tarefas: Vec<String>) -> usize {
-        let primeira = self.tasks.len();
-        self.outcomes.resize(primeira + tarefas.len(), None);
+    /// Com o assunto `titulo`; em branco, fica o que ele já tem.
+    pub(super) fn com_titulo(mut self, titulo: Option<String>) -> Batch {
+        if let Some(t) = titulo.map(|t| title(&t)).filter(|t| !t.is_empty()) {
+            self.titulo = t;
+        }
+        self
+    }
+
+    pub(super) fn acrescentar(&mut self, tarefas: Vec<String>) {
+        self.outcomes.resize(self.tasks.len() + tarefas.len(), None);
         self.tasks = self.tasks.iter().cloned().chain(tarefas).collect();
-        primeira
     }
 
     /// Parte da cópia do lote guardado `g`. Com tarefas `novas`, o que ele concluiu fica e o que não terminou dá lugar a elas; sem
@@ -253,13 +266,19 @@ impl Core {
             // O que o outro lote não terminou foi decisão de quem o parou: este só parte do que ele concluiu.
             g.tasks = std::mem::take(&mut g.tasks).into_iter().zip(&g.outcomes).filter(|(_, o)| o.as_ref().is_some_and(|o| o.ok)).map(|(t, _)| t).collect();
             g.outcomes.retain(|o| o.as_ref().is_some_and(|o| o.ok));
-            inner.batches[i].continuar(g, Vec::new());
+            let b = &mut inner.batches[i];
+            let (id, antes) = (b.id.clone(), b.tasks.len());
+            b.continuar(g, Vec::new());
+            // As tarefas do outro vêm na frente, e os executores já anunciados deste seguem as deles.
+            let mais = b.tasks.len() - antes;
+            inner.nodes.iter_mut().filter(|n| n.info.batch == id).for_each(|n| n.info.index += mais);
         }
         let b = &inner.batches[i];
         let (id, nome, copia) = (b.id.clone(), b.nome.clone(), b.copia.clone());
         let pasta = inner.esteira.pasta.clone();
         self.em_thread(inner, &id, Fase::Preparando, move |core, guarda| {
             let projeto = &guarda.projeto;
+            let tinha = copia.is_some();
             let retomada = copia.filter(|c| c.dir.join(".git").exists());
             let nova = retomada.is_none();
             let feito = match retomada {
@@ -284,7 +303,7 @@ impl Core {
                     return;
                 }
             };
-            if nova {
+            if nova && tinha {
                 // Sem a cópia de antes, o que já estava feito nela também precisa ser refeito.
                 b.outcomes.fill(None);
                 b.forcado = false;
@@ -318,20 +337,25 @@ impl Core {
     fn comecar(&self, inner: &mut Inner, id: &str) {
         let Some(b) = inner.batches.iter_mut().find(|b| b.id == id) else { return };
         (b.fase, b.desde) = (Fase::Executores, Instant::now());
-        let faltam: Vec<usize> = (0..b.tasks.len()).filter(|&i| b.outcomes[i].is_none()).collect();
         inner.esteira.mudou = true;
-        self.abrir_executores(inner, id, &faltam);
+        self.abrir_executores(inner, id);
         self.deliver(inner, id, None);
     }
 
-    /// Abre no lote `id` os executores das tarefas de índice `quais`. Cada nó entra na sessão já no estado em que vai ficar:
-    /// rodando, na fila ou esperando a escolha.
-    pub(super) fn abrir_executores(&self, inner: &mut Inner, id: &str, quais: &[usize]) {
+    /// Põe na sessão um executor para cada tarefa do lote `id` que ainda falta, já no estado em que vai ficar: rodando, na fila
+    /// ou esperando a escolha. O lote que ainda espera também os mostra, na fila; a vaga eles só pedem com a cópia pronta
+    /// (`schedule_from`), quando isto é chamado de novo e o prompt passa a dizer onde ela está.
+    pub(super) fn abrir_executores(&self, inner: &mut Inner, id: &str) {
         let Some(b) = inner.batches.iter().find(|b| b.id == id) else { return };
-        let novos: Vec<_> = quais.iter().map(|&i| (i, title(&b.tasks[i]), roles::executor(&b.pasta, &b.tasks[i]))).collect();
+        let titulo = |i: usize| if b.tasks.len() == 1 { b.titulo.clone() } else { title(&b.tasks[i]) };
+        let faltam: Vec<_> = (0..b.tasks.len()).filter(|&i| b.outcomes[i].is_none()).map(|i| (i, titulo(i), roles::executor(&b.pasta, &b.tasks[i]))).collect();
         let primeiro = inner.nodes.len();
-        for (index, titulo, prompt) in novos {
-            Self::novo_no(inner, id, index, titulo, prompt);
+        for (index, titulo, prompt) in faltam {
+            match inner.nodes.iter_mut().find(|n| n.info.batch == id && n.info.index == index && !n.info.state.is_final()) {
+                Some(n) if n.info.state == NodeState::Running => {}
+                Some(n) => n.prompt = prompt.into(),
+                None => drop(Self::novo_no(inner, id, index, titulo, prompt)),
+            }
         }
         self.schedule_from(inner, primeiro);
     }
@@ -358,7 +382,7 @@ impl Core {
 
     fn fechamento(inner: &Inner, b: &Batch) -> Fechamento {
         Fechamento {
-            nome: b.nome.clone(), tasks: b.tasks.clone(), items: b.items(), copia: b.copia.clone(), git: String::new(), correcao: String::new(),
+            nome: b.nome.clone(), titulo: b.titulo.clone(), tasks: b.tasks.clone(), items: b.items(), copia: b.copia.clone(), git: String::new(), correcao: String::new(),
             validacao: String::new(), entrega: String::new(), saude: String::new(), comandos: Vec::new(), tentativas: 0, depois: sem_foto(),
             logs: inner.session.as_ref().map(|s| s.dir.join("validacao").join(&b.id)).unwrap_or_default(),
         }
@@ -528,11 +552,11 @@ impl Core {
         let resultado = corpo_do_resultado(&f.items, &f.secoes());
         let (titulo, prompt, fase) = if falhou && f.tentativas < TENTATIVAS {
             f.tentativas += 1;
-            ("Correção do lote", roles::corretor(&f.tasks, &resultado), Fase::Corrigindo)
+            (format!("Correção: {}", f.titulo), roles::corretor(&f.tasks, &resultado), Fase::Corrigindo)
         } else if falhou && f.copia.is_some() {
             return self.nao_entregue(guarda, f, "a validação falhou".into());
         } else {
-            ("Revisão do lote", roles::revisor(&f.tasks, &resultado), Fase::Revisando)
+            (format!("Revisão: {}", f.titulo), roles::revisor(&f.tasks, &resultado), Fase::Revisando)
         };
         let Some(mut inner) = self.lock_na_epoca(guarda.epoch) else { return };
         let Some(b) = guarda.lote(&mut inner) else { return };
@@ -540,7 +564,7 @@ impl Core {
         (b.fase, b.vez, b.desde, b.fechamento) = (fase, 0, Instant::now(), Some(f));
         inner.esteira.mudou = true;
         // O índice depois do das tarefas é o que diz ao `finish` que este nó é do app.
-        Self::novo_no(&mut inner, &guarda.id, index, titulo.into(), prompt);
+        Self::novo_no(&mut inner, &guarda.id, index, titulo, prompt);
         let primeiro = inner.nodes.len() - 1;
         self.schedule_from(&mut inner, primeiro);
     }
@@ -561,6 +585,9 @@ impl Core {
         self.em_thread(inner, id, Fase::Fechando, move |core, guarda| {
             let depois = foto::fotografar(&f.dir(&guarda.projeto), core.git_prazo);
             let mut secao = format!("--- REVISÃO ---\n{}\n", relato("revisor", &fim));
+            if !fim.text.contains(VEREDITO) {
+                secao += "REVISÃO INCOMPLETA: o revisor não deu veredito\n";
+            }
             if let Some(mudou) = foto::alterados_entre(&f.depois, &depois) {
                 let _ = writeln!(secao, "REVISÃO INVÁLIDA: o revisor alterou {mudou}");
             }
@@ -603,6 +630,12 @@ impl Core {
     pub(super) fn encerrar(&self, inner: &mut Inner, id: &str, fim: Fim, text: String) {
         let Some(i) = inner.batches.iter().position(|b| b.id == id) else { return };
         let b = inner.batches.remove(i);
+        // Os de um lote que nem chegou a começar ainda estão na fila.
+        for i in 0..inner.nodes.len() {
+            if inner.nodes[i].info.batch == id && !inner.nodes[i].info.state.is_final() {
+                self.encerrar_no(inner, i, NodeState::Stopped);
+            }
+        }
         let situacao = match fim {
             Fim::Guardado(motivo) if !b.entregue && !b.na_pasta() => {
                 inner.esteira.guardar(&b, motivo);
@@ -613,7 +646,7 @@ impl Core {
             Fim::SemMudancas => Situacao::SemMudancas,
             Fim::Descartado => Situacao::Descartado,
         };
-        inner.esteira.terminou(&b.nome, &b.tasks, situacao);
+        inner.esteira.terminou(&b.nome, b.titulo.clone(), b.tasks.len(), situacao);
         self.apagar_copia(inner, b.copia);
         self.publish(inner, b.id, text);
     }

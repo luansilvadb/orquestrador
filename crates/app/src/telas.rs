@@ -1,7 +1,7 @@
-//! As telas de cada projeto (árvore, editor, pesquisa, Git, Saúde e esteira) e as ligações entre elas, como `src/App.tsx` faz com
+//! As telas de cada projeto (árvore, editor, pesquisa, Git, Saúde e concluídos) e as ligações entre elas, como `src/App.tsx` faz com
 //! `GitFilesScreen`, `SearchScreen`, `GitSidebar` e `EditorWorkspace`.
 use crate::bancada::{Bancada, Rota};
-use crate::esteira::TelaEsteira;
+use crate::concluidos::TelaConcluidos;
 use gpui_kit::{AnyView, AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, Subscription, WeakEntity, Window};
 use orquestrador_arvore::{EventoArvore, Explorador};
 use orquestrador_core::ide::saude::Partida;
@@ -47,7 +47,7 @@ pub struct Telas {
     pub pesquisa: Entity<TelaPesquisa>,
     pub git: Entity<TelaGit>,
     pub saude: Entity<TelaSaude>,
-    pub esteira: Entity<TelaEsteira>,
+    pub concluidos: Entity<TelaConcluidos>,
     pub guarda: GuardaGit,
     pub fonte: Fonte,
     /// O último estado que a tela Git publicou (badge, barra de status, árvore).
@@ -316,7 +316,7 @@ impl Bancada {
         let pesquisa = cx.new(|cx| TelaPesquisa::new(Some(PathBuf::from(&raiz)), window, cx));
         let git = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
         let saude = cx.new(|cx| TelaSaude::new(PathBuf::from(&raiz), cx));
-        let esteira = cx.new(|cx| TelaEsteira::new(core.clone(), cx));
+        let concluidos = cx.new(|cx| TelaConcluidos::new(core.clone(), cx));
         let conteudos: Rc<RefCell<Vec<(Alvo, Conteudo)>>> = Default::default();
         let eu = cx.weak_entity();
         // Descartar o rascunho de um conflito relê a vista do zero.
@@ -361,10 +361,10 @@ impl Bancada {
             this.evento_saude(&p, e, window, cx)
         }));
         // O número na navegação é da bancada.
-        let mut abertos = 0;
-        subs.push(cx.observe(&esteira, move |_, e, cx| {
-            let agora = e.read(cx).abertos();
-            if std::mem::replace(&mut abertos, agora) != agora {
+        let mut nao_entraram = 0;
+        subs.push(cx.observe(&concluidos, move |_, c, cx| {
+            let agora = c.read(cx).nao_entraram();
+            if std::mem::replace(&mut nao_entraram, agora) != agora {
                 cx.notify();
             }
         }));
@@ -378,7 +378,7 @@ impl Bancada {
                 pesquisa,
                 git,
                 saude,
-                esteira,
+                concluidos,
                 guarda,
                 fonte,
                 estado_git: None,

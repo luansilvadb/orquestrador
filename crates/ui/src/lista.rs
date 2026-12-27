@@ -17,6 +17,7 @@ struct Interno {
     foco: FocusHandle,
     anterior: RefCell<Option<FocusHandle>>,
     gatilho: crate::Gatilho,
+    rolagem: gpui_kit::ScrollHandle,
 }
 
 /// Estado de tela de uma lista; guarde um por lista na entidade dona.
@@ -31,6 +32,7 @@ impl EstadoLista {
             foco: cx.focus_handle(),
             anterior: RefCell::new(None),
             gatilho: crate::Gatilho::default(),
+            rolagem: gpui_kit::ScrollHandle::new(),
         }))
     }
 
@@ -219,8 +221,9 @@ fn tecla_no_menu(estado: &EstadoLista, acoes: &[AcoesDoItem], vista: EntityId, e
         _ => return,
     };
     cx.stop_propagation();
-    if novo.is_some() {
+    if let Some(i) = novo {
         estado.0.destacada.set(novo);
+        estado.0.rolagem.scroll_to_item(i);
     }
     cx.notify(vista);
 }
@@ -235,6 +238,7 @@ fn linha_do_menu(item: ItemLista, i: usize, marcado: bool, estado: &EstadoLista,
         .id(SharedString::from(format!("lista-{}", item.chave)))
         .relative()
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(8.))
         .h(tema::ITEM_MENU)
@@ -332,6 +336,10 @@ impl RenderOnce for ListaAbas {
             .flex()
             .flex_col()
             .min_w(px(220.))
+            // Com muitos itens, ela rola em vez de passar da janela.
+            .max_h(window.viewport_size().height - px(90.))
+            .overflow_y_scroll()
+            .track_scroll(&estado.0.rolagem)
             // O `sideOffset` de 6 px do DropdownMenu do Lobe UI, a borda de 1 px e o anel claro por fora.
             .mt(px(6.))
             .p(px(4.))

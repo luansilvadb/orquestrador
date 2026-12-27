@@ -147,14 +147,16 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "titulo": { "type": "string", "description": "O assunto do lote em poucas palavras, como o usuário o reconheceria, sem o nome do projeto: é por ele que o usuário acha o lote no app, rodando e depois de concluído. Com `lote`, o que já está na esteira mantém o dele." },
                     "tarefas": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": delegate::MAX_TASKS_PER_BATCH,
-                        "description": "Uma tarefa por item, com o texto completo dela. Só pode faltar com o `lote` de um que ficou guardado: refaz as que não terminaram e tenta a entrega de novo.",
+                        "description": "Uma tarefa por item, com o texto completo dela. A primeira linha diz o assunto dela: é o nome do executor na tela. Só pode faltar com o `lote` de um que ficou guardado: refaz as que não terminaram e tenta a entrega de novo.",
                     },
                     "lote": { "type": "string", "description": "O lote em que as tarefas entram ou que elas continuam, como `L3` (veja `esteira`). Sem ele, abre um lote novo." },
                 },
+                "required": ["titulo"],
             },
         },
         {
@@ -224,7 +226,7 @@ fn dispatch(session: &Path, name: &str, args: &Value, window: Duration, stop: &d
     let ids = match name {
         "delegar" => {
             delegate::check_session(session)?;
-            vec![delegate::publish(session, &Manifesto { tarefas: textos(args, "tarefas")?, lote: texto("lote").map(String::from), entregar: false })?]
+            vec![delegate::publish(session, &Manifesto { titulo: texto("titulo").map(String::from), tarefas: textos(args, "tarefas")?, lote: texto("lote").map(String::from), entregar: false })?]
         }
         "entregar" => {
             delegate::check_session(session)?;

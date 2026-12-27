@@ -135,7 +135,10 @@ pub(crate) fn texto_do_trabalho(t: &ProjectSnapshot) -> String {
         let _ = write!(s, "{} executores em execução serão encerrados. ", t.executors_running);
     }
     if t.executors_queued > 0 {
-        let _ = write!(s, "{} executores na fila serão removidos. ", t.executors_queued);
+        let _ = write!(s, "{} executores na fila não vão começar. ", t.executors_queued);
+    }
+    if t.executors_running > 0 || t.executors_queued > 0 {
+        s.push_str("O trabalho deles fica guardado, e o orquestrador continua dali quando você reabrir. ");
     }
     s.push_str("Os shells deste projeto também serão fechados.");
     s

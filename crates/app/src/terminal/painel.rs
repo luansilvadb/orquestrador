@@ -13,7 +13,7 @@ use crate::tema::{self, cor};
 use gpui_kit::TestSupportExt;
 use gpui_kit::{
     canvas, div, point, prelude::*, px, AnyElement, App, Context, Entity, EventEmitter,
-    FontWeight, Hsla, MouseButton, SharedString, Subscription, Task, WeakEntity, Window,
+    FontWeight, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use orquestrador_core::config::{Choice, Options};
 use orquestrador_core::core::ORCHESTRATOR;
@@ -24,6 +24,9 @@ use std::rc::Rc;
 
 /// Abaixo desta largura do painel Terminal a faixa de abas vira um seletor do terminal ativo (shell-panel.tsx).
 const LARGURA_COMPACTA: f32 = 460.;
+
+/// Até onde vai o título do executor na aba dele; inteiro, está na dica, na lista e no cabeçalho.
+const LARGURA_TITULO: Pixels = px(150.);
 
 /// Estado do executor: rótulo, ícone e cor (a cor predefinida do Lobe UI, a mesma no Tag e no ícone da aba).
 pub fn estado_info(estado: &str) -> (&'static str, &'static str, Hsla) {
@@ -844,7 +847,9 @@ impl Terminais {
         let p = &self.projetos[&projeto];
         let ativa = p.aba_ativa();
         let orq = p.orquestrador.clone();
-        let executores = p.executores.clone();
+        let mut executores = p.executores.clone();
+        // Quem espera fica no fim, atrás do revisor de um lote que já rodou.
+        executores.sort_by_key(|e| e.estado == "queued");
         let escolha_exec = p.escolha_executores.clone();
         let aviso = p.aviso.clone();
         let carregando = p.carregando;
@@ -887,6 +892,7 @@ impl Terminais {
                         .on_click(cx.listener(move |this, _, window, cx| this.escolher_aba(&pe, id.clone(), window, cx)))
                         .child(ui::icone_estado(&e.estado, icone, 14., cor_estado))
                         .child(format!("#{}", e.n))
+                        .child(div().max_w(LARGURA_TITULO).truncate().child(e.titulo.clone()))
                         .test_support(),
                 ));
             }

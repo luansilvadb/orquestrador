@@ -3,7 +3,7 @@
 //! app: o que estava rodando quando ele fechou volta como guardado, e o orquestrador continua dali.
 //!
 //! O que o orquestrador e a tela mostram sai daqui (`Core::esteira`), sem passar por CLI nenhum.
-use super::lote::{interrompido, Batch, Fase};
+use super::lote::{interrompido, titulo_das_tarefas, Batch, Fase};
 use super::*;
 use crate::agents::delegate::Manifesto;
 use crate::core::copia::{self, Copia};
@@ -30,6 +30,9 @@ pub enum Situacao {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Guardado {
     pub nome: String,
+    /// Vazio no que a versão 0.8.0 gravou.
+    #[serde(default)]
+    titulo: String,
     pub tasks: Vec<String>,
     pub outcomes: Vec<Option<Outcome>>,
     /// `None` quando ele não chegou a começar.
@@ -41,7 +44,11 @@ pub(super) struct Guardado {
 
 impl Guardado {
     fn de(b: &Batch, motivo: String) -> Guardado {
-        Guardado { nome: b.nome.clone(), tasks: b.tasks.to_vec(), outcomes: b.outcomes.clone(), copia: b.copia.clone(), motivo, quando: agora() }
+        Guardado { nome: b.nome.clone(), titulo: b.titulo.clone(), tasks: b.tasks.to_vec(), outcomes: b.outcomes.clone(), copia: b.copia.clone(), motivo, quando: agora() }
+    }
+
+    fn titulo(&self) -> String {
+        if self.titulo.is_empty() { titulo_das_tarefas(&self.tasks) } else { self.titulo.clone() }
     }
 }
 
@@ -161,9 +168,8 @@ impl Esteira {
         Some(self.arquivo.guardados.remove(i))
     }
 
-    pub(super) fn terminou(&mut self, nome: &str, tasks: &[String], situacao: Situacao) {
-        let titulo = tasks.first().map(|t| title(t)).unwrap_or_default();
-        self.arquivo.terminados.push(Terminado { nome: nome.into(), titulo, tarefas: tasks.len(), situacao, quando: agora() });
+    pub(super) fn terminou(&mut self, nome: &str, titulo: String, tarefas: usize, situacao: Situacao) {
+        self.arquivo.terminados.push(Terminado { nome: nome.into(), titulo, tarefas, situacao, quando: agora() });
         let sobra = self.arquivo.terminados.len().saturating_sub(TERMINADOS);
         self.arquivo.terminados.drain(..sobra);
         self.mudou = true;
@@ -187,7 +193,7 @@ impl Esteira {
     pub(super) fn recolher(&mut self, abertos: Vec<Batch>) {
         for b in &abertos {
             if b.entregue {
-                self.terminou(&b.nome, &b.tasks, Situacao::Entregue);
+                self.terminou(&b.nome, b.titulo.clone(), b.tasks.len(), Situacao::Entregue);
             } else {
                 self.guardar(b, fechou(b));
             }
@@ -228,7 +234,7 @@ pub enum Etapa {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoteDaEsteira {
     pub nome: String,
-    /// A primeira linha da primeira tarefa.
+    /// O assunto dele.
     pub titulo: String,
     pub tarefas: usize,
     /// Quantas delas já concluíram.
@@ -279,17 +285,18 @@ fn feitas(outcomes: &[Option<Outcome>]) -> usize {
 }
 
 fn lotes(inner: &Inner) -> Vec<LoteDaEsteira> {
-    let titulo = |tasks: &[String]| tasks.first().map(|t| title(t)).unwrap_or_default();
     let executores = |b: &Batch| {
         let dele = inner.nodes.iter().filter(|n| n.info.batch == b.id && !n.info.state.is_final());
         dele.map(|n| {
             let silencio = (n.info.state == NodeState::Running).then(|| inner.slots.get(&n.info.id).and_then(Slot::ultima)).flatten().map(|u| u.elapsed());
-            let travado = silencio.is_some_and(|s| s >= inner.silencio);
+            // Quem espera uma tarefa em segundo plano está quieto de propósito.
+            let travado = n.espera.is_none() && silencio.is_some_and(|s| s >= inner.prazos.silencio);
             ExecutorDaEsteira { id: n.info.id.clone(), titulo: n.info.title.clone(), estado: n.info.state, silencio, travado }
         }).collect::<Vec<_>>()
     };
     let aberto = |b: &Batch| {
-        let executores = executores(b);
+        // Os de um lote sem a cópia pronta só têm aba: não esperam memória nem escolha, e o orquestrador trata do lote inteiro.
+        let executores = if matches!(b.fase, Fase::Esperando | Fase::Preparando) { Vec::new() } else { executores(b) };
         let algum = |estado| executores.iter().any(|e| e.estado == estado);
         let etapa = match b.fase {
             Fase::Esperando => Etapa::NaFila,
@@ -298,12 +305,12 @@ fn lotes(inner: &Inner) -> Vec<LoteDaEsteira> {
             fase => Etapa::Andando(fase.em_palavras()),
         };
         LoteDaEsteira {
-            nome: b.nome.clone(), titulo: titulo(&b.tasks), tarefas: b.tasks.len(), feitas: feitas(&b.outcomes), etapa, ha: b.desde.elapsed(), executores,
+            nome: b.nome.clone(), titulo: b.titulo.clone(), tarefas: b.tasks.len(), feitas: feitas(&b.outcomes), etapa, ha: b.desde.elapsed(), executores,
         }
     };
     let (fila, andando): (Vec<_>, Vec<_>) = inner.batches.iter().map(aberto).partition(|l| l.etapa == Etapa::NaFila);
     let guardados = inner.esteira.arquivo.guardados.iter().map(|g| LoteDaEsteira {
-        nome: g.nome.clone(), titulo: titulo(&g.tasks), tarefas: g.tasks.len(), feitas: feitas(&g.outcomes),
+        nome: g.nome.clone(), titulo: g.titulo(), tarefas: g.tasks.len(), feitas: feitas(&g.outcomes),
         etapa: Etapa::Guardado(g.motivo.clone()), ha: desde(g.quando), executores: Vec::new(),
     });
     let terminados = inner.esteira.arquivo.terminados.iter().rev().map(|t| LoteDaEsteira {
@@ -380,7 +387,8 @@ impl Core {
         let recusa = |motivo: String| Err(format!("Nada foi executado: {motivo}"));
         let Some(alvo) = m.lote.as_deref().map(str::trim).filter(|l| !l.is_empty()) else {
             let nome = inner.esteira.novo_nome();
-            inner.batches.push(Batch::new(id.into(), nome, m.tarefas));
+            inner.batches.push(Batch::new(id.into(), nome, m.tarefas).com_titulo(m.titulo));
+            self.abrir_executores(inner, id);
             return Ok(None);
         };
         if let Some(b) = inner.batches.iter_mut().find(|b| b.nome.eq_ignore_ascii_case(alvo)) {
@@ -391,16 +399,15 @@ impl Core {
             if !matches!(b.fase, Fase::Esperando | Fase::Preparando | Fase::Executores) {
                 // Os executores dele já terminaram: as tarefas viram outro lote, que parte de onde este acabar.
                 let novo = inner.esteira.novo_nome();
-                let mut lote = Batch::new(id.into(), novo, m.tarefas);
+                let mut lote = Batch::new(id.into(), novo, m.tarefas).com_titulo(m.titulo);
                 lote.continua = Some(nome);
                 inner.batches.push(lote);
+                self.abrir_executores(inner, id);
                 return Ok(None);
             }
-            let (lote, trabalhando, primeira) = (b.id.clone(), b.fase == Fase::Executores, b.acrescentar(m.tarefas));
-            let quantas = b.tasks.len() - primeira;
-            if trabalhando {
-                self.abrir_executores(inner, &lote, &(primeira..primeira + quantas).collect::<Vec<_>>());
-            }
+            let (lote, quantas) = (b.id.clone(), m.tarefas.len());
+            b.acrescentar(m.tarefas);
+            self.abrir_executores(inner, &lote);
             return Ok(Some(format!("{quantas} tarefa(s) entraram no lote {nome}, que já estava na esteira. O resultado delas vem no dele.")));
         }
         match inner.esteira.guardado(alvo) {
@@ -413,13 +420,15 @@ impl Core {
         let Some(g) = inner.esteira.retirar(alvo) else {
             // Já entrou na pasta do projeto: as tarefas partem dela.
             let nome = inner.esteira.novo_nome();
-            inner.batches.push(Batch::new(id.into(), nome, m.tarefas));
+            inner.batches.push(Batch::new(id.into(), nome, m.tarefas).com_titulo(m.titulo));
+            self.abrir_executores(inner, id);
             return Ok(None);
         };
-        let mut lote = Batch::new(id.into(), g.nome.clone(), Vec::new());
+        let mut lote = Batch::new(id.into(), g.nome.clone(), Vec::new()).com_titulo(Some(g.titulo()));
         lote.forcado = m.entregar;
         lote.continuar(g, m.tarefas);
         inner.batches.push(lote);
+        self.abrir_executores(inner, id);
         Ok(None)
     }
 
@@ -429,7 +438,12 @@ impl Core {
         if let Some(i) = inner.nodes.iter().position(|n| n.info.id.eq_ignore_ascii_case(alvo) && !n.info.state.is_final()) {
             let info = inner.nodes[i].info.clone();
             self.finish(inner, i, NodeState::Stopped, interrompido());
-            let nome = inner.batches.iter().find(|b| b.id == info.batch).map(|b| b.nome.clone()).unwrap_or_default();
+            let lote = inner.batches.iter().find(|b| b.id == info.batch);
+            let nome = lote.map(|b| b.nome.clone()).unwrap_or_default();
+            if lote.is_some_and(|b| matches!(b.fase, Fase::Esperando | Fase::Preparando) && b.outcomes.iter().all(Option::is_some)) {
+                // Era o último que faltava num lote que nem começou: não há por que ele começar.
+                return self.parar(inner, &nome, descartar);
+            }
             return Ok(format!("{} ({}) parado. O lote {nome} segue com os outros executores, se houver, e o resultado dele chega em seguida.", info.id, info.title));
         }
         if let Some(b) = inner.batches.iter().find(|b| b.nome.eq_ignore_ascii_case(alvo)) {
@@ -457,7 +471,7 @@ impl Core {
         match inner.esteira.guardado(alvo).map(|g| g.nome.clone()) {
             Some(nome) if descartar => {
                 if let Some(g) = inner.esteira.retirar(&nome) {
-                    inner.esteira.terminou(&nome, &g.tasks, Situacao::Descartado);
+                    inner.esteira.terminou(&nome, g.titulo(), g.tasks.len(), Situacao::Descartado);
                     self.apagar_copia(inner, g.copia);
                 }
                 Ok(format!("O lote {nome} e a cópia dele foram descartados."))
@@ -473,5 +487,18 @@ impl Core {
             let projeto = PathBuf::from(inner.project.clone().unwrap_or_default());
             std::thread::spawn(move || c.apagar(&projeto));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O que a 0.8.0 guardou não tem título: a esteira continua legível, e o assunto é a primeira linha da tarefa.
+    #[test]
+    fn lote_guardado_pela_0_8_0_continua_legivel() {
+        let antigo = r#"{"proximo":1,"guardados":[{"nome":"L1","tasks":["Um\ndetalhe"],"outcomes":[null],"copia":null,"motivo":"x","quando":1}],"terminados":[]}"#;
+        let lido: Arquivo = serde_json::from_str(antigo).unwrap();
+        assert_eq!(lido.guardados[0].titulo(), "Um");
     }
 }

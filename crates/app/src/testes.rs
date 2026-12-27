@@ -1105,7 +1105,7 @@ fn fechar_projeto_com_orquestrador_pede_confirmacao(cx: &mut TestAppContext) {
     assert_eq!(texto_do_trabalho(&trabalho), "O orquestrador aberto será encerrado. Os shells deste projeto também serão fechados.");
     assert_eq!(
         texto_do_trabalho(&ProjectSnapshot { orchestrator_open: false, executors_running: 2, executors_queued: 3 }),
-        "2 executores em execução serão encerrados. 3 executores na fila serão removidos. Os shells deste projeto também serão fechados."
+        "2 executores em execução serão encerrados. 3 executores na fila não vão começar. O trabalho deles fica guardado, e o orquestrador continua dali quando você reabrir. Os shells deste projeto também serão fechados."
     );
     cx.update_window(janela.into(), |_, window, cx| {
         bancada.update(cx, |b, cx| b.perguntar(Escopo::Projeto(b_id.clone()), Vec::new(), true, Some(trabalho), window, cx));

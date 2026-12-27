@@ -377,6 +377,7 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     let mut dying = b.mcp();
     dying.start("delegar", json!({ "tarefas": ["DORMIR D"] }));
     let d = id(&b.added(1)[0]);
+    b.state(&d, "running");
     let before = b.requests();
     drop(dying);
     let mut m = b.mcp();
@@ -593,12 +594,12 @@ fn lote_novo_entra_na_pasta_com_o_longo_ainda_rodando() {
     let a = id(&b.added(1)[0]);
     until("o longo desenhar", || b.screen(&a).contains("dormindo"));
 
-    let (out, is_error) = m.call("delegar", json!({ "tarefas": ["ESCREVER ideia.txt"] }));
+    let (out, is_error) = m.call("delegar", json!({ "titulo": "Ideia nova", "tarefas": ["ESCREVER ideia.txt"] }));
     assert!(!is_error && out.contains("--- ENTREGA ---\nLote L2 entregue") && out.contains("ideia.txt"), "{out}");
     assert!(b.root.join("repo").join("ideia.txt").is_file(), "o trabalho está na pasta do projeto");
     let (texto, _) = m.call("esteira", json!({}));
     let (andando, terminados) = texto.split_once("ÚLTIMOS TERMINADOS\n").expect("os dois lados");
-    assert!(andando.starts_with("EM ANDAMENTO\n- L1: DORMIR a noite toda") && terminados.starts_with("- L2: ESCREVER ideia.txt: entregue"), "{texto}");
+    assert!(andando.starts_with("EM ANDAMENTO\n- L1: DORMIR a noite toda") && terminados.starts_with("- L2: Ideia nova: entregue"), "{texto}");
     let (tela, is_error) = m.call("executor", json!({ "id": a }));
     assert!(!is_error && tela.contains("dormindo"), "{tela}");
 

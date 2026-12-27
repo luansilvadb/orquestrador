@@ -3,6 +3,7 @@
 pub mod capacity;
 pub mod commit;
 pub mod copia;
+mod espera;
 pub mod esteira;
 pub mod foto;
 mod lote;
@@ -27,6 +28,7 @@ use crate::ide::files;
 use crate::ide::saude::Acompanhamento;
 use crate::proc;
 use crate::publicar::publicar;
+use espera::{Espera, Fundo, Prazos};
 use lote::Batch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,16 +64,14 @@ const GIT_PRAZO: Duration = Duration::from_secs(60);
 /// Até quantos caracteres o relato de um executor vai inteiro no resultado; acima disso, vai o começo e o caminho do
 /// relato completo.
 pub(crate) const RELATO_MAX: usize = 3_000;
-/// Quanto o app espera o fim de um executor Claude que terminou a rodada com tarefa em segundo plano (`signal`).
-const PRAZO_FUNDO: Duration = Duration::from_secs(20 * 60);
+/// Como começa a linha final do revisor (`roles::REVISOR`); sem ela, a revisão não terminou.
+const VEREDITO: &str = "VEREDITO:";
 /// Quantos corretores um lote ganha, no máximo, para consertar a validação que falhou.
 pub(crate) const TENTATIVAS: usize = 2;
 /// Quanto uma operação do Git pedida na tela espera a pasta do projeto, que um lote segura enquanto a fotografa ou entrega.
 const ESPERA_DA_TELA: Duration = Duration::from_secs(10);
 /// O mesmo para o commit do orquestrador, que não tem ninguém olhando.
 const ESPERA_DO_COMMIT: Duration = Duration::from_secs(60);
-/// Sem escrever nada na tela por este tempo, o executor que roda parece travado: os dois CLIs animam a tela enquanto trabalham.
-const SILENCIO: Duration = Duration::from_secs(5 * 60);
 /// Quanto um resultado fica pronto sem ninguém o buscar até o app avisar no terminal do orquestrador.
 const AVISAR_APOS: Duration = Duration::from_secs(20);
 /// O começo da linha que o app digita no terminal do orquestrador.
@@ -279,6 +279,8 @@ struct Node {
     exited: Option<(Option<u32>, Instant)>,
     /// A última saída dele quando o orquestrador foi avisado de que ele parece travado; outra saída permite outro aviso.
     avisado: Option<Instant>,
+    /// Ele terminou a rodada com tarefa em segundo plano, e o app espera a próxima.
+    espera: Option<Espera>,
 }
 
 #[cfg(test)]
@@ -296,6 +298,7 @@ fn test_node(index: usize, state: NodeState) -> Node {
         prompt: Arc::from(""),
         exited: None,
         avisado: None,
+        espera: None,
     }
 }
 
@@ -333,8 +336,7 @@ struct Inner {
     saude: Option<Arc<Acompanhamento>>,
     /// Os comandos de validação de um projeto; os testes trocam.
     detectar: fn(&Path) -> Vec<String>,
-    /// `SILENCIO`; os testes encurtam.
-    silencio: Duration,
+    prazos: Prazos,
 }
 
 impl Inner {
@@ -455,7 +457,7 @@ impl Core {
             foto_sessao: sem_foto(),
             saude: None,
             detectar: validacao::detectar,
-            silencio: SILENCIO,
+            prazos: Prazos::REAIS,
         };
         let term_out: TermOut = Arc::new(|_, _, _| {});
         let writers = Writers::default();
@@ -785,9 +787,7 @@ impl Core {
             orchestrator_open: inner.session.is_some(),
             executors_running: inner.nodes.iter().filter(|n| n.info.state == NodeState::Running).count(),
             executors_queued: inner.nodes.iter()
-                .filter(|n| matches!(n.info.state, NodeState::AwaitingChoice | NodeState::Queued)).count()
-                + inner.batches.iter().filter(|b| matches!(b.fase, lote::Fase::Esperando | lote::Fase::Preparando))
-                    .map(|b| b.outcomes.iter().filter(|o| o.is_none()).count()).sum::<usize>(),
+                .filter(|n| matches!(n.info.state, NodeState::AwaitingChoice | NodeState::Queued)).count(),
         })
     }
 
@@ -946,7 +946,7 @@ impl Core {
                 .map(|n| {
                     let exited = n.exited.filter(|(_, at)| now.duration_since(*at) >= EXIT_GRACE).map(|(code, _)| code);
                     let mudo = inner.slots.get(&n.info.id).and_then(|s| Some((s.ultima()?, s.buffer.clone(), s.size)))
-                        .filter(|(u, ..)| now.duration_since(*u) >= inner.silencio && n.avisado != Some(*u));
+                        .filter(|(u, ..)| now.duration_since(*u) >= inner.prazos.silencio && n.avisado != Some(*u));
                     (n.info.id.clone(), n.dir.clone(), n.prompt.clone(), exited, mudo)
                 })
                 .collect();
@@ -957,17 +957,19 @@ impl Core {
             .filter(|id| !seen.contains(id))
             .map(|id| (id.clone(), delegate::read_manifest(&delegate::request_file(&dir_sessao, &id))))
             .collect();
-        let (mut ended, mut mudos) = (Vec::new(), Vec::new());
+        let (mut ended, mut mudos, mut esperas) = (Vec::new(), Vec::new(), Vec::new());
         for (id, dir, prompt, exited, mudo) in running {
             if let Some((state, outcome)) = decide(&dir, &prompt, exited) {
                 ended.push((id, state, outcome));
-            } else if let Some((ultima, buffer, size)) = mudo.filter(|_| ler_sinais(&dir, &prompt).is_none()) {
-                // Quem espera uma tarefa em segundo plano, que tem sinal, está parado de propósito.
+            } else if let Some(Lido::Fundo(sinal, relato, tarefas)) = ler_sinais(&dir, &prompt) {
+                esperas.push(Fundo { id, dir, sinal, relato, tarefas });
+            } else if let Some((ultima, buffer, size)) = mudo {
                 mudos.push((id, ultima, texto_da_tela(&buffer, size)));
             }
         }
         let esquecidos = delegate::esquecidos(&dir_sessao, AVISAR_APOS);
         let Some(mut inner) = self.lock_na_epoca(epoch) else { return false };
+        ended.extend(esperas.into_iter().filter_map(|f| self.esperar_fundo(&mut inner, f)));
         self.apply(&mut inner, batches, ended);
         for (id, ultima, tela) in mudos {
             self.avisar_mudo(&mut inner, &id, ultima, &tela);
@@ -997,13 +999,19 @@ impl Core {
     fn avisar_mudo(&self, inner: &mut Inner, id: &str, ultima: Instant, tela: &str) {
         let Some(n) = inner.nodes.iter_mut().find(|n| n.info.id == id && n.info.state == NodeState::Running) else { return };
         n.avisado = Some(ultima);
+        let motivo = format!("não escreve nada na tela há {} e pode estar travado. ", esteira::duracao(ultima.elapsed()));
+        self.avisar(inner, id, &motivo, tela);
+    }
+
+    /// Avisa o orquestrador do que acontece com o executor `id`, que segue rodando: o `motivo` e o que a `tela` dele mostra.
+    fn avisar(&self, inner: &mut Inner, id: &str, motivo: &str, tela: &str) {
+        let Some(n) = inner.nodes.iter().find(|n| n.info.id == id && n.info.state == NodeState::Running) else { return };
         let (titulo, batch) = (n.info.title.clone(), n.info.batch.clone());
         let nome = inner.batches.iter().find(|b| b.id == batch).map(|b| b.nome.clone()).unwrap_or_default();
         inner.counter += 1;
         let aviso = delegate::aviso(&batch, inner.counter);
-        let ha = esteira::duracao(ultima.elapsed());
         self.publish(inner, aviso, format!(
-            "O lote {nome} segue em andamento, mas o executor {id} ({titulo}) não escreve nada na tela há {ha} e pode estar travado. A tela dele:\n\n{tela}\n\nCom `executor` você aperta uma tecla ou escreve para ele; com `parar`, encerra. Depois chame `aguardar`, para receber o resultado do lote.\n{FIM}"
+            "O lote {nome} segue em andamento, mas o executor {id} ({titulo}) {motivo}A tela dele:\n\n{tela}\n\nCom `executor` você aperta uma tecla ou escreve para ele; com `parar`, encerra. Depois chame `aguardar`, para receber o resultado do lote.\n{FIM}"
         ));
     }
 
@@ -1116,14 +1124,16 @@ impl Core {
         let id = format!("exec-{}", inner.counter);
         let info = ExecutorNode { id: id.clone(), batch: batch.into(), index, title, state: NodeState::AwaitingChoice, choice: None };
         inner.slots.insert(id.clone(), Slot::new(0));
-        inner.nodes.push(Node { info, dir: exec.join(&id), prompt: prompt.into(), exited: None, avisado: None });
+        inner.nodes.push(Node { info, dir: exec.join(&id), prompt: prompt.into(), exited: None, avisado: None, espera: None });
         id
     }
 
-    /// Registra os executores na fila compartilhada; a admissão e a ordem são globais entre projetos.
+    /// Registra os executores na fila compartilhada; a admissão e a ordem são globais entre projetos. Os de um lote sem a cópia
+    /// pronta aparecem na fila, mas ainda não pedem vaga.
     /// Sem escolha de executor ninguém abre. Os nós a partir de `new_from` são novos: saem como `node-added` em vez de
     /// `node-state`.
     fn schedule_from(&self, inner: &mut Inner, new_from: usize) {
+        let sem_copia: HashSet<String> = inner.batches.iter().filter(|b| matches!(b.fase, lote::Fase::Esperando | lote::Fase::Preparando)).map(|b| b.id.clone()).collect();
         for i in 0..inner.nodes.len() {
             let is_new = i >= new_from;
             let before = inner.nodes[i].info.state;
@@ -1135,7 +1145,7 @@ impl Core {
             if is_new || info.state != before {
                 self.announce(info, is_new);
             }
-            if queue {
+            if queue && !sem_copia.contains(&info.batch) {
                 self.request_start(&info.id, &info.batch);
             }
         }
@@ -1299,19 +1309,12 @@ fn tecla(item: &str) -> &str {
 /// Codex, o `Stop` do Claude com trabalho em segundo plano, um JSON pela metade ou um formato que o app não reconhece)
 /// fica como prova de por que o executor não terminou.
 ///
-/// O `Stop` do Claude com tarefa em segundo plano espera a rodada seguinte por até `prazo`, contado da gravação dele.
-/// Passado o prazo sem outro fim, o último relato vale, e o texto diz quais tarefas o app encerrou: um servidor deixado
-/// rodando não segura o executor, o lote e a fila para sempre.
-fn signal(dir: &Path, prompt: &str, prazo: Duration) -> Option<String> {
-    let (file, text, tarefas) = match ler_sinais(dir, prompt)? {
-        Lido::Fim(text) => return Some(text),
-        Lido::Fundo(file, text, tarefas) => (file, text, tarefas),
-    };
-    let idade = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?.elapsed().unwrap_or_default();
-    (idade >= prazo).then(|| {
-        let minutos = prazo.as_secs() / 60;
-        format!("{text}\n\nTarefas em segundo plano encerradas pelo app após {minutos} min:\n{}", tarefas.join("\n"))
-    })
+/// O `Stop` do Claude com tarefa em segundo plano espera a rodada seguinte (`esperar_fundo`).
+fn signal(dir: &Path, prompt: &str) -> Option<String> {
+    match ler_sinais(dir, prompt)? {
+        Lido::Fim(text) => Some(text),
+        Lido::Fundo(..) => None,
+    }
 }
 
 /// O que os sinais no disco dizem: o fim da rodada ou o último `Stop` com trabalho em segundo plano, com o arquivo dele.
@@ -1339,8 +1342,8 @@ fn ler_sinais(dir: &Path, prompt: &str) -> Option<Lido> {
     fundo
 }
 
-/// O relato até `RELATO_MAX` caracteres; acima disso, o começo e o caminho de `relato.md`, na pasta do executor, com
-/// ele inteiro: um lote de muitos executores não enche o contexto do orquestrador.
+/// O relato até `RELATO_MAX` caracteres; acima disso, o começo, o caminho de `relato.md`, na pasta do executor, com ele
+/// inteiro, e o veredito, que o revisor dá no fim: um lote de muitos executores não enche o contexto do orquestrador.
 fn limitar_relato(dir: &Path, text: String) -> String {
     if text.chars().count() <= RELATO_MAX {
         return text;
@@ -1351,13 +1354,14 @@ fn limitar_relato(dir: &Path, text: String) -> String {
         Ok(()) => format!("o completo está em {}", file.display()),
         Err(e) => format!("o completo não pôde ser gravado em {}: {e}", file.display()),
     };
-    format!("{inicio}\n(… relato cortado em {RELATO_MAX} caracteres; {onde})")
+    let veredito = text.lines().rfind(|l| l.contains(VEREDITO)).filter(|_| !inicio.contains(VEREDITO)).map(|l| format!("\n{l}")).unwrap_or_default();
+    format!("{inicio}\n(… relato cortado em {RELATO_MAX} caracteres; {onde}){veredito}")
 }
 
 /// O estado final do executor de pasta `dir`: com o sinal de fim, concluído; sem ele, mas com o processo saído
 /// (`exited`, já passada a tolerância), falho com o código de saída. `None` enquanto ele segue rodando.
 fn decide(dir: &Path, prompt: &str, exited: Option<Option<u32>>) -> Option<(NodeState, Outcome)> {
-    if let Some(text) = signal(dir, prompt, PRAZO_FUNDO) {
+    if let Some(text) = signal(dir, prompt) {
         return Some((NodeState::Done, Outcome { text: limitar_relato(dir, text), exit: "0".into(), ok: true }));
     }
     let code = proc::codigo_ou_desconhecido(exited?);
@@ -1568,10 +1572,10 @@ mod tests {
         let root = Tmp::new("orq-core", "signal-segundo-plano");
         let primeiro = r#"{"hook_event_name":"Stop","last_assistant_message":"INICIADO","background_tasks":[{"id":"b1","type":"shell","status":"running","command":"sleep 25"}],"session_crons":[]}"#;
         write(&root.0, "hook/1.json", primeiro);
-        assert_eq!(signal(&root.0, "x", PRAZO_FUNDO), None, "com o sleep rodando, o executor continua");
-        assert_eq!(signal(&root.0, "x", PRAZO_FUNDO), None, "relido, continua não sendo o fim");
+        assert_eq!(signal(&root.0, "x"), None, "com o sleep rodando, o executor continua");
+        assert_eq!(signal(&root.0, "x"), None, "relido, continua não sendo o fim");
         write(&root.0, "hook/2.json", r#"{"hook_event_name":"Stop","last_assistant_message":"TERMINOU","background_tasks":[],"session_crons":[]}"#);
-        assert_eq!(signal(&root.0, "x", Duration::ZERO).as_deref(), Some("TERMINOU"), "o fim limpo vale sobre o prazo");
+        assert_eq!(signal(&root.0, "x").as_deref(), Some("TERMINOU"));
         assert_eq!(std::fs::read_to_string(root.0.join("hook/1.json")).unwrap(), primeiro, "quem lê não move nem apaga");
     }
 
@@ -1587,14 +1591,14 @@ mod tests {
         let fim = r#"{"hook_event_name":"Stop","last_assistant_message":"PRONTO"}"#;
         std::fs::write(hook.join("w.json"), &fim[..20]).unwrap();
         for _ in 0..3 {
-            assert_eq!(signal(&root.0, "x", Duration::ZERO), None);
+            assert_eq!(signal(&root.0, "x"), None);
         }
         assert!(hook.join("x.json").is_dir());
         assert_eq!(std::fs::read(hook.join("y.json")).unwrap(), "inválido".as_bytes());
         assert_eq!(std::fs::read(hook.join("z.json")).unwrap(), [0xff, 0xfe, 0x00]);
         assert_eq!(names(&hook), ["w.json", "x.json", "y.json", "z.json"], "nada renomeado nem apagado");
         std::fs::write(hook.join("w.json"), fim).unwrap();
-        assert_eq!(signal(&root.0, "x", PRAZO_FUNDO).as_deref(), Some("PRONTO"));
+        assert_eq!(signal(&root.0, "x").as_deref(), Some("PRONTO"));
     }
 
     #[test]
@@ -1608,25 +1612,68 @@ mod tests {
         let file = root.0.join("relato.md");
         assert_eq!(texto, format!("{}\n(… relato cortado em 3000 caracteres; o completo está em {})", "ã".repeat(RELATO_MAX), file.display()));
         assert_eq!(std::fs::read_to_string(file).unwrap(), longo);
+        let revisao = limitar_relato(&root.0, longo + "\nVEREDITO: PROBLEMAS\n");
+        assert!(revisao.ends_with("relato.md)\nVEREDITO: PROBLEMAS"), "o veredito do fim não se perde no corte: {revisao}");
     }
 
-    /// Passado o prazo sem a rodada seguinte, o executor termina com o último relato e a lista do que o app encerrou.
+    /// A tarefa em segundo plano parada além do prazo rende um pedido só, digitado no terminal do executor, e o que ele escreve
+    /// em seguida é o relato, mesmo com ela ainda aberta. Sem resposta, vale o que ele já tinha dito. Os dois dizem o que o app
+    /// encerrou, e a revisão que acaba sem veredito é dita incompleta.
     #[test]
     fn segundo_plano_alem_do_prazo_termina_e_diz_o_que_foi_encerrado() {
-        let root = Tmp::new("orq-core", "signal-prazo");
-        let servidor = r#"{"hook_event_name":"Stop","last_assistant_message":"Subi o servidor.","background_tasks":[
-            {"id":"b1","type":"shell","status":"running","command":"npm run dev"},{"id":"b2","description":"vigiar testes"},{"id":"b3"}]}"#;
-        write(&root.0, "hook/1.json", servidor);
-        assert_eq!(signal(&root.0, "x", Duration::from_secs(3600)), None, "dentro do prazo, espera");
-        assert_eq!(
-            signal(&root.0, "x", Duration::from_secs(120)).map(|t| t.is_empty()),
-            None,
-            "o prazo conta da gravação do Stop"
-        );
-        assert_eq!(
-            signal(&root.0, "x", Duration::ZERO).as_deref(),
-            Some("Subi o servidor.\n\nTarefas em segundo plano encerradas pelo app após 0 min:\n- npm run dev\n- vigiar testes\n- (sem descrição)")
-        );
+        struct Papel(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Papel {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const ENCERRADAS: &str = "\n\nTarefas em segundo plano encerradas pelo app após 0 min paradas:\n- npm run dev\n- vigiar testes\n- (sem descrição)\n";
+        let (core, root) = git_core("segundo-plano");
+        let session = sessao(&core, &root.0);
+        let relato_em = |prazo: Duration| core.inner.lock().unwrap().prazos = Prazos { fundo: Duration::ZERO, relato: prazo, ..Prazos::REAIS };
+        // O executor termina a rodada `n` com `fala` e as tarefas ainda abertas.
+        let parar_a_rodada = |dir: &Path, n: u32, fala: &str| {
+            let tarefas = json!([{ "id": "b1", "command": "npm run dev" }, { "id": "b2", "description": "vigiar testes" }, { "id": "b3" }]);
+            write(dir, &format!("hook/{n}.json"), json!({ "hook_event_name": "Stop", "last_assistant_message": fala, "background_tasks": tarefas }).to_string());
+        };
+        // Espera o pedido chegar inteiro ao terminal do executor `id` e devolve tudo o que foi digitado nele.
+        let pedido = |id: &str| {
+            let papel = Arc::new(Mutex::new(Vec::new()));
+            let caneta: pty::Writer = Arc::new(Mutex::new(Box::new(Papel(papel.clone()))));
+            core.writers.lock().unwrap().insert(id.into(), Arc::downgrade(&caneta));
+            let texto = || String::from_utf8(papel.lock().unwrap().clone()).unwrap();
+            assert!(espera(|| { volta(&core); texto().ends_with('\r') }), "{}", texto());
+            for _ in 0..3 {
+                volta(&core);
+            }
+            texto()
+        };
+
+        relato_em(Duration::from_secs(3600));
+        let a = publicar_lote(&session, &["Suba o servidor"]);
+        write(&trabalhando(&core, &a), "x.txt", "x");
+        let (id, dir, _) = no_aberto(&core, "Suba").unwrap();
+        parar_a_rodada(&dir, 1, "Espero o servidor.");
+        let digitado = pedido(&id);
+        assert!(digitado.matches("[aviso do app]").count() == 1 && !digitado.contains("VEREDITO"), "{digitado}");
+        assert!(no_aberto(&core, "Suba").is_some(), "o app espera o relato");
+        parar_a_rodada(&dir, 2, "Subi.");
+        assert!(espera(|| { volta(&core); no_aberto(&core, "Revisão: ").is_some() }), "o relato encerra o executor e o lote anda");
+
+        let (id, dir, _) = no_aberto(&core, "Revisão: ").unwrap();
+        core.inner.lock().unwrap().nodes.iter_mut().find(|n| n.info.id == id).unwrap().info.state = NodeState::Running;
+        parar_a_rodada(&dir, 1, "Compilando.");
+        assert!(pedido(&id).contains("a linha `VEREDITO:`"));
+        relato_em(Duration::ZERO);
+        let result = delegate::result_file(&session, &a);
+        assert!(espera(|| { volta(&core); result.is_file() }), "sem resposta, o lote anda");
+        let texto = std::fs::read_to_string(result).unwrap();
+        assert!(texto.contains(&format!("Suba o servidor\nSubi.{ENCERRADAS}executor_exit: 0\n")), "{texto}");
+        assert!(texto.ends_with(&format!("--- REVISÃO ---\nCompilando.{ENCERRADAS}REVISÃO INCOMPLETA: o revisor não deu veredito\n--- FIM ---\n")), "{texto}");
     }
 
     #[test]
@@ -1695,7 +1742,7 @@ mod tests {
         let mut inner = core.inner.lock().unwrap();
         inner.nodes.clear();
         let info = ExecutorNode { id: "exec-1".into(), batch: "lote".into(), index: 0, title: "t".into(), state, choice: None };
-        inner.nodes.push(Node { info, dir: PathBuf::new(), prompt: Arc::from(""), exited: None, avisado: None });
+        inner.nodes.push(Node { info, dir: PathBuf::new(), prompt: Arc::from(""), exited: None, avisado: None, espera: None });
     }
 
     #[test]
@@ -1986,7 +2033,7 @@ mod tests {
     /// Publica mais `tarefas` para o lote `nome`.
     fn publicar_em(session: &Path, nome: &str, tarefas: &[&str]) -> String {
         let tarefas = tarefas.iter().map(|t| t.to_string()).collect();
-        delegate::publish(session, &Manifesto { tarefas, lote: Some(nome.into()), entregar: false }).unwrap()
+        delegate::publish(session, &Manifesto { tarefas, lote: Some(nome.into()), ..Manifesto::default() }).unwrap()
     }
 
     /// Gira o laço da sessão até os executores do lote `id` abrirem, já rodando, e devolve a pasta em que ele trabalha.
@@ -2075,7 +2122,11 @@ mod tests {
         volta(&core);
         std::thread::sleep(Duration::from_millis(500));
         volta(&core);
-        assert!(core.inner.lock().unwrap().nodes.is_empty(), "com o git em curso, a pasta não é copiada");
+        {
+            let inner = core.inner.lock().unwrap();
+            assert!(inner.batches[0].copia.is_none() && !inner.esteira.pasta.join("L1").exists(), "com o git em curso, a pasta não é copiada");
+            assert!(inner.nodes.iter().all(|n| n.info.state != NodeState::Running), "sem a cópia, ninguém trabalha");
+        }
         assert_eq!(core.esteira().unwrap()[0].etapa, esteira::Etapa::Andando("preparando a cópia"));
         core.inner.lock().unwrap().git_exclusive = false;
         trabalhando(&core, &id);
@@ -2093,7 +2144,7 @@ mod tests {
                     let mut inner = core.inner.lock().unwrap();
                     for n in inner.nodes.iter_mut().filter(|n| n.info.batch == id && !n.info.state.is_final()) {
                         n.info.state = NodeState::Running;
-                        let fala = if n.info.title == "Revisão do lote" { "VEREDITO: OK" } else { "feito" };
+                        let fala = if n.info.title.starts_with("Revisão: ") { "VEREDITO: OK" } else { "feito" };
                         write(&n.dir, "hook/1.json", json!({ "hook_event_name": "Stop", "last_assistant_message": fala }).to_string());
                     }
                 }
@@ -2229,7 +2280,7 @@ mod tests {
         write(&copia, "x.txt", "x");
         concluir(&core, "A", "fiz A");
         concluir(&core, "A2", "fiz A2");
-        assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
+        assert!(espera(|| no_aberto(&core, "Revisão: ").is_some()), "o revisor abre");
         let depois = publicar_em(&session, "L1", &["B"]);
         volta(&core);
         assert_eq!(core.inner.lock().unwrap().batches.len(), 2, "outro lote, que espera o primeiro acabar");
@@ -2312,7 +2363,7 @@ mod tests {
     fn a_esteira_sobrevive_ao_app_e_continua_de_onde_parou() {
         let (core, root) = git_core("sobrevive");
         let session = sessao(&core, &root.0);
-        let a = publicar_lote(&session, &["Um", "Dois"]);
+        let a = delegate::publish(&session, &Manifesto { titulo: Some("Cadastro".into()), ..Manifesto::novo(&["Um".into(), "Dois".into()]) }).unwrap();
         let copia = trabalhando(&core, &a);
         write(&copia, "x.txt", "de Um");
         concluir(&core, "Um", "fiz Um");
@@ -2325,7 +2376,7 @@ mod tests {
         let outro = core_vazio(&root.0, Arc::new(|_: &str, _: Value| {}));
         outro.set_project(&repo).unwrap();
         let lote = outro.esteira().unwrap().remove(0);
-        assert_eq!((lote.nome.as_str(), lote.tarefas, lote.feitas), ("L1", 2, 1));
+        assert_eq!((lote.nome.as_str(), lote.titulo.as_str(), lote.tarefas, lote.feitas), ("L1", "Cadastro", 2, 1));
         assert_eq!(lote.etapa, esteira::Etapa::Guardado("a sessão fechou com ele em andamento".into()));
         assert!(espera(|| !sobra.exists()) && copia.exists());
 
@@ -2338,7 +2389,38 @@ mod tests {
         assert!(repo.join("x.txt").exists());
         let c = publicar_lote(&session, &["C"]);
         trabalhando(&outro, &c);
-        assert_eq!(outro.esteira().unwrap()[0].nome, "L2", "o nome não se repete");
+        let nomes: Vec<_> = outro.esteira().unwrap().into_iter().map(|l| (l.nome, l.titulo)).collect();
+        // O nome não se repete, e o título segue com o lote até o fim; sem ele, vale a primeira linha da tarefa.
+        assert_eq!(nomes, [("L2".to_string(), "C".to_string()), ("L1".into(), "Cadastro".into())]);
+    }
+
+    /// O lote que espera a vez já mostra os executores dele na fila, com o assunto, sem pedir vaga; parado antes de começar, eles
+    /// saem. O revisor leva o assunto do lote.
+    #[test]
+    fn lote_que_espera_mostra_os_executores_na_fila() {
+        let (core, root) = git_core("na-fila");
+        let session = sessao(&core, &root.0);
+        let lote = |titulo: &str, tarefas: &[&str]| {
+            let tarefas: Vec<String> = tarefas.iter().map(|t| t.to_string()).collect();
+            delegate::publish(&session, &Manifesto { titulo: Some(titulo.into()), ..Manifesto::novo(&tarefas) }).unwrap()
+        };
+        let a = lote("Botas", &["Projeto X. Arrume as botas"]);
+        trabalhando(&core, &a);
+        // Sem ninguém rodando no primeiro, o segundo espera; com duas tarefas, cada executor tem o nome da dele.
+        core.inner.lock().unwrap().nodes[0].info.state = NodeState::Queued;
+        let b = lote("Runas", &["Um", "Dois"]);
+        volta(&core);
+        let nos = || core.inner.lock().unwrap().nodes.iter().filter(|n| !n.info.state.is_final()).map(|n| n.info.title.clone()).collect::<Vec<_>>();
+        assert_eq!(nos(), ["Botas", "Um", "Dois"]);
+        assert!(core.inner.lock().unwrap().batches.iter().any(|l| l.id == b && l.fase == Fase::Esperando));
+        let l2 = core.esteira().unwrap().into_iter().find(|l| l.nome == "L2").unwrap();
+        assert!(l2.etapa == esteira::Etapa::NaFila && l2.executores.is_empty(), "para o orquestrador, o que espera é o lote: {l2:?}");
+        parar(&core, "L2", false).unwrap();
+        assert_eq!(nos().len(), 1, "os do lote parado saem da fila");
+        let copia = trabalhando(&core, &a);
+        write(&copia, "x.txt", "x");
+        concluir(&core, "Botas", "feito");
+        assert!(espera(|| no_aberto(&core, "Revisão: Botas").is_some()), "o revisor diz de que lote é");
     }
 
     /// O executor que passa do prazo sem escrever nada na tela vira um aviso, com a tela dele, uma vez só; o lote segue.
@@ -2350,7 +2432,7 @@ mod tests {
         trabalhando(&core, &a);
         {
             let mut inner = core.inner.lock().unwrap();
-            inner.silencio = Duration::from_millis(100);
+            inner.prazos.silencio = Duration::from_millis(100);
             let id = inner.nodes[0].info.id.clone();
             let mut buffer = inner.slots[&id].buffer.lock().unwrap();
             (buffer.data, buffer.ultima) = (b"Continuar? [Enter]".to_vec(), Some(Instant::now()));
@@ -2379,15 +2461,15 @@ mod tests {
         assert_eq!(["enter", "Esc", "cima", "Enter o texto"].map(tecla), ["\r", "\x1b", "\x1b[A", "Enter o texto"]);
     }
 
-    /// O nó ainda aberto de título `titulo`: o id, a pasta e o prompt.
+    /// O nó ainda aberto cujo título começa por `titulo`: o id, a pasta e o prompt.
     fn no_aberto(core: &Core, titulo: &str) -> Option<(String, PathBuf, Arc<str>)> {
         let inner = core.inner.lock().unwrap();
-        inner.nodes.iter().find(|n| n.info.title == titulo && !n.info.state.is_final()).map(|n| (n.info.id.clone(), n.dir.clone(), n.prompt.clone()))
+        inner.nodes.iter().find(|n| n.info.title.starts_with(titulo) && !n.info.state.is_final()).map(|n| (n.info.id.clone(), n.dir.clone(), n.prompt.clone()))
     }
 
-    /// Quantos nós de título `titulo` a sessão já anunciou.
+    /// Quantos nós de título começado por `titulo` a sessão já anunciou.
     fn abertos(eventos: &Eventos, titulo: &str) -> usize {
-        eventos.lock().unwrap().iter().filter(|(nome, v)| nome == "node-added" && v["title"] == titulo).count()
+        eventos.lock().unwrap().iter().filter(|(nome, v)| nome == "node-added" && v["title"].as_str().is_some_and(|t| t.starts_with(titulo))).count()
     }
 
     /// O nó aberto de título `titulo` termina a rodada com `mensagem`, como o hook do CLI diria.
@@ -2412,8 +2494,8 @@ mod tests {
         write(&copia, "x.txt", "do executor");
         concluir(&core, "Crie o x.txt", "Criei x.txt");
 
-        assert!(espera(|| no_aberto(&core, "Correção do lote").is_some()), "o corretor abre");
-        let (_, _, prompt) = no_aberto(&core, "Correção do lote").unwrap();
+        assert!(espera(|| no_aberto(&core, "Correção: ").is_some()), "o corretor abre");
+        let (_, _, prompt) = no_aberto(&core, "Correção: ").unwrap();
         assert!(prompt.starts_with("A validação do projeto falhou depois de um lote"), "{prompt}");
         assert!(prompt.contains("--- TAREFA 1/1 ---\nCrie o x.txt\n"), "{prompt}");
         assert!(prompt.contains("alterados por este lote:\n?? x.txt\n--- VALIDAÇÃO ---\nFALHOU type ok.txt (código "), "{prompt}");
@@ -2421,9 +2503,9 @@ mod tests {
         assert!(!core.repo().unwrap().join("x.txt").exists(), "nada entra na pasta antes de validar");
 
         write(&copia, "ok.txt", "do corretor");
-        concluir(&core, "Correção do lote", "Criei ok.txt");
-        assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "a validação passa e o revisor abre");
-        let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
+        concluir(&core, "Correção: ", "Criei ok.txt");
+        assert!(espera(|| no_aberto(&core, "Revisão: ").is_some()), "a validação passa e o revisor abre");
+        let (_, _, prompt) = no_aberto(&core, "Revisão: ").unwrap();
         let correcao = "alterados por este lote:\n?? x.txt\n\
             --- CORREÇÃO ---\ntentativa 1/2:\nCriei ok.txt\no corretor alterou: ok.txt\n--- VALIDAÇÃO ---\nok type ok.txt (";
         assert!(prompt.contains(correcao) && prompt.contains("--- ENTREGA ---\nLote L1 entregue"), "{prompt}");
@@ -2447,15 +2529,15 @@ mod tests {
         write(&copia, "a1.txt", "do executor");
         concluir(&core, "Lote A", "feito");
         // O que o corretor grava só conta como dele com ele aberto: antes disso, a foto do fim ainda pode ser tirada.
-        let corretor = || espera(|| no_aberto(&core, "Correção do lote").is_some());
+        let corretor = || espera(|| no_aberto(&core, "Correção: ").is_some());
         assert!(corretor(), "o primeiro corretor abre");
         write(&copia, "c1.txt", "do corretor 1");
-        concluir(&core, "Correção do lote", "tentei 1");
+        concluir(&core, "Correção: ", "tentei 1");
         assert!(corretor(), "o segundo corretor abre");
         write(&copia, "c2.txt", "do corretor 2");
-        concluir(&core, "Correção do lote", "tentei 2");
+        concluir(&core, "Correção: ", "tentei 2");
         let texto = fechar_lote(&core, &session, &a);
-        assert_eq!(abertos(&eventos, "Correção do lote"), TENTATIVAS);
+        assert_eq!(abertos(&eventos, "Correção: "), TENTATIVAS);
         assert!(
             texto.contains("--- CORREÇÃO ---\ntentativa 1/2:\ntentei 1\no corretor alterou: c1.txt\ntentativa 2/2:\ntentei 2\no corretor alterou: c2.txt\n--- VALIDAÇÃO ---\nFALHOU type ok.txt"),
             "{texto}"
@@ -2467,9 +2549,9 @@ mod tests {
         let b = publicar_lote(&session, &["Lote B"]);
         write(&trabalhando(&core, &b), "b1.txt", "do executor");
         concluir(&core, "Lote B", "feito");
-        concluir(&core, "Correção do lote", "PREEXISTENTE: falta ok.txt");
+        concluir(&core, "Correção: ", "PREEXISTENTE: falta ok.txt");
         let texto = fechar_lote(&core, &session, &b);
-        assert_eq!((abertos(&eventos, "Correção do lote"), abertos(&eventos, "Revisão do lote")), (TENTATIVAS + 1, 0));
+        assert_eq!((abertos(&eventos, "Correção: "), abertos(&eventos, "Revisão: ")), (TENTATIVAS + 1, 0));
         assert!(texto.contains("tentativa 1/2:\nPREEXISTENTE: falta ok.txt\no corretor não alterou arquivos\n--- VALIDAÇÃO ---\nFALHOU"), "{texto}");
     }
 
@@ -2484,8 +2566,8 @@ mod tests {
         let copia = trabalhando(&core, &a);
         write(&copia, "x.txt", "do executor");
         concluir(&core, "Crie o x.txt", "Criei");
-        assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
-        let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
+        assert!(espera(|| no_aberto(&core, "Revisão: ").is_some()), "o revisor abre");
+        let (_, _, prompt) = no_aberto(&core, "Revisão: ").unwrap();
         assert!(prompt.contains("--- TAREFA 1/1 ---\nCrie o x.txt\ncom detalhes\n"), "{prompt}");
         assert!(prompt.contains("RESULTADO DO LOTE:\n--- EXECUTOR 1/1 ---\nCrie o x.txt\nCriei\n"), "{prompt}");
         assert!(prompt.contains("alterados por este lote:\n?? x.txt\n") && !prompt.contains("--- FIM ---"), "{prompt}");
@@ -2494,7 +2576,7 @@ mod tests {
         assert_eq!(git(&copia, &["status", "--porcelain"]), "?? x.txt\n", "o revisor vê só o que é do lote");
 
         write(&copia, "a.txt", "do revisor");
-        concluir(&core, "Revisão do lote", "TAREFA 1: OK\nVEREDITO: OK");
+        concluir(&core, "Revisão: ", "TAREFA 1: OK\nVEREDITO: OK");
         let texto = fechar_lote(&core, &session, &a);
         assert!(
             texto.ends_with("--- REVISÃO ---\nTAREFA 1: OK\nVEREDITO: OK\nREVISÃO INVÁLIDA: o revisor alterou a.txt\n--- FIM ---\n"),
@@ -2541,10 +2623,10 @@ mod tests {
         write(&copia, "x/x.go", "package x\n");
         write(&copia, "nova/n.go", format!("package nova\n{}", densa("Nova").replace("x--", "x++")));
         concluir(&core, "Mexa", "feito");
-        assert!(espera(|| no_aberto(&core, "Revisão do lote").is_some()), "o revisor abre");
+        assert!(espera(|| no_aberto(&core, "Revisão: ").is_some()), "o revisor abre");
         let secao = "--- SAÚDE ---\nResolvidos: 1 de 2\nAinda na lista:\n  SIMPLIFICAR  Densa · app/a.go:2 · complexidade 21, meta abaixo de 15\n\
             Apareceram desde a cópia:\n  SIMPLIFICAR  Nova · nova/n.go:2 · complexidade 21, meta abaixo de 15\nDecisões do projeto: 20 → 40\n";
-        let (_, _, prompt) = no_aberto(&core, "Revisão do lote").unwrap();
+        let (_, _, prompt) = no_aberto(&core, "Revisão: ").unwrap();
         assert!(prompt.contains(secao.trim_end()), "{prompt}");
         let texto = fechar_lote(&core, &session, &b);
         assert!(texto.contains(&format!("{secao}--- REVISÃO ---\n")), "{texto}");

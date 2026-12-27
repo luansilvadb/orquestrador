@@ -135,6 +135,8 @@ fn check_tasks(tasks: &[String], empty: &str, blank: &str) -> Result<(), String>
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Manifesto {
+    /// O assunto do lote em poucas palavras, como a tela o mostra.
+    pub titulo: Option<String>,
     pub tarefas: Vec<String>,
     /// O lote em que elas entram, ou cuja cópia continuam. Só com ele as `tarefas` podem vir vazias: refaz as que faltaram.
     pub lote: Option<String>,

@@ -481,6 +481,19 @@ mod tests {
         assert!(!child.wait().unwrap().success());
     }
 
+    /// Quem trabalha gasta CPU, mesmo num processo filho que já saiu; quem espera, quase nada.
+    #[test]
+    fn job_soma_a_cpu_da_arvore() {
+        let cpu = |comando: &str| {
+            let mut child = quiet("cmd").args(["/c", comando]).spawn().unwrap();
+            let job = Job::adopt(child.id()).unwrap();
+            child.wait().unwrap();
+            job.cpu().unwrap()
+        };
+        let (parado, trabalhando) = (cpu("ping -n 3 127.0.0.1 > nul"), cpu("for /l %i in (1,1,400000) do @rem"));
+        assert!(trabalhando > parado, "{trabalhando:?} e {parado:?}");
+    }
+
     #[test]
     fn branch_le_o_nome_e_em_head_destacado_o_hash() {
         let dir = &Tmp::new("orq-proc", "branch").0;

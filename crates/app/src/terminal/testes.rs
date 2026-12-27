@@ -593,22 +593,19 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     let t = terminais(cx, &b);
 
     let v = abrir_orquestrador(cx, janela, &b, projeto.as_deref());
-    // A tela Esteira, na lateral, aberta desde antes do lote.
+    // A tela Concluídos, na lateral, aberta desde antes do lote.
     let textos = |cx: &mut TestAppContext| {
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.update_window(janela.into(), |_, window, _| gpui_kit::base::test_support::texts(window).iter().map(|t| t.text().to_string()).collect::<Vec<_>>())
             .expect("janela")
     };
-    cx.update_window(janela.into(), |_, window, cx| window.click("nav-esteira", cx)).expect("janela");
-    esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t.starts_with("Nada na esteira.")));
+    cx.update_window(janela.into(), |_, window, cx| window.click("nav-concluidos", cx)).expect("janela");
+    esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t.starts_with("O que os executores terminarem")));
     v.update(cx, |v, _| v.escrever("!delegar 2\r"));
     esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).projetos[&projeto].executores.len() == 2));
     let estados: Vec<String> = cx.update(|cx| t.read(cx).projetos[&projeto].executores.iter().map(|e| e.estado.clone()).collect());
     assert_eq!(estados, vec!["awaiting-choice", "awaiting-choice"]);
-    // Ela diz o que o lote espera, e o ícone conta os abertos.
-    esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t == "Em andamento 1"));
-    assert!(textos(cx).iter().any(|t| t.starts_with("L1 · esperando a escolha dos executores · 0 de 2 tarefas")), "{:?}", textos(cx));
-    assert_eq!(textos_do_botao(cx, janela, "nav-esteira"), ["1"]);
+    assert!(!textos(cx).iter().any(|t| t.starts_with("L1")), "o que não terminou fica só nas abas");
     // A janela de escolha dos executores abre sozinha e não fecha sem confirmar.
     esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
     cx.update_window(janela.into(), |_, window, _| assert!(window.try_find("escolha-fechar").is_none())).expect("janela");
@@ -621,7 +618,7 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     });
     esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("lote entregue"));
     esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t == "Concluídos 1"));
-    assert_eq!(textos_do_botao(cx, janela, "nav-esteira"), Vec::<String>::new(), "sem lote aberto, sem número");
+    assert_eq!(textos_do_botao(cx, janela, "nav-concluidos"), Vec::<String>::new(), "todos entraram: sem número");
     // Digitar no orquestrador chega ao CLI.
     v.update(cx, |v, _| v.escrever("ola\r"));
     esperar(cx, janela, Duration::from_secs(10), |cx| texto_da_tela(cx, &v).contains("eco:ola"));

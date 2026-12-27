@@ -146,6 +146,11 @@ impl Term {
         cli_do_job(self.job.as_ref()?)
     }
 
+    /// A CPU que os processos deste terminal já gastaram.
+    pub fn cpu(&self) -> Option<std::time::Duration> {
+        self.job.as_ref()?.cpu()
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         let _ = self.master.resize(size(cols, rows));
     }
