@@ -96,6 +96,24 @@ impl Projeto {
     }
 }
 
+/// Depois de quanto tempo sem uso a compilação da Saúde sai: são gigabytes em cada projeto, e ela se refaz.
+const SEM_USO: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
+/// Apaga a compilação da Saúde parada há mais de `SEM_USO` em `projeto` e nas pastas logo dentro dele (a `src-tauri` de um app
+/// Tauri). O `.gitignore` dela, que `destino` regrava a cada uso, diz que a pasta é da Saúde e quando foi usada.
+pub fn largar_compilacao_parada(projeto: &Path) {
+    let dentro = std::fs::read_dir(projeto).into_iter().flatten().flatten().map(|e| e.path());
+    for alvo in std::iter::once(projeto.to_path_buf()).chain(dentro).map(|p| p.join("target")) {
+        for pasta in std::fs::read_dir(alvo).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saude")) {
+            let marca = pasta.path().join(".gitignore");
+            let parada = std::fs::metadata(&marca).and_then(|m| m.modified()).is_ok_and(|em| em.elapsed().is_ok_and(|ha| ha >= SEM_USO));
+            if parada && std::fs::read_to_string(&marca).is_ok_and(|t| t == "*\n") {
+                crate::agents::session::remove_dir(&pasta.path());
+            }
+        }
+    }
+}
+
 pub(super) fn sem_gravar(onde: &Path, erro: &std::io::Error) -> String {
     format!("não deu para gravar em {} ({erro})", onde.display())
 }
@@ -150,5 +168,22 @@ mod testes {
         let trava = b"error: cannot update the lock file D:\\a\\Cargo.lock because --locked was passed to prevent this\n";
         assert_eq!(motivo(trava), "o Cargo.lock est\u{e1} desatualizado");
         assert_eq!(motivo(b"error: failed to parse manifest.\n"), "o Cargo falhou (failed to parse manifest)");
+    }
+
+    /// Só a pasta da Saúde parada há dias sai; a usada há pouco, a compilação do projeto e a de outro dono ficam.
+    #[test]
+    fn a_compilacao_parada_ha_dias_sai() {
+        let tmp = crate::testutil::Tmp::new("orq-saude", "parada");
+        let velha = std::time::SystemTime::now() - SEM_USO;
+        for (pasta, marca, quando) in [("target/saude", "*\n", velha), ("app/target/saude-0a", "*\n", velha), ("nova/target/saude", "*\n", std::time::SystemTime::now()), ("outra/target/saude", "", velha)] {
+            let marca_dela = tmp.0.join(pasta).join(".gitignore");
+            crate::testutil::write(&tmp.0, &format!("{pasta}/.gitignore"), marca);
+            std::fs::File::options().write(true).open(marca_dela).unwrap().set_modified(quando).unwrap();
+        }
+        crate::testutil::write(&tmp.0, "target/debug/x", "");
+        largar_compilacao_parada(&tmp.0);
+        let ha = |p: &str| tmp.0.join(p).exists();
+        assert!(!ha("target/saude") && !ha("app/target/saude-0a"));
+        assert!(ha("target/debug/x") && ha("nova/target/saude") && ha("outra/target/saude"));
     }
 }

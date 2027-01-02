@@ -31,7 +31,7 @@ fn main() {
     if let Some(codigo) = orquestrador_core::ide::saude::compilar() {
         std::process::exit(codigo);
     }
-    // Chamado pelos CLIs dos executores, o executável só faz o serviço do hook e sai, sem janela.
+    // Chamado pelos CLIs dos agentes, o executável só faz o serviço do hook e sai, sem janela.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--hook") => std::process::exit(orquestrador_core::agents::hook::run(&args[1..])),
@@ -74,6 +74,9 @@ fn abrir_janela(iniciais: Vec<std::path::PathBuf>, atender_pipe: bool) {
             instancia::escutar(remetente);
         }
         let backend = Rc::new(backend);
+        // As pastas de compilação que a Saúde deixou nos projetos e ninguém usa há dias.
+        let estado::Projetos { recentes, .. } = backend.estado.borrow().ler();
+        std::thread::spawn(move || recentes.iter().for_each(|p| orquestrador_core::ide::saude::largar_compilacao_parada(p.as_ref())));
         let bounds = Bounds::centered(None, size(px(tema::JANELA_LARGURA), px(tema::JANELA_ALTURA)), cx);
         let opcoes = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

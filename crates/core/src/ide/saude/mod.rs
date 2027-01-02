@@ -29,6 +29,7 @@ mod polir;
 #[cfg(test)]
 mod testes;
 
+pub use cargo::largar_compilacao_parada;
 pub use ferramenta::{Achados, Ferramenta};
 pub use grafo::compilar;
 pub use item::{em_ordem, texto_para_chat, Etapa, Item, Lugar};
