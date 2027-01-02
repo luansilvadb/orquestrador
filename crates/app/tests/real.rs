@@ -30,17 +30,32 @@ impl Real {
         self.core.term_write(COORDENADOR, "\r").unwrap();
     }
 
+    /// Anota o que o app avisou desde a última vez.
+    fn ler_eventos(&mut self) {
+        for (evento, dados) in self.eventos.try_iter() {
+            assert_ne!(evento, "coordenador-exit", "o Coordenador saiu: {dados}");
+            if evento == "node-added" {
+                self.abertos.push(dados["title"].as_str().unwrap().to_string());
+            }
+            println!("{evento}: {dados}");
+        }
+    }
+
+    /// Espera o primeiro agente abrir.
+    fn primeiro_agente(&mut self) {
+        let limite = Instant::now() + Duration::from_secs(180);
+        while self.abertos.is_empty() {
+            assert!(Instant::now() < limite, "nenhum agente abriu\n{}", String::from_utf8_lossy(&self.core.term_snapshot(COORDENADOR).unwrap().data));
+            std::thread::sleep(Duration::from_millis(500));
+            self.ler_eventos();
+        }
+    }
+
     /// Espera o Coordenador receber `n` resultados ao todo e devolve todos.
     fn resultados(&mut self, n: usize) -> Vec<String> {
         let limite = Instant::now() + Duration::from_secs(900);
         loop {
-            for (evento, dados) in self.eventos.try_iter() {
-                assert_ne!(evento, "coordenador-exit", "o Coordenador saiu: {dados}");
-                if evento == "node-added" {
-                    self.abertos.push(dados["title"].as_str().unwrap().to_string());
-                }
-                println!("{evento}: {dados}");
-            }
+            self.ler_eventos();
             let ids: Vec<String> = delegate::requests(&self.session).into_iter().filter(|id| delegate::marker(&self.session, id).exists()).collect();
             if ids.len() >= n {
                 return ids.iter().map(|id| std::fs::read_to_string(delegate::result_file(&self.session, id)).unwrap()).collect();
@@ -78,7 +93,11 @@ fn conflito_e_commit_reais() {
     // Com a máquina ocupada o CLI demora a abrir, e o que se digita antes se perde.
     std::thread::sleep(Duration::from_secs(30));
 
-    r.digitar("É um teste do app, sem perguntas e sem ler o projeto: quero dois lotes separados rodando juntos, mesmo sendo no mesmo arquivo. Chame delegar duas vezes agora, sem esperar a primeira, com uma tarefa em cada, copiada daqui. (1) Rode `sleep 45` e só depois, no cor.txt, troque a linha `cor: branca` por `cor: azul`. (2) No cor.txt, troque a linha `cor: branca` por `cor: branca, tamanho: grande`. Quando os dois resultados chegarem, responda só RECEBIDO.");
+    // A segunda ideia vem com a primeira já rodando: juntas, o Coordenador põe as duas no mesmo agente, e não há conflito.
+    r.digitar("É um teste do app, sem perguntas e sem ler o projeto. Delegue agora uma tarefa só, copiada daqui: rode `sleep 90` e só depois, no cor.txt, troque a linha `cor: branca` por `cor: azul`.");
+    r.primeiro_agente();
+    std::thread::sleep(Duration::from_secs(10));
+    r.digitar("Outra ideia, para outro lote, sem esperar nem mexer no que está rodando. Delegue agora, copiada daqui: no cor.txt, troque a linha `cor: branca` por `cor: branca, tamanho: grande`. Quando os dois resultados chegarem, responda só RECEBIDO.");
     let lotes = r.resultados(2);
     println!("{}", lotes.join("\n"));
     let cor = std::fs::read_to_string(repo.join("cor.txt")).unwrap();
