@@ -202,7 +202,7 @@ impl Simulado {
         let mut t = |k: &str, v: String| {
             textos.insert(k.to_string(), v);
         };
-        t("README.md", readme_head.clone() + "O orquestrador lê o projeto e delega; os executores trabalham em paralelo.\n");
+        t("README.md", readme_head.clone() + "O Coordenador lê o projeto e delega; os agentes trabalham em paralelo.\n");
         t("docs/design-system.md", design.clone());
         t("src/App.tsx", app.clone());
         t("src/main.tsx", "import { createRoot } from 'react-dom/client';\nimport { App } from './App';\n\ncreateRoot(document.getElementById('root')!).render(<App />);\n".into());

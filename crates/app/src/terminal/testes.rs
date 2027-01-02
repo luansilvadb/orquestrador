@@ -1,5 +1,5 @@
 //! Testes dos painéis de terminal numa janela sem tela, com PTY real: porte de check-shell-tabs-ui, check-term-links-ui,
-//! check-terminal-webgl-ui (no que vale sem WebGL), check-update-clis-ui e do fluxo do orquestrador com o CLI falso
+//! check-terminal-webgl-ui (no que vale sem WebGL), check-update-clis-ui e do fluxo do Coordenador com o CLI falso
 //! (crates/app/examples/fake_cli.rs).
 use super::motor::{chave, Registro};
 use super::painel::Terminais;
@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use orquestrador_core::agents::cli;
 use orquestrador_core::config::Choice;
-use orquestrador_core::core::ORCHESTRATOR;
+use orquestrador_core::core::COORDENADOR;
 use orquestrador_ui::tema::{cor, tema_barra};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -264,15 +264,15 @@ fn fechar_shell_no_meio_ou_inativa(cx: &mut TestAppContext) {
 }
 
 #[test]
-fn executor_ativo_que_termina_volta_ao_orquestrador() {
+fn agente_ativo_que_termina_volta_ao_coordenador() {
     let mut p = super::painel::Projeto::default();
-    let ex = |id: &str, n| super::painel::Executor { id: id.into(), titulo: String::new(), estado: "running".into(), escolha: None, n };
-    p.executores = vec![ex("e1", 1), ex("e2", 2), ex("e3", 3)];
+    let ex = |id: &str, n| super::painel::Agente { id: id.into(), titulo: String::new(), estado: "running".into(), escolha: None, n };
+    p.agentes = vec![ex("e1", 1), ex("e2", 2), ex("e3", 3)];
     p.aba = "e2".into();
-    p.executores.retain(|e| e.id != "e3");
+    p.agentes.retain(|e| e.id != "e3");
     assert_eq!(p.aba_ativa(), "e2", "outro que termina não troca a aba");
-    p.executores.retain(|e| e.id != "e2");
-    assert_eq!(p.aba_ativa(), ORCHESTRATOR);
+    p.agentes.retain(|e| e.id != "e2");
+    assert_eq!(p.aba_ativa(), COORDENADOR);
 }
 
 #[gpui_kit::test]
@@ -385,8 +385,8 @@ fn ctrl_sublinha_e_ctrl_clique_abre_caminho_na_linha_e_url(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn executor_escondido_guarda_a_saida_com_cor_e_aparece_na_aba(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("gpui-term", "executor");
+fn agente_escondido_guarda_a_saida_com_cor_e_aparece_na_aba(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "agente");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let (janela, b) = montar(cx, &tmp);
@@ -394,22 +394,22 @@ fn executor_escondido_guarda_a_saida_com_cor_e_aparece_na_aba(cx: &mut TestAppCo
     esperar(cx, janela, Duration::from_secs(10), |cx| cx.update(|cx| b.read(cx).ativa.is_some()));
     let projeto = cx.update(|cx| b.read(cx).ativa.clone());
     let t = terminais(cx, &b);
-    // O orquestrador aberto (sem PTY) e um executor chegando pelo evento do core.
+    // O Coordenador aberto (sem PTY) e um agente chegando pelo evento do core.
     t.update(cx, |t, cx| {
-        t.projeto(&projeto).orquestrador = Some(super::painel::Orquestrador { escolha: Some(Choice::new("claude", "", "")), sobre: None });
-        let ev = serde_json::json!({ "project": projeto, "id": "exec-1", "batch": "b", "index": 0, "title": "tarefa", "state": "running", "choice": null });
+        t.projeto(&projeto).coordenador = Some(super::painel::Coordenador { escolha: Some(Choice::new("claude", "", "")), sobre: None });
+        let ev = serde_json::json!({ "project": projeto, "id": "agente-1", "batch": "b", "index": 0, "title": "tarefa", "state": "running", "choice": null });
         t.receber("node-added", &ev, cx);
     });
     let registro = cx.update(|cx| b.read(cx).backend.terminais.clone());
     for i in 0..50 {
-        registro.receber(projeto.as_deref(), "exec-1", format!("linha {i}\r\n").as_bytes());
+        registro.receber(projeto.as_deref(), "agente-1", format!("linha {i}\r\n").as_bytes());
     }
-    registro.receber(projeto.as_deref(), "exec-1", b"\x1b[31mVERMELHO\x1b[0m\r\n");
+    registro.receber(projeto.as_deref(), "agente-1", b"\x1b[31mVERMELHO\x1b[0m\r\n");
     desenhar(cx, janela);
-    let v = cx.update(|cx| t.read(cx).vistas[&chave(projeto.as_deref(), "exec-1")].clone());
+    let v = cx.update(|cx| t.read(cx).vistas[&chave(projeto.as_deref(), "agente-1")].clone());
     assert_eq!(cx.update(|cx| v.read(cx).pinturas), 0, "escondido, não desenhou");
     desenhar(cx, janela);
-    cx.update_window(janela.into(), |_, window, cx| window.click("aba-exec-1", cx)).expect("janela");
+    cx.update_window(janela.into(), |_, window, cx| window.click("aba-agente-1", cx)).expect("janela");
     desenhar(cx, janela);
     assert!(cx.update(|cx| v.read(cx).pinturas) > 0, "na aba, desenha");
     let tela = texto_da_tela(cx, &v);
@@ -424,13 +424,13 @@ fn executor_escondido_guarda_a_saida_com_cor_e_aparece_na_aba(cx: &mut TestAppCo
         })
     });
     assert!(vermelho, "a cor vem junto");
-    // O executor terminou: a aba sai e o terminal some do registro.
+    // O agente terminou: a aba sai e o terminal some do registro.
     t.update(cx, |t, cx| {
-        t.receber("node-state", &serde_json::json!({ "project": projeto, "id": "exec-1", "state": "done", "choice": null }), cx)
+        t.receber("node-state", &serde_json::json!({ "project": projeto, "id": "agente-1", "state": "done", "choice": null }), cx)
     });
-    assert!(registro.obter(&chave(projeto.as_deref(), "exec-1")).is_none());
-    registro.receber(projeto.as_deref(), "exec-1", b"atrasada");
-    assert!(registro.obter(&chave(projeto.as_deref(), "exec-1")).is_none(), "saída atrasada não recria");
+    assert!(registro.obter(&chave(projeto.as_deref(), "agente-1")).is_none());
+    registro.receber(projeto.as_deref(), "agente-1", b"atrasada");
+    assert!(registro.obter(&chave(projeto.as_deref(), "agente-1")).is_none(), "saída atrasada não recria");
 }
 
 #[gpui_kit::test]
@@ -529,8 +529,8 @@ fn iniciar_git(pasta: &std::path::Path) {
     git(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"]);
 }
 
-/// Abre o orquestrador do projeto pelo botão e pelo formulário de escolha e espera a CLI falsa ficar pronta.
-fn abrir_orquestrador(
+/// Abre o Coordenador do projeto pelo botão e pelo formulário de escolha e espera a CLI falsa ficar pronta.
+fn abrir_coordenador(
     cx: &mut TestAppContext, janela: WindowHandle<Root>, b: &Entity<Bancada>, projeto: Option<&str>,
 ) -> Entity<VistaTerminal> {
     let t = terminais(cx, b);
@@ -540,10 +540,10 @@ fn abrir_orquestrador(
     cx.update_window(janela.into(), |_, window, cx| window.click("ferramenta-claude", cx)).expect("janela");
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
-    let orq = chave(projeto, ORCHESTRATOR);
+    let orq = chave(projeto, COORDENADOR);
     esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).vistas.contains_key(&orq)));
     let v = cx.update(|cx| t.read(cx).vistas[&orq].clone());
-    esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("orquestrador falso pronto"));
+    esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("coordenador falso pronto"));
     v
 }
 
@@ -574,10 +574,10 @@ fn dica_da_janela_some_com_a_janela_de_escolha(cx: &mut TestAppContext) {
     .expect("janela");
 }
 
-/// O fluxo inteiro com o CLI falso: abrir o orquestrador, escolher, ver os executores em abas aguardando a escolha, escolher
+/// O fluxo inteiro com o CLI falso: abrir o Coordenador, escolher, ver os agentes em abas aguardando a escolha, escolher
 /// e ver as abas fecharem com o lote entregue.
 #[gpui_kit::test]
-fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
+fn coordenador_delega_e_agentes_aparecem_em_abas(cx: &mut TestAppContext) {
     let Some((fake, app)) = falsos() else {
         panic!("falta examples\\fake_cli.exe e o executável do app em target (rode `cargo test --workspace`)");
     };
@@ -592,7 +592,7 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
     let projeto = cx.update(|cx| b.read(cx).ativa.clone());
     let t = terminais(cx, &b);
 
-    let v = abrir_orquestrador(cx, janela, &b, projeto.as_deref());
+    let v = abrir_coordenador(cx, janela, &b, projeto.as_deref());
     // A tela Concluídos, na lateral, aberta desde antes do lote.
     let textos = |cx: &mut TestAppContext| {
         cx.executor().advance_clock(Duration::from_secs(2));
@@ -600,26 +600,26 @@ fn orquestrador_delega_e_executores_aparecem_em_abas(cx: &mut TestAppContext) {
             .expect("janela")
     };
     cx.update_window(janela.into(), |_, window, cx| window.click("nav-concluidos", cx)).expect("janela");
-    esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t.starts_with("O que os executores terminarem")));
+    esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t.starts_with("O que os agentes terminarem")));
     v.update(cx, |v, _| v.escrever("!delegar 2\r"));
-    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).projetos[&projeto].executores.len() == 2));
-    let estados: Vec<String> = cx.update(|cx| t.read(cx).projetos[&projeto].executores.iter().map(|e| e.estado.clone()).collect());
+    esperar(cx, janela, Duration::from_secs(30), |cx| cx.update(|cx| t.read(cx).projetos[&projeto].agentes.len() == 2));
+    let estados: Vec<String> = cx.update(|cx| t.read(cx).projetos[&projeto].agentes.iter().map(|e| e.estado.clone()).collect());
     assert_eq!(estados, vec!["awaiting-choice", "awaiting-choice"]);
     assert!(!textos(cx).iter().any(|t| t.starts_with("L1")), "o que não terminou fica só nas abas");
-    // A janela de escolha dos executores abre sozinha e não fecha sem confirmar.
+    // A janela de escolha dos agentes abre sozinha e não fecha sem confirmar.
     esperar(cx, janela, Duration::from_secs(60), |cx| cx.update_window(janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
     cx.update_window(janela.into(), |_, window, _| assert!(window.try_find("escolha-fechar").is_none())).expect("janela");
     cx.update_window(janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
     esperar(cx, janela, Duration::from_secs(60), |cx| {
         cx.update(|cx| {
             let p = &t.read(cx).projetos[&projeto];
-            p.executores.is_empty() && p.escolha_executores.is_some()
+            p.agentes.is_empty() && p.escolha_agentes.is_some()
         })
     });
     esperar(cx, janela, Duration::from_secs(30), |cx| texto_da_tela(cx, &v).contains("lote entregue"));
     esperar(cx, janela, Duration::from_secs(30), |cx| textos(cx).iter().any(|t| t == "Concluídos 1"));
     assert_eq!(textos_do_botao(cx, janela, "nav-concluidos"), Vec::<String>::new(), "todos entraram: sem número");
-    // Digitar no orquestrador chega ao CLI.
+    // Digitar no Coordenador chega ao CLI.
     v.update(cx, |v, _| v.escrever("ola\r"));
     esperar(cx, janela, Duration::from_secs(10), |cx| texto_da_tela(cx, &v).contains("eco:ola"));
 }
@@ -724,7 +724,7 @@ fn a_barra_da_saude_nao_leva_numero(cx: &mut TestAppContext) {
     assert_eq!(textos_do_botao(cx, s.janela, "nav-saude"), Vec::<String>::new());
 }
 
-/// A rota Saúde de ponta a ponta, sem Orquestrador aberto: a lista sai da análise, e "Copiar tudo" põe o texto na área de
+/// A rota Saúde de ponta a ponta, sem Coordenador aberto: a lista sai da análise, e "Copiar tudo" põe o texto na área de
 /// transferência e registra a cópia no core.
 #[gpui_kit::test]
 fn saude_copia_a_lista_e_registra_a_partida(cx: &mut TestAppContext) {
@@ -738,24 +738,24 @@ fn saude_copia_a_lista_e_registra_a_partida(cx: &mut TestAppContext) {
     assert!(secao.starts_with("--- SAÚDE ---\nResolvidos: 0 de 2\n"), "{secao}");
 }
 
-/// O caminho inteiro pelo app: "Copiar tudo", um lote delegado pelo orquestrador e, no resultado que ele recebe,
+/// O caminho inteiro pelo app: "Copiar tudo", um lote delegado pelo Coordenador e, no resultado que ele recebe,
 /// a seção SAÚDE com o que saiu da lista.
 #[gpui_kit::test]
 fn saude_diz_o_que_saiu_da_lista_no_resultado_do_lote(cx: &mut TestAppContext) {
     let s = na_saude(cx, "saude-lote");
-    let v = abrir_orquestrador(cx, s.janela, &s.b, Some(&s.id));
+    let v = abrir_coordenador(cx, s.janela, &s.b, Some(&s.id));
     let t = terminais(cx, &s.b);
     s.copiar_tudo(cx);
     s.esperar_aviso(cx, COPIADO, 1);
     // A seção do resultado não depende da rota aberta.
     s.fechar_rota(cx);
 
-    // O trabalho: a função densa fica simples. Feito antes do lote, que assim não altera nada e dispensa o revisor.
+    // O trabalho: a função densa fica simples. Feito antes do lote, que assim não altera nada.
     gravar_densa(&s.pasta, 3);
     v.update(cx, |v, _| v.escrever("!delegar 1\r"));
     let projeto = Some(s.id.clone());
     esperar(cx, s.janela, Duration::from_secs(60), |cx| {
-        cx.update(|cx| t.read(cx).projetos[&projeto].executores.len() == 1)
+        cx.update(|cx| t.read(cx).projetos[&projeto].agentes.len() == 1)
     });
     esperar(cx, s.janela, Duration::from_secs(60), |cx| cx.update_window(s.janela.into(), |_, w, _| w.try_find("escolha-confirmar").is_some()).unwrap());
     cx.update_window(s.janela.into(), |_, window, cx| window.click("escolha-confirmar", cx)).expect("janela");
@@ -766,7 +766,7 @@ fn saude_diz_o_que_saiu_da_lista_no_resultado_do_lote(cx: &mut TestAppContext) {
     let secao = "--- SAÚDE ---\n\
         Resolvidos: 1 de 2\nAinda na lista:\n  JUNTAR       Soma ×2 · a/soma.go:2, b/soma.go:2\n\
         Decisões do projeto: 20 → 3\n\
-        --- REVISÃO ---\n";
+        --- FIM ---\n";
     assert!(texto.contains(secao), "{texto}");
 }
 
@@ -819,8 +819,8 @@ fn shell_sem_projeto_morre_ao_abrir_pasta_e_abre_de_novo_ao_fechar(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn executor_em_execucao_nao_muda_o_titulo_e_marca_a_aba(cx: &mut TestAppContext) {
-    let tmp = Tmp::new("gpui-term", "executor-titulo");
+fn agente_em_execucao_nao_muda_o_titulo_e_marca_a_aba(cx: &mut TestAppContext) {
+    let tmp = Tmp::new("gpui-term", "agente-titulo");
     let pasta = tmp.0.join("projeto");
     std::fs::create_dir_all(&pasta).expect("pasta");
     let (janela, b) = montar(cx, &tmp);
@@ -830,19 +830,19 @@ fn executor_em_execucao_nao_muda_o_titulo_e_marca_a_aba(cx: &mut TestAppContext)
     let id = projeto.clone().expect("ativa");
     let t = terminais(cx, &b);
     t.update(cx, |t, cx| {
-        t.projeto(&projeto).orquestrador = Some(super::painel::Orquestrador { escolha: Some(Choice::new("claude", "", "")), sobre: None });
-        let ev = serde_json::json!({ "project": projeto, "id": "exec-1", "batch": "b", "index": 0, "title": "Teste", "state": "running", "choice": null });
+        t.projeto(&projeto).coordenador = Some(super::painel::Coordenador { escolha: Some(Choice::new("claude", "", "")), sobre: None });
+        let ev = serde_json::json!({ "project": projeto, "id": "agente-1", "batch": "b", "index": 0, "title": "Teste", "state": "running", "choice": null });
         t.receber("node-added", &ev, cx);
     });
     desenhar(cx, janela);
-    assert_eq!(cx.update(|cx| b.read(cx).titulo()), "projeto - Orquestrador", "o título nativo não mostra o executor");
+    assert_eq!(cx.update(|cx| b.read(cx).titulo()), "projeto - Orquestrador", "o título nativo não mostra o agente");
     assert_eq!(cx.update(|cx| b.read(cx).ocupacao(&id, cx)), 1);
     cx.update_window(janela.into(), |_, window, _| {
         assert!(window.find(gpui_kit::SharedString::from(format!("ocupado-{id}"))).visible(), "ponto na aba");
     })
     .expect("janela");
     t.update(cx, |t, cx| {
-        t.receber("node-state", &serde_json::json!({ "project": projeto, "id": "exec-1", "state": "done", "choice": null }), cx)
+        t.receber("node-state", &serde_json::json!({ "project": projeto, "id": "agente-1", "state": "done", "choice": null }), cx)
     });
     desenhar(cx, janela);
     cx.update_window(janela.into(), |_, window, _| {

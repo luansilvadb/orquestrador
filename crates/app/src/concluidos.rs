@@ -1,6 +1,6 @@
 //! A tela Concluídos, na lateral: os lotes que terminaram, com os que não entraram na pasta do projeto em cima. O que ainda roda
-//! ou espera fica nas abas dos executores, à direita. Tudo vem do core (`Core::esteira`), igual com o Claude e com o Codex e sem
-//! gastar token. Só mostra: quem mexe nos lotes é o orquestrador.
+//! ou espera fica nas abas dos agentes, à direita. Tudo vem do core (`Core::esteira`), igual com o Claude e com o Codex e sem
+//! gastar token. Só mostra: quem mexe nos lotes é o Coordenador.
 use crate::paineis::cabecalho;
 use crate::tema::{self, cor};
 use gpui_kit::base::TestTextExt;
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// De quanto em quanto tempo a tela relê os lotes. Só redesenha se o texto mudou.
 const TIQUE: Duration = Duration::from_secs(2);
-const VAZIA: &str = "O que os executores terminarem aparece aqui.";
+const VAZIA: &str = "O que os agentes terminarem aparece aqui.";
 const NAO_ENTRARAM: &str = "Não entraram";
 const CONCLUIDOS: &str = "Concluídos";
 
@@ -184,7 +184,7 @@ mod testes {
     use super::*;
 
     fn lote(nome: &str, etapa: Etapa, tarefas: usize, feitas: usize, min: u64) -> LoteDaEsteira {
-        LoteDaEsteira { nome: nome.into(), titulo: format!("Tarefa de {nome}"), tarefas, feitas, etapa, ha: Duration::from_secs(min * 60), executores: Vec::new() }
+        LoteDaEsteira { nome: nome.into(), titulo: format!("Tarefa de {nome}"), tarefas, feitas, etapa, ha: Duration::from_secs(min * 60), agentes: Vec::new() }
     }
 
     #[test]
@@ -192,7 +192,7 @@ mod testes {
         assert_eq!(linha(lote("L3", Etapa::Andando("trabalhando"), 5, 2, 12)), None, "o que roda fica nas abas");
         assert_eq!(linha(lote("L4", Etapa::NaFila, 1, 0, 0)), None);
         let ver = |l| linha(l).map(|l| (l.secao(), l.marca, l.detalhe)).unwrap();
-        assert_eq!(ver(lote("L2", Etapa::Guardado("a validação falhou".into()), 2, 1, 65)), (NAO_ENTRARAM, Marca::NaoEntrou, "a validação falhou · 1 de 2 tarefas · há 1 h 05 min".into()));
+        assert_eq!(ver(lote("L2", Etapa::Guardado("a tarefa não terminou".into()), 2, 1, 65)), (NAO_ENTRARAM, Marca::NaoEntrou, "a tarefa não terminou · 1 de 2 tarefas · há 1 h 05 min".into()));
         assert_eq!(ver(lote("L1", Etapa::Terminado(Situacao::Entregue), 3, 3, 3)), (CONCLUIDOS, Marca::Entregue, "entregue · 3 tarefas · há 3 min".into()));
         assert_eq!(ver(lote("L5", Etapa::Terminado(Situacao::Descartado), 1, 1, 0)), (CONCLUIDOS, Marca::Encerrado, "descartado · agora".into()));
     }

@@ -1,4 +1,4 @@
-//! O texto que a tela de um terminal mostra agora, montado da saída guardada dele: é o que o orquestrador vê de um executor.
+//! O texto que a tela de um terminal mostra agora, montado da saída guardada dele: é o que o Coordenador vê de um agente.
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};

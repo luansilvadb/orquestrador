@@ -1,6 +1,5 @@
-//! O caminho de um lote: a cópia dele é preparada, os executores trabalham nela, o app traz o que mudou na pasta do projeto,
-//! valida, corrige, entrega e revisa. Os lotes andam ao mesmo tempo; só a preparação e o trecho da validação à entrega são
-//! um por vez. O que é lento (Git, cópia, validação) roda em threads, fora do lock do `Core`.
+//! O caminho de um lote: a cópia dele é preparada, os agentes trabalham nela e o app leva o que mudou para a pasta do projeto. Os
+//! lotes andam ao mesmo tempo. O que é lento (Git, cópia) roda em threads, fora do lock do `Core`.
 use super::esteira::{Guardado, Situacao};
 use super::*;
 use crate::core::copia::{self, Copia, Indice};
@@ -9,18 +8,21 @@ use std::thread::JoinHandle;
 
 /// Quanto um lote espera a pasta do projeto quando outra operação do Git está em curso (um pull demora).
 const ESPERA_DO_LOTE: Duration = Duration::from_secs(10 * 60);
-/// Quantas vezes a validação recomeça porque a pasta do projeto mudou durante ela; depois disso, entra o que foi validado
-/// junto com a mudança, e o resultado diz.
-const VOLTAS: usize = 2;
+/// Quantas vezes a entrega recomeça porque um arquivo foi salvo no meio dela.
+const VOLTAS: usize = 3;
+/// Quantas vezes o agente é chamado a resolver um conflito da mesma entrega.
+const CONFLITOS: usize = 3;
 
 /// Um lote na esteira, da chegada até o resultado sair.
 pub(super) struct Batch {
     /// O id do pedido que o abriu, que dá nome ao resultado.
     pub id: String,
-    /// Como o orquestrador e a tela o chamam: `L3`.
+    /// Como o Coordenador e a tela o chamam: `L3`.
     pub nome: String,
-    /// O assunto dele, para a tela: o que o orquestrador deu ou, sem isso, a primeira linha da primeira tarefa.
+    /// O assunto dele, para a tela: o que o Coordenador deu ou, sem isso, a primeira linha da primeira tarefa.
     pub titulo: String,
+    /// O tipo dos agentes dele.
+    pub tipo: Tipo,
     /// Compartilhadas: as fases as levam para fora do lock sem copiar o texto.
     pub tasks: Arc<[String]>,
     pub outcomes: Vec<Option<Outcome>>,
@@ -29,16 +31,14 @@ pub(super) struct Batch {
     pub continua: Option<String>,
     /// A cópia em que ele trabalha; `None` antes dela e numa pasta sem Git, em que ele trabalha na própria pasta.
     pub copia: Option<Copia>,
-    /// Onde os executores dele estão, para o prompt de cada um.
+    /// Onde os agentes dele estão, para o prompt de cada um.
     pub pasta: roles::Pasta,
     /// A foto da cópia no começo.
     inicio: Option<Arc<Git>>,
     /// O trabalho já está na pasta do projeto.
     pub entregue: bool,
-    /// Entrega sem validar.
+    /// Entra mesmo com tarefa que não terminou.
     pub forcado: bool,
-    /// O que o lote já tem enquanto um corretor ou o revisor trabalha.
-    fechamento: Option<Fechamento>,
     /// A thread que cuida dele agora; outro número (ou o lote fora da lista) diz à thread antiga que ele não é mais dela.
     vez: u64,
     /// Quando ele entrou na fase em que está.
@@ -51,15 +51,13 @@ pub(super) enum Fase {
     Esperando,
     /// Uma thread faz a cópia do projeto.
     Preparando,
-    /// Os executores das tarefas trabalham.
-    Executores,
-    /// Uma thread junta o que mudou na pasta, valida e entrega.
-    Validando,
-    /// O executor corretor conserta a validação que falhou.
-    Corrigindo,
-    /// O executor revisor trabalha.
-    Revisando,
-    /// Uma thread tira a última foto e publica.
+    /// Os agentes das tarefas trabalham.
+    Agentes,
+    /// Uma thread leva o que mudou para a pasta do projeto.
+    Entregando,
+    /// O agente que terminou por último resolve o conflito com o que mudou na pasta.
+    Conflito,
+    /// Uma thread tira a última foto de um lote parado e publica.
     Fechando,
 }
 
@@ -72,69 +70,40 @@ pub(super) enum Fim {
     Descartado,
 }
 
-/// O que o lote leva de uma fase para a seguinte depois dos executores.
+/// Por que o trabalho de um lote não entrou na pasta.
+enum Recusa {
+    /// Estes arquivos da cópia têm marcas de conflito, e estes conflitaram sem elas (`Copia::sem_marcas`).
+    Conflito(String, String),
+    Motivo(String),
+}
+
+impl From<String> for Recusa {
+    fn from(motivo: String) -> Recusa {
+        Recusa::Motivo(motivo)
+    }
+}
+
+/// O que o lote leva para o resultado depois dos agentes.
 struct Fechamento {
     nome: String,
-    titulo: String,
-    tasks: Arc<[String]>,
     items: Vec<(String, Outcome)>,
     copia: Option<Copia>,
-    /// A seção GIT: só o que os executores alteraram.
+    /// A seção GIT: só o que os agentes alteraram.
     git: String,
-    /// O corpo da seção CORREÇÃO: um bloco por tentativa.
-    correcao: String,
-    /// A seção VALIDAÇÃO da última rodada; vazia sem comandos.
-    validacao: String,
     /// A seção ENTREGA; vazia até ela acontecer e numa pasta sem Git.
     entrega: String,
     /// A seção SAÚDE, medida na pasta do projeto depois da entrega; vazia sem cópia registrada (`saude.rs`).
     saude: String,
-    /// Os comandos detectados no fim dos executores; valem para todas as rodadas do lote.
-    comandos: Vec<String>,
-    /// Quantos corretores o lote já teve.
-    tentativas: usize,
-    /// A foto mais recente, que diz o que o próximo corretor ou o revisor alterar.
-    depois: Arc<Git>,
-    logs: PathBuf,
 }
 
 impl Fechamento {
-    /// As seções, na ordem do resultado; as que não aconteceram ficam de fora.
-    fn secoes(&self) -> String {
-        let correcao = if self.correcao.is_empty() { String::new() } else { format!("--- CORREÇÃO ---\n{}", self.correcao) };
-        format!("{}{correcao}{}{}{}", self.git, self.validacao, self.entrega, self.saude)
-    }
-
     /// Onde o lote trabalhou.
     fn dir(&self, projeto: &Path) -> PathBuf {
         self.copia.as_ref().map_or_else(|| projeto.to_path_buf(), |c| c.dir.clone())
     }
 
-    /// Uma rodada da validação, com os logs em `logs\<rodada>`. A foto depois dela passa a ser a mais recente, e o que
-    /// ela alterou é dito na seção. Devolve se algum comando falhou; sem comandos, nada roda.
-    fn validar(&mut self, projeto: &Path, git_prazo: Duration) -> bool {
-        if self.comandos.is_empty() {
-            return false;
-        }
-        let dir = self.dir(projeto);
-        let rodada = validacao::rodar(&dir, &self.comandos, &self.logs.join((self.tentativas + 1).to_string()), validacao::PRAZO);
-        let depois = Arc::new(foto::fotografar(&dir, git_prazo));
-        self.validacao = rodada.secao;
-        if let Some(nomes) = foto::alterados_entre(&self.depois, &depois) {
-            let _ = writeln!(self.validacao, "a validação alterou arquivos: {nomes}");
-        }
-        self.depois = depois;
-        rodada.falhou
-    }
-}
-
-/// O relato do executor que o app abriu (`quem`: o corretor ou o revisor); o que não concluiu diz como terminou.
-fn relato(quem: &str, o: &Outcome) -> String {
-    let texto = o.text.trim_end();
-    if o.ok {
-        texto.to_string()
-    } else {
-        format!("(o {quem} não concluiu, executor_exit: {}) {texto}", o.exit)
+    fn resultado(&self) -> String {
+        format_result(&self.items, &format!("{}{}{}", self.git, self.entrega, self.saude))
     }
 }
 
@@ -143,16 +112,16 @@ pub(super) fn titulo_das_tarefas(tasks: &[String]) -> String {
     tasks.first().map(|t| title(t)).unwrap_or_default()
 }
 
-/// O fim de quem foi parado pelo orquestrador.
+/// O fim de quem foi parado pelo Coordenador.
 pub(super) fn interrompido() -> Outcome {
-    Outcome { text: "interrompido pelo orquestrador".into(), exit: "interrompido".into(), ok: false }
+    Outcome { text: "interrompido pelo Coordenador".into(), exit: "interrompido".into(), ok: false }
 }
 
 impl Batch {
-    pub(super) fn new(id: String, nome: String, tasks: Vec<String>) -> Batch {
+    pub(super) fn new(id: String, nome: String, tipo: Tipo, tasks: Vec<String>) -> Batch {
         Batch {
-            id, nome, titulo: titulo_das_tarefas(&tasks), outcomes: vec![None; tasks.len()], tasks: tasks.into(), fase: Fase::Esperando, continua: None, copia: None,
-            pasta: roles::Pasta::default(), inicio: None, entregue: false, forcado: false, fechamento: None, vez: 0, desde: Instant::now(),
+            id, nome, titulo: titulo_das_tarefas(&tasks), tipo, outcomes: vec![None; tasks.len()], tasks: tasks.into(), fase: Fase::Esperando, continua: None,
+            copia: None, pasta: roles::Pasta::default(), inicio: None, entregue: false, forcado: false, vez: 0, desde: Instant::now(),
         }
     }
 
@@ -197,6 +166,12 @@ impl Batch {
     fn items(&self) -> Vec<(String, Outcome)> {
         self.tasks.iter().map(|t| title(t)).zip(self.outcomes.iter().map(|o| o.clone().unwrap_or_else(interrompido))).collect()
     }
+
+    /// Se a tarefa `index` é a última que falta, e o que as outras fizeram vai entrar na pasta.
+    pub(super) fn e_a_ultima(&self, index: usize) -> bool {
+        let pronta = |o: &Option<Outcome>| o.as_ref().is_some_and(|o| o.ok || self.forcado);
+        self.fase == Fase::Agentes && self.copia.is_some() && self.outcomes.iter().enumerate().all(|(i, o)| i == index || pronta(o))
+    }
 }
 
 /// A posse de um lote por uma thread. Se ela cair (pânico) sem passar o lote adiante, ele é guardado com o motivo, em vez de
@@ -215,8 +190,27 @@ impl Guarda {
         inner.batches.iter_mut().find(|b| b.id == self.id && b.vez == self.vez)
     }
 
+    /// Altera o lote, se ainda é desta thread; devolve se era.
+    fn mudar(&self, f: impl FnOnce(&mut Batch)) -> bool {
+        let Some(mut inner) = self.core.lock_na_epoca(self.epoch) else { return false };
+        inner.esteira.mudou = true;
+        self.lote(&mut inner).map(f).is_some()
+    }
+
+    fn fase(&self, fase: Fase) -> bool {
+        self.mudar(|b| (b.fase, b.desde) = (fase, Instant::now()))
+    }
+
     fn ainda_e_meu(&self) -> bool {
         self.core.lock_na_epoca(self.epoch).is_some_and(|mut inner| self.lote(&mut inner).is_some())
+    }
+
+    /// Encerra o lote, se ainda é desta thread.
+    fn encerrar(&self, fim: Fim, texto: String) {
+        let Some(mut inner) = self.core.lock_na_epoca(self.epoch) else { return };
+        if self.lote(&mut inner).is_some() {
+            self.core.encerrar(&mut inner, &self.id, fim, texto);
+        }
     }
 }
 
@@ -260,7 +254,7 @@ impl Core {
         Some(std::thread::spawn(move || f(&core, guarda)))
     }
 
-    /// Faz a cópia do lote na posição `i` da fila, ou retoma a que ele já tem, e então abre os executores.
+    /// Faz a cópia do lote na posição `i` da fila, ou retoma a que ele já tem, e então abre os agentes.
     pub(super) fn preparar(&self, inner: &mut Inner, i: usize) {
         if let Some(mut g) = inner.batches[i].continua.take().and_then(|nome| inner.esteira.retirar(&nome)) {
             // O que o outro lote não terminou foi decisão de quem o parou: este só parte do que ele concluiu.
@@ -269,7 +263,7 @@ impl Core {
             let b = &mut inner.batches[i];
             let (id, antes) = (b.id.clone(), b.tasks.len());
             b.continuar(g, Vec::new());
-            // As tarefas do outro vêm na frente, e os executores já anunciados deste seguem as deles.
+            // As tarefas do outro vêm na frente, e os agentes já anunciados deste seguem as deles.
             let mais = b.tasks.len() - antes;
             inner.nodes.iter_mut().filter(|n| n.info.batch == id).for_each(|n| n.info.index += mais);
         }
@@ -333,282 +327,176 @@ impl Core {
         })
     }
 
-    /// Abre um executor para cada tarefa que ainda falta. Sem nenhuma, o lote vai direto para a validação.
+    /// Abre um agente para cada tarefa que ainda falta. Sem nenhuma, o lote vai direto para a entrega.
     fn comecar(&self, inner: &mut Inner, id: &str) {
         let Some(b) = inner.batches.iter_mut().find(|b| b.id == id) else { return };
-        (b.fase, b.desde) = (Fase::Executores, Instant::now());
+        (b.fase, b.desde) = (Fase::Agentes, Instant::now());
         inner.esteira.mudou = true;
-        self.abrir_executores(inner, id);
-        self.deliver(inner, id, None);
+        self.abrir_agentes(inner, id);
+        self.deliver(inner, id);
     }
 
-    /// Põe na sessão um executor para cada tarefa do lote `id` que ainda falta, já no estado em que vai ficar: rodando, na fila
+    /// Põe na sessão um agente para cada tarefa do lote `id` que ainda falta, já no estado em que vai ficar: rodando, na fila
     /// ou esperando a escolha. O lote que ainda espera também os mostra, na fila; a vaga eles só pedem com a cópia pronta
     /// (`schedule_from`), quando isto é chamado de novo e o prompt passa a dizer onde ela está.
-    pub(super) fn abrir_executores(&self, inner: &mut Inner, id: &str) {
+    pub(super) fn abrir_agentes(&self, inner: &mut Inner, id: &str) {
         let Some(b) = inner.batches.iter().find(|b| b.id == id) else { return };
-        let titulo = |i: usize| if b.tasks.len() == 1 { b.titulo.clone() } else { title(&b.tasks[i]) };
-        let faltam: Vec<_> = (0..b.tasks.len()).filter(|&i| b.outcomes[i].is_none()).map(|i| (i, titulo(i), roles::executor(&b.pasta, &b.tasks[i]))).collect();
+        let (tipo, titulo) = (b.tipo, |i: usize| if b.tasks.len() == 1 { b.titulo.clone() } else { title(&b.tasks[i]) });
+        let faltam: Vec<_> = (0..b.tasks.len()).filter(|&i| b.outcomes[i].is_none()).map(|i| (i, titulo(i), roles::tarefa(&b.pasta, &b.tasks[i]))).collect();
         let primeiro = inner.nodes.len();
         for (index, titulo, prompt) in faltam {
             match inner.nodes.iter_mut().find(|n| n.info.batch == id && n.info.index == index && !n.info.state.is_final()) {
                 Some(n) if n.info.state == NodeState::Running => {}
                 Some(n) => n.prompt = prompt.into(),
-                None => drop(Self::novo_no(inner, id, index, titulo, prompt)),
+                None => drop(Self::novo_no(inner, id, index, tipo, titulo, prompt)),
             }
         }
         self.schedule_from(inner, primeiro);
     }
 
-    /// Leva o lote adiante quando a fase dele acabou: com todas as tarefas em estado final, valida e entrega; com o fim do
-    /// corretor (`fim_do_app`), valida de novo; com o do revisor, fecha.
-    pub(super) fn deliver(&self, inner: &mut Inner, id: &str, fim_do_app: Option<Outcome>) {
+    /// Com todas as tarefas em estado final, leva o trabalho do lote para a pasta, ou o guarda se alguma não terminou.
+    pub(super) fn deliver(&self, inner: &mut Inner, id: &str) {
         let Some(b) = inner.batches.iter().find(|b| b.id == id) else { return };
-        match (b.fase, fim_do_app) {
-            (Fase::Executores, _) if b.outcomes.iter().all(Option::is_some) => {
-                let falta = b.outcomes.iter().flatten().filter(|o| !o.ok).count();
-                if falta == 0 || b.forcado {
-                    self.concluir(inner, id);
-                } else {
-                    let motivo = if b.tasks.len() == 1 { "a tarefa não terminou".into() } else { format!("{falta} de {} tarefas não terminaram", b.tasks.len()) };
-                    self.interromper(inner, id, motivo, false);
-                }
-            }
-            (Fase::Corrigindo, Some(fim)) => self.revalidar(inner, id, fim),
-            (Fase::Revisando, Some(fim)) => self.fechar(inner, id, fim),
-            _ => {}
+        if b.fase != Fase::Agentes || !b.outcomes.iter().all(Option::is_some) {
+            return;
+        }
+        let falta = b.outcomes.iter().flatten().filter(|o| !o.ok).count();
+        if falta == 0 || b.forcado {
+            self.concluir(inner, id);
+        } else {
+            let motivo = if b.tasks.len() == 1 { "a tarefa não terminou".into() } else { format!("{falta} de {} tarefas não terminaram", b.tasks.len()) };
+            self.interromper(inner, id, motivo, false);
         }
     }
 
-    fn fechamento(inner: &Inner, b: &Batch) -> Fechamento {
-        Fechamento {
-            nome: b.nome.clone(), titulo: b.titulo.clone(), tasks: b.tasks.clone(), items: b.items(), copia: b.copia.clone(), git: String::new(), correcao: String::new(),
-            validacao: String::new(), entrega: String::new(), saude: String::new(), comandos: Vec::new(), tentativas: 0, depois: sem_foto(),
-            logs: inner.session.as_ref().map(|s| s.dir.join("validacao").join(&b.id)).unwrap_or_default(),
-        }
+    fn fechamento(b: &Batch) -> Fechamento {
+        Fechamento { nome: b.nome.clone(), items: b.items(), copia: b.copia.clone(), git: String::new(), entrega: String::new(), saude: String::new() }
     }
 
-    /// Os executores terminaram: a foto do fim (a seção GIT) e, se o lote alterou alguma coisa, a validação com os comandos
-    /// que o manifesto sugere agora e a entrega. A foto sai antes de juntar o que mudou na pasta: ela só tem o que é do lote.
+    /// Os agentes terminaram: a foto do fim (a seção GIT) e, se o lote alterou alguma coisa, a entrega. A foto sai antes de juntar
+    /// o que mudou na pasta: ela só tem o que é do lote. O último agente segue aberto até o trabalho entrar, porque é ele quem
+    /// resolve um conflito, já sabendo o que fez.
     fn concluir(&self, inner: &mut Inner, id: &str) {
         let Some(b) = inner.batches.iter().find(|b| b.id == id) else { return };
-        let (inicio, forcado) = (b.inicio.clone().unwrap_or_else(sem_foto), b.forcado);
-        let (mut f, detectar) = (Self::fechamento(inner, b), inner.detectar);
-        self.em_thread(inner, id, Fase::Validando, move |core, guarda| {
-            let dir = f.dir(&guarda.projeto);
+        let (inicio, mut f) = (b.inicio.clone().unwrap_or_else(sem_foto), Self::fechamento(b));
+        let agente = inner.nodes.iter().find(|n| n.info.batch == id && n.parado).map(|n| n.info.id.clone());
+        self.em_thread(inner, id, Fase::Entregando, move |core, guarda| {
             if let Some(Err(e)) = f.copia.as_ref().map(Copia::assentar) {
-                return core.nao_entregue(guarda, f, format!("o Git da cópia falhou: {e}"));
+                return guarda.nao_entregue(f, format!("o Git da cópia falhou: {e}"));
             }
-            let fim = foto::fotografar(&dir, core.git_prazo);
+            let fim = foto::fotografar(&f.dir(&guarda.projeto), core.git_prazo);
             f.git = foto::secao(&inicio, &fim);
             // Na cópia o que conta é a diferença para a base, que inclui o que um lote retomado já trazia.
             let mudou = match (&f.copia, &fim) {
                 (Some(_), Git::Repo(fim)) => !fim.sujos.is_empty(),
                 _ => foto::lote_alterou(&inicio, &fim),
             };
-            f.depois = Arc::new(fim);
             if !mudou {
                 f.saude = core.secao_saude();
-                let text = format_result(&f.items, &(f.secoes() + "--- REVISÃO ---\n(sem revisão: o lote não alterou arquivos)\n"));
-                if let Some(mut inner) = core.lock_na_epoca(guarda.epoch) {
-                    if guarda.lote(&mut inner).is_some() {
-                        core.encerrar(&mut inner, &guarda.id, Fim::SemMudancas, text);
+                return guarda.encerrar(Fim::SemMudancas, f.resultado());
+            }
+            let mut pedidos = 0;
+            loop {
+                match core.levar(&guarda, &mut f) {
+                    Ok(true) => break,
+                    // Parado no meio: quem o parou cuida dele.
+                    Ok(false) => return,
+                    Err(Recusa::Motivo(motivo)) => return guarda.nao_entregue(f, motivo),
+                    Err(Recusa::Conflito(marcados, sem_marcas)) => {
+                        let agente = agente.as_ref().filter(|_| pedidos < CONFLITOS && guarda.fase(Fase::Conflito));
+                        let resolvido = agente.and_then(|a| core.outra_rodada(guarda.epoch, a, roles::conflito(&marcados, &sem_marcas))).is_some_and(|o| o.ok);
+                        // Quem decide já sabe deles: daqui em diante vale o que estiver na cópia.
+                        if let Some(c) = &mut f.copia {
+                            c.sem_marcas.clear();
+                            guarda.mudar(|b| b.copia = Some(c.clone()));
+                        }
+                        if !resolvido || !guarda.fase(Fase::Entregando) {
+                            return guarda.nao_entregue(f, conflita(&marcados, &sem_marcas));
+                        }
+                        pedidos += 1;
+                        let _ = f.copia.as_ref().map(Copia::assentar);
                     }
                 }
-                return;
             }
-            f.comandos = if forcado { Vec::new() } else { detectar(&dir) };
-            core.validar_e_entregar(guarda, f);
+            if f.copia.is_some() {
+                let conflito = if pedidos > 0 { " Ele conflitava com o que mudou na pasta, e o próprio agente resolveu." } else { "" };
+                f.entrega = format!("--- ENTREGA ---\nLote {} entregue: o trabalho dele já está na pasta do projeto.{conflito}\n", f.nome);
+            }
+            // Depois da entrega: a medida é da pasta do projeto.
+            f.saude = core.secao_saude();
+            guarda.encerrar(Fim::Entregue, f.resultado());
         });
     }
 
-    /// Traz para a cópia o que mudou na pasta do projeto, valida o conjunto e o leva para lá. É um lote por vez: cada um valida
-    /// em cima do que o anterior entregou. A pasta que muda durante a validação (edição à mão, um commit) a faz recomeçar.
-    fn validar_e_entregar(&self, guarda: Guarda, mut f: Fechamento) {
-        let vez = self.entrega.lock().unwrap_or_else(|e| e.into_inner());
-        let mut voltas = 0;
-        let falha = loop {
-            if !guarda.ainda_e_meu() {
-                return;
-            }
-            if let Err(motivo) = self.trazer(&guarda, &mut f) {
-                break Some(motivo);
-            }
-            if f.validar(&guarda.projeto, self.git_prazo) {
-                drop(vez);
-                return self.corrigir_ou_revisar(guarda, f, true);
-            }
-            if f.copia.is_none() {
-                break None;
-            }
-            match self.passar(&guarda, &mut f, voltas == VOLTAS) {
-                Ok(true) => break None,
-                Err(motivo) if voltas == VOLTAS => break Some(motivo),
-                _ => voltas += 1,
-            }
-        };
-        drop(vez);
-        if let Some(motivo) = falha {
-            return self.nao_entregue(guarda, f, motivo);
-        }
-        if f.copia.is_some() {
-            f.entrega = format!("--- ENTREGA ---\nLote {} entregue: o trabalho dele já está na pasta do projeto.\n", f.nome);
-        }
-        // Depois da entrega: a medida é da pasta do projeto.
-        f.saude = self.secao_saude();
-        self.corrigir_ou_revisar(guarda, f, false);
-    }
-
-    /// Junta à cópia o que mudou na pasta do projeto desde a base dela.
-    fn trazer(&self, guarda: &Guarda, f: &mut Fechamento) -> Result<(), String> {
-        let Some(c) = &mut f.copia else { return Ok(()) };
-        let cofre = c.dir.parent().unwrap_or(&c.dir).to_path_buf();
-        let pasta = {
-            let _pasta = self.travar_pasta(ESPERA_DO_LOTE)?;
-            copia::fotografar(&guarda.projeto, &Indice::novo(&cofre), true)?
-        };
-        let feito = c.atualizar(&pasta, &Indice::novo(&cofre));
-        self.registrar_copia(guarda, c);
-        feito?;
-        f.depois = Arc::new(foto::fotografar(&c.dir, self.git_prazo));
-        sem_conflito(c)
-    }
-
-    /// Passa o trabalho da cópia para a pasta do projeto. `Ok(false)` quando a pasta mudou desde que a cópia foi validada;
-    /// com `mesmo_assim`, a mudança entra na cópia e o conjunto passa sem outra validação.
-    fn passar(&self, guarda: &Guarda, f: &mut Fechamento, mesmo_assim: bool) -> Result<bool, String> {
+    /// Junta à cópia o que mudou na pasta do projeto desde a base dela e passa o conjunto para lá. Um lote por vez, e nenhum
+    /// enquanto um commit está em revisão: o que o revisor leu é o que entra no commit. `Ok(false)` quando o lote foi parado.
+    fn levar(&self, guarda: &Guarda, f: &mut Fechamento) -> Result<bool, Recusa> {
         let Some(c) = &mut f.copia else { return Ok(true) };
         let cofre = c.dir.parent().unwrap_or(&c.dir).to_path_buf();
-        let (da_pasta, da_copia) = (Indice::novo(&cofre), Indice::novo(&cofre));
-        let _pasta = self.travar_pasta(ESPERA_DO_LOTE)?;
-        let pasta = copia::fotografar(&guarda.projeto, &da_pasta, true)?;
-        if !copia::iguais(&c.dir, &pasta, &c.base)? {
-            if !mesmo_assim {
+        let mut falha = String::new();
+        for _ in 0..VOLTAS {
+            let _pasta = loop {
+                let pasta = self.travar_pasta(ESPERA_DO_LOTE)?;
+                // A sessão que fechou com o lote à espera já o guardou: a cópia não é mais desta thread.
+                if !guarda.ainda_e_meu() {
+                    return Ok(false);
+                }
+                if !self.commit_em_curso() {
+                    break pasta;
+                }
+                drop(pasta);
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            let (da_pasta, da_copia) = (Indice::novo(&cofre), Indice::novo(&cofre));
+            let pasta = copia::fotografar(&guarda.projeto, &da_pasta, true)?;
+            let feito = c.atualizar(&pasta, &da_copia);
+            // É a base nova da cópia que a retomada usa.
+            guarda.mudar(|b| b.copia = Some(c.clone()));
+            feito?;
+            let presos = c.sem_resolver();
+            if !presos.is_empty() || !c.sem_marcas.is_empty() {
+                return Err(Recusa::Conflito(foto::resumo(presos.iter()), foto::resumo(c.sem_marcas.iter())));
+            }
+            let lote = copia::fotografar(&c.dir, &da_copia, false)?;
+            // Marcado antes: daqui em diante quem para o lote já o encontra entregue.
+            if !guarda.mudar(|b| b.entregue = true) {
                 return Ok(false);
             }
-            let feito = c.atualizar(&pasta, &da_copia);
-            self.registrar_copia(guarda, c);
-            feito?;
-            sem_conflito(c)?;
-            f.validacao += "a pasta do projeto seguiu mudando durante a validação; o conjunto final entrou sem outra rodada\n";
+            match copia::aplicar(&guarda.projeto, &da_pasta, &pasta, &lote) {
+                Ok(()) => return Ok(true),
+                Err(e) => falha = e,
+            }
+            guarda.mudar(|b| b.entregue = false);
         }
-        let lote = copia::fotografar(&c.dir, &da_copia, false)?;
-        // Marcado antes: daqui em diante quem para o lote já o encontra entregue.
-        let marcar = |entregue: bool| {
-            let Some(mut inner) = self.lock_na_epoca(guarda.epoch) else { return false };
-            inner.esteira.mudou = true;
-            guarda.lote(&mut inner).map(|b| b.entregue = entregue).is_some()
-        };
-        if !marcar(true) {
-            return Ok(false);
-        }
-        copia::aplicar(&guarda.projeto, &da_pasta, &pasta, &lote).inspect_err(|_| {
-            marcar(false);
-        })?;
-        Ok(true)
+        Err(Recusa::Motivo(falha))
     }
 
-    /// Guarda no lote a base nova da cópia: é ela que a retomada usa.
-    fn registrar_copia(&self, guarda: &Guarda, copia: &Copia) {
-        if let Some(mut inner) = self.lock_na_epoca(guarda.epoch) {
-            if let Some(b) = guarda.lote(&mut inner) {
-                b.copia = Some(copia.clone());
-                inner.esteira.mudou = true;
+    /// Manda `texto` ao agente `id`, que terminou a rodada e segue aberto, e espera o fim da próxima. `None` quando ele ou a
+    /// sessão já não existe.
+    pub(super) fn outra_rodada(&self, epoch: u64, id: &str, texto: String) -> Option<Outcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = self.lock_na_epoca(epoch)?.nodes.iter().find(|n| n.info.id == id)?.dir.clone();
+        let visto = delegate::ids_json(&cli::hook_dir(&dir)).pop();
+        {
+            let mut inner = self.lock_na_epoca(epoch)?;
+            let n = inner.nodes.iter_mut().find(|n| n.info.id == id && n.parado)?;
+            (n.prompt, n.visto, n.parado, n.rodada) = (texto.as_str().into(), visto, false, Some(tx));
+            (n.espera, n.avisado) = (None, None);
+            // O silêncio de quem esperava não é o de quem trabalha.
+            if let Some(slot) = inner.slots.get(id) {
+                slot.buffer.lock().unwrap_or_else(|e| e.into_inner()).ultima = Some(Instant::now());
             }
         }
+        self.tela_do_agente(id, &[texto, "enter".into()]).ok()?;
+        rx.recv().ok()
     }
 
-    /// O corretor terminou: a tentativa dele na seção CORREÇÃO e, se ele alterou alguma coisa (ou sem as fotos para saber), a
-    /// validação e a entrega de novo.
-    fn revalidar(&self, inner: &mut Inner, id: &str, fim: Outcome) {
-        let Some(mut f) = inner.batches.iter_mut().find(|b| b.id == id).and_then(|b| b.fechamento.take()) else { return };
-        self.em_thread(inner, id, Fase::Validando, move |core, guarda| {
-            let _ = f.copia.as_ref().map(Copia::assentar);
-            let depois = Arc::new(foto::fotografar(&f.dir(&guarda.projeto), core.git_prazo));
-            let alterou = foto::alterados_entre(&f.depois, &depois);
-            // Sem as fotos não dá para saber o que o corretor fez: conta como alterado, mas não ganha outra tentativa.
-            let sem_fotos = matches!((&*f.depois, &*depois), (Git::Sem(_), _) | (_, Git::Sem(_)));
-            let mudou = match &alterou {
-                Some(m) => format!("o corretor alterou: {m}"),
-                None if sem_fotos => "(sem as fotos do Git, não se sabe o que o corretor alterou)".into(),
-                None => "o corretor não alterou arquivos".into(),
-            };
-            let _ = writeln!(f.correcao, "tentativa {}/{TENTATIVAS}:\n{}\n{mudou}", f.tentativas, relato("corretor", &fim));
-            f.depois = depois;
-            if alterou.is_none() {
-                f.tentativas = TENTATIVAS;
-            }
-            if alterou.is_some() || sem_fotos {
-                core.validar_e_entregar(guarda, f);
-            } else {
-                // Um corretor que não mexeu em nada deixa a validação como estava.
-                core.corrigir_ou_revisar(guarda, f, true);
-            }
-        });
-    }
-
-    /// Abre um corretor quando a validação falhou e ainda cabe tentativa; sem ela, o lote não entra. Com ela boa, o revisor.
-    fn corrigir_ou_revisar(&self, guarda: Guarda, mut f: Fechamento, falhou: bool) {
-        let resultado = corpo_do_resultado(&f.items, &f.secoes());
-        let (titulo, prompt, fase) = if falhou && f.tentativas < TENTATIVAS {
-            f.tentativas += 1;
-            (format!("Correção: {}", f.titulo), roles::corretor(&f.tasks, &resultado), Fase::Corrigindo)
-        } else if falhou && f.copia.is_some() {
-            return self.nao_entregue(guarda, f, "a validação falhou".into());
-        } else {
-            (format!("Revisão: {}", f.titulo), roles::revisor(&f.tasks, &resultado), Fase::Revisando)
-        };
-        let Some(mut inner) = self.lock_na_epoca(guarda.epoch) else { return };
-        let Some(b) = guarda.lote(&mut inner) else { return };
-        let index = f.tasks.len();
-        (b.fase, b.vez, b.desde, b.fechamento) = (fase, 0, Instant::now(), Some(f));
-        inner.esteira.mudou = true;
-        // O índice depois do das tarefas é o que diz ao `finish` que este nó é do app.
-        Self::novo_no(&mut inner, &guarda.id, index, titulo, prompt);
-        let primeiro = inner.nodes.len() - 1;
-        self.schedule_from(&mut inner, primeiro);
-    }
-
-    /// O lote não entrou na pasta do projeto: a cópia fica guardada, e o resultado diz por quê.
-    fn nao_entregue(&self, guarda: Guarda, mut f: Fechamento, motivo: String) {
-        f.entrega = secao_nao_entregue(&f.nome, &motivo);
-        let text = format_result(&f.items, &(f.secoes() + "--- REVISÃO ---\n(sem revisão: o lote não entrou na pasta do projeto)\n"));
-        let Some(mut inner) = self.lock_na_epoca(guarda.epoch) else { return };
-        if guarda.lote(&mut inner).is_some() {
-            self.encerrar(&mut inner, &guarda.id, Fim::Guardado(motivo), text);
-        }
-    }
-
-    /// O revisor terminou: a foto depois dele diz se ele alterou alguma coisa, e o resultado sai.
-    fn fechar(&self, inner: &mut Inner, id: &str, fim: Outcome) {
-        let Some(f) = inner.batches.iter_mut().find(|b| b.id == id).and_then(|b| b.fechamento.take()) else { return };
-        self.em_thread(inner, id, Fase::Fechando, move |core, guarda| {
-            let depois = foto::fotografar(&f.dir(&guarda.projeto), core.git_prazo);
-            let mut secao = format!("--- REVISÃO ---\n{}\n", relato("revisor", &fim));
-            if !fim.text.contains(VEREDITO) {
-                secao += "REVISÃO INCOMPLETA: o revisor não deu veredito\n";
-            }
-            if let Some(mudou) = foto::alterados_entre(&f.depois, &depois) {
-                let _ = writeln!(secao, "REVISÃO INVÁLIDA: o revisor alterou {mudou}");
-            }
-            let text = format_result(&f.items, &(f.secoes() + &secao));
-            let Some(mut inner) = core.lock_na_epoca(guarda.epoch) else { return };
-            if guarda.lote(&mut inner).is_some() {
-                core.encerrar(&mut inner, &guarda.id, Fim::Entregue, text);
-            }
-        });
-    }
-
-    /// Encerra na hora, sem validar nem entregar, um lote que já começou: quem ainda roda morre, e a cópia fica guardada com o
-    /// `motivo` (ou é apagada, com `descartar`). Quem quiser esperar o resultado sair usa a thread devolvida.
+    /// Encerra na hora, sem entregar, um lote que já começou: quem ainda roda morre, e a cópia fica guardada com o `motivo` (ou é
+    /// apagada, com `descartar`). Quem quiser esperar o resultado sair usa a thread devolvida.
     pub(super) fn interromper(&self, inner: &mut Inner, id: &str, motivo: String, descartar: bool) -> Option<JoinHandle<()>> {
-        for i in 0..inner.nodes.len() {
-            if inner.nodes[i].info.batch == id && !inner.nodes[i].info.state.is_final() {
-                self.encerrar_no(inner, i, NodeState::Stopped);
-            }
-        }
+        self.encerrar_nos(inner, id, NodeState::Stopped);
         let b = inner.batches.iter().find(|b| b.id == id)?;
-        let (mut f, inicio) = (Self::fechamento(inner, b), b.inicio.clone().unwrap_or_else(sem_foto));
+        let (mut f, inicio) = (Self::fechamento(b), b.inicio.clone().unwrap_or_else(sem_foto));
         self.em_thread(inner, id, Fase::Fechando, move |core, guarda| {
             let _ = f.copia.as_ref().map(Copia::assentar);
             f.git = foto::secao(&inicio, &foto::fotografar(&f.dir(&guarda.projeto), core.git_prazo));
@@ -617,25 +505,26 @@ impl Core {
                 Some(_) if descartar => format!("--- ENTREGA ---\nLote {} parado: {motivo}. A cópia com o trabalho dele foi apagada.\n", f.nome),
                 Some(_) => secao_nao_entregue(&f.nome, &motivo),
             };
-            let text = format_result(&f.items, &f.secoes());
-            let fim = if descartar { Fim::Descartado } else { Fim::Guardado(motivo) };
-            let Some(mut inner) = core.lock_na_epoca(guarda.epoch) else { return };
-            if guarda.lote(&mut inner).is_some() {
-                core.encerrar(&mut inner, &guarda.id, fim, text);
-            }
+            guarda.encerrar(if descartar { Fim::Descartado } else { Fim::Guardado(motivo) }, f.resultado());
         })
+    }
+
+    /// Encerra os agentes de `batch` que ainda estão abertos.
+    pub(super) fn encerrar_nos(&self, inner: &mut Inner, batch: &str, state: NodeState) {
+        for i in 0..inner.nodes.len() {
+            if inner.nodes[i].info.batch == batch && !inner.nodes[i].info.state.is_final() {
+                self.encerrar_no(inner, i, state);
+            }
+        }
     }
 
     /// Fim do lote `id`: ele sai da esteira, a cópia é guardada ou apagada e o resultado `text` é publicado.
     pub(super) fn encerrar(&self, inner: &mut Inner, id: &str, fim: Fim, text: String) {
         let Some(i) = inner.batches.iter().position(|b| b.id == id) else { return };
         let b = inner.batches.remove(i);
-        // Os de um lote que nem chegou a começar ainda estão na fila.
-        for i in 0..inner.nodes.len() {
-            if inner.nodes[i].info.batch == id && !inner.nodes[i].info.state.is_final() {
-                self.encerrar_no(inner, i, NodeState::Stopped);
-            }
-        }
+        // O último agente, que esperava a entrega, e os de um lote que nem chegou a começar.
+        let entrou = matches!(fim, Fim::Entregue | Fim::SemMudancas);
+        self.encerrar_nos(inner, id, if entrou { NodeState::Done } else { NodeState::Stopped });
         let situacao = match fim {
             Fim::Guardado(motivo) if !b.entregue && !b.na_pasta() => {
                 inner.esteira.guardar(&b, motivo);
@@ -646,9 +535,20 @@ impl Core {
             Fim::SemMudancas => Situacao::SemMudancas,
             Fim::Descartado => Situacao::Descartado,
         };
+        if situacao == Situacao::Entregue {
+            inner.sem_commit.extend(b.tasks.iter().cloned());
+        }
         inner.esteira.terminou(&b.nome, b.titulo.clone(), b.tasks.len(), situacao);
         self.apagar_copia(inner, b.copia);
         self.publish(inner, b.id, text);
+    }
+}
+
+impl Guarda {
+    /// O lote não entrou na pasta do projeto: a cópia fica guardada, e o resultado diz por quê.
+    fn nao_entregue(&self, mut f: Fechamento, motivo: String) {
+        f.entrega = secao_nao_entregue(&f.nome, &motivo);
+        self.encerrar(Fim::Guardado(motivo), f.resultado());
     }
 }
 
@@ -656,14 +556,13 @@ fn secao_nao_entregue(nome: &str, motivo: &str) -> String {
     format!("--- ENTREGA ---\nLote {nome} NÃO entregue: {motivo}. A pasta do projeto não mudou, e o trabalho ficou guardado na cópia dele: `delegar` com `lote` \"{nome}\" continua dali.\n")
 }
 
-/// Recusa a entrega enquanto um arquivo da cópia tiver as marcas de conflito.
-fn sem_conflito(c: &Copia) -> Result<(), String> {
-    let presos = c.sem_resolver();
-    if presos.is_empty() {
-        return Ok(());
+fn conflita(marcados: &str, sem_marcas: &str) -> String {
+    let mut out = String::from("ele conflita com o que mudou na pasta do projeto");
+    if !marcados.is_empty() {
+        out += &format!(" em {marcados}. Esses arquivos estão na cópia com as marcas do Git: acima de `=======`, o que está na pasta; abaixo, o deste lote");
     }
-    Err(format!(
-        "ele conflita com o que mudou na pasta do projeto em {}. Esses arquivos estão na cópia com as marcas do Git: acima de `=======`, o que está na pasta; abaixo, o deste lote",
-        foto::resumo(presos.iter())
-    ))
+    if !sem_marcas.is_empty() {
+        out += &format!(". Sem marcas, por serem binários ou por um dos lados os ter apagado: {sem_marcas}. `git show` com esse nome mostra o deste lote, e a próxima entrega leva o que estiver na cópia");
+    }
+    out
 }

@@ -79,7 +79,7 @@ pub fn laco_giro<T: 'static>(cx: &mut Context<T>, mut passo: impl FnMut(&mut T, 
     })
 }
 
-/// Ícone do estado do executor; o de "executando" gira ([`girando`]).
+/// Ícone do estado do agente; o de "executando" gira ([`girando`]).
 pub fn icone_estado(estado: &str, caminho: &'static str, tamanho: f32, cor: Hsla) -> Svg {
     let svg = icone(caminho, tamanho, cor);
     if estado != "running" {

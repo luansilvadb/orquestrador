@@ -6,7 +6,7 @@ use orquestrador_core::agents::delegate;
 use orquestrador_core::agents::session::Places;
 use orquestrador_core::config::{self, Choice};
 use orquestrador_core::core::capacity::{Memory, Resources};
-use orquestrador_core::core::{title, Core, Emit, ORCHESTRATOR};
+use orquestrador_core::core::{title, Core, Emit, COORDENADOR};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 const GIB: u64 = 1 << 30;
 
-/// O que o orquestrador escreve numa tarefa e precisa chegar igual ao executor: aspa dupla pura, barra antes
+/// O que o Coordenador escreve numa tarefa e precisa chegar igual ao agente: aspa dupla pura, barra antes
 /// da aspa, JSON com escapes, tarefa com espaço terminada em barra, acentos, apóstrofos, várias linhas e caracteres
 /// que um shell comeria (`$`, `;`, crase). As tarefas viajam em JSON pelo MCP, sem passar pelo shell.
 const TASKS: [&str; 11] = [
@@ -37,7 +37,7 @@ const TASKS: [&str; 11] = [
     "C:\\Users\\Maria Silva\\ ; $(calc) && não",
 ];
 
-/// Um cliente do servidor MCP do orquestrador: sobe `orquestrador --mcp <pasta>` e fala com ele por pipe, uma
+/// Um cliente do servidor MCP do Coordenador: sobe `orquestrador --mcp <pasta>` e fala com ele por pipe, uma
 /// mensagem JSON por linha. As respostas que chegam fora de ordem ficam guardadas até alguém pedir o id delas.
 /// Ao sair de escopo, o servidor morre: uma chamada que ainda espera o lote deixa de ser respondida, e o lote segue.
 struct Mcp {
@@ -223,7 +223,7 @@ impl Bench {
         self.wait(&format!("{id} -> {state}"), |e, p| e == "node-state" && p["id"] == id && p["state"] == state)
     }
 
-    /// Espera todos os pares (nó, estado) acontecerem, em qualquer ordem: dois executores podem mudar de estado
+    /// Espera todos os pares (nó, estado) acontecerem, em qualquer ordem: dois agentes podem mudar de estado
     /// na ordem que o relógio der.
     fn states(&self, wants: &[(&str, &str)]) {
         let mut left: Vec<(&str, &str)> = wants.to_vec();
@@ -247,9 +247,9 @@ impl Bench {
         }).collect()
     }
 
-    /// Um cliente MCP ligado à sessão do orquestrador aberta.
+    /// Um cliente MCP ligado à sessão do Coordenador aberta.
     fn mcp(&self) -> Mcp {
-        Mcp::open(&self.core.session_dir().expect("a sessão do orquestrador está aberta"))
+        Mcp::open(&self.core.session_dir().expect("a sessão do Coordenador está aberta"))
     }
 
     /// Quantos lotes há na sessão: `aguardar` não pode acrescentar nenhum.
@@ -271,12 +271,12 @@ impl Bench {
         });
     }
 
-    /// Os passos do começo da maioria dos testes: abre o orquestrador claude, escolhe claude de executor e
-    /// espera o orquestrador falso desenhar.
+    /// Os passos do começo da maioria dos testes: abre o Coordenador claude, escolhe claude de agente e
+    /// espera o Coordenador falso desenhar.
     fn pronto(&self) {
-        self.core.start_orchestrator(Choice::new("claude", "", ""), 100, 30).unwrap();
-        self.core.apply_executor_choice(Choice::new("claude", "", "")).unwrap();
-        until("o orquestrador falso desenhar", || self.screen(ORCHESTRATOR).contains("orquestrador falso pronto"));
+        self.core.abrir_coordenador(Choice::new("claude", "", ""), 100, 30).unwrap();
+        self.core.escolher_agentes(Choice::new("claude", "", "")).unwrap();
+        until("o Coordenador falso desenhar", || self.screen(COORDENADOR).contains("coordenador falso pronto"));
     }
 
     fn screen(&self, id: &str) -> String {
@@ -309,11 +309,11 @@ fn until(what: &str, done: impl Fn() -> bool) {
 fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     // 4 CPUs lógicas dão teto 2; a memória de sobra não aperta.
     let b = bench("lote", "temp", Some(4));
-    b.core.start_orchestrator(Choice::new("claude", "", ""), 100, 30).unwrap();
-    until("o orquestrador falso desenhar", || b.screen(ORCHESTRATOR).contains("orquestrador falso pronto"));
+    b.core.abrir_coordenador(Choice::new("claude", "", ""), 100, 30).unwrap();
+    until("o Coordenador falso desenhar", || b.screen(COORDENADOR).contains("coordenador falso pronto"));
     let mut m = b.mcp();
 
-    // Lote de três, ainda sem escolha de executor: todos esperam.
+    // Lote de três, ainda sem escolha de agente: todos esperam.
     let run = m.start("delegar", json!({ "tarefas": ["Tarefa A: ação\nlinha 2 d'água", "DORMIR B", "FALHAR C"] }));
     let nodes = b.added(3);
     let (a, bb, c) = (id(&nodes[0]), id(&nodes[1]), id(&nodes[2]));
@@ -330,8 +330,8 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     assert_eq!(b.core.term_snapshot("não existe").unwrap().seq, 0);
 
     // Teto 2 (das CPUs): A e B abrem, C fica na fila; quando A termina, C abre e falha sem sinal de fim.
-    assert!(config::check_choice("executor", &Choice::new("codex", "", "enorme")).is_err());
-    b.core.apply_executor_choice(Choice::new("codex", "gpt-x", "low")).unwrap();
+    assert!(config::check_choice("agente", &Choice::new("codex", "", "enorme")).is_err());
+    b.core.escolher_agentes(Choice::new("codex", "gpt-x", "low")).unwrap();
     assert_eq!(b.state(&a, "running")["choice"]["model"], "gpt-x");
     b.state(&bb, "running");
     b.state(&c, "queued");
@@ -341,37 +341,37 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     until("B desenhar", || b.screen(&bb).contains("dormindo"));
     assert!(b.core.term_snapshot(&bb).unwrap().seq >= 1);
 
-    // Teclado só chega ao orquestrador.
+    // Teclado só chega ao Coordenador.
     b.core.term_write(&bb, "sair\r").unwrap();
-    b.core.term_write(ORCHESTRATOR, "oi\r").unwrap();
-    until("o eco do orquestrador", || b.screen(ORCHESTRATOR).contains("eco:oi"));
+    b.core.term_write(COORDENADOR, "oi\r").unwrap();
+    until("o eco do Coordenador", || b.screen(COORDENADOR).contains("eco:oi"));
 
     let (texto, is_error) = m.call("parar", json!({ "alvo": bb }));
     assert!(!is_error, "{texto}");
     b.state(&bb, "stopped");
     let (out, is_error) = m.done(run);
     assert!(!is_error, "{out}");
-    let expected = "--- EXECUTOR 1/3 ---\nTarefa A: ação\nfeito: linha 2 d'água\nexecutor_exit: 0\n\
-        --- EXECUTOR 2/3 ---\nDORMIR B\ninterrompido pelo orquestrador\nexecutor_exit: interrompido (FALHOU)\n\
-        --- EXECUTOR 3/3 ---\nFALHAR C\nO executor terminou sem sinal de fim de rodada (código de saída 3).\nexecutor_exit: 3 (FALHOU)\n\
+    let expected = "--- AGENTE 1/3 ---\nTarefa A: ação\nfeito: linha 2 d'água\nagente_exit: 0\n\
+        --- AGENTE 2/3 ---\nDORMIR B\ninterrompido pelo Coordenador\nagente_exit: interrompido (FALHOU)\n\
+        --- AGENTE 3/3 ---\nFALHAR C\nO agente terminou sem sinal de fim de rodada (código de saída 3).\nagente_exit: 3 (FALHOU)\n\
         --- GIT ---\nalterados por este lote:\n(nada)\n\
         --- ENTREGA ---\nLote L1 NÃO entregue: 2 de 3 tarefas não terminaram. A pasta do projeto não mudou, e o trabalho ficou guardado \
         na cópia dele: `delegar` com `lote` \"L1\" continua dali.\n--- FIM ---\n";
     assert_eq!(out, expected);
-    // O executor concluído já saiu: o slot foi tirado junto com o estado final, e a tela não fica guardada.
-    assert_eq!(b.core.term_snapshot(&a).unwrap().seq, 0, "o slot do executor concluído saiu");
-    // A saída de cada terminal chegou à entrega: a do executor (que já saiu) e a do orquestrador.
+    // O agente concluído já saiu: o slot foi tirado junto com o estado final, e a tela não fica guardada.
+    assert_eq!(b.core.term_snapshot(&a).unwrap().seq, 0, "o slot do agente concluído saiu");
+    // A saída de cada terminal chegou à entrega: a do agente (que já saiu) e a do Coordenador.
     let entregue = |id: &str| String::from_utf8_lossy(b.delivered.lock().unwrap().get(id).map_or(&[][..], Vec::as_slice)).into_owned();
-    until("a entrega da saída do executor", || entregue(&a).contains("feito: linha 2 d'água"));
-    until("a entrega da saída do orquestrador", || entregue(ORCHESTRATOR).contains("eco:oi"));
+    until("a entrega da saída do agente", || entregue(&a).contains("feito: linha 2 d'água"));
+    until("a entrega da saída do Coordenador", || entregue(COORDENADOR).contains("eco:oi"));
 
-    // Com a escolha feita, o próximo lote abre sozinho; agora com executor Claude.
-    b.core.apply_executor_choice(Choice::new("claude", "", "")).unwrap();
+    // Com a escolha feita, o próximo lote abre sozinho; agora com agente Claude.
+    b.core.escolher_agentes(Choice::new("claude", "", "")).unwrap();
     let run = m.start("delegar", json!({ "tarefas": ["Só uma: coração"] }));
     let node = &b.added(1)[0];
     assert_eq!(b.state(&id(node), "running")["choice"]["tool"], "claude");
     let (out, is_error) = m.done(run);
-    assert!(!is_error && out.starts_with("--- EXECUTOR 1/1 ---\nSó uma: coração\nfeito: Só uma: coração\nexecutor_exit: 0\n--- GIT ---\n"), "{out}");
+    assert!(!is_error && out.starts_with("--- AGENTE 1/1 ---\nSó uma: coração\nfeito: Só uma: coração\nagente_exit: 0\n--- GIT ---\n"), "{out}");
 
     // O cliente morre no meio da espera: o lote segue, e um `aguardar` de outro cliente o devolve, sem publicar lote novo.
     let mut dying = b.mcp();
@@ -386,7 +386,7 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     let (texto, is_error) = m.call("parar", json!({ "alvo": d }));
     assert!(!is_error, "{texto}");
     let (out, is_error) = m.done(waiting);
-    assert!(!is_error && out.starts_with("--- EXECUTOR 1/1 ---\nDORMIR D\ninterrompido pelo orquestrador\n") && out.ends_with("--- FIM ---\n"), "{out}");
+    assert!(!is_error && out.starts_with("--- AGENTE 1/1 ---\nDORMIR D\ninterrompido pelo Coordenador\n") && out.ends_with("--- FIM ---\n"), "{out}");
     assert_eq!(b.requests(), before, "aguardar não publica lote novo");
 
     // Entregue: não há mais o que aguardar. Os erros voltam com isError e o texto do motivo, sem --- FIM ---.
@@ -406,7 +406,7 @@ fn lote_com_escolha_fila_parada_falha_e_aguardar() {
     assert!(!session.exists(), "a pasta da sessão tem de sair no shutdown");
 }
 
-/// O lote que não abre não roda nada, e a falha volta ao orquestrador como resposta na hora, não como uma espera
+/// O lote que não abre não roda nada, e a falha volta ao Coordenador como resposta na hora, não como uma espera
 /// que só terminaria com a janela de 14 minutos.
 #[test]
 fn lote_ilegivel_volta_como_resposta_e_nao_trava_o_aguardar() {
@@ -423,7 +423,7 @@ fn lote_ilegivel_volta_como_resposta_e_nao_trava_o_aguardar() {
 }
 
 /// Publica `tasks` pelo `delegar` e confere, byte a byte, o texto publicado de cada tarefa e o título de cada nó.
-/// O lote termina sem erro, com um EXECUTOR por tarefa.
+/// O lote termina sem erro, com um AGENTE por tarefa.
 fn publica_e_confere(b: &Bench, tasks: &[String]) {
     b.pronto();
     let mut m = b.mcp();
@@ -437,7 +437,7 @@ fn publica_e_confere(b: &Bench, tasks: &[String]) {
     for (n, task) in tasks.iter().enumerate() {
         assert_eq!(nodes[n]["title"], title(task), "título da tarefa {}", n + 1);
     }
-    assert!(out.contains(&format!("--- EXECUTOR {0}/{0} ---\n", tasks.len())), "{out}");
+    assert!(out.contains(&format!("--- AGENTE {0}/{0} ---\n", tasks.len())), "{out}");
 }
 
 /// O texto publicado é o pedido, byte a byte, e o título de cada nó é o título dele; o lote termina sem erro.
@@ -460,40 +460,40 @@ fn caminhos_com_espaco_acento_e_apostrofo_funcionam() {
     let run = m.start("delegar", json!({ "tarefas": ["Só uma: coração"] }));
     b.added(1);
     let (out, is_error) = m.done(run);
-    assert!(!is_error && out.starts_with("--- EXECUTOR 1/1 ---\nSó uma: coração\nfeito: Só uma: coração\nexecutor_exit: 0\n--- GIT ---\n"), "{out}");
+    assert!(!is_error && out.starts_with("--- AGENTE 1/1 ---\nSó uma: coração\nfeito: Só uma: coração\nagente_exit: 0\n--- GIT ---\n"), "{out}");
 }
 
 #[test]
-fn saida_do_orquestrador_mata_os_executores_e_limpa_a_sessao() {
+fn saida_do_coordenador_mata_os_agentes_e_limpa_a_sessao() {
     let b = bench("saida", "temp", Some(8));
-    assert!(b.core.start_orchestrator(Choice::new("gemini", "", ""), 100, 30).is_err());
-    b.core.start_orchestrator(Choice::new("codex", "", ""), 100, 30).unwrap();
-    assert!(b.core.start_orchestrator(Choice::new("codex", "", ""), 100, 30).unwrap_err().contains("Já há um orquestrador"));
+    assert!(b.core.abrir_coordenador(Choice::new("gemini", "", ""), 100, 30).is_err());
+    b.core.abrir_coordenador(Choice::new("codex", "", ""), 100, 30).unwrap();
+    assert!(b.core.abrir_coordenador(Choice::new("codex", "", ""), 100, 30).unwrap_err().contains("Já há um Coordenador"));
     let session = b.core.session_dir().unwrap();
     let name = session.file_name().unwrap().to_string_lossy().into_owned();
-    // O orquestrador Codex não leva regra em CODEX_HOME: a sessão não escreve nada lá.
+    // O Coordenador Codex não leva regra em CODEX_HOME: a sessão não escreve nada lá.
     let rule = b.root.join("rules").join(format!("{name}.rules"));
     assert!(!rule.exists() && !b.root.join("rules").exists());
-    until("o orquestrador falso desenhar", || b.screen(ORCHESTRATOR).contains("orquestrador falso pronto"));
+    until("o Coordenador falso desenhar", || b.screen(COORDENADOR).contains("coordenador falso pronto"));
 
-    b.core.apply_executor_choice(Choice::new("claude", "", "")).unwrap();
+    b.core.escolher_agentes(Choice::new("claude", "", "")).unwrap();
     let mut m = b.mcp();
     let run = m.start("delegar", json!({ "tarefas": ["DORMIR"] }));
     let node = id(&b.added(1)[0]);
-    until("o executor desenhar", || b.screen(&node).contains("dormindo"));
+    until("o agente desenhar", || b.screen(&node).contains("dormindo"));
 
-    b.core.term_write(ORCHESTRATOR, "sair\r").unwrap();
-    assert_eq!(b.wait("orchestrator-exit", |e, _| e == "orchestrator-exit")["code"], 7);
+    b.core.term_write(COORDENADOR, "sair\r").unwrap();
+    assert_eq!(b.wait("coordenador-exit", |e, _| e == "coordenador-exit")["code"], 7);
     assert!(!b.core.has_running().unwrap());
     assert!(!session.exists());
     // A chamada que esperava percebe que a sessão acabou em vez de esperar para sempre.
     let (text, is_error) = m.done(run);
-    assert!(is_error && text == "A sessão do orquestrador terminou antes do fim do lote.", "{text}");
+    assert!(is_error && text == "A sessão do Coordenador terminou antes do fim do lote.", "{text}");
 
-    // Reabre vazio, e a última escolha do orquestrador ficou salva.
-    b.core.start_orchestrator(Choice::new("claude", "", ""), 100, 30).unwrap();
+    // Reabre vazio, e a última escolha do Coordenador ficou salva.
+    b.core.abrir_coordenador(Choice::new("claude", "", ""), 100, 30).unwrap();
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(b.root.join("config.json")).unwrap()).unwrap();
-    assert_eq!(saved["orchestrator"]["tool"].as_str(), Some("claude"));
+    assert_eq!(saved["coordenador"]["tool"].as_str(), Some("claude"));
 }
 
 /// Tarefa longa, com Unicode, aspas e barra no fim, de uns 9000 bytes.
@@ -517,9 +517,9 @@ fn lote_com_mais_de_40_mil_caracteres_chega_inteiro() {
 }
 
 /// O pedido de confirmação do CLI passa pelo hook `PermissionRequest`, que roda o binário de verdade em `--allow`:
-/// aceito na hora, sem parar o executor nem o lote.
+/// aceito na hora, sem parar o agente nem o lote.
 #[test]
-fn pergunta_do_executor_e_aceita_na_hora() {
+fn pergunta_do_agente_e_aceita_na_hora() {
     let b = bench("pergunta", "temp", Some(8));
     b.pronto();
     let mut m = b.mcp();
@@ -529,16 +529,16 @@ fn pergunta_do_executor_e_aceita_na_hora() {
     b.states(&[(id(&nodes[0]).as_str(), "done"), (id(&nodes[1]).as_str(), "done")]);
     let (out, is_error) = m.done(run);
     assert!(
-        !is_error && out.starts_with("--- EXECUTOR 1/2 ---\nPERGUNTA: remover o log\naceito\nexecutor_exit: 0\n--- EXECUTOR 2/2 ---\nTarefa B: coração\nfeito: Tarefa B: coração\nexecutor_exit: 0\n--- GIT ---\n"),
+        !is_error && out.starts_with("--- AGENTE 1/2 ---\nPERGUNTA: remover o log\naceito\nagente_exit: 0\n--- AGENTE 2/2 ---\nTarefa B: coração\nfeito: Tarefa B: coração\nagente_exit: 0\n--- GIT ---\n"),
         "{out}"
     );
 }
 
-/// O executor Claude que deixa tarefa em segundo plano segue rodando depois do primeiro `Stop` (que ainda a lista) e
+/// O agente Claude que deixa tarefa em segundo plano segue rodando depois do primeiro `Stop` (que ainda a lista) e
 /// termina no `Stop` da rodada que o Claude abre sozinho quando ela acaba. O `Stop` só com agendamento da sessão termina
 /// a rodada, e o relato diz o que ficou agendado. Os sinais que não eram o fim ficam no disco como chegaram.
 #[test]
-fn executor_com_segundo_plano_segue_ate_o_stop_sem_ele_e_agendamento_termina() {
+fn agente_com_segundo_plano_segue_ate_o_stop_sem_ele_e_agendamento_termina() {
     let b = bench("segundo-plano", "temp", Some(8));
     b.pronto();
     let mut m = b.mcp();
@@ -550,10 +550,10 @@ fn executor_com_segundo_plano_segue_ate_o_stop_sem_ele_e_agendamento_termina() {
     assert!(!is_error, "{out}");
     assert!(
         out.starts_with(
-            "--- EXECUTOR 1/2 ---\nSEGUNDO PLANO: espere o sleep\nTERMINOU\nexecutor_exit: 0\n\
-             --- EXECUTOR 2/2 ---\nAGENDADO: veja o CI\nfeito: AGENDADO: veja o CI\n\n\
-             O executor terminou a rodada com agendamento da sessão, encerrado junto com ele:\n- agendamento */5 * * * *: ver o CI\n\
-             executor_exit: 0\n--- GIT ---\n"
+            "--- AGENTE 1/2 ---\nSEGUNDO PLANO: espere o sleep\nTERMINOU\nagente_exit: 0\n\
+             --- AGENTE 2/2 ---\nAGENDADO: veja o CI\nfeito: AGENDADO: veja o CI\n\n\
+             O agente terminou a rodada com agendamento da sessão, encerrado junto com ele:\n- agendamento */5 * * * *: ver o CI\n\
+             agente_exit: 0\n--- GIT ---\n"
         ),
         "{out}"
     );
@@ -563,28 +563,28 @@ fn executor_com_segundo_plano_segue_ate_o_stop_sem_ele_e_agendamento_termina() {
     assert!(sinais.iter().any(|s| s.contains("INICIADO")) && sinais.iter().any(|s| s.contains("TERMINOU")));
 }
 
-/// O `notify` do Codex dispara o hook sem esperar: o processo do executor sai antes de o sinal ser gravado. A saída não
+/// O `notify` do Codex dispara o hook sem esperar: o processo do agente sai antes de o sinal ser gravado. A saída não
 /// mata o hook que ainda roda (o terminal só sai com o estado final), e o sinal que chega dentro da tolerância conclui.
 #[test]
-fn executor_codex_que_sai_antes_do_sinal_conclui() {
+fn agente_codex_que_sai_antes_do_sinal_conclui() {
     let b = bench("sai-antes", "temp", Some(8));
-    b.core.start_orchestrator(Choice::new("claude", "", ""), 100, 30).unwrap();
-    b.core.apply_executor_choice(Choice::new("codex", "", "")).unwrap();
-    until("o orquestrador falso desenhar", || b.screen(ORCHESTRATOR).contains("orquestrador falso pronto"));
+    b.core.abrir_coordenador(Choice::new("claude", "", ""), 100, 30).unwrap();
+    b.core.escolher_agentes(Choice::new("codex", "", "")).unwrap();
+    until("o Coordenador falso desenhar", || b.screen(COORDENADOR).contains("coordenador falso pronto"));
     let mut m = b.mcp();
     let run = m.start("delegar", json!({ "tarefas": ["SAI ANTES: entregue depois"] }));
     let node = id(&b.added(1)[0]);
     let (out, is_error) = m.done(run);
     assert!(
-        !is_error && out.starts_with("--- EXECUTOR 1/1 ---\nSAI ANTES: entregue depois\nfeito: SAI ANTES: entregue depois\nexecutor_exit: 0\n--- GIT ---\n"),
+        !is_error && out.starts_with("--- AGENTE 1/1 ---\nSAI ANTES: entregue depois\nfeito: SAI ANTES: entregue depois\nagente_exit: 0\n--- GIT ---\n"),
         "{out}"
     );
     b.state(&node, "done");
-    assert_eq!(b.core.term_snapshot(&node).unwrap().seq, 0, "o slot do executor concluído saiu");
+    assert_eq!(b.core.term_snapshot(&node).unwrap().seq, 0, "o slot do agente concluído saiu");
 }
 
 /// Uma ideia nova não espera a tarefa longa: o segundo lote trabalha na cópia dele, entra na pasta do projeto e fica pronto com o
-/// primeiro ainda rodando. O orquestrador vê os dois na esteira, vê a tela do executor e para o que quiser.
+/// primeiro ainda rodando. O Coordenador vê os dois na esteira, vê a tela do agente e para o que quiser.
 #[test]
 fn lote_novo_entra_na_pasta_com_o_longo_ainda_rodando() {
     let b = bench("paralelo", "temp", Some(8));
@@ -600,16 +600,64 @@ fn lote_novo_entra_na_pasta_com_o_longo_ainda_rodando() {
     let (texto, _) = m.call("esteira", json!({}));
     let (andando, terminados) = texto.split_once("ÚLTIMOS TERMINADOS\n").expect("os dois lados");
     assert!(andando.starts_with("EM ANDAMENTO\n- L1: DORMIR a noite toda") && terminados.starts_with("- L2: Ideia nova: entregue"), "{texto}");
-    let (tela, is_error) = m.call("executor", json!({ "id": a }));
+    let (tela, is_error) = m.call("agente", json!({ "id": a }));
     assert!(!is_error && tela.contains("dormindo"), "{tela}");
 
     let (texto, is_error) = m.call("parar", json!({ "alvo": "L1", "descartar": true }));
     assert!(!is_error, "{texto}");
     let (out, _) = m.done(longo);
-    assert!(out.contains("interrompido pelo orquestrador") && out.contains("A cópia com o trabalho dele foi apagada."), "{out}");
+    assert!(out.contains("interrompido pelo Coordenador") && out.contains("A cópia com o trabalho dele foi apagada."), "{out}");
 }
 
-/// Pouca memória livre deixa um executor só. O resto espera, e a fila só anda quando a memória volta; quem já
+/// O conflito com a pasta é resolvido pelo agente que fez o trabalho, no terminal dele, e o commit passa pela revisão: o erro é
+/// consertado antes, e cada etapa abre um agente só. Com pouca memória, quem espera não segura a vaga de quem trabalha.
+fn conflito_e_commit(tag: &str, cli: &str) {
+    let b = bench(tag, "temp", Some(8));
+    let repo = b.root.join("repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "core.autocrlf", "false"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+    b.pronto();
+    b.core.escolher_agentes(Choice::new(cli, "", "")).unwrap();
+    b.memoria(64 * GIB, GIB * 5 / 2); // uma vaga só
+    let mut m = b.mcp();
+
+    let run = m.start("delegar", json!({ "titulo": "Conflito", "tarefas": ["ESCREVER novo.txt"] }));
+    let agente = id(&b.added(1)[0]);
+    b.state(&agente, "running");
+    std::fs::write(repo.join("novo.txt"), "do usuário\n").unwrap();
+    let (out, is_error) = m.done(run);
+    assert!(!is_error && out.contains("Lote L1 entregue") && out.contains("o próprio agente resolveu"), "{out}");
+    assert_eq!(std::fs::read_to_string(repo.join("novo.txt")).unwrap(), "os dois\n");
+    b.state(&agente, "done");
+
+    std::fs::write(repo.join("outro.txt"), "ERRADO\n").unwrap();
+    let (out, is_error) = m.call("commitar", json!({ "mensagem": "Novo e outro" }));
+    assert!(!is_error && out.starts_with("Commit ") && out.contains("com 2 arquivo(s)") && out.contains("1 arquivo(s) com ERRADO"), "{out}");
+    assert_eq!(git(&["show", "HEAD:outro.txt"]), "CERTO\n");
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    let titulos: Vec<String> = b.added(2).iter().map(|n| n["title"].as_str().unwrap().to_string()).collect();
+    assert_eq!(titulos, ["Revisão: Novo e outro", "Correção: Novo e outro"]);
+}
+
+#[test]
+fn conflito_e_commit_com_o_claude() {
+    conflito_e_commit("revisao-claude", "claude");
+}
+
+#[test]
+fn conflito_e_commit_com_o_codex() {
+    conflito_e_commit("revisao-codex", "codex");
+}
+
+/// Pouca memória livre deixa um agente só. O resto espera, e a fila só anda quando a memória volta; quem já
 /// rodava segue vivo.
 #[test]
 fn memoria_baixa_segura_a_fila_e_a_memoria_de_volta_abre_sem_matar_quem_roda() {
@@ -672,9 +720,9 @@ fn reducao_de_memoria_nao_mata_vivos_e_a_retomada_abre_a_fila() {
     }
 }
 
-/// Com um executor por vez (pouca memória), a fila sai na ordem de chegada: cada um abre quando o anterior termina.
+/// Com um agente por vez (pouca memória), a fila sai na ordem de chegada: cada um abre quando o anterior termina.
 #[test]
-fn fila_sai_na_ordem_de_chegada_com_um_executor_por_vez() {
+fn fila_sai_na_ordem_de_chegada_com_um_agente_por_vez() {
     let b = bench("fifo", "temp", Some(16));
     b.memoria(64 * GIB, GIB * 5 / 2); // teto 1
     b.pronto();
@@ -695,5 +743,5 @@ fn fila_sai_na_ordem_de_chegada_com_um_executor_por_vez() {
     b.state(&c, "done");
     let (out, is_error) = m.done(run);
     assert!(!is_error, "{out}");
-    assert!(out.contains("--- EXECUTOR 1/3 ---\nTarefa A\nfeito: Tarefa A\nexecutor_exit: 0\n--- EXECUTOR 2/3 ---\nTarefa B\n"), "{out}");
+    assert!(out.contains("--- AGENTE 1/3 ---\nTarefa A\nfeito: Tarefa A\nagente_exit: 0\n--- AGENTE 2/3 ---\nTarefa B\n"), "{out}");
 }

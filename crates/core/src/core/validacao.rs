@@ -1,9 +1,10 @@
-//! A validação que o app roda no fim de cada lote que alterou arquivos: os comandos que o manifesto da raiz do projeto
-//! sugere, detectados de novo a cada lote, sem nada guardado. Rodam em sequência na pasta do projeto, cada um com prazo,
+//! A suíte que o app roda uma vez antes de cada commit do Coordenador (`revisao.rs`): os comandos que o manifesto da raiz do projeto
+//! sugere, detectados de novo a cada commit, sem nada guardado. Rodam em sequência na pasta do projeto, cada um com prazo,
 //! e o primeiro que falha não impede os outros.
 use crate::{platform, proc};
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// O prazo de cada comando. Estourado, a árvore do processo é encerrada.
@@ -62,31 +63,35 @@ fn nome_do_log(n: usize, comando: &str) -> String {
     format!("{n}-{slug}.log")
 }
 
-/// Uma rodada da validação: a seção VALIDAÇÃO do resultado e se algum comando falhou.
+/// Uma rodada da suíte: a seção VALIDAÇÃO do resultado e os comandos que falharam.
 #[derive(Debug, PartialEq)]
 pub struct Rodada {
     pub secao: String,
-    pub falhou: bool,
+    pub falharam: Vec<String>,
 }
 
 /// Roda os `comandos` em `projeto`. A saída de cada comando vai inteira para `logs` (a pasta é criada aqui); na seção, o
-/// que passa é uma linha, e o que falha leva as últimas linhas e o caminho do log.
-pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) -> Rodada {
+/// que passa é uma linha, e o que falha leva as últimas linhas e o caminho do log. Com `parar` ligado, o comando que roda é
+/// encerrado e os outros nem começam.
+pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration, parar: &AtomicBool) -> Rodada {
     let mut out = String::from("--- VALIDAÇÃO ---\n");
-    let mut falhou = false;
+    let mut falharam = Vec::new();
     let pasta = std::fs::create_dir_all(logs);
     for (i, comando) in comandos.iter().enumerate() {
+        if parar.load(Ordering::Relaxed) {
+            break;
+        }
         let inicio = Instant::now();
         let mut cmd = platform::comando_de_shell(comando);
         cmd.current_dir(projeto);
-        let saida = match proc::saida_com_prazo(cmd, b"", prazo) {
+        let saida = match proc::saida_ate(cmd, b"", prazo, parar) {
             Ok(saida) => saida,
             Err(e) => {
                 let motivo = match e {
                     proc::FalhaPrazo::Iniciar(e) => format!("não iniciou: {e}"),
                     proc::FalhaPrazo::Aguardar(e) | proc::FalhaPrazo::Ler(e) => format!("não pôde ser acompanhado: {e}"),
                 };
-                falhou = true;
+                falharam.push(comando.clone());
                 let _ = writeln!(out, "FALHOU {comando} ({motivo})");
                 continue;
             }
@@ -96,7 +101,7 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
             let _ = writeln!(out, "ok {comando} ({tempo})");
             continue;
         }
-        falhou = true;
+        falharam.push(comando.clone());
         let texto = saida.texto();
         let motivo = if saida.estourou {
             format!("prazo de {} estourado, encerrado pelo app", duracao(prazo))
@@ -116,7 +121,7 @@ pub fn rodar(projeto: &Path, comandos: &[String], logs: &Path, prazo: Duration) 
             Err(e) => writeln!(out, "(a saída completa não pôde ser gravada em {}: {e})", log.display()),
         };
     }
-    Rodada { secao: out, falhou }
+    Rodada { secao: out, falharam }
 }
 
 #[cfg(test)]
@@ -147,8 +152,8 @@ mod tests {
         let t = Tmp::new("orq-validacao", "rodar");
         let comandos = ["echo ok".to_string(), "(for /l %i in (1,1,70) do @echo linha %i) & exit 3".to_string(), "echo depois".into()];
         let logs = t.0.join("logs");
-        let rodada = rodar(&t.0, &comandos, &logs, PRAZO);
-        assert!(rodada.falhou);
+        let rodada = rodar(&t.0, &comandos, &logs, PRAZO, &AtomicBool::new(false));
+        assert_eq!(rodada.falharam, comandos[1..2]);
         let texto = rodada.secao;
         let linhas: Vec<&str> = texto.lines().collect();
         assert_eq!(linhas[0], "--- VALIDAÇÃO ---");
@@ -165,18 +170,18 @@ mod tests {
     #[test]
     fn prazo_estourado_encerra_e_diz() {
         let t = Tmp::new("orq-validacao", "prazo");
-        let rodada = rodar(&t.0, &["echo antes & ping -n 30 127.0.0.1 >nul".to_string()], &t.0.join("logs"), Duration::from_secs(2));
+        let rodada = rodar(&t.0, &["echo antes & ping -n 30 127.0.0.1 >nul".to_string()], &t.0.join("logs"), Duration::from_secs(2), &AtomicBool::new(false));
         let texto = rodada.secao;
-        assert!(rodada.falhou);
+        assert_eq!(rodada.falharam.len(), 1);
         assert!(texto.contains("(prazo de 2 s estourado, encerrado pelo app); últimas 1 linhas:\nantes\n"), "{texto}");
     }
 
     #[test]
     fn comando_que_nao_existe_falha_sem_derrubar_a_secao() {
         let t = Tmp::new("orq-validacao", "inexistente");
-        let rodada = rodar(&t.0, &["comando-que-nao-existe-orq".to_string()], &t.0.join("logs"), PRAZO);
+        let rodada = rodar(&t.0, &["comando-que-nao-existe-orq".to_string()], &t.0.join("logs"), PRAZO, &AtomicBool::new(false));
         let texto = rodada.secao;
-        assert!(rodada.falhou);
+        assert_eq!(rodada.falharam.len(), 1);
         assert!(texto.starts_with("--- VALIDAÇÃO ---\nFALHOU comando-que-nao-existe-orq (código "), "{texto}");
     }
 }

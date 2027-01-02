@@ -1,5 +1,5 @@
-//! O formulário de ferramenta, modelo e esforço numa janela (porte de `choice-form.tsx`): o mesmo para o orquestrador e
-//! para os executores.
+//! O formulário de ferramenta, modelo e esforço numa janela (porte de `choice-form.tsx`): o mesmo para o Coordenador e
+//! para os agentes.
 use orquestrador_ui::widgets::{self as ui, Variante};
 use crate::tema::{self, cor};
 use gpui_kit::TestSupportExt;

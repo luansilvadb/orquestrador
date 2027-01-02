@@ -1,4 +1,4 @@
-//! O modo `--hook` do executável, sem janela, chamado pelos CLIs dos executores no fim de cada rodada.
+//! O modo `--hook` do executável, sem janela, chamado pelos CLIs dos agentes no fim de cada rodada.
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     match put(&Path::new(dir).join(format!("{}.json", unique())), &payload) {
         Ok(()) => 0,
-        // Vai para o log do CLI: sem o sinal, o app não vê o fim da rodada e o executor fica rodando.
+        // Vai para o log do CLI: sem o sinal, o app não vê o fim da rodada e o agente fica rodando.
         Err(e) => {
             eprintln!("orquestrador --hook: o sinal de fim de rodada não foi gravado em {dir}: {e}");
             1

@@ -114,7 +114,7 @@ impl Render for Bancada {
                     .child(self.nav(cx))
                     .when(self.lateral_visivel(), |d| d.child(self.lateral(cx)))
                     .child(self.centro(cx))
-                    .when(self.ativa.is_some(), |d| d.child(self.painel_orquestrador(window, cx))),
+                    .when(self.ativa.is_some(), |d| d.child(self.painel_coordenador(window, cx))),
             )
             .child(self.status_bar(cx))
             .children(dialogo)
@@ -340,7 +340,7 @@ impl Bancada {
                 .child(div().flex_none().opacity(0.7).child(icone(icone::PASTA, 14., texto)))
                 .child(div().flex_1().min_w_0().truncate().child(nome.clone()))
                 .when(ocupacao > 0, |d| {
-                    let dica: SharedString = format!("{ocupacao} executores ativos").into();
+                    let dica: SharedString = format!("{ocupacao} agentes ativos").into();
                     d.child(
                         div()
                             .id(SharedString::from(format!("ocupado-{}", aba.id)))

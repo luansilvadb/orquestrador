@@ -52,7 +52,12 @@ pub enum FalhaPrazo {
 
 /// Roda `cmd` com `entrada` na entrada padrão e um prazo para execução, escrita e drenagem dos pipes. Leitores e
 /// escritor correm em paralelo; no estouro, a árvore é encerrada e os bytes capturados voltam com `estourou`.
-pub fn saida_com_prazo(mut cmd: Command, entrada: &[u8], prazo: Duration) -> Result<Saida, FalhaPrazo> {
+pub fn saida_com_prazo(cmd: Command, entrada: &[u8], prazo: Duration) -> Result<Saida, FalhaPrazo> {
+    saida_ate(cmd, entrada, prazo, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`saida_com_prazo`] que também acaba, como no estouro do prazo, quando `parar` fica ligado.
+pub fn saida_ate(mut cmd: Command, entrada: &[u8], prazo: Duration, parar: &std::sync::atomic::AtomicBool) -> Result<Saida, FalhaPrazo> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
     let (mut child, job) = platform::spawn_com_prazo(&mut cmd).map_err(FalhaPrazo::Iniciar)?;
@@ -69,7 +74,7 @@ pub fn saida_com_prazo(mut cmd: Command, entrada: &[u8], prazo: Duration) -> Res
         // A espera começa curta, para o comando rápido voltar logo, e dobra até 10 ms.
         let mut espera = Duration::from_millis(1);
         let (status, estourou) = loop {
-            if started.elapsed() >= prazo {
+            if started.elapsed() >= prazo || parar.load(std::sync::atomic::Ordering::Relaxed) {
                 break (encerrar(&job, &mut child), true);
             }
             match child.try_wait() {

@@ -68,7 +68,7 @@ pub fn falha(texto: impl Into<SharedString>, cx: &mut App) {
     avisos::mostrar(Aviso::erro(texto, 7000), cx);
 }
 
-/// Recusa explicada (executor ativo, operação em andamento), por 4 s.
+/// Recusa explicada (agente ativo, operação em andamento), por 4 s.
 pub fn aviso(texto: impl Into<SharedString>, cx: &mut App) {
     avisos::mostrar(Aviso::alerta(texto, 4000), cx);
 }
@@ -82,7 +82,7 @@ pub fn sucesso(titulo: impl Into<SharedString>, descricao: &str, cx: &mut App) {
     avisos::mostrar(Aviso::sucesso(com_descricao(titulo.into(), descricao), 3000), cx);
 }
 
-pub const TRAVADO: &str = "Há executores trabalhando. Espere o lote terminar.";
+pub const TRAVADO: &str = "Há agentes trabalhando. Espere o lote terminar.";
 
 pub fn ultima_linha(t: &str) -> String {
     t.trim().lines().last().unwrap_or("").to_string()

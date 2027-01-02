@@ -798,7 +798,7 @@ fn minimizada_para_a_atualizacao_e_restaurar_retoma(cx: &mut TestAppContext) {
 /// Guarda o clipboard do usuário (os formatos em memória global) e devolve tudo ao sair, mesmo com o teste falhando.
 mod clipboard {
     use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_CLIPBOARD_NOT_OPEN, HWND};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
     };
@@ -826,10 +826,19 @@ mod clipboard {
 
     pub struct Guarda(pub Vec<(u32, Vec<u8>)>);
 
+    /// Logo depois de uma escrita, o `OpenClipboard` pode responder que abriu sem ter aberto, e a leitura sairia vazia.
+    fn aberto() -> bool {
+        // SAFETY: só consultam o estado do clipboard e o último erro desta thread.
+        unsafe {
+            SetLastError(0);
+            EnumClipboardFormats(0) != 0 || GetLastError() != ERROR_CLIPBOARD_NOT_OPEN
+        }
+    }
+
     fn abrir(janela: HWND) {
         for _ in 0..50 {
             // SAFETY: a janela é nula ou desta thread; `fechar` fecha.
-            if unsafe { OpenClipboard(janela) } != 0 {
+            if unsafe { OpenClipboard(janela) } != 0 && aberto() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

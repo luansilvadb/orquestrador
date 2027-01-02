@@ -1,5 +1,5 @@
 //! Faixa de abas com rolagem horizontal, comum às abas de projeto, de shell, de
-//! executores e do editor. Quem chama desenha cada aba; a faixa cuida do arrasto (começa depois de 4 px, as vizinhas abrem
+//! agentes e do editor. Quem chama desenha cada aba; a faixa cuida do arrasto (começa depois de 4 px, as vizinhas abrem
 //! espaço, rola sozinha na borda, Esc ou a janela perdendo o foco cancelam), da roda do mouse e de revelar a aba ativa.
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::{

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 pub const HISTORICO: usize = 10_000;
 /// O parser solta o lock a cada pedaço deste tamanho: um despejo grande não segura o desenho nem a digitação.
 const PEDACO: usize = 16 << 10;
-/// Tamanho de um executor antes de aparecer (`EXECUTOR_SIZE` do core).
-pub const TAMANHO_EXECUTOR: (u16, u16) = (110, 30);
+/// Tamanho de um agente antes de aparecer (`AGENTE_SIZE` do core).
+pub const TAMANHO_AGENTE: (u16, u16) = (110, 30);
 
 /// Projeto (`None` é o terminal sem projeto) e id do terminal: o mesmo id existe em projetos diferentes.
 pub type Chave = (Option<String>, String);
@@ -261,7 +261,7 @@ impl Registro {
         self.mapa().entry(chave.clone()).or_insert_with(|| Arc::new(Motor::novo(chave.clone(), colunas, linhas))).clone()
     }
 
-    /// Um terminal novo no lugar do anterior com a mesma chave (outra sessão do orquestrador).
+    /// Um terminal novo no lugar do anterior com a mesma chave (outra sessão do Coordenador).
     pub fn recriar(&self, chave: &Chave, colunas: u16, linhas: u16) -> Arc<Motor> {
         travar(&self.esquecidos).remove(chave);
         let motor = Arc::new(Motor::novo(chave.clone(), colunas, linhas));
@@ -287,7 +287,7 @@ impl Registro {
         if travar(&self.esquecidos).contains(&chave) {
             return;
         }
-        let (c, l) = if orquestrador_core::core::is_interactive(id) { (80, 24) } else { TAMANHO_EXECUTOR };
+        let (c, l) = if orquestrador_core::core::is_interactive(id) { (80, 24) } else { TAMANHO_AGENTE };
         let motor = self.motor(&chave, c, l);
         let (respostas, avisar) = motor.processar(bytes);
         for r in respostas {
@@ -329,13 +329,13 @@ mod testes {
     }
 
     #[test]
-    fn executor_nasce_no_tamanho_do_core_e_esquecido_nao_volta() {
+    fn agente_nasce_no_tamanho_do_core_e_esquecido_nao_volta() {
         let (registro, _avisos) = Registro::novo();
-        registro.receber(Some("p"), "exec-1", b"a");
-        assert_eq!(registro.obter(&chave(Some("p"), "exec-1")).unwrap().tamanho(), TAMANHO_EXECUTOR);
-        registro.remover(&chave(Some("p"), "exec-1"), true);
-        registro.receber(Some("p"), "exec-1", b"b");
-        assert!(registro.obter(&chave(Some("p"), "exec-1")).is_none());
+        registro.receber(Some("p"), "agente-1", b"a");
+        assert_eq!(registro.obter(&chave(Some("p"), "agente-1")).unwrap().tamanho(), TAMANHO_AGENTE);
+        registro.remover(&chave(Some("p"), "agente-1"), true);
+        registro.receber(Some("p"), "agente-1", b"b");
+        assert!(registro.obter(&chave(Some("p"), "agente-1")).is_none());
     }
 
     #[test]

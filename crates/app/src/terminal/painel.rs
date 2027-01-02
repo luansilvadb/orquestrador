@@ -1,8 +1,8 @@
 //! Os painéis de terminal (porte de terminal-screen.tsx, shell-panel.tsx e da parte de terminais do App.tsx): o
-//! Orquestrador à direita, com um executor por aba, e o painel Terminal embaixo, com uma aba por shell. Cada projeto tem o
+//! Coordenador à direita, com um agente por aba, e o painel Terminal embaixo, com uma aba por shell. Cada projeto tem o
 //! seu estado, e nenhum terminal é destruído ao trocar de tela ou de projeto.
 use super::escolha::{self, EventoEscolha, FormEscolha};
-use super::motor::{chave, Chave, TAMANHO_EXECUTOR};
+use super::motor::{chave, Chave, TAMANHO_AGENTE};
 use orquestrador_ui::widgets::{self as ui, Variante};
 use super::vista::{EventoVista, VistaTerminal};
 use super::colar::Cli;
@@ -16,7 +16,7 @@ use gpui_kit::{
     FontWeight, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use orquestrador_core::config::{Choice, Options};
-use orquestrador_core::core::ORCHESTRATOR;
+use orquestrador_core::core::COORDENADOR;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -25,10 +25,10 @@ use std::rc::Rc;
 /// Abaixo desta largura do painel Terminal a faixa de abas vira um seletor do terminal ativo (shell-panel.tsx).
 const LARGURA_COMPACTA: f32 = 460.;
 
-/// Até onde vai o título do executor na aba dele; inteiro, está na dica, na lista e no cabeçalho.
+/// Até onde vai o título do agente na aba dele; inteiro, está na dica, na lista e no cabeçalho.
 const LARGURA_TITULO: Pixels = px(150.);
 
-/// Estado do executor: rótulo, ícone e cor (a cor predefinida do Lobe UI, a mesma no Tag e no ícone da aba).
+/// Estado do agente: rótulo, ícone e cor (a cor predefinida do Lobe UI, a mesma no Tag e no ícone da aba).
 pub fn estado_info(estado: &str) -> (&'static str, &'static str, Hsla) {
     match estado {
         "awaiting-choice" => ("aguardando escolha", "icons/circle-question-mark.svg", gpui_kit::rgb(0xd89614).into()),
@@ -53,10 +53,10 @@ fn menor_livre(ocupado: impl Fn(usize) -> bool) -> usize {
     n
 }
 
-/// Texto da camada que cobre o terminal do executor, por estado.
+/// Texto da camada que cobre o terminal do agente, por estado.
 fn texto_da_capa(estado: &str) -> Option<&'static str> {
     match estado {
-        "awaiting-choice" => Some("Aguardando a escolha dos executores."),
+        "awaiting-choice" => Some("Aguardando a escolha dos agentes."),
         "queued" => Some("Na fila: começa automaticamente quando houver capacidade, sem ajuste manual."),
         _ => None,
     }
@@ -80,23 +80,23 @@ pub fn rotulo_da_escolha(c: &Choice) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Executor {
+pub struct Agente {
     pub id: String,
     pub titulo: String,
     pub estado: String,
     pub escolha: Option<Choice>,
-    /// O número exibido: o menor livre entre os executores abertos ao chegar.
+    /// O número exibido: o menor livre entre os agentes abertos ao chegar.
     pub n: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sobre {
     Inicio,
-    Executores,
+    Agentes,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Orquestrador {
+pub struct Coordenador {
     pub escolha: Option<Choice>,
     pub sobre: Option<Sobre>,
 }
@@ -113,11 +113,11 @@ pub struct Shell {
 
 #[derive(Default)]
 pub struct Projeto {
-    pub orquestrador: Option<Orquestrador>,
-    pub executores: Vec<Executor>,
-    pub escolha_executores: Option<Choice>,
+    pub coordenador: Option<Coordenador>,
+    pub agentes: Vec<Agente>,
+    pub escolha_agentes: Option<Choice>,
     pub aviso: String,
-    /// A aba escolhida no painel do Orquestrador; vazia é o orquestrador.
+    /// A aba escolhida no painel do Coordenador; vazia é o Coordenador.
     pub aba: String,
     pub opcoes: Option<Options>,
     pub sem_git: Option<&'static str>,
@@ -128,12 +128,12 @@ pub struct Projeto {
 }
 
 impl Projeto {
-    /// Aba de executor que sumiu volta para o orquestrador.
+    /// Aba de agente que sumiu volta para o Coordenador.
     pub fn aba_ativa(&self) -> String {
-        if self.executores.iter().any(|e| e.id == self.aba) {
+        if self.agentes.iter().any(|e| e.id == self.aba) {
             self.aba.clone()
         } else {
-            ORCHESTRATOR.to_string()
+            COORDENADOR.to_string()
         }
     }
 }
@@ -159,7 +159,7 @@ pub struct Terminais {
     pub abertura: Entity<super::portao::Abertura>,
     /// A janela, guardada na primeira ação com ela: o que chega do core (sem janela) abre o formulário e avisa erros por ela.
     janela: Option<gpui_kit::AnyWindowHandle>,
-    /// Giro dos executores rodando: o painel redesenha a cada passo, e o laço só existe enquanto há algum.
+    /// Giro dos agentes rodando: o painel redesenha a cada passo, e o laço só existe enquanto há algum.
     giro: Option<Task<()>>,
     _tarefas: Vec<Task<()>>,
 }
@@ -230,10 +230,10 @@ impl Terminais {
     }
 
     fn algum_rodando(&self) -> bool {
-        self.projetos.values().any(|p| p.executores.iter().any(|e| e.estado == "running"))
+        self.projetos.values().any(|p| p.agentes.iter().any(|e| e.estado == "running"))
     }
 
-    /// Liga o giro quando algum executor passa a rodar; o laço se desliga quando nenhum roda mais.
+    /// Liga o giro quando algum agente passa a rodar; o laço se desliga quando nenhum roda mais.
     fn girar(&mut self, cx: &mut Context<Self>) {
         if self.giro.is_some() || !self.algum_rodando() {
             return;
@@ -252,21 +252,21 @@ impl Terminais {
         self.projetos.entry(p.clone()).or_default()
     }
 
-    /// O projeto tem executores, rodando ou não.
-    pub fn tem_executores(&self, projeto: &Option<String>) -> bool {
-        self.projetos.get(projeto).is_some_and(|p| !p.executores.is_empty())
+    /// O projeto tem agentes, rodando ou não.
+    pub fn tem_agentes(&self, projeto: &Option<String>) -> bool {
+        self.projetos.get(projeto).is_some_and(|p| !p.agentes.is_empty())
     }
 
-    /// O orquestrador do projeto está aberto, com a CLI já escolhida.
-    pub fn orquestrador_aberto(&self, projeto: &Option<String>) -> bool {
-        self.projetos.get(projeto).and_then(|p| p.orquestrador.as_ref()).is_some_and(|o| o.escolha.is_some())
+    /// O Coordenador do projeto está aberto, com a CLI já escolhida.
+    pub fn coordenador_aberto(&self, projeto: &Option<String>) -> bool {
+        self.projetos.get(projeto).and_then(|p| p.coordenador.as_ref()).is_some_and(|o| o.escolha.is_some())
     }
 
     fn vista(&mut self, k: &Chave, escrevivel: bool, raiz: Option<String>, cx: &mut Context<Self>) -> Entity<VistaTerminal> {
         if let Some(v) = self.vistas.get(k) {
             return v.clone();
         }
-        let (c, l) = if escrevivel { (80, 24) } else { TAMANHO_EXECUTOR };
+        let (c, l) = if escrevivel { (80, 24) } else { TAMANHO_AGENTE };
         let motor = self.backend.terminais.motor(k, c, l);
         let (registro, projetos) = (self.backend.terminais.clone(), self.backend.projetos.clone());
         let v = cx.new(|cx| VistaTerminal::new(registro, projetos, motor, escrevivel, raiz, cx));
@@ -300,16 +300,16 @@ impl Terminais {
                 let id = texto("id");
                 let estado = texto("state");
                 let p = self.projeto(&projeto);
-                if p.orquestrador.is_none() || p.executores.iter().any(|e| e.id == id) {
+                if p.coordenador.is_none() || p.agentes.iter().any(|e| e.id == id) {
                     return;
                 }
-                let n = menor_livre(|n| p.executores.iter().any(|e| e.n == n));
-                p.executores.push(Executor { id: id.clone(), titulo: texto("title"), estado, escolha: escolha(), n });
-                // O executor nasce no tamanho do painel, como o TermHost escondido que já tem o tamanho do contêiner.
+                let n = menor_livre(|n| p.agentes.iter().any(|e| e.n == n));
+                p.agentes.push(Agente { id: id.clone(), titulo: texto("title"), estado, escolha: escolha(), n });
+                // O agente nasce no tamanho do painel, como o TermHost escondido que já tem o tamanho do contêiner.
                 let k = chave(projeto.as_deref(), &id);
                 let (tamanho, raiz) = self
                     .vistas
-                    .get(&chave(projeto.as_deref(), ORCHESTRATOR))
+                    .get(&chave(projeto.as_deref(), COORDENADOR))
                     .map(|v| (Some(v.read(cx).tamanho()), v.read(cx).raiz.clone()))
                     .unwrap_or_default();
                 let v = self.vista(&k, false, raiz, cx);
@@ -327,14 +327,14 @@ impl Terminais {
                 let estado = texto("state");
                 let k = chave(projeto.as_deref(), &id);
                 let p = self.projeto(&projeto);
-                let Some(i) = p.executores.iter().position(|e| e.id == id) else { return };
+                let Some(i) = p.agentes.iter().position(|e| e.id == id) else { return };
                 if finalizado(&estado) {
-                    // Executor que terminou fecha a própria aba; a resposta dele já seguiu para o orquestrador.
-                    p.executores.remove(i);
+                    // Agente que terminou fecha a própria aba; a resposta dele já seguiu para o Coordenador.
+                    p.agentes.remove(i);
                     self.largar_vista(&k, true);
                 } else {
-                    p.executores[i].estado.clone_from(&estado);
-                    p.executores[i].escolha = escolha();
+                    p.agentes[i].estado.clone_from(&estado);
+                    p.agentes[i].escolha = escolha();
                     if estado == "running" {
                         if let Some(v) = self.vistas.get(&k) {
                             v.update(cx, |v, cx| v.ligar(cx));
@@ -344,13 +344,13 @@ impl Terminais {
                 }
                 cx.notify();
             }
-            "orchestrator-exit" => {
+            "coordenador-exit" => {
                 let codigo = payload.get("code").and_then(Value::as_i64);
                 let aviso = match codigo {
-                    Some(c) => format!("O orquestrador terminou (código de saída {c})."),
-                    None => "O orquestrador terminou (sem código de saída).".into(),
+                    Some(c) => format!("O Coordenador terminou (código de saída {c})."),
+                    None => "O Coordenador terminou (sem código de saída).".into(),
                 };
-                self.reiniciar_orquestrador(&projeto, aviso, cx);
+                self.reiniciar_coordenador(&projeto, aviso, cx);
             }
             "shell-exit" => {
                 let id = texto("id");
@@ -362,13 +362,13 @@ impl Terminais {
         }
     }
 
-    fn reiniciar_orquestrador(&mut self, projeto: &Option<String>, aviso: String, cx: &mut Context<Self>) {
+    fn reiniciar_coordenador(&mut self, projeto: &Option<String>, aviso: String, cx: &mut Context<Self>) {
         let p = self.projeto(projeto);
-        let executores: Vec<String> = p.executores.drain(..).map(|e| e.id).collect();
-        p.orquestrador = None;
-        p.escolha_executores = None;
+        let agentes: Vec<String> = p.agentes.drain(..).map(|e| e.id).collect();
+        p.coordenador = None;
+        p.escolha_agentes = None;
         p.aviso = aviso;
-        for id in executores {
+        for id in agentes {
             self.largar_vista(&chave(projeto.as_deref(), &id), true);
         }
         if self.form.as_ref().is_some_and(|(fp, _, _)| fp == projeto) {
@@ -389,7 +389,7 @@ impl Terminais {
         cx.notify();
     }
 
-    // ---------- orquestrador ----------
+    // ---------- Coordenador ----------
 
     #[cfg(test)]
     pub fn form_aberto(&self) -> Option<gpui_kit::EntityId> {
@@ -400,13 +400,13 @@ impl Terminais {
         self.abertura.read(cx).pronto()
     }
 
-    pub fn abrir_orquestrador(&mut self, projeto: Option<String>, raiz: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn abrir_coordenador(&mut self, projeto: Option<String>, raiz: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pronto(cx) {
             return;
         }
         self.janela = Some(window.window_handle());
         let p = self.projeto(&projeto);
-        if p.orquestrador.is_some() || p.carregando {
+        if p.coordenador.is_some() || p.carregando {
             return;
         }
         p.carregando = true;
@@ -427,10 +427,10 @@ impl Terminais {
                     p.opcoes = Some(opcoes.clone());
                     p.aviso.clear();
                     p.sem_git = sem_git;
-                    p.orquestrador = Some(Orquestrador { escolha: None, sobre: Some(Sobre::Inicio) });
-                    p.aba = ORCHESTRATOR.into();
+                    p.coordenador = Some(Coordenador { escolha: None, sobre: Some(Sobre::Inicio) });
+                    p.aba = COORDENADOR.into();
                     // Sessão nova: terminal novo no lugar do anterior.
-                    let k = chave(projeto.as_deref(), ORCHESTRATOR);
+                    let k = chave(projeto.as_deref(), COORDENADOR);
                     let motor = this.backend.terminais.recriar(&k, 80, 24);
                     let v = this.vista(&k, true, raiz.clone(), cx);
                     v.update(cx, |v, cx| {
@@ -453,33 +453,33 @@ impl Terminais {
     fn abrir_form(&mut self, projeto: Option<String>, sobre: Sobre, window: &mut Window, cx: &mut Context<Self>) {
         let p = self.projeto(&projeto);
         let Some(opcoes) = p.opcoes.clone() else { return };
-        let aguardando = p.executores.iter().any(|e| e.estado == "awaiting-choice");
+        let aguardando = p.agentes.iter().any(|e| e.estado == "awaiting-choice");
         let (titulo, dicas, inicial, rotulo, cancelavel): (&str, Vec<SharedString>, Choice, &str, bool) = match sobre {
             Sobre::Inicio => {
                 let mut dicas: Vec<SharedString> = vec!["Só lê o projeto e delega. Você conversa com ele neste terminal.".into()];
                 if let Some(fix) = p.sem_git {
                     dicas.push(
-                        format!("Esta pasta não tem Git: o que os executores mudarem não fica registrado e não pode ser desfeito pelo Git. {fix}").into(),
+                        format!("Esta pasta não tem Git: o que os agentes mudarem não fica registrado e não pode ser desfeito pelo Git. {fix}").into(),
                     );
                 }
-                ("Orquestrador", dicas, opcoes.last.orchestrator.clone(), "Abrir terminal", true)
+                ("Coordenador", dicas, opcoes.last.coordenador.clone(), "Abrir terminal", true)
             }
-            Sobre::Executores if aguardando => (
-                "Escolha dos executores",
-                vec!["Vale para este e para os próximos executores enquanto o orquestrador estiver aberto.".into()],
-                p.escolha_executores.clone().unwrap_or(opcoes.last.executor.clone()),
-                "Usar nos executores",
+            Sobre::Agentes if aguardando => (
+                "Escolha dos agentes",
+                vec!["Vale para este e para os próximos agentes enquanto o Coordenador estiver aberto.".into()],
+                p.escolha_agentes.clone().unwrap_or(opcoes.last.agente.clone()),
+                "Usar nos agentes",
                 false,
             ),
-            Sobre::Executores => (
-                "Executores",
-                vec!["Ferramenta, modelo e esforço dos próximos executores. Os que já estão rodando não mudam.".into()],
-                p.escolha_executores.clone().unwrap_or(opcoes.last.executor.clone()),
-                "Usar nos executores",
+            Sobre::Agentes => (
+                "Agentes",
+                vec!["Ferramenta, modelo e esforço dos próximos agentes. Os que já estão rodando não mudam.".into()],
+                p.escolha_agentes.clone().unwrap_or(opcoes.last.agente.clone()),
+                "Usar nos agentes",
                 true,
             ),
         };
-        if let Some(o) = p.orquestrador.as_mut() {
+        if let Some(o) = p.coordenador.as_mut() {
             o.sobre = Some(sobre);
         }
         let form = cx.new(|cx| FormEscolha::new(titulo, dicas, opcoes, &inicial, rotulo, cancelavel, cx));
@@ -496,11 +496,11 @@ impl Terminais {
 
     fn fechar_form(&mut self, projeto: &Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
-        if let Some(o) = self.projeto(projeto).orquestrador.as_mut() {
+        if let Some(o) = self.projeto(projeto).coordenador.as_mut() {
             o.sobre = None;
         }
-        // O foco não volta ao botão que abriu: vai ao terminal do orquestrador.
-        self.focar(&chave(projeto.as_deref(), ORCHESTRATOR), window, cx);
+        // O foco não volta ao botão que abriu: vai ao terminal do Coordenador.
+        self.focar(&chave(projeto.as_deref(), COORDENADOR), window, cx);
         cx.notify();
     }
 
@@ -508,10 +508,10 @@ impl Terminais {
         match sobre {
             Sobre::Inicio => {
                 self.form = None;
-                self.reiniciar_orquestrador(&projeto, String::new(), cx);
-                self.largar_vista(&chave(projeto.as_deref(), ORCHESTRATOR), false);
+                self.reiniciar_coordenador(&projeto, String::new(), cx);
+                self.largar_vista(&chave(projeto.as_deref(), COORDENADOR), false);
             }
-            Sobre::Executores => self.fechar_form(&projeto, window, cx),
+            Sobre::Agentes => self.fechar_form(&projeto, window, cx),
         }
     }
 
@@ -521,13 +521,13 @@ impl Terminais {
     ) {
         let projetos = self.backend.projetos.clone();
         let Some(id) = projeto.clone() else { return };
-        let k = chave(projeto.as_deref(), ORCHESTRATOR);
+        let k = chave(projeto.as_deref(), COORDENADOR);
         let tamanho = self.vistas.get(&k).map(|v| v.read(cx).tamanho()).unwrap_or((80, 24));
         let c = escolha.clone();
         let tarefa = cx.background_spawn(async move {
             match sobre {
-                Sobre::Inicio => projetos.core(&id)?.start_orchestrator(c, tamanho.0, tamanho.1),
-                Sobre::Executores => projetos.set_executor_choice(&id, c),
+                Sobre::Inicio => projetos.core(&id)?.abrir_coordenador(c, tamanho.0, tamanho.1),
+                Sobre::Agentes => projetos.gravar_escolha_dos_agentes(&id, c),
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -537,7 +537,7 @@ impl Terminais {
                 Ok(()) => {
                     match sobre {
                         Sobre::Inicio => {
-                            if let Some(o) = this.projeto(&projeto).orquestrador.as_mut() {
+                            if let Some(o) = this.projeto(&projeto).coordenador.as_mut() {
                                 o.escolha = Some(escolha.clone());
                             }
                             if let Some(v) = this.vistas.get(&k) {
@@ -547,7 +547,7 @@ impl Terminais {
                                 });
                             }
                         }
-                        Sobre::Executores => this.projeto(&projeto).escolha_executores = Some(escolha.clone()),
+                        Sobre::Agentes => this.projeto(&projeto).escolha_agentes = Some(escolha.clone()),
                     }
                     this.fechar_form(&projeto, window, cx);
                 }
@@ -556,7 +556,7 @@ impl Terminais {
         .detach();
     }
 
-    fn configurar_executores(&mut self, projeto: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn configurar_agentes(&mut self, projeto: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.is_some() {
             return;
         }
@@ -568,7 +568,7 @@ impl Terminais {
                 if let Ok(o) = opcoes {
                     this.projeto(&projeto).opcoes = Some(o);
                 }
-                this.abrir_form(projeto.clone(), Sobre::Executores, window, cx);
+                this.abrir_form(projeto.clone(), Sobre::Agentes, window, cx);
             });
         })
         .detach();
@@ -576,8 +576,8 @@ impl Terminais {
 
     fn escolher_aba(&mut self, projeto: &Option<String>, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.projeto(projeto).aba.clone_from(&id);
-        if id == ORCHESTRATOR {
-            self.focar(&chave(projeto.as_deref(), ORCHESTRATOR), window, cx);
+        if id == COORDENADOR {
+            self.focar(&chave(projeto.as_deref(), COORDENADOR), window, cx);
         }
         self.lista_orq.fechar();
         cx.notify();
@@ -602,11 +602,11 @@ impl Terminais {
         self.vistas.values().any(|v| v.read(cx).foco.is_focused(window))
     }
 
-    /// Cola o caminho absoluto no rascunho do orquestrador, sem Enter ("Adicionar ao Chat" da árvore). `false` sem
-    /// orquestrador aberto.
-    pub fn colar_no_orquestrador(&mut self, projeto: Option<String>, caminho: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let k = chave(projeto.as_deref(), ORCHESTRATOR);
-        let aberto = self.orquestrador_aberto(&projeto);
+    /// Cola o caminho absoluto no rascunho do Coordenador, sem Enter ("Adicionar ao Chat" da árvore). `false` sem
+    /// Coordenador aberto.
+    pub fn colar_no_coordenador(&mut self, projeto: Option<String>, caminho: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let k = chave(projeto.as_deref(), COORDENADOR);
+        let aberto = self.coordenador_aberto(&projeto);
         match self.vistas.get(&k).cloned() {
             Some(v) if aberto => {
                 v.update(cx, |v, cx| v.colar_caminhos(vec![caminho], window, cx));
@@ -777,7 +777,7 @@ impl Terminais {
     /// Visibilidade de todos os terminais: só a aba ativa do projeto ativo, com o painel aberto, aparece.
     pub fn marcar_visiveis(&mut self, ativo: &Option<String>, painel_terminal: bool, cx: &mut Context<Self>) {
         let p = self.projetos.get(ativo);
-        let orq = p.filter(|p| p.orquestrador.is_some()).map(|p| chave(ativo.as_deref(), &p.aba_ativa()));
+        let orq = p.filter(|p| p.coordenador.is_some()).map(|p| chave(ativo.as_deref(), &p.aba_ativa()));
         let shell = p.filter(|_| painel_terminal).map(|p| chave(ativo.as_deref(), &p.shell_ativa));
         for (k, v) in &self.vistas {
             let visivel = Some(k) == orq.as_ref() || Some(k) == shell.as_ref();
@@ -788,7 +788,7 @@ impl Terminais {
     }
 }
 
-/// O que falta para o Git registrar o que os executores mudarem (o `NO_GIT_FIX` do App.tsx).
+/// O que falta para o Git registrar o que os agentes mudarem (o `NO_GIT_FIX` do App.tsx).
 fn sem_git(pasta: &std::path::Path) -> Option<&'static str> {
     use orquestrador_core::ide::git;
     match git::estado(pasta).ok()? {
@@ -839,48 +839,48 @@ impl Terminais {
         }
     }
 
-    /// O painel do Orquestrador (sem o contêiner nem a alça, que ficam em paineis.rs).
-    pub fn painel_orquestrador(
+    /// O painel do Coordenador (sem o contêiner nem a alça, que ficam em paineis.rs).
+    pub fn painel_coordenador(
         &mut self, projeto: Option<String>, raiz: Option<String>, window: &mut Window, cx: &mut Context<Self>,
     ) -> AnyElement {
         self.projeto(&projeto);
         let p = &self.projetos[&projeto];
         let ativa = p.aba_ativa();
-        let orq = p.orquestrador.clone();
-        let mut executores = p.executores.clone();
-        // Quem espera fica no fim, atrás do revisor de um lote que já rodou.
-        executores.sort_by_key(|e| e.estado == "queued");
-        let escolha_exec = p.escolha_executores.clone();
+        let orq = p.coordenador.clone();
+        let mut agentes = p.agentes.clone();
+        // Quem espera fica no fim, atrás do revisor de um commit.
+        agentes.sort_by_key(|e| e.estado == "queued");
+        let escolha_exec = p.escolha_agentes.clone();
         let aviso = p.aviso.clone();
         let carregando = p.carregando;
-        let aguardando = executores.iter().any(|e| e.estado == "awaiting-choice");
-        // Executor aguardando escolha: a janela dele é a única e não fecha sem confirmar.
-        if aguardando && orq.as_ref().is_some_and(|o| o.sobre != Some(Sobre::Executores)) && self.form.is_none() {
+        let aguardando = agentes.iter().any(|e| e.estado == "awaiting-choice");
+        // Agente aguardando escolha: a janela dele é a única e não fecha sem confirmar.
+        if aguardando && orq.as_ref().is_some_and(|o| o.sobre != Some(Sobre::Agentes)) && self.form.is_none() {
             let projeto = projeto.clone();
             let this = cx.entity().downgrade();
             let janela = self.janela;
             cx.defer(move |cx| {
                 if let Some(janela) = janela.or_else(|| cx.active_window()) {
-                    let _ = janela.update(cx, |_, window, cx| this.update(cx, |t, cx| t.configurar_executores(projeto, window, cx)));
+                    let _ = janela.update(cx, |_, window, cx| this.update(cx, |t, cx| t.configurar_agentes(projeto, window, cx)));
                 }
             });
         }
-        let no = executores.iter().find(|e| e.id == ativa).cloned();
+        let no = agentes.iter().find(|e| e.id == ativa).cloned();
         let icone_orq = orq.as_ref().and_then(|o| o.escolha.as_ref()).map(|c| icone_da_ferramenta(&c.tool)).unwrap_or(crate::recursos::icone::TERMINAL);
 
         // Faixa de abas.
         let p1 = projeto.clone();
         let mut abas = vec![Aba::new(
-            ORCHESTRATOR,
-            aba("aba-orquestrador", ativa == ORCHESTRATOR)
+            COORDENADOR,
+            aba("aba-coordenador", ativa == COORDENADOR)
                 .px(px(12.))
-                .on_click(cx.listener(move |this, _, window, cx| this.escolher_aba(&p1, ORCHESTRATOR.into(), window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.escolher_aba(&p1, COORDENADOR.into(), window, cx)))
                 .child(ui::icone(icone_orq, 14., cor::text_primary()))
-                .child("Orquestrador")
+                .child("Coordenador")
                 .test_support(),
         )];
         if orq.is_some() {
-            for e in &executores {
+            for e in &agentes {
                 let (rotulo, icone, cor_estado) = estado_info(&e.estado);
                 let pe = projeto.clone();
                 let id = e.id.clone();
@@ -888,7 +888,7 @@ impl Terminais {
                     e.id.clone(),
                     aba(SharedString::from(format!("aba-{}", e.id)), ativa == e.id)
                         .px(px(12.))
-                        .tooltip_texto(format!("Executor #{}, {}: {}", e.n, rotulo, e.titulo))
+                        .tooltip_texto(format!("Agente #{}, {}: {}", e.n, rotulo, e.titulo))
                         .on_click(cx.listener(move |this, _, window, cx| this.escolher_aba(&pe, id.clone(), window, cx)))
                         .child(ui::icone_estado(&e.estado, icone, 14., cor_estado))
                         .child(format!("#{}", e.n))
@@ -897,24 +897,24 @@ impl Terminais {
                 ));
             }
         }
-        let abas = FaixaAbas::new("faixa-orquestrador", &self.faixa_orq)
+        let abas = FaixaAbas::new("faixa-coordenador", &self.faixa_orq)
             .flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .abas(abas)
             .ativa(Some(ativa.clone()));
-        let mostrar_lista = orq.is_some() && !executores.is_empty();
+        let mostrar_lista = orq.is_some() && !agentes.is_empty();
         let mut itens = vec![{
             let p = projeto.clone();
             ItemLista::new(
-                ORCHESTRATOR,
+                COORDENADOR,
                 ui::icone(icone_orq, 14., cor::text_primary()),
-                "Orquestrador",
-                Self::acao(cx, move |t, w, cx| t.escolher_aba(&p, ORCHESTRATOR.into(), w, cx)),
+                "Coordenador",
+                Self::acao(cx, move |t, w, cx| t.escolher_aba(&p, COORDENADOR.into(), w, cx)),
             )
         }];
-        for e in &executores {
+        for e in &agentes {
             let (rotulo, icone, cor_estado) = estado_info(&e.estado);
             let (p, id) = (projeto.clone(), e.id.clone());
             itens.push(
@@ -928,13 +928,13 @@ impl Terminais {
             );
         }
         let faixa_el = faixa().child(abas).when(mostrar_lista, |d| {
-            d.child(ListaAbas::new("lista-orquestrador", &self.lista_orq, itens).ativa(ativa.clone()))
+            d.child(ListaAbas::new("lista-coordenador", &self.lista_orq, itens).ativa(ativa.clone()))
         });
 
         // Cabeçalho da aba ativa.
         let cabecalho = orq.as_ref().map(|o| {
             let base = div()
-                .id("cabecalho-orquestrador")
+                .id("cabecalho-coordenador")
                 .flex()
                 .items_center()
                 .flex_none()
@@ -974,21 +974,21 @@ impl Terminais {
                     let pp = projeto.clone();
                     base.when_some(o.escolha.clone(), |d, c| {
                         d.child(texto_da_escolha(&c, false)).child(
-                            ui::botao_pequeno("configurar-executores")
+                            ui::botao_pequeno("configurar-agentes")
                                 .ml_auto()
                                 .tooltip_texto(match &escolha_exec {
-                                    Some(e) => format!("Executores: {}. Escolha dos executores; a troca vale para os próximos", rotulo_da_escolha(e)),
-                                    None => "Configurar executores; a escolha vale para os próximos".into(),
+                                    Some(e) => format!("Agentes: {}. Escolha dos agentes; a troca vale para os próximos", rotulo_da_escolha(e)),
+                                    None => "Configurar agentes; a escolha vale para os próximos".into(),
                                 })
                                 .child(ui::icone("icons/sliders-horizontal.svg", 14., cor::text_primary()))
                                 .map(|b| match &escolha_exec {
                                     Some(e) => b
-                                        .child("Executores")
+                                        .child("Agentes")
                                         .child(ui::icone(icone_da_ferramenta(&e.tool), 14., cor::text_primary()))
                                         .child(escolha::nome_da_ferramenta(&e.tool).to_string()),
-                                    None => b.child("Configurar executores"),
+                                    None => b.child("Configurar agentes"),
                                 })
-                                .on_click(cx.listener(move |this, _, window, cx| this.configurar_executores(pp.clone(), window, cx))),
+                                .on_click(cx.listener(move |this, _, window, cx| this.configurar_agentes(pp.clone(), window, cx))),
                         )
                     })
                 }
@@ -996,10 +996,10 @@ impl Terminais {
         });
 
         // Área do terminal.
-        let mut area = div().id("area-orquestrador").relative().flex_1().min_h_0().overflow_hidden().bg(cor::terminal_black());
+        let mut area = div().id("area-coordenador").relative().flex_1().min_h_0().overflow_hidden().bg(cor::terminal_black());
         if orq.is_some() {
             let k = chave(projeto.as_deref(), &ativa);
-            let v = self.vista(&k, ativa == ORCHESTRATOR, raiz.clone(), cx);
+            let v = self.vista(&k, ativa == COORDENADOR, raiz.clone(), cx);
             area = area.child(div().absolute().inset_0().child(v));
             if let Some(texto) = no.as_ref().and_then(|n| texto_da_capa(&n.estado)) {
                 area = area.child(
@@ -1035,25 +1035,25 @@ impl Terminais {
                         .when(!aviso.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .id("aviso-orquestrador")
+                                    .id("aviso-coordenador")
                                     .px(px(12.))
                                     .py(px(6.))
                                     .rounded(tema::RAIO_SM)
                                     .border_1()
                                     .border_color(cor::hairline())
                                     .bg(cor::panel_black())
-                                    .child(orquestrador_ui::widgets::texto_pretty("aviso-orquestrador-texto", aviso.clone(), tema::TEXTO_BODY, window, cx)),
+                                    .child(orquestrador_ui::widgets::texto_pretty("aviso-coordenador-texto", aviso.clone(), tema::TEXTO_BODY, window, cx)),
                             )
                         })
                         .child(
                             ui::botao("abrir-terminal", "Abrir terminal", Variante::Primario, carregando)
-                                .on_click(cx.listener(move |this, _, window, cx| this.abrir_orquestrador(pp.clone(), rr.clone(), window, cx)))
+                                .on_click(cx.listener(move |this, _, window, cx| this.abrir_coordenador(pp.clone(), rr.clone(), window, cx)))
                                 .test_support(),
                         )
                         .child(
                             orquestrador_ui::widgets::texto_pretty(
-                                "orquestrador-dica",
-                                "Abre o orquestrador, com quem você conversa. Os executores aparecem em abas quando ele delega.",
+                                "coordenador-dica",
+                                "Abre o Coordenador, com quem você conversa. Os agentes aparecem em abas quando ele delega.",
                                 tema::TEXTO_LABEL,
                                 window,
                                 cx,

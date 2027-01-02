@@ -35,7 +35,7 @@ pub fn write_to(writer: &Writer, data: &[u8]) {
 /// uma tecla não espera nada); só o que chega logo depois de um envio é agrupado, até o intervalo fechar, para uma saída
 /// contínua não virar uma mensagem de IPC por leitura.
 pub const INTERACTIVE_GAP: Duration = Duration::from_millis(4);
-/// Executor: ninguém digita nele, então agrupa por ~2 quadros. Com N executores em paralelo, a interface recebe 30 mensagens/s
+/// Agente: ninguém digita nele, então agrupa por ~2 quadros. Com N agentes em paralelo, a interface recebe 30 mensagens/s
 /// de cada um em vez de 250.
 pub const READ_ONLY_GAP: Duration = Duration::from_millis(32);
 /// Teto de um envio agrupado.
@@ -79,7 +79,7 @@ impl Term {
         let killer = child.clone_killer();
         // Medido: o ConPTY abre pedindo a posição do cursor (ESC[6n) e o CLI não desenha nada
         // enquanto ninguém responde. Quem responde é o app, porque o teclado do frontend não
-        // chega aos executores e o bloco pode nem estar montado; o pedido é tirado da saída para
+        // chega aos agentes e o bloco pode nem estar montado; o pedido é tirado da saída para
         // o xterm não responder de novo.
         const QUERY: &[u8] = b"\x1b[6n";
         let _ = writer.write_all(b"\x1b[1;1R");

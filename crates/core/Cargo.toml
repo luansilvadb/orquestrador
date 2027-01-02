@@ -24,7 +24,7 @@ tree-sitter-typescript = "0.23.2"
 sha2 = "0.11"
 # Respostas HTTP de mídia com Range (`ide::files::serve_stream`).
 http = "1"
-# O texto da tela de um executor, para o orquestrador ver (`core/tela.rs`); a mesma do app.
+# O texto da tela de um agente, para o Coordenador ver (`core/tela.rs`); a mesma do app.
 alacritty_terminal = "0.26"
 # As chamadas ao Windows ficam em `src/platform/windows.rs`.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemServices", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

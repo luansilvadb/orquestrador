@@ -78,7 +78,7 @@ pub struct Bancada {
     pub foco: FocusHandle,
     /// Arrasto e rolagem da faixa de abas de projeto (moldura.rs).
     pub abas_ui: orquestrador_ui::EstadoFaixa,
-    /// Orquestrador, executores e shells de cada projeto (terminal/painel.rs).
+    /// Orquestrador, agentes e shells de cada projeto (terminal/painel.rs).
     pub terminais: Entity<Terminais>,
     /// Os anéis de uso no rodapé da navegação (uso.rs). A bancada não o observa: ele redesenha por conta própria.
     pub uso: Entity<PainelUso>,
@@ -214,13 +214,13 @@ impl Bancada {
         self.ativa.is_some() || self.vista.lateral_aberta
     }
 
-    /// Executores ativos (rodando ou na fila) do projeto: o ponto na aba.
+    /// Agentes ativos (rodando ou na fila) do projeto: o ponto na aba.
     pub fn ocupacao(&self, id: &str, cx: &App) -> usize {
         self.terminais
             .read(cx)
             .projetos
             .get(&Some(id.to_string()))
-            .map_or(0, |p| p.executores.iter().filter(|e| !finalizado(&e.estado)).count())
+            .map_or(0, |p| p.agentes.iter().filter(|e| !finalizado(&e.estado)).count())
     }
 
     fn restaurar(&mut self, abertas: Vec<String>, ativa: Option<String>, iniciais: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -263,11 +263,11 @@ impl Bancada {
             Evento::Core { nome, payload } => {
                 self.terminais.update(cx, |t, cx| t.receber(&nome, &payload, cx));
                 let projeto = payload.get("project").and_then(|v| v.as_str());
-                // Executor que terminou, lote que entrou na pasta e orquestrador que saiu podem ter mexido no repositório.
+                // Agente que terminou, lote que entrou na pasta e Coordenador que saiu podem ter mexido no repositório.
                 let terminou = match nome.as_str() {
                     "esteira" => true,
                     "node-state" => payload.get("state").and_then(|v| v.as_str()).is_some_and(finalizado),
-                    "orchestrator-exit" => true,
+                    "coordenador-exit" => true,
                     _ => false,
                 };
                 if let (true, Some(p)) = (terminou, projeto) {

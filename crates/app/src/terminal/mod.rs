@@ -1,4 +1,4 @@
-//! Terminais: o motor (estado em Rust de cada terminal), o desenho, os painéis do Orquestrador e do Terminal.
+//! Terminais: o motor (estado em Rust de cada terminal), o desenho, os painéis do Coordenador e do Terminal.
 pub mod colar;
 pub mod cores;
 pub mod links;

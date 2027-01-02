@@ -91,7 +91,7 @@ pub fn montar_com_leitores(
     })
 }
 
-/// Bancada sem janela: com o Terminal aberto e desenhado, shells de verdade rodariam fora do executor de teste.
+/// Bancada sem janela: com o Terminal aberto e desenhado, shells de verdade rodariam fora do agente de teste.
 pub fn bancada_sem_janela(cx: &mut TestAppContext, tmp: &Tmp) -> Entity<Bancada> {
     let (backend, eventos) = backend(cx, tmp, exes_padrao(tmp), leitores_mudos());
     cx.update(|cx| cx.new(|cx| Bancada::new(backend, eventos, Vec::new(), cx)))

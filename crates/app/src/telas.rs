@@ -35,7 +35,7 @@ struct Aplicado {
     arquivos: bool,
     git: bool,
     saude: bool,
-    /// Executores vivos: receber e trocar de branch esperam.
+    /// Agentes vivos: receber e trocar de branch esperam.
     travado: bool,
     chat: bool,
 }
@@ -482,9 +482,9 @@ impl Bancada {
             EventoArvore::AdicionarAoChat(caminho) => {
                 let abs = absoluto(&raiz, &caminho).to_string_lossy().into_owned();
                 let projeto = Some(p.to_string());
-                let ok = self.terminais.update(cx, |t, cx| t.colar_no_orquestrador(projeto, abs, window, cx));
+                let ok = self.terminais.update(cx, |t, cx| t.colar_no_coordenador(projeto, abs, window, cx));
                 if !ok {
-                    avisos::mostrar(Aviso::erro("O Orquestrador não está aberto.", 7000), cx);
+                    avisos::mostrar(Aviso::erro("O Coordenador não está aberto.", 7000), cx);
                 }
             }
             EventoArvore::HistoricoGit(caminho) => {
@@ -710,7 +710,7 @@ impl Bancada {
         }
     }
 
-    /// Repassa às telas o que depende da bancada: projeto à vista, tela da lateral, executores e orquestrador.
+    /// Repassa às telas o que depende da bancada: projeto à vista, tela da lateral, agentes e Coordenador.
     pub(crate) fn aplicar_telas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Cada um mexe só nas vistas do próprio projeto: fica para depois do laço, que segura `telas`.
         let mut trocaram = Vec::new();
@@ -724,8 +724,8 @@ impl Bancada {
                 arquivos: na_rota(Rota::Arquivos),
                 git: na_rota(Rota::Git),
                 saude: na_rota(Rota::Saude),
-                travado: terminais.tem_executores(&p),
-                chat: terminais.orquestrador_aberto(&p),
+                travado: terminais.tem_agentes(&p),
+                chat: terminais.coordenador_aberto(&p),
             };
             if t.aplicar(novo, window, cx) {
                 trocaram.push(id.clone());
@@ -768,7 +768,7 @@ impl Bancada {
         cx.notify();
     }
 
-    /// Executor terminou ou o orquestrador mudou: a tela Git relê o status já.
+    /// Agente terminou ou o Coordenador mudou: a tela Git relê o status já.
     pub(crate) fn cutucar_git(&self, projeto: &str, cx: &mut Context<Self>) {
         if let Some(t) = self.telas.get(projeto) {
             t.git.read(cx).cutucar();
@@ -829,9 +829,9 @@ impl Bancada {
     /// Sincronizar da barra de status: recebe e, havendo commits a enviar, envia (o `sync` do App.tsx).
     pub(crate) fn sincronizar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.ativa.clone() else { return };
-        let ocupado = self.terminais.read(cx).tem_executores(&Some(id.clone()));
+        let ocupado = self.terminais.read(cx).tem_agentes(&Some(id.clone()));
         if ocupado {
-            avisos::mostrar(Aviso::alerta("Há executores trabalhando. Espere o lote terminar.", 4000), cx);
+            avisos::mostrar(Aviso::alerta("Há agentes trabalhando. Espere o lote terminar.", 4000), cx);
             return;
         }
         let Some(t) = self.telas.get_mut(&id) else { return };

@@ -26,7 +26,7 @@ Métodos para a bancada:
 | `definir_aberto(Option<String>, cx)` | arquivo da aba ativa: marcado sem seleção; trocar limpa a seleção |
 | `definir_sujos(Vec<String>)` | arquivos com rascunho: o diálogo de excluir avisa |
 | `definir_abas(Vec<String>)` | arquivos com aba: mover ou colar por cima é recusado antes do disco |
-| `definir_chat(bool)` | Orquestrador rodando: "Adicionar ao Chat" habilitado |
+| `definir_chat(bool)` | Coordenador rodando: "Adicionar ao Chat" habilitado |
 | `definir_historico(bool)` | modo `repo`: o menu ganha "Histórico Git" |
 | `definir_ativa(bool, cx)` | tela à vista: liga a atualização periódica |
 | `revelar(caminho, window, cx)` | abre as pastas, seleciona e rola até o arquivo |
@@ -39,7 +39,7 @@ Métodos para a bancada:
 | `Abrir { caminho, fixo, ao_lado }` | abre no editor: `fixo` falso é a prévia; `ao_lado`, na área da direita |
 | `PreCarregar(caminho)` | pode ler o arquivo antes do clique terminar |
 | `AbrirNoTerminal(dir)` | shell na pasta |
-| `AdicionarAoChat(caminho)` | cola o caminho no rascunho do Orquestrador |
+| `AdicionarAoChat(caminho)` | cola o caminho no rascunho do Coordenador |
 | `HistoricoGit(caminho)` | abre o histórico na tela Git |
 | `Pesquisar(dir)` | vai à pesquisa com a pasta no incluir ("" é o projeto) |
 | `Renomeado { de, para }` | troca o prefixo das abas e dos rascunhos |

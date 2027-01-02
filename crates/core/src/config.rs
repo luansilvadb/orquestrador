@@ -54,13 +54,16 @@ impl Choice {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
-    pub orchestrator: Choice,
-    pub executor: Choice,
+    /// Os `alias` são os nomes até a 0.8: a escolha gravada continua valendo.
+    #[serde(alias = "orchestrator")]
+    pub coordenador: Choice,
+    #[serde(alias = "executor")]
+    pub agente: Choice,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { orchestrator: Choice::new("codex", "", ""), executor: Choice::new("claude", "", "") }
+        Self { coordenador: Choice::new("codex", "", ""), agente: Choice::new("claude", "", "") }
     }
 }
 
@@ -106,7 +109,7 @@ pub fn config_path() -> Option<PathBuf> {
 /// O arquivo é lido como `Config` (ver o derive): chave que falta vale o padrão do que ela cobre. Forma errada é
 /// erro, sem cair no padrão: papel sem `tool`, valor `null` ou arquivo que não é objeto. Sem arquivo, os padrões.
 /// Arquivo ilegível ou resultado inválido é erro, com o motivo: não há fallback. Uma chave `maxParallel` de versões
-/// antigas é ignorada: o teto de executores é automático (ver `capacity`).
+/// antigas é ignorada: o teto de agentes é automático (ver `capacity`).
 pub fn read(path: &Path) -> Result<Config, String> {
     let cfg = if path.is_file() {
         let unreadable = |e: String| format!("Configuração inválida (JSON ilegível) em {}: {e}", path.display());
@@ -116,7 +119,7 @@ pub fn read(path: &Path) -> Result<Config, String> {
         Config::default()
     };
     let errors: Vec<String> =
-        [check_role("orchestrator", &cfg.orchestrator), check_role("executor", &cfg.executor)].concat();
+        [check_role("coordenador", &cfg.coordenador), check_role("agente", &cfg.agente)].concat();
     if errors.is_empty() { Ok(cfg) } else { Err(invalid(path, &errors.join("; "))) }
 }
 
@@ -278,6 +281,15 @@ mod tests {
     const CLIENTES_CONCORRENTES: usize = 8;
     const PRAZO_TESTE: Duration = Duration::from_secs(10);
 
+    /// O `config.json` gravado até a 0.8, com os nomes de antes, continua valendo.
+    #[test]
+    fn a_escolha_gravada_com_os_nomes_antigos_continua_valendo() {
+        let antigo = r#"{"orchestrator":{"tool":"codex","model":"m1","effort":"max"},"executor":{"tool":"claude","model":"m2","effort":"low"}}"#;
+        let lido: Config = serde_json::from_str(antigo).unwrap();
+        assert_eq!(lido, Config { coordenador: Choice::new("codex", "m1", "max"), agente: Choice::new("claude", "m2", "low") });
+        assert_eq!(serde_json::from_str::<Config>(&serde_json::to_string(&lido).unwrap()).unwrap(), lido);
+    }
+
     fn lista_teste() -> Vec<ModelOption> {
         vec![ModelOption { name: "gpt-test".into(), efforts: vec!["low".into(), "high".into()] }]
     }
@@ -340,16 +352,16 @@ mod tests {
         let (_tmp, path) = temp("none");
         let cfg = read(&path).unwrap();
         assert_eq!(cfg, Config::default());
-        assert_eq!((cfg.orchestrator.tool.as_str(), cfg.executor.tool.as_str()), ("codex", "claude"));
+        assert_eq!((cfg.coordenador.tool.as_str(), cfg.agente.tool.as_str()), ("codex", "claude"));
     }
 
     #[test]
     fn arquivo_sobrepoe_os_padroes_e_volta_igual_depois_de_salvo() {
         let (tmp, path) = temp("over");
-        std::fs::write(&path, r#"{"orchestrator":{"tool":"claude","model":"opus","effort":"high"}}"#).unwrap();
+        std::fs::write(&path, r#"{"coordenador":{"tool":"claude","model":"opus","effort":"high"}}"#).unwrap();
         let cfg = read(&path).unwrap();
-        assert_eq!(cfg.orchestrator, Choice::new("claude", "opus", "high"));
-        assert_eq!(cfg.executor, Choice::new("claude", "", ""));
+        assert_eq!(cfg.coordenador, Choice::new("claude", "opus", "high"));
+        assert_eq!(cfg.agente, Choice::new("claude", "", ""));
         save(&path, &cfg).unwrap();
         assert_eq!(read(&path).unwrap(), cfg);
         assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 1);
@@ -362,7 +374,7 @@ mod tests {
         let (tmp, path) = temp("preso");
         save(&path, &Config::default()).unwrap();
         let arquivo = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap(); // Só FILE_SHARE_READ.
-        let cfg = Config { orchestrator: Choice::new("codex", "gpt-5.5", "high"), ..Config::default() };
+        let cfg = Config { coordenador: Choice::new("codex", "gpt-5.5", "high"), ..Config::default() };
         let liberar = thread::spawn(move || {
             thread::sleep(Duration::from_millis(300));
             drop(arquivo);
@@ -380,10 +392,10 @@ mod tests {
     fn maxparallel_antigo_e_ignorado_e_nao_e_gravado() {
         let (_tmp, path) = temp("legado");
         for legacy in ["0", "17", "\"muitos\"", "null", "7"] {
-            let json = format!(r#"{{"executor":{{"tool":"codex","effort":"low"}},"maxParallel":{legacy}}}"#);
+            let json = format!(r#"{{"agente":{{"tool":"codex","effort":"low"}},"maxParallel":{legacy}}}"#);
             std::fs::write(&path, json).unwrap();
             let cfg = read(&path).unwrap_or_else(|e| panic!("maxParallel {legacy}: {e}"));
-            assert_eq!(cfg.executor, Choice::new("codex", "", "low"), "maxParallel {legacy}");
+            assert_eq!(cfg.agente, Choice::new("codex", "", "low"), "maxParallel {legacy}");
             save(&path, &cfg).unwrap();
             assert!(!std::fs::read_to_string(&path).unwrap().contains("maxParallel"), "maxParallel {legacy} saiu do arquivo");
         }
@@ -400,7 +412,7 @@ mod tests {
     #[test]
     fn forma_errada_e_erro_e_nao_cai_no_padrao() {
         let (_tmp, path) = temp("forma");
-        for json in [r#"{"executor":{"model":"opus"}}"#, r#"{"executor":{"tool":"claude","model":null}}"#, r#"["claude"]"#] {
+        for json in [r#"{"agente":{"model":"opus"}}"#, r#"{"agente":{"tool":"claude","model":null}}"#, r#"["claude"]"#] {
             std::fs::write(&path, json).unwrap();
             assert!(read(&path).unwrap_err().contains("JSON ilegível"), "{json}");
         }
@@ -410,10 +422,10 @@ mod tests {
     fn valores_invalidos_sao_recusados_com_o_motivo() {
         let (_tmp, path) = temp("invalid");
         for (json, why) in [
-            (r#"{"executor":{"tool":"gemini"}}"#, "ferramenta 'gemini' desconhecida"),
-            (r#"{"executor":{"tool":"claude","effort":"ultra"}}"#, "esforço 'ultra' inválido para claude"),
-            (r#"{"executor":{"tool":"claude","effort":"High"}}"#, "esforço 'High' inválido"),
-            (r#"{"orchestrator":{"tool":"codex","model":"-m x"}}"#, "modelo '-m x' inválido"),
+            (r#"{"agente":{"tool":"gemini"}}"#, "ferramenta 'gemini' desconhecida"),
+            (r#"{"agente":{"tool":"claude","effort":"ultra"}}"#, "esforço 'ultra' inválido para claude"),
+            (r#"{"agente":{"tool":"claude","effort":"High"}}"#, "esforço 'High' inválido"),
+            (r#"{"coordenador":{"tool":"codex","model":"-m x"}}"#, "modelo '-m x' inválido"),
         ] {
             std::fs::write(&path, json).unwrap();
             let err = read(&path).unwrap_err();

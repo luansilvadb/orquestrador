@@ -1,4 +1,4 @@
-//! O que vai ao terminal quando o clipboard traz arquivo ou imagem: a mesma regra no orquestrador e nos shells (porte de
+//! O que vai ao terminal quando o clipboard traz arquivo ou imagem: a mesma regra no Coordenador e nos shells (porte de
 //! `src/terminal/paste.ts`).
 
 /// O CLI que roda no terminal; `None` é um shell comum.

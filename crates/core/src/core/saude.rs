@@ -1,6 +1,6 @@
 //! A Saúde no projeto aberto. Quem copia tarefas da lista registra a cópia aqui; daí em diante o resultado de cada lote traz a
-//! seção SAÚDE, com o que saiu da lista, o que ficou e o que apareceu, tenha o texto sido colado no Orquestrador ou não. O
-//! registro fica só em memória e some quando o projeto fecha ou muda; fechar o orquestrador não o apaga.
+//! seção SAÚDE, com o que saiu da lista, o que ficou e o que apareceu, tenha o texto sido colado no Coordenador ou não. O
+//! registro fica só em memória e some quando o projeto fecha ou muda; fechar o Coordenador não o apaga.
 use super::{Core, SEM_PROJETO};
 use crate::ide::saude::{Acompanhamento, Partida};
 use std::path::Path;

@@ -183,9 +183,10 @@ fn lista<'a>(agora: &Foto, paths: impl Iterator<Item = &'a String>) -> String {
     out
 }
 
-/// Os arquivos cujo conteúdo mudou entre as duas fotos, numa linha (`a, b`); `None` sem mudança ou sem uma das fotos.
-pub fn alterados_entre(antes: &Git, depois: &Git) -> Option<String> {
-    let paths = mudados(antes.foto()?, depois.foto()?);
+/// Os arquivos de `quais` cujo conteúdo mudou entre as duas fotos, numa linha (`a, b`); `None` sem mudança ou sem uma delas.
+pub fn alterados_entre(antes: &Git, depois: &Git, quais: &[String]) -> Option<String> {
+    let mut paths = mudados(antes.foto()?, depois.foto()?);
+    paths.retain(|p| quais.contains(p));
     (!paths.is_empty()).then(|| resumo(paths.iter()))
 }
 
@@ -324,7 +325,7 @@ mod tests {
         let inicio = foto(d);
         let antes = git(d, &["rev-parse", "HEAD"]).trim().to_string();
         write(d, "a.txt", "a2");
-        commit_all(d, "do executor");
+        commit_all(d, "do agente");
         let depois = git(d, &["rev-parse", "HEAD"]).trim().to_string();
         git(d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let texto = secao(&inicio, &foto(d));

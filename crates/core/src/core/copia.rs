@@ -9,20 +9,27 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
-/// Quanto do que o Git ignora vai para cada cópia, no total. Um `target` de 60 GB fica de fora e é dito ao executor.
+/// Quanto do que o Git ignora vai para cada cópia, no total. Um `target` de 60 GB fica de fora e é dito ao agente.
 const LIMITE_IGNORADOS: u64 = 2 << 30;
 /// Quantas threads copiam o que o Git ignora: um `node_modules` são dezenas de milhares de arquivos pequenos.
 const COPIADORAS: usize = 8;
+/// O arquivo com que uma pasta se declara cache.
+const CACHE: &str = "CACHEDIR.TAG";
 
 /// Uma cópia e a foto da pasta do projeto de que ela partiu (um commit solto), trocada a cada `atualizar`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Copia {
     pub dir: PathBuf,
     pub base: String,
-    /// Os arquivos que a última junção deixou com as marcas de conflito.
+    /// Os arquivos que as junções deixaram com as marcas de conflito.
     #[serde(default)]
     pub conflitos: Vec<String>,
+    /// Os que conflitaram sem ter onde pôr as marcas (binário, ou apagado de um dos lados) e de que ninguém foi avisado ainda. Cada
+    /// um no formato do `git show`, `<foto>:<arquivo>`, que mostra o que o lote tinha antes da junção.
+    #[serde(default)]
+    pub sem_marcas: Vec<String>,
 }
 
 /// Um arquivo de índice temporário, apagado ao sair de escopo.
@@ -87,7 +94,7 @@ pub fn criar(projeto: &Path, dir: &Path, base: String) -> Result<(Copia, Vec<Str
     let destino = dir.to_string_lossy();
     proc::git_da_copia(projeto, None, &["worktree", "add", "--quiet", "--detach", &destino, &base])?;
     let faltou = copiar_ignorados(projeto, dir, LIMITE_IGNORADOS)?;
-    Ok((Copia { dir: dir.to_path_buf(), base, conflitos: Vec::new() }, faltou))
+    Ok((Copia { dir: dir.to_path_buf(), base, conflitos: Vec::new(), sem_marcas: Vec::new() }, faltou))
 }
 
 impl Copia {
@@ -103,7 +110,8 @@ impl Copia {
     }
 
     /// Traz para a cópia o que mudou na pasta do projeto desde a base, que passa a ser `pasta`, a foto dela de agora. O arquivo
-    /// em conflito fica na cópia com as marcas, e em `conflitos`.
+    /// em conflito fica na cópia com as marcas, e em `conflitos`; o que não tem onde pô-las, em `sem_marcas`. O que uma junção
+    /// anterior deixou por resolver continua na lista.
     pub fn atualizar(&mut self, pasta: &str, indice: &Path) -> Result<(), String> {
         if iguais(&self.dir, &self.base, pasta)? {
             return Ok(());
@@ -112,14 +120,24 @@ impl Copia {
         let (junta, conflitos) = proc::git_juntar(&self.dir, &self.base, pasta, &lote)?;
         proc::git_da_copia(&self.dir, Some(indice), &["read-tree", "-m", "-u", &lote, &junta])?;
         self.base = pasta.to_string();
-        self.conflitos = conflitos;
+        for arquivo in conflitos {
+            if !self.marcado(&arquivo) {
+                self.sem_marcas.push(format!("{}:{arquivo}", lote.get(..12).unwrap_or(&lote)));
+            } else if !self.conflitos.contains(&arquivo) {
+                self.conflitos.push(arquivo);
+            }
+        }
         self.assentar()
     }
 
-    /// Os arquivos do último conflito que ainda têm as marcas.
+    fn marcado(&self, arquivo: &str) -> bool {
+        let marca = |bytes: Vec<u8>| bytes.split(|&b| b == b'\n').any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "));
+        std::fs::read(self.dir.join(arquivo)).is_ok_and(marca)
+    }
+
+    /// Os arquivos em conflito que ainda têm as marcas.
     pub fn sem_resolver(&self) -> Vec<String> {
-        let marcado = |bytes: Vec<u8>| bytes.split(|&b| b == b'\n').any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "));
-        self.conflitos.iter().filter(|p| std::fs::read(self.dir.join(p)).is_ok_and(marcado)).cloned().collect()
+        self.conflitos.iter().filter(|p| self.marcado(p)).cloned().collect()
     }
 
     /// Apaga a cópia e o registro dela no repositório de `projeto`.
@@ -144,6 +162,24 @@ pub fn apagar(projeto: &Path, dir: &Path) {
     }
 }
 
+/// Apaga da cópia `dir` as pastas que o Git ignora e se declaram cache, como a `target` do Cargo: são gigabytes que se refazem.
+/// Elas saem do lugar antes, para a cópia já poder continuar; a que não sai está em uso, por um lote retomado, e fica.
+pub fn largar_cache(dir: &Path) {
+    for pasta in ignorados(dir).unwrap_or_default().iter().map(|i| dir.join(i)).filter(|p| p.join(CACHE).exists()) {
+        let fora = dir.with_file_name(format!("{}.cache", crate::agents::hook::unique()));
+        // O processo recém-morto ainda segura a pasta por um instante.
+        if (0..10).any(|_| std::fs::rename(&pasta, &fora).is_ok() || { std::thread::sleep(Duration::from_millis(200)); false }) {
+            session::remove_dir(&fora);
+        }
+    }
+}
+
+/// O que o `.gitignore` esconde em `dir`, pelos caminhos relativos, com a pasta inteira num item só.
+fn ignorados(dir: &Path) -> Result<Vec<String>, String> {
+    let lista = proc::git_saida(dir, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    Ok(lista.split('\0').map(|i| i.trim_end_matches('/')).filter(|i| !i.is_empty()).map(String::from).collect())
+}
+
 /// O que há numa pasta ignorada, pelos caminhos relativos ao projeto.
 #[derive(Default)]
 struct Conteudo {
@@ -157,10 +193,9 @@ struct Conteudo {
 /// Copia para `destino` o que o `.gitignore` esconde em `projeto`, até `limite` bytes no total, e devolve o que ficou de fora:
 /// o que não cabe, o que se declara cache e o que tem outro repositório dentro.
 fn copiar_ignorados(projeto: &Path, destino: &Path, limite: u64) -> Result<Vec<String>, String> {
-    let lista = proc::git_saida(projeto, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
     let (mut faltou, mut livre, mut tudo) = (Vec::new(), limite, Conteudo::default());
-    for item in lista.split('\0').map(|i| i.trim_end_matches('/')).filter(|i| !i.is_empty()) {
-        match levantar(projeto, Path::new(item), livre) {
+    for item in ignorados(projeto)? {
+        match levantar(projeto, Path::new(&item), livre) {
             Some((conteudo, bytes)) => {
                 livre -= bytes;
                 tudo.pastas.extend(conteudo.pastas);
@@ -168,7 +203,7 @@ fn copiar_ignorados(projeto: &Path, destino: &Path, limite: u64) -> Result<Vec<S
                 tudo.links.extend(conteudo.links);
                 faltou.extend(conteudo.fora.iter().map(|f| f.to_string_lossy().replace('\\', "/")));
             }
-            None => faltou.push(item.to_string()),
+            None => faltou.push(item),
         }
     }
     for pasta in &tudo.pastas {
@@ -208,7 +243,7 @@ fn levantar(projeto: &Path, item: &Path, livre: u64) -> Option<(Conteudo, u64)> 
             c.links.push(rel);
         } else if meta.is_dir() {
             let caminho = projeto.join(&rel);
-            if caminho.join("CACHEDIR.TAG").exists() || caminho.join(".git").exists() {
+            if caminho.join(CACHE).exists() || caminho.join(".git").exists() {
                 if rel == item {
                     return None;
                 }
@@ -318,7 +353,7 @@ mod tests {
         write(&um.dir, "a.txt", "um\n2\n3\n4\n5\n");
         write(&um.dir, "d/e/n.txt", "n\n");
         std::fs::remove_file(um.dir.join("some.txt")).unwrap();
-        commit_all(&um.dir, "do executor");
+        commit_all(&um.dir, "do agente");
         write(&dois.dir, "a.txt", "1\n2\n3\n4\ndois\n");
 
         assert!(c.entregar(&mut um).is_empty() && c.entregar(&mut dois).is_empty());
@@ -404,8 +439,44 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("ign/dentro/i.js")).unwrap(), "só na cópia", "aponta para dentro da cópia");
         assert_eq!(c.ler("ign/pacote/i.js"), "ação");
         assert_eq!(std::fs::read_to_string(dir.join("ign/externo/f.txt")).unwrap(), "f");
-        Copia { dir: dir.clone(), base, conflitos: Vec::new() }.apagar(&c.projeto);
+        Copia { dir: dir.clone(), base, conflitos: Vec::new(), sem_marcas: Vec::new() }.apagar(&c.projeto);
         assert!(!dir.exists() && fora.join("f.txt").exists() && c.projeto.join("ign/pacote/i.js").exists());
+    }
+
+    /// O conflito por resolver continua barrando depois de outra junção, que só traz o que mudou em outro arquivo.
+    #[test]
+    fn conflito_por_resolver_sobrevive_a_outra_juncao() {
+        let c = cena("conflito-fica");
+        let (mut copia, _) = c.copiar("L1");
+        write(&copia.dir, "a.txt", "lote\n");
+        write(&c.projeto, "a.txt", "pasta\n");
+        assert_eq!(c.entregar(&mut copia), ["a.txt"]);
+        write(&c.projeto, "some.txt", "mudou depois\n");
+        copia.assentar().unwrap();
+        assert_eq!(c.entregar(&mut copia), ["a.txt"]);
+        assert_eq!(c.ler("a.txt"), "pasta\n", "as marcas não chegam à pasta");
+        write(&copia.dir, "a.txt", "os dois\n");
+        copia.assentar().unwrap();
+        assert!(c.entregar(&mut copia).is_empty());
+        assert_eq!((c.ler("a.txt"), c.ler("some.txt")), ("os dois\n".into(), "mudou depois\n".into()));
+    }
+
+    /// Binário mudado dos dois lados e arquivo que um lado apagou não têm marcas: são ditos, com o que o lote tinha ao alcance.
+    #[test]
+    fn conflito_sem_marcas_e_dito_e_o_do_lote_nao_se_perde() {
+        let c = cena("sem-marcas");
+        write(&c.projeto, "i.bin", b"a\0base");
+        let (mut copia, _) = c.copiar("L1");
+        write(&copia.dir, "i.bin", b"a\0lote");
+        std::fs::remove_file(copia.dir.join("some.txt")).unwrap();
+        write(&c.projeto, "i.bin", b"a\0pasta");
+        write(&c.projeto, "some.txt", "mudou\n");
+        let pasta = fotografar(&c.projeto, &c.indice, true).unwrap();
+        copia.atualizar(&pasta, &c.copias.join("indice")).unwrap();
+        assert!(copia.sem_resolver().is_empty());
+        let nomes: Vec<&str> = copia.sem_marcas.iter().map(|s| s.split_once(':').unwrap().1).collect();
+        assert_eq!(nomes, ["i.bin", "some.txt"]);
+        assert_eq!(proc::git_da_copia(&copia.dir, None, &["show", &copia.sem_marcas[0]]).unwrap(), "a\0lote");
     }
 
     /// O cache dentro de uma pasta ignorada, como o do Vitest no `node_modules`, fica de fora sozinho, sem contar no limite, e é
@@ -423,6 +494,21 @@ mod tests {
         assert_eq!(copiar_ignorados(&c.projeto, &dir, 2048).unwrap(), ["cache", "ign/.vite/vitest"]);
         assert!(dir.join("ign/pacote/i.js").exists() && dir.join("ign/.vite/deps/d.js").exists());
         assert!(!dir.join("ign/.vite/vitest").exists() && !dir.join("cache").exists());
+    }
+
+    /// A cópia guardada fica com o código e com o que custou a instalar, sem a compilação.
+    #[test]
+    fn largar_cache_tira_so_a_compilacao() {
+        let c = cena("larga-cache");
+        let (copia, _) = c.copiar("L1");
+        write(&copia.dir, "a.txt", "do lote");
+        write(&copia.dir, "cache/CACHEDIR.TAG", "");
+        write(&copia.dir, "cache/debug/x.bin", vec![0u8; 4096]);
+        write(&copia.dir, "ign/pacote/i.js", "x");
+        largar_cache(&copia.dir);
+        assert!(!copia.dir.join("cache").exists() && copia.dir.join("ign/pacote/i.js").exists());
+        assert_eq!(std::fs::read_to_string(copia.dir.join("a.txt")).unwrap(), "do lote");
+        assert_eq!(crate::testutil::names(&c.copias), ["L1"], "nada fica ao lado");
     }
 
     /// Outro repositório dentro de uma pasta ignorada não é copiado: ele continuaria ligado ao original. O resto dela vai.

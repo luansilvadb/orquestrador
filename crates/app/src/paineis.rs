@@ -1,4 +1,4 @@
-//! Navegação (nav.tsx), faixa lateral, coluna central, painéis Terminal e Orquestrador e barra de status (status-bar.tsx).
+//! Navegação (nav.tsx), faixa lateral, coluna central, painéis Terminal e Coordenador e barra de status (status-bar.tsx).
 use crate::bancada::{Bancada, Divisor, Rota};
 use orquestrador_ui::widgets::{icone, Borda, TooltipTexto as _};
 use crate::recursos::icone as ic;
@@ -168,7 +168,7 @@ impl Bancada {
             Rota::Pesquisa => ("tela-pesquisa", "Pesquisar", "Abra uma pasta para pesquisar nos arquivos."),
             Rota::Git => ("tela-git", "Git", "Abra uma pasta para usar o Git."),
             Rota::Saude => ("tela-saude", "Saúde", "Abra uma pasta para ver a saúde do código."),
-            Rota::Concluidos => ("tela-concluidos", "Concluídos", "Abra uma pasta para ver o que os executores terminaram."),
+            Rota::Concluidos => ("tela-concluidos", "Concluídos", "Abra uma pasta para ver o que os agentes terminaram."),
         };
         div()
             .relative()
@@ -253,23 +253,23 @@ impl Bancada {
             }
             t.painel_terminal(ativa, raiz, cx)
         });
-        // Com projeto, o painel do Orquestrador vem depois no quadro e ajusta por ambos.
+        // Com projeto, o painel do Coordenador vem depois no quadro e ajusta por ambos.
         if self.ativa.is_none() {
             self.ajustar_terminais(cx);
         }
         el
     }
 
-    fn conteudo_orquestrador(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn conteudo_coordenador(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let (ativa, raiz) = self.ativa_e_raiz();
-        let el = self.terminais.update(cx, |t, cx| t.painel_orquestrador(ativa, raiz, window, cx));
+        let el = self.terminais.update(cx, |t, cx| t.painel_coordenador(ativa, raiz, window, cx));
         self.ajustar_terminais(cx);
         el
     }
 
-    pub(crate) fn painel_orquestrador(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn painel_coordenador(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("painel-orquestrador")
+            .id("painel-coordenador")
             .relative()
             .flex()
             .flex_col()
@@ -279,7 +279,7 @@ impl Bancada {
             .bg(cor::painel_arrastavel())
             .border_l_1()
             .border_color(cor::hairline_soft())
-            .child(self.conteudo_orquestrador(window, cx))
+            .child(self.conteudo_coordenador(window, cx))
             .child(alca("alca-painel", Divisor::Painel, cx))
             .test_support()
     }

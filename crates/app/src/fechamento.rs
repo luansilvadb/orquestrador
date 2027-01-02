@@ -76,7 +76,7 @@ impl Fechamento {
                 return match &self.trabalho {
                     Some(t) => ("Fechar o projeto?", vec![texto_do_trabalho(t)]),
                     None => ("Fechar o Orquestrador?", vec![
-                        "Todos os terminais serão encerrados, inclusive os shells. O trabalho dos executores para no meio.".into(),
+                        "Todos os terminais serão encerrados, inclusive os shells. O trabalho dos agentes para no meio.".into(),
                     ]),
                 }
             }
@@ -89,7 +89,7 @@ impl Fechamento {
         ];
         if self.terminais {
             paragrafos.push(
-                "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos executores para no meio.".into(),
+                "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos agentes para no meio.".into(),
             );
         }
         ("Fechar com alterações não salvas?", paragrafos)
@@ -128,24 +128,24 @@ enum Tom {
 /// O parágrafo do diálogo quando o projeto tem trabalho e nada a salvar.
 pub(crate) fn texto_do_trabalho(t: &ProjectSnapshot) -> String {
     let mut s = String::new();
-    if t.orchestrator_open {
-        s.push_str("O orquestrador aberto será encerrado. ");
+    if t.coordenador_aberto {
+        s.push_str("O Coordenador aberto será encerrado. ");
     }
-    if t.executors_running > 0 {
-        let _ = write!(s, "{} executores em execução serão encerrados. ", t.executors_running);
+    if t.agentes_rodando > 0 {
+        let _ = write!(s, "{} agentes em execução serão encerrados. ", t.agentes_rodando);
     }
-    if t.executors_queued > 0 {
-        let _ = write!(s, "{} executores na fila não vão começar. ", t.executors_queued);
+    if t.agentes_na_fila > 0 {
+        let _ = write!(s, "{} agentes na fila não vão começar. ", t.agentes_na_fila);
     }
-    if t.executors_running > 0 || t.executors_queued > 0 {
-        s.push_str("O trabalho deles fica guardado, e o orquestrador continua dali quando você reabrir. ");
+    if t.agentes_rodando > 0 || t.agentes_na_fila > 0 {
+        s.push_str("O trabalho deles fica guardado, e o Coordenador continua dali quando você reabrir. ");
     }
     s.push_str("Os shells deste projeto também serão fechados.");
     s
 }
 
 fn tem_trabalho(s: &ProjectSnapshot) -> bool {
-    s.orchestrator_open || s.executors_running > 0 || s.executors_queued > 0
+    s.coordenador_aberto || s.agentes_rodando > 0 || s.agentes_na_fila > 0
 }
 
 impl Bancada {

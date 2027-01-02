@@ -17,8 +17,8 @@ let tela = cx.new(|cx| TelaGit::new(fonte.clone(), guarda.clone(), window, cx));
 ## `TelaGit` (lateral)
 
 - Métodos: `definir_ativa(bool)` (tela Git aberta: grafo e histórico só consultam assim), `definir_travado(bool)`
-  (executores vivos), `definir_selecionado(Option<Alvo>)` (aba aberta no editor, marca a linha), `pedir_historico(Option<String>)`
-  (abre o Histórico do projeto ou do arquivo), `cutucar()` (evento de executor: relê o status já), `atualizar()`, `estado()`.
+  (agentes vivos), `definir_selecionado(Option<Alvo>)` (aba aberta no editor, marca a linha), `pedir_historico(Option<String>)`
+  (abre o Histórico do projeto ou do arquivo), `cutucar()` (evento de agente: relê o status já), `atualizar()`, `estado()`.
 - Eventos `EventoGit`: `AbrirAlvo { alvo, permanente }` (clique abre em prévia, duplo clique de vez),
   `AbrirArquivo { caminho, permanente }`, `Estado(Option<Estado>)` (badge e barra de status; só quando muda).
 

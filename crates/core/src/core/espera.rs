@@ -1,18 +1,18 @@
-//! A espera de um executor Claude que terminou a rodada com tarefa em segundo plano. Medido no Claude Code 2.1.358: parado, ele
+//! A espera de um agente Claude que terminou a rodada com tarefa em segundo plano. Medido no Claude Code 2.1.358: parado, ele
 //! não escreve nada na tela e gasta uns 0,02 núcleo com os processos dele; acordado, escreve milhares de bytes por segundo.
 use super::*;
 
 /// Os prazos do laço da sessão; os testes encurtam.
 #[derive(Clone, Copy)]
 pub(super) struct Prazos {
-    /// Sem escrever nada na tela por este tempo, o executor que roda parece travado: os dois CLIs animam a tela enquanto
+    /// Sem escrever nada na tela por este tempo, o agente que roda parece travado: os dois CLIs animam a tela enquanto
     /// trabalham.
     pub silencio: Duration,
     /// Quanto uma tarefa em segundo plano pode ficar parada: um servidor esquecido não segura o lote para sempre.
     pub fundo: Duration,
-    /// Quanto o executor tem para escrever o relato final que o app pede depois disso.
+    /// Quanto o agente tem para escrever o relato final que o app pede depois disso.
     pub relato: Duration,
-    /// De quanto em quanto tempo o orquestrador é avisado de uma tarefa que segue trabalhando.
+    /// De quanto em quanto tempo o Coordenador é avisado de uma tarefa que segue trabalhando.
     pub longa: Duration,
     /// O tamanho de cada medida da tela e da CPU.
     pub janela: Duration,
@@ -28,7 +28,7 @@ impl Prazos {
     };
 }
 
-/// A partir de quantos bytes na tela, numa janela, o próprio executor voltou a trabalhar; menos que isso é um retoque.
+/// A partir de quantos bytes na tela, numa janela, o próprio agente voltou a trabalhar; menos que isso é um retoque.
 const TELA_VIVA: usize = 1_000;
 /// A partir de quantos núcleos, em média numa janela, a tarefa em segundo plano está trabalhando.
 const CPU_VIVA: f64 = 0.1;
@@ -45,7 +45,7 @@ pub(super) struct Fundo {
 pub(super) struct Espera {
     /// O arquivo do `Stop` que a abriu.
     sinal: PathBuf,
-    /// Desde quando o próprio executor só espera.
+    /// Desde quando o próprio agente só espera.
     desde: Instant,
     /// Desde quando a tarefa também está parada.
     parada: Instant,
@@ -53,7 +53,7 @@ pub(super) struct Espera {
     medida: (Instant, usize, Duration),
     /// Quando o app pediu o relato final.
     pedido: Option<Instant>,
-    /// Quantos avisos o orquestrador já recebeu dela.
+    /// Quantos avisos o Coordenador já recebeu dela.
     avisos: u32,
 }
 
@@ -68,6 +68,11 @@ enum Passo {
 impl Espera {
     fn nova(sinal: PathBuf, tela: usize, cpu: Duration, agora: Instant) -> Espera {
         Espera { sinal, desde: agora, parada: agora, medida: (agora, tela, cpu), pedido: None, avisos: 0 }
+    }
+
+    /// O app já desistiu da tarefa em segundo plano, que pode ainda estar aberta.
+    pub(super) fn desistiu(&self) -> bool {
+        self.pedido.is_some()
     }
 
     fn passo(&mut self, tela: usize, cpu: Duration, agora: Instant, prazos: &Prazos) -> Passo {
@@ -98,9 +103,9 @@ impl Espera {
 }
 
 impl Core {
-    /// Uma volta da espera do executor de `f`. O prazo só corre com a tarefa parada; vencido, o app pede o relato final uma vez,
-    /// e devolve o fim do executor quando o relato chega ou não vem. A tarefa que segue trabalhando não tem prazo: quem decide
-    /// é o orquestrador, avisado de tempos em tempos.
+    /// Uma volta da espera do agente de `f`. O prazo só corre com a tarefa parada; vencido, o app pede o relato final uma vez,
+    /// e devolve o fim do agente quando o relato chega ou não vem. A tarefa que segue trabalhando não tem prazo: quem decide
+    /// é o Coordenador, avisado de tempos em tempos.
     pub(super) fn esperar_fundo(&self, inner: &mut Inner, f: Fundo) -> Option<(String, NodeState, Outcome)> {
         let (agora, prazos) = (Instant::now(), inner.prazos);
         let slot = inner.slots.get(&f.id)?;
@@ -108,7 +113,7 @@ impl Core {
         let tela = buffer.lock().unwrap_or_else(|e| e.into_inner()).data.len();
         let cpu = slot.term.as_ref().and_then(Term::cpu).unwrap_or_default();
         let n = inner.nodes.iter_mut().find(|n| n.info.id == f.id && n.info.state == NodeState::Running)?;
-        let (lote, indice) = (n.info.batch.clone(), n.info.index);
+        let tipo = n.tipo;
         // Outra rodada que termina ainda com a tarefa abre outra espera; depois do pedido, ela é o relato.
         let outra = n.espera.as_ref().is_none_or(|e| e.sinal != f.sinal);
         let respondeu = outra && n.espera.as_ref().is_some_and(|e| e.pedido.is_some());
@@ -121,9 +126,8 @@ impl Core {
         match passo {
             Passo::Nada => {}
             Passo::Pedir => {
-                let revisor = inner.batches.iter().any(|b| b.id == lote && b.fase == lote::Fase::Revisando && b.tasks.len() == indice);
                 let core = self.clone();
-                std::thread::spawn(move || core.tela_do_executor(&f.id, &[crate::agents::roles::pedido_do_relato(revisor), "enter".into()]).map(drop));
+                std::thread::spawn(move || core.tela_do_agente(&f.id, &[roles::pedido_do_relato(tipo), "enter".into()]).map(drop));
             }
             Passo::Avisar => {
                 let (core, epoch) = (self.clone(), inner.epoch);

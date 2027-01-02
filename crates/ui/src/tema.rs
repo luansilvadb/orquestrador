@@ -60,7 +60,7 @@ pub mod cor {
     pub fn medidor_interno() -> Hsla { rgb(0xa594f9).into() }
     /// O laranja do logo do Claude.
     pub fn marca_claude() -> Hsla { rgb(0xd97757).into() }
-    /// Fundo dos `DraggablePanel` (Orquestrador e Terminal), medido nas capturas de referência.
+    /// Fundo dos `DraggablePanel` (Coordenador e Terminal), medido nas capturas de referência.
     pub fn painel_arrastavel() -> Hsla { rgb(0x0b0b0b).into() }
     /// Máscara do `Modal` do Lobe UI: `colorBgContainer` (o painel) a 60%, que clareia o preto em vez de escurecer.
     pub fn mascara() -> Hsla { rgba(0x0d0d0d99).into() }

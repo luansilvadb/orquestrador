@@ -1,5 +1,5 @@
 // CLI falso para os testes (tests/lote.rs): faz o papel do claude e do codex sem chamar modelo.
-// Como executor, entrega o fim de rodada pelo mesmo caminho dos CLIs reais (o manipulador
+// Como agente, entrega o fim de rodada pelo mesmo caminho dos CLIs reais (o manipulador
 // `orquestrador.exe --hook`) e fica aberto, como um CLI interativo. O comportamento vem do texto
 // da tarefa: FALHAR sai com 3 sem sinal; DORMIR nunca termina; ESCREVER <arquivo>, na última linha, o cria onde ele roda; PERGUNTA pede confirmação de um comando
 // ao hook `PermissionRequest` da configuração, como o Claude Code faz, e termina a rodada com a decisão.
@@ -7,9 +7,11 @@
 // segundo plano rodando, o segundo da rodada que ele abre sozinho quando ela acaba), e AGENDADO manda um `Stop` só
 // com um agendamento da sessão. No Codex, SAI ANTES sai logo depois da rodada do título e deixa um filho que entrega o fim
 // de rodada ~300 ms depois, como o `notify`, que dispara o hook sem esperar.
-// Para o `cargo xtask medir`, opcionais e desligados sem as variáveis: ORQ_FAKE_DELEGAR=<n> faz o orquestrador delegar n
-// tarefas pelo servidor MCP do `--mcp-config`; ORQ_FAKE_SEGUNDOS=<s> faz o executor desenhar uma TUI por s segundos antes do fim de rodada.
-// Os testes pedem o lote digitando "!delegar <n>" no orquestrador, sem variável.
+// Como os de verdade, o agente atende uma segunda rodada: no aviso de conflito do app, troca por "os dois" o arquivo com as marcas.
+// O revisor de um commit acha problema enquanto algum arquivo da pasta tiver a palavra ERRADO, e quem conserta a troca por CERTO.
+// Para o `cargo xtask medir`, opcionais e desligados sem as variáveis: ORQ_FAKE_DELEGAR=<n> faz o Coordenador delegar n
+// tarefas pelo servidor MCP do `--mcp-config`; ORQ_FAKE_SEGUNDOS=<s> faz o agente desenhar uma TUI por s segundos antes do fim de rodada.
+// Os testes pedem o lote digitando "!delegar <n>" no Coordenador, sem variável.
 // Para tests/uso.rs, com `--input-format stream-json` (Claude) ou `app-server` (Codex) ele responde a leitura do uso do plano.
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
@@ -36,12 +38,12 @@ fn main() {
     let stop = settings.as_ref().map(|v| v["hooks"]["Stop"][0]["hooks"][0].clone());
     let notify: Option<Vec<String>> = args.iter().find_map(|a| a.strip_prefix("notify=")).map(|v| serde_json::from_str(v).unwrap());
 
-    // Só o orquestrador recebe o servidor MCP do app: `--mcp-config` no Claude, `mcp_servers.` no Codex.
+    // Só o Coordenador recebe o servidor MCP do app: `--mcp-config` no Claude, `mcp_servers.` no Codex.
     if args.iter().any(|a| a == "--mcp-config" || a.starts_with("mcp_servers.")) {
-        orchestrator();
+        coordenador();
     }
     if let Some(arquivo) = prompt.lines().last().and_then(|l| l.strip_prefix("ESCREVER ")) {
-        std::fs::write(arquivo, "escrito pelo executor falso\n").unwrap();
+        std::fs::write(arquivo, "escrito pelo agente falso\n").unwrap();
     }
     if prompt.contains("FALHAR") {
         std::process::exit(3);
@@ -49,7 +51,10 @@ fn main() {
     if let Some(secs) = std::env::var("ORQ_FAKE_SEGUNDOS").ok().and_then(|v| v.parse::<u64>().ok()) {
         tui(secs, &prompt);
     }
-    let answer = if prompt.contains("PERGUNTA") { permission(settings.as_ref()) } else { format!("feito: {}", prompt.lines().last().unwrap_or("")) };
+    if prompt.starts_with("A revisão antes do commit") {
+        trocar("ERRADO", |texto| texto.replace("ERRADO", "CERTO"));
+    }
+    let answer = if prompt.starts_with("Revise o que vai entrar") { veredito() } else if prompt.contains("PERGUNTA") { permission(settings.as_ref()) } else { format!("feito: {}", prompt.lines().last().unwrap_or("")) };
     if prompt.contains("DORMIR") {
         println!("dormindo");
     } else if let Some(n) = notify {
@@ -66,6 +71,9 @@ fn main() {
             std::process::exit(0);
         }
         send(prompt.clone(), &answer);
+        for linha in std::io::stdin().lock().lines().map_while(Result::ok) {
+            send(linha.clone(), &outra_rodada(&linha));
+        }
     } else if let Some(hook) = stop.filter(|h| h["command"].is_string()) {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let hook_args: Vec<String> = serde_json::from_value(hook["args"].clone()).unwrap();
@@ -86,8 +94,31 @@ fn main() {
         } else {
             send(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": answer }));
         }
+        for linha in std::io::stdin().lock().lines().map_while(Result::ok) {
+            send(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": outra_rodada(&linha) }));
+        }
     }
     dormir();
+}
+
+/// Reescreve com `f` os arquivos da pasta que têm `marca`, e diz quantos eram.
+fn trocar(marca: &str, f: impl Fn(&str) -> String) -> usize {
+    let arquivos = std::fs::read_dir(".").unwrap().flatten().filter_map(|e| Some((e.path(), std::fs::read_to_string(e.path()).ok()?)));
+    arquivos.filter(|(_, texto)| texto.contains(marca)).map(|(p, texto)| std::fs::write(p, f(&texto)).unwrap()).count()
+}
+
+fn veredito() -> String {
+    let ruins = trocar("ERRADO", str::to_string);
+    println!("revisado");
+    if ruins > 0 { format!("{ruins} arquivo(s) com ERRADO\nVEREDITO: PROBLEMAS") } else { "VEREDITO: OK".into() }
+}
+
+/// O que o agente responde ao que o app digita nele depois da primeira rodada.
+fn outra_rodada(pedido: &str) -> String {
+    if pedido.contains("marcas de conflito") {
+        return format!("resolvi {}", trocar("<<<<<<< ", |_| "os dois\n".into()));
+    }
+    veredito()
 }
 
 fn dormir() -> ! {
@@ -182,11 +213,11 @@ fn iso(t: i64) -> String {
     format!("{ano:04}-{mes:02}-{dia:02}T{:02}:{:02}:{:02}.000000+00:00", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// O orquestrador: ecoa o que for digitado; "sair" termina com código 7 e "!delegar <n>" delega n tarefas.
-fn orchestrator() -> ! {
+/// O Coordenador: ecoa o que for digitado; "sair" termina com código 7 e "!delegar <n>" delega n tarefas.
+fn coordenador() -> ! {
     // Como os CLIs reais, liga o bracketed paste: é o que deixa colar várias linhas sem enviar.
     print!("\x1b[?2004h");
-    println!("orquestrador falso pronto");
+    println!("coordenador falso pronto");
     let args: Vec<String> = std::env::args().collect();
     let config = args.iter().position(|a| a == "--mcp-config").map(|i| args[i + 1].clone());
     if let Some(n) = std::env::var("ORQ_FAKE_DELEGAR").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -240,7 +271,7 @@ fn permission(settings: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// O que o orquestrador faz pelo servidor MCP: sobe o comando do `mcp.json`, inicia a conversa e delega `n` tarefas num lote,
+/// O que o Coordenador faz pelo servidor MCP: sobe o comando do `mcp.json`, inicia a conversa e delega `n` tarefas num lote,
 /// em JSON-RPC por linha como `tests/lote.rs`. A resposta só chega quando o lote acaba; o servidor fica vivo até lá. Com
 /// `resultado`, o texto entregue vai para esse arquivo da pasta do projeto.
 fn delegate(config: &str, n: usize, resultado: Option<&str>) {

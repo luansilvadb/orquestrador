@@ -391,7 +391,7 @@ impl TelaGit {
         cx.notify();
     }
 
-    /// Executores vivos: Receber e trocar/criar branch explicam a recusa.
+    /// Agentes vivos: Receber e trocar/criar branch explicam a recusa.
     pub fn definir_travado(&mut self, travado: bool, cx: &mut Context<Self>) {
         self.travado = travado;
         cx.notify();
@@ -464,7 +464,7 @@ impl TelaGit {
         cx.notify();
     }
 
-    /// Evento de executor: rodada imediata do status, mesmo sem foco.
+    /// Evento de agente: rodada imediata do status, mesmo sem foco.
     pub fn cutucar(&self) {
         self.sondagem.cutucar();
     }
@@ -789,7 +789,7 @@ impl TelaGit {
         self.mudar_branch(move |f| f.create_branch(&nome), window, cx);
     }
 
-    /// Troca ou cria a branch; executores vivos explicam a recusa. Deu certo, o popup fecha.
+    /// Troca ou cria a branch; agentes vivos explicam a recusa. Deu certo, o popup fecha.
     fn mudar_branch<R: Send + 'static>(
         &mut self,
         trabalho: impl FnOnce(&dyn crate::FonteGit) -> Result<R, String> + Send + 'static,

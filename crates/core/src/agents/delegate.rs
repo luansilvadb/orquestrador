@@ -1,6 +1,7 @@
 //! O lote do lado do servidor MCP (`mcp.rs`): publica `requests\<lote>.json` e espera `results\<lote>.txt`, que só o app
 //! grava. Cada arquivo tem um único escritor, e quem lê nunca o renomeia nem apaga.
 use crate::agents::hook;
+use crate::agents::roles::Tipo;
 use crate::agents::session::{owner_gone, owner_of, Declared};
 use crate::publicar::publicar;
 use std::collections::hash_map::{Entry, HashMap};
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 /// Quanto uma chamada espera o lote antes de devolver `--- EM ANDAMENTO ---`, quando o CLI não diz a janela dele (`cli.rs`).
 pub const WINDOW: Duration = Duration::from_secs(840);
 const POLL: Duration = Duration::from_millis(250);
-const NOT_ACTIVE: &str = "A pasta não é uma sessão ativa do orquestrador.";
-const DEAD: &str = "A sessão do orquestrador terminou antes do fim do lote.";
+const NOT_ACTIVE: &str = "A pasta não é uma sessão ativa do Coordenador.";
+const DEAD: &str = "A sessão do Coordenador terminou antes do fim do lote.";
 const NONE_PENDING: &str = "Nenhum lote aguardando entrega.";
 
 /// O que a espera devolve: o resultado do lote `id`, já reservado; o prazo sem resultado; ou os lotes esperados já
@@ -140,8 +141,21 @@ pub struct Manifesto {
     pub tarefas: Vec<String>,
     /// O lote em que elas entram, ou cuja cópia continuam. Só com ele as `tarefas` podem vir vazias: refaz as que faltaram.
     pub lote: Option<String>,
-    /// Leva o que está na cópia do `lote` para a pasta do projeto como está, sem validar.
+    /// Leva o que está na cópia do `lote` para a pasta do projeto, mesmo com tarefa que não terminou.
     pub entregar: bool,
+    /// O tipo dos agentes; sem ele, o do lote que se continua ou o implementador.
+    pub tipo: Option<Tipo>,
+    /// Em vez de um lote, o commit do que é desta sessão. O resultado dele volta do mesmo jeito.
+    pub commit: Option<Commit>,
+}
+
+/// O commit das mudanças desta sessão. O que entra é o app que decide, pela foto da abertura (`core/commit.rs`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Commit {
+    pub mensagem: String,
+    /// Direto, sem a suíte e sem o revisor: só quando o usuário pede.
+    pub sem_revisao: bool,
 }
 
 impl Manifesto {
@@ -149,11 +163,16 @@ impl Manifesto {
     pub fn novo(tarefas: &[String]) -> Manifesto {
         Manifesto { tarefas: tarefas.to_vec(), ..Manifesto::default() }
     }
+
+    /// Não traz tarefa, e está certo assim: refaz o que faltou num lote ou é um commit.
+    fn sem_tarefas(&self) -> bool {
+        self.tarefas.is_empty() && (self.lote.is_some() || self.commit.is_some())
+    }
 }
 
 /// Publica o lote, com as tarefas na ordem em que vieram, exatamente como vieram, num arquivo só.
 pub fn publish(session: &Path, manifesto: &Manifesto) -> Result<String, String> {
-    if !(manifesto.tarefas.is_empty() && manifesto.lote.is_some()) {
+    if !manifesto.sem_tarefas() {
         check_tasks(&manifesto.tarefas, "Nenhuma tarefa: `tarefas` precisa ter pelo menos um texto.", "Tarefa vazia.")?;
     }
     let id = hook::unique();
@@ -167,7 +186,7 @@ pub fn publish(session: &Path, manifesto: &Manifesto) -> Result<String, String> 
 pub fn read_manifest(file: &Path) -> Result<Manifesto, String> {
     let bytes = std::fs::read(file).map_err(|e| format!("não foi possível abrir {}: {e}", file.display()))?;
     let manifesto: Manifesto = serde_json::from_slice(&bytes).map_err(|e| format!("o manifesto está fora do formato: {e}"))?;
-    if !(manifesto.tarefas.is_empty() && manifesto.lote.is_some()) {
+    if !manifesto.sem_tarefas() {
         check_tasks(&manifesto.tarefas, "o lote chegou sem tarefas", "o lote tem tarefa vazia")?;
     }
     Ok(manifesto)
@@ -178,7 +197,7 @@ pub fn marker(session: &Path, id: &str) -> PathBuf {
     pasta_results(session).join(format!("{id}.delivered"))
 }
 
-/// O id do aviso `n` do lote `id`: algo que o orquestrador precisa saber antes do fim dele. Tem arquivo de resultado e marca de
+/// O id do aviso `n` do lote `id`: algo que o Coordenador precisa saber antes do fim dele. Tem arquivo de resultado e marca de
 /// entregue como um lote, e quem espera o lote o recebe.
 pub fn aviso(id: &str, n: u64) -> String {
     format!("{id}.aviso{n}")
@@ -401,9 +420,9 @@ mod tests {
     #[test]
     fn espera_devolve_o_resultado_inteiro() {
         let dir = &session("orq-delegar", "espera", true).0;
-        std::fs::write(result_file(dir, "x"), "--- EXECUTOR 1/1 ---\nok\n").unwrap();
+        std::fs::write(result_file(dir, "x"), "--- AGENTE 1/1 ---\nok\n").unwrap();
         let Waited::Result { id, text } = wait(dir, &ids(&["x"]), WINDOW, NEVER, &Claims::default()).unwrap() else { panic!("o resultado devia sair") };
-        assert_eq!((id.as_str(), text.as_str()), ("x", "--- EXECUTOR 1/1 ---\nok\n"));
+        assert_eq!((id.as_str(), text.as_str()), ("x", "--- AGENTE 1/1 ---\nok\n"));
     }
 
     /// A resposta saiu, mas a marca não pôde ser gravada: neste processo o lote segue entregue pela reserva, e

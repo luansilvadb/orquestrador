@@ -68,7 +68,7 @@ pub enum EventoArvore {
     PreCarregar(String),
     /// Abrir um terminal na pasta (relativa; "" é a raiz).
     AbrirNoTerminal(String),
-    /// Colar o caminho no rascunho do Orquestrador (só emitido com [`Explorador::definir_chat`] ligado).
+    /// Colar o caminho no rascunho do Coordenador (só emitido com [`Explorador::definir_chat`] ligado).
     AdicionarAoChat(String),
     /// Histórico Git do arquivo ou da pasta (só com [`Explorador::definir_historico`] ligado).
     HistoricoGit(String),
@@ -425,7 +425,7 @@ impl Explorador {
         self.abas = caminhos;
     }
 
-    /// Orquestrador rodando: "Adicionar ao Chat" fica habilitado.
+    /// Coordenador rodando: "Adicionar ao Chat" fica habilitado.
     pub fn definir_chat(&mut self, disponivel: bool) {
         self.chat = disponivel;
     }
@@ -810,7 +810,7 @@ impl Explorador {
         secoes.push(vec![if self.chat {
             item(rotulo_chat, "", Acao::Chat(caminhos.to_vec()))
         } else {
-            bloqueado(rotulo_chat, "", "Abra o Orquestrador para mandar ao chat.")
+            bloqueado(rotulo_chat, "", "Abra o Coordenador para mandar ao chat.")
         }]);
         secoes.push(vec![
             item("Recortar", "Ctrl+X", Acao::Recortar(caminhos.to_vec())),
@@ -853,7 +853,7 @@ impl Explorador {
                 if self.chat {
                     item("Adicionar Pasta ao Chat", "", Acao::Chat(vec![String::new()]))
                 } else {
-                    bloqueado("Adicionar Pasta ao Chat", "", "Abra o Orquestrador para mandar a pasta ao chat.")
+                    bloqueado("Adicionar Pasta ao Chat", "", "Abra o Coordenador para mandar a pasta ao chat.")
                 },
                 if colar { item("Colar", "Ctrl+V", Acao::Colar(String::new())) } else { bloqueado("Colar", "Ctrl+V", "Não há arquivo ou pasta copiado.") },
             ],

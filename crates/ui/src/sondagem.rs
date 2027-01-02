@@ -1,5 +1,5 @@
 //! Atualização periódica: uma rodada por vez, a cada `ms` com a janela em foco e a cada
-//! 10 s sem foco. Ganhar foco adianta a rodada; perder estica a espera em curso. `cutucar` (evento de executor) pede uma
+//! 10 s sem foco. Ganhar foco adianta a rodada; perder estica a espera em curso. `cutucar` (evento de agente) pede uma
 //! rodada imediata mesmo sem foco; rajadas viram no máximo uma rodada pendente.
 use futures_lite::future;
 use gpui_kit::{AsyncWindowContext, Context, Subscription, Task, WeakEntity, Window};
@@ -78,7 +78,7 @@ impl Sondagem {
         Sondagem { tx, ritmo, _laco: laco, _foco: foco }
     }
 
-    /// Rodada imediata (evento de executor), mesmo sem foco.
+    /// Rodada imediata (evento de agente), mesmo sem foco.
     pub fn cutucar(&self) {
         let _ = self.tx.try_send(Sinal::Cutucar);
     }

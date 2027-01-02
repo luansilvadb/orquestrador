@@ -215,7 +215,7 @@ pub fn tela(
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_size(tema::TEXTO_TITLE).font_weight(FontWeight::SEMIBOLD).line_height(px(16.)).child("Orquestrador"))
+                .child(div().text_size(tema::TEXTO_TITLE).font_weight(FontWeight::SEMIBOLD).line_height(px(16.)).child("Coordenador"))
                 .child(
                     div()
                         .id("portao-status")

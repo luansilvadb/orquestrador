@@ -89,7 +89,7 @@ impl ItemLista {
         }
     }
 
-    /// Texto à direita (o estado do executor).
+    /// Texto à direita (o estado do agente).
     pub fn estado(mut self, estado: impl Into<SharedString>) -> Self {
         self.estado = Some(estado.into());
         self

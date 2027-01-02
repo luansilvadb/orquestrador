@@ -71,7 +71,7 @@ fn abre_e_fecha_aba_de_projeto(cx: &mut TestAppContext) {
 
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("painel-orquestrador").visible());
+        assert!(window.find("painel-coordenador").visible());
         window.click(gpui_kit::SharedString::from(format!("fechar-aba-{id}")), cx);
     })
     .expect("janela");
@@ -87,7 +87,7 @@ fn abre_e_fecha_aba_de_projeto(cx: &mut TestAppContext) {
     assert!(salvas.abertas.is_empty());
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("painel-orquestrador").is_none());
+        assert!(window.try_find("painel-coordenador").is_none());
     })
     .expect("janela");
 }
@@ -1032,7 +1032,7 @@ fn sem_projeto_tela_limpa_e_convites(cx: &mut TestAppContext) {
     cx.update_window(janela.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("tela-arquivos").is_none(), "faixa fechada");
-        assert!(window.try_find("painel-orquestrador").is_none(), "painel do Orquestrador oculto");
+        assert!(window.try_find("painel-coordenador").is_none(), "painel do Coordenador oculto");
         window.click("nav-git", cx);
         window.render_frame(cx);
         assert!(window.find("tela-git").visible());
@@ -1058,7 +1058,7 @@ fn fechar_a_ultima_pasta_volta_a_tela_sem_projeto(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| bancada.read(cx).abas.is_empty()));
     cx.update_window(janela.into(), |_, window, _| {
         assert!(window.try_find("tela-arquivos").is_none());
-        assert!(window.try_find("painel-orquestrador").is_none());
+        assert!(window.try_find("painel-coordenador").is_none());
         assert!(window.find("area-editor").visible(), "o editor sem projeto fica no centro");
     })
     .expect("janela");
@@ -1094,18 +1094,18 @@ fn fechar_com_erro_do_core_mantem_a_aba_e_mostra_o_erro(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn fechar_projeto_com_orquestrador_pede_confirmacao(cx: &mut TestAppContext) {
+fn fechar_projeto_com_coordenador_pede_confirmacao(cx: &mut TestAppContext) {
     use crate::fechamento::{texto_do_trabalho, Escopo, Resposta};
     use orquestrador_core::core::projects::ProjectSnapshot;
     let tmp = Tmp::new("gpui-teste", "fechar-orq");
     let (janela, bancada) = montar(cx, &tmp);
     abrir_pastas(cx, &bancada, &tmp, &["a", "b"]);
     let b_id = cx.update(|cx| bancada.read(cx).ativa.clone()).expect("ativa");
-    let trabalho = ProjectSnapshot { orchestrator_open: true, executors_running: 0, executors_queued: 0 };
-    assert_eq!(texto_do_trabalho(&trabalho), "O orquestrador aberto será encerrado. Os shells deste projeto também serão fechados.");
+    let trabalho = ProjectSnapshot { coordenador_aberto: true, agentes_rodando: 0, agentes_na_fila: 0 };
+    assert_eq!(texto_do_trabalho(&trabalho), "O Coordenador aberto será encerrado. Os shells deste projeto também serão fechados.");
     assert_eq!(
-        texto_do_trabalho(&ProjectSnapshot { orchestrator_open: false, executors_running: 2, executors_queued: 3 }),
-        "2 executores em execução serão encerrados. 3 executores na fila não vão começar. O trabalho deles fica guardado, e o orquestrador continua dali quando você reabrir. Os shells deste projeto também serão fechados."
+        texto_do_trabalho(&ProjectSnapshot { coordenador_aberto: false, agentes_rodando: 2, agentes_na_fila: 3 }),
+        "2 agentes em execução serão encerrados. 3 agentes na fila não vão começar. O trabalho deles fica guardado, e o Coordenador continua dali quando você reabrir. Os shells deste projeto também serão fechados."
     );
     cx.update_window(janela.into(), |_, window, cx| {
         bancada.update(cx, |b, cx| b.perguntar(Escopo::Projeto(b_id.clone()), Vec::new(), true, Some(trabalho), window, cx));
@@ -1137,7 +1137,7 @@ fn o_dialogo_de_fechamento_fala_do_que_se_perde(cx: &mut TestAppContext) {
         .expect("janela")
     };
     let salvar = "Salvar grava os arquivos. Descartar joga a edição fora.";
-    let trabalho = || Some(ProjectSnapshot { orchestrator_open: true, executors_running: 0, executors_queued: 0 });
+    let trabalho = || Some(ProjectSnapshot { coordenador_aberto: true, agentes_rodando: 0, agentes_na_fila: 0 });
 
     let (titulo, paragrafos, botoes) = perguntar(&["a.txt"], false, None);
     assert_eq!(titulo, "Fechar com alterações não salvas?");
@@ -1150,18 +1150,18 @@ fn o_dialogo_de_fechamento_fala_do_que_se_perde(cx: &mut TestAppContext) {
     assert_eq!(paragrafos, [
         "Há alterações não salvas em 2 arquivos: a.txt, b: c.txt.",
         salvar,
-        "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos executores para no meio.",
+        "Encerrar fecha os terminais em execução, inclusive os shells: o trabalho dos agentes para no meio.",
     ]);
     assert_eq!(botoes, ["Cancelar", "Descartar e encerrar todos", "Salvar e encerrar todos"]);
 
     let (titulo, paragrafos, botoes) = perguntar(&[], true, trabalho());
     assert_eq!(titulo, "Fechar o projeto?");
-    assert_eq!(paragrafos, ["O orquestrador aberto será encerrado. Os shells deste projeto também serão fechados."]);
+    assert_eq!(paragrafos, ["O Coordenador aberto será encerrado. Os shells deste projeto também serão fechados."]);
     assert_eq!(botoes, ["Cancelar", "Fechar projeto e encerrar"]);
 
     let (titulo, paragrafos, botoes) = perguntar(&[], true, None);
     assert_eq!(titulo, "Fechar o Orquestrador?");
-    assert_eq!(paragrafos, ["Todos os terminais serão encerrados, inclusive os shells. O trabalho dos executores para no meio."]);
+    assert_eq!(paragrafos, ["Todos os terminais serão encerrados, inclusive os shells. O trabalho dos agentes para no meio."]);
     assert_eq!(botoes, ["Cancelar", "Fechar e encerrar todos"]);
     assert_eq!(cx.update(|cx| bancada.read(cx).fechamento.as_ref().map(|f| f.focado)), Some(Cancelar));
 }

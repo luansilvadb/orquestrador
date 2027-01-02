@@ -10,16 +10,22 @@ use std::time::Duration;
 /// O prazo do `git add` e do `git commit`, que rodam os hooks do projeto.
 const PRAZO: Duration = Duration::from_secs(5 * 60);
 
-/// Faz o commit das mudanças desta sessão em `dir` com `mensagem`, gravada em `arquivo_msg` para o `-F`. Devolve o texto
-/// para o orquestrador; `Err` diz por que não houve commit.
-pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) -> Result<String, String> {
+/// O que um commit desta sessão leva agora.
+pub struct Entra {
+    pub incluir: Vec<String>,
+    /// As linhas que dizem o que ficou de fora.
+    nota: String,
+}
+
+/// O que entra num commit, pela foto da abertura da sessão e pela de `agora`. `Err` diz por que não há o que commitar.
+pub fn o_que_entra(sessao: &Git, agora: &Git) -> Result<Entra, String> {
     let antes = match sessao {
         Git::Repo(antes) => antes,
         Git::Sem(motivo) => {
             return Err(format!("Sem a foto da abertura da sessão {motivo}, o app não sabe o que é desta sessão; nada foi commitado."))
         }
     };
-    let agora = match foto::fotografar(dir, foto_prazo()) {
+    let agora = match agora {
         Git::Repo(agora) => agora,
         Git::Sem(motivo) => return Err(format!("Nada foi commitado: {motivo}")),
     };
@@ -43,6 +49,15 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
     if incluir.is_empty() {
         return Err(format!("Nada desta sessão para commitar.\n{nota}").trim_end().to_string());
     }
+    Ok(Entra { incluir, nota })
+}
+
+/// Faz o commit das mudanças desta sessão em `dir` com `mensagem`, gravada em `arquivo_msg` para o `-F`. Devolve o texto
+/// para o Coordenador; `Err` diz por que não houve commit.
+pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) -> Result<String, String> {
+    let foto = foto::fotografar(dir, foto_prazo());
+    let Entra { incluir, nota } = o_que_entra(sessao, &foto)?;
+    let Git::Repo(agora) = &foto else { return Err("Nada foi commitado.".into()) };
     std::fs::write(arquivo_msg, mensagem.as_bytes()).map_err(|e| format!("A mensagem não pôde ser gravada em {}: {e}", arquivo_msg.display()))?;
     let caminhos = proc::nul_separados(&incluir);
     let msg = arquivo_msg.to_string_lossy();
@@ -59,7 +74,7 @@ pub fn commitar(dir: &Path, sessao: &Git, mensagem: &str, arquivo_msg: &Path) ->
     }
     let head = proc::git_saida(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
     let (mostrados, excedente) = foto::cortar(&incluir);
-    let lista: String = mostrados.iter().map(|p| foto::linha(&agora, p)).collect();
+    let lista: String = mostrados.iter().map(|p| foto::linha(agora, p)).collect();
     let resto = if excedente > 0 { format!("(… e mais {excedente})\n") } else { String::new() };
     Ok(format!("Commit {} com {} arquivo(s):\n{lista}{resto}{nota}", foto::curto(head.trim()), incluir.len()))
 }

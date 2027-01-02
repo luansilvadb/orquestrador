@@ -183,9 +183,9 @@ pub struct VistaTerminal {
     pub motor: Arc<Motor>,
     registro: Arc<Registro>,
     projetos: Arc<Projects>,
-    /// Com teclado (orquestrador e shells); o executor é só leitura.
+    /// Com teclado (Coordenador e shells); o agente é só leitura.
     pub escrevivel: bool,
-    /// O CLI fixo do terminal (o do orquestrador); `None` pergunta ao core a cada colagem.
+    /// O CLI fixo do terminal (o do Coordenador); `None` pergunta ao core a cada colagem.
     pub cli: Option<Cli>,
     /// Pasta do projeto, para os caminhos relativos dos links.
     pub raiz: Option<String>,
@@ -312,7 +312,7 @@ impl VistaTerminal {
     /// Marca que o PTY existe e manda o tamanho atual.
     pub fn ligar(&mut self, cx: &mut Context<Self>) {
         self.vivo = true;
-        // Só a abertura do orquestrador define `cli`; shells e executores não mostram o giro.
+        // Só a abertura do Coordenador define `cli`; shells e agentes não mostram o giro.
         if self.cli.is_some() {
             self.iniciando = true;
             self._giro = Some(ui::laco_giro(cx, |v, cx| {
@@ -467,7 +467,7 @@ impl VistaTerminal {
         self.colar_arquivos(cli, &arquivos, imagem, &texto, window, cx);
     }
 
-    /// Cola caminhos como arquivos copiados no Explorer (o "copiar caminho para o orquestrador"). Não manda Enter.
+    /// Cola caminhos como arquivos copiados no Explorer (o "copiar caminho para o Coordenador"). Não manda Enter.
     pub fn colar_caminhos(&mut self, caminhos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.colar_arquivos(self.cli, &caminhos, false, "", window, cx);
     }
@@ -1331,7 +1331,7 @@ impl Element for GradeTerminal {
         self.atualizar_vista(bounds, area, celula, focado, cx);
         let v = self.vista.read(cx);
         let (link, ctrl, aceso, escrevivel, marcado) = (v.link.clone(), v.ctrl, v.cursor_aceso, v.escrevivel, v.marcado.clone());
-        // Sem PTY (o diálogo do orquestrador ainda aberto) não há cursor.
+        // Sem PTY (o diálogo do Coordenador ainda aberto) não há cursor.
         let com_cursor = escrevivel && v.vivo;
         let iniciando = v.iniciando;
         let motor = v.motor.clone();

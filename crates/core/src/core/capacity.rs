@@ -1,5 +1,5 @@
-//! Admissão de executores com teto de CPU por lote, orçamento global de memória e a vaga para o lote com menos gente.
-//! ponytail: orçamento aproximado, não a medida do peso de cada tarefa. Cada executor conta como 1 GiB, e o
+//! Admissão de agentes com teto de CPU por lote, orçamento global de memória e a vaga para o lote com menos gente.
+//! ponytail: orçamento aproximado, não a medida do peso de cada tarefa. Cada agente conta como 1 GiB, e o
 //! sistema e o app ficam com 2 GiB antes disso. Recém-aberto ainda não alocou: durante a partida, conta como já alocado.
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -8,14 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const GIB: u64 = 1 << 30;
-/// Tirada da RAM antes de contar executores: sistema, outros programas e o próprio app.
+/// Tirada da RAM antes de contar agentes: sistema, outros programas e o próprio app.
 const RESERVA: u64 = 2 * GIB;
-/// Orçamento de memória por executor.
-const POR_EXECUTOR: u64 = GIB;
-/// Commit (memória virtual) reservado e pedido por executor.
+/// Orçamento de memória por agente.
+const POR_AGENTE: u64 = GIB;
+/// Commit (memória virtual) reservado e pedido por agente.
 const RESERVA_COMMIT: u64 = 2 * GIB;
-const COMMIT_POR_EXECUTOR: u64 = 2 * GIB;
-/// Tempo que um executor recém-aberto leva para alocar; até lá ele reserva o orçamento inteiro.
+const COMMIT_POR_AGENTE: u64 = 2 * GIB;
+/// Tempo que um agente recém-aberto leva para alocar; até lá ele reserva o orçamento inteiro.
 const PARTIDA: Duration = Duration::from_secs(15);
 const MIN: usize = 1;
 const MAX: usize = 16;
@@ -37,32 +37,32 @@ pub struct Resources {
     pub memory: Arc<dyn Fn() -> Option<Memory> + Send + Sync>,
 }
 
-struct Executor {
+struct Agente {
     owner: String,
     id: String,
     batch: String,
 }
 
-impl Executor {
+impl Agente {
     fn matches(&self, owner: &str, id: &str) -> bool {
         self.owner == owner && self.id == id
     }
 }
 
 struct Request {
-    executor: Executor,
+    agente: Agente,
     start: Box<dyn FnOnce(Grant) + Send>,
 }
 
 pub struct Grant {
     global: Weak<Global>,
-    executor: Arc<Executor>,
+    agente: Arc<Agente>,
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
         if let Some(global) = self.global.upgrade() {
-            global.fila().active.retain(|(executor, _)| !Arc::ptr_eq(executor, &self.executor));
+            global.fila().active.retain(|(agente, _)| !Arc::ptr_eq(agente, &self.agente));
             global.queue.1.notify_one();
         }
     }
@@ -70,7 +70,7 @@ impl Drop for Grant {
 
 struct Queue {
     /// Cada concessão e o início da partida dela: o agendador o grava quando o `start` volta, já com o processo aberto.
-    active: Vec<(Arc<Executor>, Instant)>,
+    active: Vec<(Arc<Agente>, Instant)>,
     waiting: VecDeque<Request>,
 }
 
@@ -95,30 +95,36 @@ impl Global {
         self.queue.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Põe um executor no fim da fila global; chamadas repetidas para o mesmo nó não duplicam a vaga.
+    /// Põe um agente no fim da fila global; chamadas repetidas para o mesmo nó não duplicam a vaga.
     pub fn request(&self, owner: &str, batch: &str, id: &str, start: impl FnOnce(Grant) + Send + 'static) {
         let mut queue = self.fila();
-        if queue.waiting.iter().any(|job| job.executor.matches(owner, id))
-            || queue.active.iter().any(|(executor, _)| executor.matches(owner, id))
+        if queue.waiting.iter().any(|job| job.agente.matches(owner, id))
+            || queue.active.iter().any(|(agente, _)| agente.matches(owner, id))
         {
             return;
         }
-        let executor = Executor { owner: owner.into(), id: id.into(), batch: batch.into() };
-        queue.waiting.push_back(Request { executor, start: Box::new(start) });
+        let agente = Agente { owner: owner.into(), id: id.into(), batch: batch.into() };
+        queue.waiting.push_back(Request { agente, start: Box::new(start) });
         self.queue.1.notify_one();
     }
 
     pub fn cancel(&self, owner: &str, id: &str) {
-        self.cancel_matching(|executor| executor.matches(owner, id));
+        self.cancel_matching(|agente| agente.matches(owner, id));
+    }
+
+    /// Devolve a vaga de um agente que segue aberto sem trabalhar.
+    pub fn soltar(&self, owner: &str, id: &str) {
+        self.fila().active.retain(|(agente, _)| !agente.matches(owner, id));
+        self.queue.1.notify_one();
     }
 
     pub fn cancel_owner(&self, owner: &str) {
-        self.cancel_matching(|executor| executor.owner == owner);
+        self.cancel_matching(|agente| agente.owner == owner);
     }
 
-    fn cancel_matching(&self, matches: impl Fn(&Executor) -> bool) {
+    fn cancel_matching(&self, matches: impl Fn(&Agente) -> bool) {
         let mut queue = self.fila();
-        queue.waiting.retain(|job| !matches(&job.executor));
+        queue.waiting.retain(|job| !matches(&job.agente));
         self.queue.1.notify_one();
     }
 }
@@ -140,13 +146,13 @@ fn schedule(weak: Weak<Global>) {
         };
         let index = if !queue.waiting.is_empty() && live < admission(cpus, memory, live, starting) {
             let mut counts = HashMap::new();
-            for (executor, _) in &queue.active {
-                *counts.entry((executor.owner.as_str(), executor.batch.as_str())).or_insert(0) += 1;
+            for (agente, _) in &queue.active {
+                *counts.entry((agente.owner.as_str(), agente.batch.as_str())).or_insert(0) += 1;
             }
-            // A vaga é do lote com menos executores abertos e, no empate, de quem chegou antes: um lote grande não segura os
+            // A vaga é do lote com menos agentes abertos e, no empate, de quem chegou antes: um lote grande não segura os
             // outros até acabar.
             queue.waiting.iter().enumerate()
-                .map(|(i, job)| (counts.get(&(job.executor.owner.as_str(), job.executor.batch.as_str())).copied().unwrap_or(0), i))
+                .map(|(i, job)| (counts.get(&(job.agente.owner.as_str(), job.agente.batch.as_str())).copied().unwrap_or(0), i))
                 .filter(|(abertos, _)| *abertos < limit)
                 .min()
                 .map(|(_, i)| i)
@@ -155,15 +161,15 @@ fn schedule(weak: Weak<Global>) {
         };
         if let Some(index) = index {
             let job = queue.waiting.remove(index).unwrap();
-            let executor = Arc::new(job.executor);
-            queue.active.push((executor.clone(), Instant::now()));
+            let agente = Arc::new(job.agente);
+            queue.active.push((agente.clone(), Instant::now()));
             drop(queue);
-            let grant = Grant { global: weak.clone(), executor: executor.clone() };
+            let grant = Grant { global: weak.clone(), agente: agente.clone() };
             let _ = catch_unwind(AssertUnwindSafe(|| (job.start)(grant)));
-            // O `start` é síncrono: ao voltar, o processo já abriu (ou a concessão caiu e o executor saiu de `active`).
+            // O `start` é síncrono: ao voltar, o processo já abriu (ou a concessão caiu e o agente saiu de `active`).
             // A partida conta daqui; até aqui o agendador não avaliou a fila, então ninguém leu o horário provisório.
             let mut queue = global.fila();
-            if let Some((_, since)) = queue.active.iter_mut().find(|(active, _)| Arc::ptr_eq(active, &executor)) {
+            if let Some((_, since)) = queue.active.iter_mut().find(|(active, _)| Arc::ptr_eq(active, &agente)) {
                 *since = Instant::now();
             }
             continue;
@@ -184,11 +190,11 @@ fn admission(cpus: Option<usize>, memory: Option<Memory>, live: usize, starting:
     let Some(memory) = memory else { return batch_limit(cpus).min(FALLBACK) };
     let slots = |b: u64, reserva: u64, por: u64| usize::try_from(b.saturating_sub(reserva) / por).unwrap_or(usize::MAX);
     let starting = starting().min(live) as u64;
-    let free = memory.available.saturating_sub(starting.saturating_mul(POR_EXECUTOR));
-    let commit = memory.commit.saturating_sub(starting.saturating_mul(COMMIT_POR_EXECUTOR));
-    let vagas = slots(free, RESERVA, POR_EXECUTOR).min(slots(commit, RESERVA_COMMIT, COMMIT_POR_EXECUTOR));
+    let free = memory.available.saturating_sub(starting.saturating_mul(POR_AGENTE));
+    let commit = memory.commit.saturating_sub(starting.saturating_mul(COMMIT_POR_AGENTE));
+    let vagas = slots(free, RESERVA, POR_AGENTE).min(slots(commit, RESERVA_COMMIT, COMMIT_POR_AGENTE));
     let ceiling = if cpus.is_none() { FALLBACK } else { usize::MAX };
-    slots(memory.total, RESERVA, POR_EXECUTOR).min(live.saturating_add(vagas)).min(ceiling).max(MIN)
+    slots(memory.total, RESERVA, POR_AGENTE).min(live.saturating_add(vagas)).min(ceiling).max(MIN)
 }
 
 fn memory() -> Option<Memory> {
@@ -269,7 +275,7 @@ mod tests {
 
     #[test]
     fn commit_curto_bloqueia_e_folgado_nao() {
-        assert_eq!(admission(Some(32), com_commit(64, 64, 3), 3, || 0), 3, "3 - 2 de reserva: nem 2 GiB para um executor");
+        assert_eq!(admission(Some(32), com_commit(64, 64, 3), 3, || 0), 3, "3 - 2 de reserva: nem 2 GiB para um agente");
         assert_eq!(admission(Some(32), com_commit(64, 64, 8), 3, || 0), 6, "8 - 2: três de 2 GiB");
         assert_eq!(admission(Some(32), com_commit(64, 64, 8), 3, || 1), 5, "um na partida desconta 2 GiB do commit");
         assert_eq!(admission(Some(32), mem(64, 64), 3, || 0), 62, "commit folgado: só a RAM física");
@@ -277,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn executor_da_partida_que_morre_libera_a_reserva() {
+    fn agente_da_partida_que_morre_libera_a_reserva() {
         assert_eq!(admission(Some(32), com_commit(64, 4, 64), 2, || 2), 2, "4 - 2 na partida - 2 de reserva: nenhuma");
         assert_eq!(admission(Some(32), com_commit(64, 4, 64), 1, || 2), 2, "um morreu: só o vivo reserva, uma vaga");
         assert_eq!(admission(Some(32), com_commit(64, 4, 64), 0, || 2), 2, "todos morreram: nenhum reserva");
@@ -324,7 +330,7 @@ mod tests {
 
     /// Com um lote grande enchendo a fila, a vaga que abre é do lote que chegou depois e ainda não tem ninguém.
     #[test]
-    fn vaga_vai_para_o_lote_com_menos_executores() {
+    fn vaga_vai_para_o_lote_com_menos_agentes() {
         use std::sync::mpsc;
 
         let global = Global::new(Resources { cpus: Some(32), memory: Arc::new(|| mem(4, 64)) }); // duas vagas
@@ -347,7 +353,7 @@ mod tests {
     }
 
     /// A partida conta de quando o `start` volta (o processo já abriu), não de quando a vaga foi concedida: um
-    /// `start` demorado não come a janela de 15 s em que o executor ainda reserva a memória inteira.
+    /// `start` demorado não come a janela de 15 s em que o agente ainda reserva a memória inteira.
     #[test]
     fn partida_conta_da_volta_do_start() {
         use std::sync::mpsc;
@@ -367,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_limita_executores_de_lotes_distintos() {
+    fn fallback_limita_agentes_de_lotes_distintos() {
         use std::sync::mpsc;
 
         for (cpus, memory, limit) in [(None, mem(64, 64), 2), (Some(3), None, 1)] {

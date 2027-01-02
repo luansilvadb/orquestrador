@@ -177,13 +177,13 @@ fn sem_mensagem_ou_sem_preparado_nao_commita(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn executor_ativo_recusa_receber_e_trocar_branch(cx: &mut TestAppContext) {
+fn agente_ativo_recusa_receber_e_trocar_branch(cx: &mut TestAppContext) {
     let s = Arc::new(Simulado::default());
     let (j, tela, _) = montar(cx, &s);
     tela.update(cx, |t, cx| t.definir_travado(true, cx));
     na_janela(cx, j, |w, cx| tela.update(cx, |t, cx| t.remoto(Remoto::Pull, w, cx)));
     cx.run_until_parked();
-    assert_eq!(s.contar("git_pull"), 0, "Receber com executor ativo só explica");
+    assert_eq!(s.contar("git_pull"), 0, "Receber com agente ativo só explica");
     assert!(cx.read(orquestrador_ui::avisos::visiveis).iter().any(|a| a.titulo.as_ref() == crate::comum::TRAVADO));
     na_janela(cx, j, |w, cx| tela.update(cx, |t, cx| t.remoto(Remoto::Fetch, w, cx)));
     cx.run_until_parked();
@@ -328,7 +328,7 @@ fn poll_igual_nao_avisa_e_cutucar_adianta(cx: &mut TestAppContext) {
     let lidas = s.contar("git_status");
     tela.update(cx, |t, _| t.cutucar());
     cx.run_until_parked();
-    assert_eq!(s.contar("git_status"), lidas + 1, "evento de executor adianta a rodada");
+    assert_eq!(s.contar("git_status"), lidas + 1, "evento de agente adianta a rodada");
     // Rajada de cutucadas vira no máximo uma rodada pendente.
     tela.update(cx, |t, _| {
         for _ in 0..10 {

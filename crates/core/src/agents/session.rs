@@ -1,4 +1,4 @@
-//! A pasta temporária de uma sessão do orquestrador (`strategist-<guid>`): o `mcp.json` que aponta o servidor MCP
+//! A pasta temporária de uma sessão do Coordenador (`strategist-<guid>`): o `mcp.json` que aponta o servidor MCP
 //! de delegação e o settings do Claude, a limpeza e a recuperação das sobras de sessões mortas, inclusive das
 //! regras do Codex que versões antigas deixavam em CODEX_HOME.
 use crate::agents::cli::{self, toml};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A justificativa da regra do comando de delegação da forma antiga (`orq-<id>.ps1`, até a v0.1.9). Só
-/// `recover_orphans` a usa, para limpar a sessão de quem atualizou com um Codex aberto.
+/// `recover_orphans` a usa, para limpar a sessão de quem atualizou com um Codex aberto. O texto é o que aquela versão gravou.
 const JUSTIFICATION: &str = "Delegacao autorizada ao executor";
 
 /// Onde a sessão vive e o que ela consulta fora de si. Os testes trocam tudo por pastas próprias.
@@ -59,28 +59,28 @@ fn marker(name: &str) -> String {
 }
 
 impl Session {
-    /// O `--mcp-config` do orquestrador Claude.
+    /// O `--mcp-config` do Coordenador Claude.
     pub fn mcp_json(&self) -> PathBuf {
         self.dir.join("mcp.json")
     }
 
-    /// O `--settings` do orquestrador Claude.
+    /// O `--settings` do Coordenador Claude.
     pub fn claude_settings(&self) -> PathBuf {
         self.dir.join("claude-settings.json")
     }
 
-    /// O papel do orquestrador.
+    /// O papel do Coordenador.
     pub fn agents_md(&self) -> PathBuf {
         self.dir.join("AGENTS.md")
     }
 
-    /// A pasta com uma subpasta por executor.
+    /// A pasta com uma subpasta por agente.
     pub fn exec(&self) -> PathBuf {
         self.dir.join("exec")
     }
 
     /// Cria a pasta e tudo o que a sessão usa. `app` é o caminho do próprio app, que a sessão põe como servidor
-    /// MCP do orquestrador. O que falhar no meio é desfeito por quem chamou, com `remove_dir`: por isso `dir` é
+    /// MCP do Coordenador. O que falhar no meio é desfeito por quem chamou, com `remove_dir`: por isso `dir` é
     /// devolvido mesmo no erro.
     pub fn create(places: &Places, app: &str, project: &str, cfg: &Config) -> (Session, Result<(), String>) {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -100,12 +100,12 @@ impl Session {
         }
         let pid = std::process::id();
         std::fs::write(d.join("owner"), format!("{pid} {} {name}", start_time(pid).unwrap_or(0)))?;
-        std::fs::write(self.agents_md(), roles::orchestrator(project))?;
+        std::fs::write(self.agents_md(), roles::coordenador(project))?;
         // O Codex não leva nada além disso: o servidor dele vai na linha de comando, em `cli.rs`, e sem sandbox não
         // há regra de comando a escrever (a regra é global em CODEX_HOME e liberaria o mesmo a qualquer codex).
-        if cfg.orchestrator.tool != "codex" {
+        if cfg.coordenador.tool != "codex" {
             std::fs::write(self.mcp_json(), cli::mcp_json(app, &d.to_string_lossy()))?;
-            std::fs::write(self.claude_settings(), cli::orchestrator_settings(app))?;
+            std::fs::write(self.claude_settings(), cli::coordenador_settings(app))?;
         }
         Ok(())
     }
@@ -190,7 +190,7 @@ fn is_marker(line: &str, dir: &Path) -> bool {
 /// o texto exato que `rule` escreve, sem interpretar o TOML: uma linha parecida, com outro token ou com mais tokens,
 /// não é nossa e fica.
 ///
-/// Sai a partir de 2027-02-01. Ela existe só para limpar arquivos órfãos de quem atualizou com um orquestrador Codex
+/// Sai a partir de 2027-02-01. Ela existe só para limpar arquivos órfãos de quem atualizou com um Coordenador Codex
 /// aberto: esses arquivos liberam o git, fora do sandbox, para qualquer codex.
 fn is_legacy_rule(line: &str, dir: &Path) -> bool {
     let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return false };
@@ -222,7 +222,7 @@ pub fn recover_orphans(places: &Places) {
             remove_dir(&old);
         }
     }
-    // Sessões sem regra (todas as atuais, e as do orquestrador Claude de antes) só deixam a pasta: mesma prova
+    // Sessões sem regra (todas as atuais, e as do Coordenador Claude de antes) só deixam a pasta: mesma prova
     // pelo dono.
     for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -284,8 +284,8 @@ pub mod tests {
         (tmp, p)
     }
 
-    fn cfg(orchestrator: &str) -> Config {
-        Config { orchestrator: Choice::new(orchestrator, "", ""), ..Config::default() }
+    fn cfg(coordenador: &str) -> Config {
+        Config { coordenador: Choice::new(coordenador, "", ""), ..Config::default() }
     }
 
     #[test]
@@ -299,7 +299,7 @@ pub mod tests {
         assert!(agents.contains(r"C:\proj") && !agents.contains("{{"));
         // O papel só delimita; o que cada ferramenta faz vem da descrição dela no servidor MCP.
         assert!(agents.contains("`delegar`") && agents.contains("Consulte o usuário antes de push"), "{agents}");
-        assert!(agents.contains("Você só lê o projeto e delega"), "{agents}");
+        assert!(agents.contains("Você só lê o projeto"), "{agents}");
         assert!(!agents.contains("cada apóstrofo é dobrado") && !agents.contains("Não use here-string"));
         let owner = std::fs::read_to_string(s.dir.join("owner")).unwrap();
         assert_eq!(owner, format!("{} {} {name}", std::process::id(), start_time(std::process::id()).unwrap()));
@@ -325,7 +325,7 @@ pub mod tests {
         let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(s.dir.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["orquestrador"]["command"], APP);
         assert_eq!(mcp["mcpServers"]["orquestrador"]["args"], json!(["--mcp", s.dir.to_string_lossy(), "86400"]));
-        assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1, "só o orquestrador");
+        assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1, "só o Coordenador");
         let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(s.dir.join("claude-settings.json")).unwrap()).unwrap();
         assert_eq!(
             settings,
@@ -424,7 +424,7 @@ pub mod tests {
         std::fs::write(dir.join("owner"), format!("{me} {} {name}", start_time(me).unwrap() + 1)).unwrap();
         std::fs::create_dir_all(&p.codex_rules).unwrap();
         let rule_file = p.codex_rules.join(format!("{name}.rules"));
-        let git = "Git do orquestrador, autorizado pelo usuario";
+        let git = "Git do Coordenador, autorizado pelo usuario";
         std::fs::write(
             &rule_file,
             format!(

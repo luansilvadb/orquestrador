@@ -163,11 +163,11 @@ impl Projects {
     }
 
     /// Vale só para o projeto `id`; a configuração global guarda a última escolha para preencher o formulário.
-    pub fn set_executor_choice(&self, id: &str, choice: Choice) -> Result<(), String> {
-        config::check_choice("executor", &choice)?;
+    pub fn gravar_escolha_dos_agentes(&self, id: &str, choice: Choice) -> Result<(), String> {
+        config::check_choice("agente", &choice)?;
         let core = self.core(id)?;
-        update_config(&self.config_lock, &self.cfg_path, |cfg| cfg.executor = choice.clone())?;
-        core.apply_executor_choice(choice)
+        update_config(&self.config_lock, &self.cfg_path, |cfg| cfg.agente = choice.clone())?;
+        core.escolher_agentes(choice)
     }
 
     pub fn has_running(&self) -> bool {
@@ -196,8 +196,8 @@ impl Projects {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_set_state(&self, id: &str, orchestrator: bool, running: usize, queued: usize) {
-        self.core(id).unwrap().test_set_state(orchestrator, running, queued);
+    pub(crate) fn test_set_state(&self, id: &str, coordenador: bool, running: usize, queued: usize) {
+        self.core(id).unwrap().test_set_state(coordenador, running, queued);
     }
 
     #[cfg(test)]
@@ -284,8 +284,8 @@ mod tests {
         assert_eq!(again.id, a.id);
         assert!(again.existing);
         assert!(projects.core(&a.id).is_ok() && projects.core(&b.id).is_ok());
-        assert!(projects.snapshot(&a.id).unwrap().executors_running == 0);
-        assert!(projects.snapshot(&b.id).unwrap().executors_running == 0);
+        assert!(projects.snapshot(&a.id).unwrap().agentes_rodando == 0);
+        assert!(projects.snapshot(&b.id).unwrap().agentes_rodando == 0);
         projects.shutdown();
     }
 
@@ -297,7 +297,7 @@ mod tests {
         projects.test_set_state(&a.id, true, 2, 3);
         assert_eq!(
             projects.snapshot(&a.id).unwrap(),
-            ProjectSnapshot { orchestrator_open: true, executors_running: 2, executors_queued: 3 }
+            ProjectSnapshot { coordenador_aberto: true, agentes_rodando: 2, agentes_na_fila: 3 }
         );
         assert_eq!(projects.snapshot(&b.id).unwrap(), ProjectSnapshot::default());
         projects.test_emit(&a.id).unwrap();
@@ -326,30 +326,30 @@ mod tests {
     }
 
     #[test]
-    fn escolha_do_executor_invalida_nao_grava_e_valida_persiste() {
-        let (projects, root, a_path, _) = fixture("escolha-executor");
+    fn escolha_do_agente_invalida_nao_grava_e_valida_persiste() {
+        let (projects, root, a_path, _) = fixture("escolha-agente");
         let config_path = root.0.join("config.json");
         let a = projects.open_project(&a_path).unwrap();
 
-        assert!(projects.set_executor_choice(&a.id, Choice::new("codex", "", "enorme")).is_err());
+        assert!(projects.gravar_escolha_dos_agentes(&a.id, Choice::new("codex", "", "enorme")).is_err());
         assert!(!config_path.exists());
 
-        projects.set_executor_choice(&a.id, Choice::new("codex", "gpt-5.5", "high")).unwrap();
+        projects.gravar_escolha_dos_agentes(&a.id, Choice::new("codex", "gpt-5.5", "high")).unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(saved["executor"]["tool"], "codex");
-        assert_eq!(saved["executor"]["model"], "gpt-5.5");
-        assert_eq!(saved["executor"]["effort"], "high");
+        assert_eq!(saved["agente"]["tool"], "codex");
+        assert_eq!(saved["agente"]["model"], "gpt-5.5");
+        assert_eq!(saved["agente"]["effort"], "high");
         projects.shutdown();
     }
 
     #[test]
-    fn escolha_do_executor_fica_no_projeto() {
+    fn escolha_do_agente_fica_no_projeto() {
         let (projects, root, a_path, _) = fixture("escolha-isolada");
         let a = projects.open_project(&a_path).unwrap();
         let b = projects.open_project(&root.0.join("b")).unwrap();
-        projects.set_executor_choice(&b.id, Choice::new("claude", "", "")).unwrap();
+        projects.gravar_escolha_dos_agentes(&b.id, Choice::new("claude", "", "")).unwrap();
 
-        projects.set_executor_choice(&a.id, Choice::new("codex", "", "high")).unwrap();
+        projects.gravar_escolha_dos_agentes(&a.id, Choice::new("codex", "", "high")).unwrap();
         assert_eq!(projects.core(&a.id).unwrap().test_choice(), Some(Choice::new("codex", "", "high")));
         assert_eq!(projects.core(&b.id).unwrap().test_choice(), Some(Choice::new("claude", "", "")));
 
@@ -357,7 +357,7 @@ mod tests {
         std::fs::create_dir_all(&c_path).unwrap();
         let c = projects.open_project(&c_path).unwrap();
         assert_eq!(projects.core(&c.id).unwrap().test_choice(), None);
-        assert!(projects.set_executor_choice("project-99", Choice::new("codex", "", "")).is_err());
+        assert!(projects.gravar_escolha_dos_agentes("project-99", Choice::new("codex", "", "")).is_err());
         projects.shutdown();
     }
 
